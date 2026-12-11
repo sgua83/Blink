@@ -43,7 +43,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.ownership_release::entry"]
     fn release_entry(owner: *const Ownership, pending: u32, stored_words: u32) -> ReleaseEntry;
     #[link_name = "bootstrap.ownership_release::resume_tree"]
-    fn resume_release_tree(tree: &mut ReleaseTree, value: *const Returned, placed: u32,
+    fn resume_release_tree(tree: &mut ReleaseTree, value: *const c_void, placed: u32,
         offsets: model::PayloadOffsets, fields: ir::properties::FieldHost, presence: &owned_presence::PresenceView) -> TreeNext;
     #[link_name = "bootstrap.ownership_release::resume_variant"]
     fn resume_release_variant(phase: &mut u32, index: usize, count: usize,
@@ -83,7 +83,7 @@ impl Builder<'_>{
     let no_error=bounds::Condition::guard(bounds::Clause::zero_results([status]));
     let consumed_proof=bounds::Proof::condition(no_error.negate().logical(bounds::Condition::default(),false));
     let retained_owner=owned_presence::Presence::input(&Value{ty:Ty::scalar(Scalar::Bool),regs:vec![consumed],proof:consumed_proof,uniform:false,literal:false,constant:None}).not();
-    unsafe{self.world.call(self.owned_when(&retained_owner,None,None,async |builder|unsafe{builder.world.call(builder.drop_present_owned_tree(value,retained,span,drop_dataset)).await})).await}
+    unsafe{self.world.call(self.owned_when(&retained_owner,None,None,async |builder|builder.world.call(builder.drop_present_owned_tree(value,retained,span,drop_dataset)).await)).await}
    }
   }
  }
@@ -97,7 +97,7 @@ impl Builder<'_>{
         loop {
             let placed = u32::from(matches!(&value, Returned::OwnedValue(owner) if owner.place.is_some()));
             let next = unsafe { resume_release_tree(
-                &mut tree, (&raw mut value).cast_const(), placed, model::PAYLOAD_OFFSETS,
+                &mut tree, (&raw mut value).cast_const().cast(), placed, model::PAYLOAD_OFFSETS,
                 ir::properties::FIELD_HOST, &owned_presence::PRESENCE_VIEW,
             ) };
             match next.action {
@@ -376,7 +376,7 @@ impl Builder<'_> {
                 ReadNeed::Complete=>return Ok(None),
                 ReadNeed::Evaluate=>{model=unsafe {self.world.call(self.evaluate_returned(expr,expected)).await}?;facts.present=u32::from(model.is_some());facts.kind=model.as_ref().map_or(0,Returned::kind);},
                 ReadNeed::Member=>{
-                    let ExprKind::Member(base,field)=syntax.as_ref().unwrap()else{unreachable!()};let mut cursor=ReadLocalCursor {phase:0};
+                    let ExprKind::Member(base,field)=syntax.as_ref().unwrap()else{unreachable!()};let mut cursor=super::flow::LocalCursor {phase:0};
                     let mut facts=ReadMemberFacts {field:ReadName::of(field),present:0,kind:0,found:0,empty:0,owner:0};
                     let mut parent=None;let mut owner=None;let mut item=None;let mut retained=None;let mut index=0;
                     loop {let step=unsafe {read_member_step(cursor,facts)};cursor=step.cursor;match step.need {
@@ -583,7 +583,7 @@ impl Builder<'_> {
     ) -> Result<Option<Returned>> {
         let world = self.world;
         let mut returned = unsafe { world.call(self.at_source(expr.span(), SourceSyntax::Expression,
-            async |b| {b.view_uses.before(expr.span());b.require_returned_projection(expr)?;unsafe {world.call(invocation::returned(b,expr,expected)).await}})) .await }?;
+            async |b| {b.view_uses.before(expr.span());b.require_returned_projection(expr)?;world.call(invocation::returned(b,expr,expected)).await})) .await }?;
         match &mut returned {
             Some(Returned::Value(value)) => self.bound_value(value),
             Some(Returned::OwnedValue(value)) => self.bound_value(&mut value.value),
@@ -607,7 +607,7 @@ impl Builder<'_> {
             ReturnExprNeed::Storage=>{let value=unsafe{self.world.call(self.expected_storage(name.as_ref().unwrap(),expr.span())).await}?;facts.task=u32::from(value.task_result().is_some());facts.owns=u32::from(value.owns_resources());ty=Some(value);},
             ReturnExprNeed::BadTask=>return self.body_fail(expr.span(),14,16,""),
             ReturnExprNeed::OwnedRecord=>{let ExprKind::Construct(_,args)=&syntax else{unsafe{std::hint::unreachable_unchecked()}};return unsafe{self.world.call(self.make_owned_record(ty.take().unwrap(),args,expr.span())).await};},
-            ReturnExprNeed::Record=>{let ExprKind::Construct(_,args)=&syntax else{unsafe{std::hint::unreachable_unchecked()}};return unsafe{self.world.call(self.record_values(ty.take().unwrap(),args.len(),expr.span(),async |builder,index,expected|unsafe{builder.world.call(builder.expr_expected(&args.at(index),expected)).await})).await}.map(|value|value.map(Returned::value));},
+            ReturnExprNeed::Record=>{let ExprKind::Construct(_,args)=&syntax else{unsafe{std::hint::unreachable_unchecked()}};return unsafe{self.world.call(self.record_values(ty.take().unwrap(),args.len(),expr.span(),async |builder,index,expected|builder.world.call(builder.expr_expected(&args.at(index),expected)).await)).await}.map(|value|value.map(Returned::value));},
             ReturnExprNeed::Binding=>{let ExprKind::Name(name)=&syntax else{unsafe{std::hint::unreachable_unchecked()}};facts.binding=match self.env.get(*name){Some(Binding::ApplicationData(_))=>1,Some(Binding::OwnedValue(_))=>2,_=>0};},
             ReturnExprNeed::Dataset=>{let ExprKind::Name(name)=&syntax else{unsafe{std::hint::unreachable_unchecked()}};return unsafe{self.world.call(self.move_application_dataset(name,expr.span())).await}.map(|value|value.map(Returned::Dataset));},
             ReturnExprNeed::Owned=>{let ExprKind::Name(name)=&syntax else{unsafe{std::hint::unreachable_unchecked()}};return unsafe{self.world.call(self.take_owned_value(name,expr.span())).await}.map(|value|Some(Returned::OwnedValue(value)));},
@@ -629,8 +629,8 @@ impl Builder<'_> {
             builder.view_uses.before(expr.span());
             builder.require_returned_projection(expr)?;
             if owned{
-                unsafe{world.call(builder.make_owned_variant(ty,index,args,expr.span())).await}.map(|value|value.map(Returned::OwnedValue))
-            }else{unsafe{world.call(builder.value_variant_constructor(ty,index,args,expr.span())).await}.map(|value|value.map(Returned::value))}
+                world.call(builder.make_owned_variant(ty,index,args,expr.span())).await.map(|value|value.map(Returned::OwnedValue))
+            }else{world.call(builder.value_variant_constructor(ty,index,args,expr.span())).await.map(|value|value.map(Returned::value))}
         })).await}?;
         match &mut returned{
             Some(Returned::Value(value))=>self.bound_value(value),
@@ -641,7 +641,7 @@ impl Builder<'_> {
     }
     #[inline(never)]
     pub(super) async fn propagate_returned(&mut self,args:&Expressions,span:Span)->Result<Option<Returned>> {
-        let mut cursor=TryCursor {phase:0};
+        let mut cursor=super::flow::LocalCursor {phase:0};
         let mut facts=TryFacts {arguments:args.len(),continuing:0,present:0,kind:0,result:0,expected:0};
         let mut source=None;let mut condition=None;
         loop {
@@ -660,23 +660,23 @@ impl Builder<'_> {
                 TryNeed::Branches=>{
                     let source=source.as_ref().unwrap();let source_kind=facts.kind;
                     unsafe {self.world.call(self.conditional_blocks(condition.take().unwrap(),async |_|Ok(()),async |builder|{
-                        let mut cursor=TryCursor {phase:0};let mut facts=TryErrorFacts {kind:source_kind,owns:0,item:0};
+                        let mut cursor=super::flow::LocalCursor {phase:0};let mut facts=TryErrorFacts {kind:source_kind,owns:0,item:0};
                         let mut item=None;let mut expected=None;let mut payload=None;let mut value=None;
                         loop {
                             facts.item=item.as_ref().map_or(0,Returned::kind);
-                            let step=unsafe {try_error_step(cursor,facts)};cursor=step.cursor;
+                            let step=try_error_step(cursor,facts);cursor=step.cursor;
                             match step.need {
                                 TryErrorNeed::Value=>item=Some(builder.result_payload(source.view_value().unwrap(),false).map_or(Returned::Unit,Returned::value)),
-                                TryErrorNeed::Owned=>{let Returned::OwnedValue(source)=source else{unreachable!()};item=Some(unsafe {builder.world.call(builder.unpack_variant(source,1)).await}?);},
+                                TryErrorNeed::Owned=>{let Returned::OwnedValue(source)=source else{unreachable!()};item=Some(builder.world.call(builder.unpack_variant(source,1)).await?);},
                                 TryErrorNeed::Expected=>{let ty=builder.result_return_type().unwrap().clone();facts.owns=u32::from(ty.owns_resources());expected=Some(ty);},
                                 TryErrorNeed::Storage=>payload=Some(builder.returned_storage(item.as_ref().unwrap())),
                                 TryErrorNeed::MoveValue=>{let Returned::Value(item)=item.take().unwrap() else{unreachable!()};payload=Some(*item);},
                                 TryErrorNeed::Build=>value=Some(builder.result_value(expected.take().unwrap(),false,payload.take())),
-                                TryErrorNeed::ValueReturn=>return unsafe {builder.world.call(builder.finish_return(Some(Returned::value(value.take().unwrap())),span)).await},
+                                TryErrorNeed::ValueReturn=>return builder.world.call(builder.finish_return(Some(Returned::value(value.take().unwrap())),span)).await,
                                 TryErrorNeed::OwnedReturn=>{
                                     let value=value.take().unwrap();let mut payloads=vec![None;value.ty.variants.len()];payloads[1]=Some(Box::new(item.take().unwrap()));
                                     let result=Returned::OwnedValue(Box::new(OwnedValuePayload {value,payloads,ownership:Ownership::Owned,place:None,declaration:0}));
-                                    return unsafe {builder.world.call(builder.finish_return(Some(result),span)).await};
+                                    return builder.world.call(builder.finish_return(Some(result),span)).await;
                                 }
                             }
                         }
@@ -690,7 +690,7 @@ impl Builder<'_> {
     }
     #[inline(never)]
     pub(super) async fn match_returned(&mut self,expr:&Expr,arms:&MatchArms,span:Span)->Result<()> {
-        let mut cursor=MatchCursor {phase:0};let mut facts=MatchFacts {owns:0,root:0,borrowed:0,continuing:0,present:0,kind:0};
+        let mut cursor=super::flow::LocalCursor {phase:0};let mut facts=MatchFacts {owns:0,root:0,borrowed:0,continuing:0,present:0,kind:0};
         let mut root=None;let mut parent=None;let mut returned=None;let mut selected=Vec::new();
         loop {
             facts.continuing=u32::from(self.flow.continues());facts.present=u32::from(returned.is_some());facts.kind=returned.as_ref().map_or(0,Returned::kind);
@@ -717,10 +717,10 @@ impl Builder<'_> {
             MatchBranch::Value=>{let Returned::Value(value)=value else{unreachable!()};self.variant_condition(value,index,span,None)?},
             MatchBranch::Owned=>{let Returned::OwnedValue(value)=value else{unreachable!()};self.owned_variant_condition(value,index,span,None)?},
         };
-        unsafe {self.world.call(self.conditional_blocks(condition,async |b|unsafe {b.world.call(b.match_variant_arm(value,index,&arms[index])).await},async |b|unsafe {b.world.call(b.match_variant_arms(value,arms,index+1,span)).await},span)).await}
+        unsafe {self.world.call(self.conditional_blocks(condition,async |b|b.world.call(b.match_variant_arm(value,index,&arms[index])).await,async |b|b.world.call(b.match_variant_arms(value,arms,index+1,span)).await,span)).await}
     }
     async fn match_variant_arm(&mut self,value:&Returned,index:usize,arm:&MatchArm)->Result<()> {
-        let mut cursor=MatchCursor {phase:0};let mut facts=MatchArmFacts {owned:u32::from(matches!(value,Returned::OwnedValue(_))),named:0,continuing:0,present:0};
+        let mut cursor=super::flow::LocalCursor {phase:0};let mut facts=MatchArmFacts {owned:u32::from(matches!(value,Returned::OwnedValue(_))),named:0,continuing:0,present:0};
         let mut item=None;let mut payload=None;let mut name=None;let mut binding=None;
         loop {
             facts.continuing=u32::from(self.flow.continues());let step=unsafe {match_arm_step(cursor,facts)};cursor=step.cursor;
@@ -754,7 +754,7 @@ impl Builder<'_> {
         if let Some(place)=&consumed {
             unsafe { self.world.call(self.require_place_access(place,Access::Write,span)).await }?;
         }
-        unsafe { self.world.call(self.cleanup_group(consumed.into_iter().collect(),async |builder|unsafe { builder.world.call(builder.drop_owned_tree(value,&borrow,span)).await })).await }
+        unsafe { self.world.call(self.cleanup_group(consumed.into_iter().collect(),async |builder|builder.world.call(builder.drop_owned_tree(value,&borrow,span)).await)).await }
     }
     pub(super) fn error_position_arguments(&mut self, place: &Place, status: Reg, span: Span) -> Result<Vec<CallArgument>> {
         let address = self.call_reference(place, Access::Read, false, span)?;
@@ -835,8 +835,8 @@ impl Builder<'_> {
 #[repr(u32)]enum ReturnedNeed {Value,Owned,Unit,Collision,Rebound,Dataset,Name}
 #[repr(C)]struct ReturnedStep {cursor:super::flow::LocalCursor,need:ReturnedNeed,mutable:u32}
 unsafe extern "C" {
- #[link_name="bootstrap.function_body::owned_step"]fn owned_step(cursor:super::flow::LocalCursor,facts:OwnedFacts)->OwnedStep;
- #[link_name="bootstrap.function_body::returned_step"]fn returned_step(cursor:super::flow::LocalCursor,facts:ReturnedFacts)->ReturnedStep;
+ #[link_name="bootstrap.function_body_bindings::impl_owned_step"]fn owned_step(cursor:super::flow::LocalCursor,facts:OwnedFacts)->OwnedStep;
+ #[link_name="bootstrap.function_body_bindings::impl_returned_step"]fn returned_step(cursor:super::flow::LocalCursor,facts:ReturnedFacts)->ReturnedStep;
 }
 impl Builder<'_> {
  pub(super) fn bind_owned_value(&mut self,name:&str,result:OwnedValue,span:Span)->Result<()> {
@@ -863,52 +863,49 @@ impl Builder<'_> {
  }
 }
 
-#[repr(C)]#[derive(Clone,Copy)]struct MatchCursor {phase:u32}
 #[repr(C)]#[derive(Clone,Copy)]struct MatchFacts {owns:u32,root:u32,borrowed:u32,continuing:u32,present:u32,kind:u32}
 #[repr(u32)]enum MatchNeed {Type,Root,RootKind,Parent,Borrowed,Read,Evaluate,Missing,InvalidType,Patterns,Arms,Complete}
-#[repr(C)]struct MatchStep {cursor:MatchCursor,need:MatchNeed}
+#[repr(C)]struct MatchStep {cursor:super::flow::LocalCursor,need:MatchNeed}
 #[repr(u32)]enum MatchBranch {Last,Value,Owned}
 #[repr(C)]#[derive(Clone,Copy)]struct MatchArmFacts {owned:u32,named:u32,continuing:u32,present:u32}
 #[repr(u32)]enum MatchArmNeed {Unpack,Payload,Name,BindValue,BindReturned,Body,Lookup,DropBinding,Remove,DropValue,Complete}
-#[repr(C)]struct MatchArmStep {cursor:MatchCursor,need:MatchArmNeed}
+#[repr(C)]struct MatchArmStep {cursor:super::flow::LocalCursor,need:MatchArmNeed}
 unsafe extern "C" {
- #[link_name="bootstrap.function_body::match_step"]fn match_step(cursor:MatchCursor,facts:MatchFacts)->MatchStep;
- #[link_name="bootstrap.function_body::match_branch"]fn match_branch(index:usize,count:usize,kind:u32)->MatchBranch;
- #[link_name="bootstrap.function_body::match_binding"]fn match_binding(present:u32,data:*const u8,length:usize)->u32;
- #[link_name="bootstrap.function_body::match_arm_step"]fn match_arm_step(cursor:MatchCursor,facts:MatchArmFacts)->MatchArmStep;
+ #[link_name="bootstrap.function_body_values::impl_match_step"]fn match_step(cursor:super::flow::LocalCursor,facts:MatchFacts)->MatchStep;
+ #[link_name="bootstrap.function_body_values::impl_match_branch"]fn match_branch(index:usize,count:usize,kind:u32)->MatchBranch;
+ #[link_name="bootstrap.function_body_values::impl_match_binding"]fn match_binding(present:u32,data:*const u8,length:usize)->u32;
+ #[link_name="bootstrap.function_body_values::impl_match_arm_step"]fn match_arm_step(cursor:super::flow::LocalCursor,facts:MatchArmFacts)->MatchArmStep;
 }
 
-#[repr(C)]#[derive(Clone,Copy)]struct TryCursor {phase:u32}
 #[repr(C)]#[derive(Clone,Copy)]struct TryFacts {arguments:usize,continuing:u32,present:u32,kind:u32,result:u32,expected:u32}
 #[repr(u32)]enum TryNeed {Arity,Evaluate,Inspect,BadSource,Expected,BadFunction,ErrorType,ValueCondition,OwnedCondition,Branches,ValueSuccess,OwnedSuccess,Complete}
-#[repr(C)]struct TryStep {cursor:TryCursor,need:TryNeed}
+#[repr(C)]struct TryStep {cursor:super::flow::LocalCursor,need:TryNeed}
 #[repr(C)]#[derive(Clone,Copy)]struct TryErrorFacts {kind:u32,owns:u32,item:u32}
 #[repr(u32)]enum TryErrorNeed {Value,Owned,Expected,Storage,MoveValue,Build,ValueReturn,OwnedReturn}
-#[repr(C)]struct TryErrorStep {cursor:TryCursor,need:TryErrorNeed}
+#[repr(C)]struct TryErrorStep {cursor:super::flow::LocalCursor,need:TryErrorNeed}
 unsafe extern "C" {
- #[link_name="bootstrap.function_body::try_step"]fn try_step(cursor:TryCursor,facts:TryFacts)->TryStep;
- #[link_name="bootstrap.function_body::try_error_step"]fn try_error_step(cursor:TryCursor,facts:TryErrorFacts)->TryErrorStep;
+ #[link_name="bootstrap.function_body_values::impl_try_step"]fn try_step(cursor:super::flow::LocalCursor,facts:TryFacts)->TryStep;
+ #[link_name="bootstrap.function_body_values::impl_try_error_step"]fn try_error_step(cursor:super::flow::LocalCursor,facts:TryErrorFacts)->TryErrorStep;
 }
 
 #[repr(C)]#[derive(Clone,Copy)]struct ReadCursor {phase:u32,path:u32}
 #[repr(C)]#[derive(Clone,Copy)]struct ReadFacts {source:u32,binding:u32,application:u32,owns:u32,dataset:u32,present:u32,kind:u32,available:u32,variants:u32,place:u32,continuing:u32}
 #[repr(u32)]enum ReadNeed {Inspect,Name,NameStorage,NameType,Application,ElementType,Place,Model,Projection,Projected,BadOwned,Available,BadAvailable,Prepare,Variants,ProjectionPlace,Initialize,Load,HoldOwned,Borrow,HoldData,Return,Member,Index,Evaluate,BadRead,Complete}
 #[repr(C)]struct ReadStep {cursor:ReadCursor,need:ReadNeed}
-#[repr(C)]#[derive(Clone,Copy)]struct ReadLocalCursor {phase:u32}
 #[repr(C)]#[derive(Clone,Copy)]pub(super) struct ReadName {data:*const u8,length:usize}
 impl ReadName {pub(super) fn of(value:&str)->Self{Self{data:value.as_ptr(),length:value.len()}}}
 #[repr(C)]#[derive(Clone,Copy)]struct ReadMemberFacts {field:ReadName,present:u32,kind:u32,found:u32,empty:u32,owner:u32}
 #[repr(u32)]enum ReadMemberNeed {Parent,Find,MissingField,Unpack,Value,Length,BadField,Item,Retained,Release,Plain,Return,Complete}
-#[repr(C)]struct ReadMemberStep {cursor:ReadLocalCursor,need:ReadMemberNeed}
+#[repr(C)]struct ReadMemberStep {cursor:super::flow::LocalCursor,need:ReadMemberNeed}
 #[repr(C)]#[derive(Clone,Copy)]struct ReadIndexCursor {phase:u32,model:u32,index:u64}
 #[repr(C)]#[derive(Clone,Copy)]struct ReadIndexFacts {present:u32,kind:u32,indexed:u32,owns:u32,array:u32,owner:u32,place:u32,valid:u32,count:u64,minimum:u64,maximum:u64,components:u64}
 #[repr(u32)]enum ReadIndexNeed {Reference,Parent,Kind,ArrayValue,ViewPlace,Data,DataIndex,DataType,Plain,Storage,Materialize,BorrowElement,Return,BadIndex,ArrayType,BadArray,Owner,Hold,Expression,Type,Bounds,BadBounds,Range,Unpack,First,Join,SourcePlace,MaterializeArray,ArrayPlace,Component,Rebind,ModelKind,BorrowModel,Complete,SetPlace}
 #[repr(C)]struct ReadIndexStep {cursor:ReadIndexCursor,need:ReadIndexNeed,position:u64}
 unsafe extern "C" {
- #[link_name="bootstrap.function_body::read_step"]fn read_step(cursor:ReadCursor,facts:ReadFacts)->ReadStep;
- #[link_name="bootstrap.function_body::read_member_step"]fn read_member_step(cursor:ReadLocalCursor,facts:ReadMemberFacts)->ReadMemberStep;
- #[link_name="bootstrap.function_body::read_field"]pub(super) fn read_field(name:ReadName,count:usize,context:*const Ty,field:unsafe extern "C" fn(*const Ty,usize)->ReadName)->usize;
- #[link_name="bootstrap.function_body::read_index_step"]fn read_index_step(cursor:ReadIndexCursor,facts:ReadIndexFacts)->ReadIndexStep;
+ #[link_name="bootstrap.function_body_values::impl_read_step"]fn read_step(cursor:ReadCursor,facts:ReadFacts)->ReadStep;
+ #[link_name="bootstrap.function_body_values::impl_read_member_step"]fn read_member_step(cursor:super::flow::LocalCursor,facts:ReadMemberFacts)->ReadMemberStep;
+ #[link_name="bootstrap.function_body_values::impl_read_field"]pub(super) fn read_field(name:ReadName,count:usize,context:*const Ty,field:unsafe extern "C" fn(*const Ty,usize)->ReadName)->usize;
+ #[link_name="bootstrap.function_body_values::impl_read_index_step"]fn read_index_step(cursor:ReadIndexCursor,facts:ReadIndexFacts)->ReadIndexStep;
 }
 pub(super) unsafe extern "C" fn read_field_name(context:*const Ty,index:usize)->ReadName {ReadName::of(&unsafe{&*context}.fields[index].0)}
 
@@ -916,7 +913,7 @@ pub(super) unsafe extern "C" fn read_field_name(context:*const Ty,index:usize)->
 #[repr(u32)]enum ReturnExprNeed {Target,Member,IndexType,Temporary,ExpressionType,OwnedIndex,Place,Take,BindType,Storage,BadTask,OwnedRecord,Record,Binding,Dataset,Owned,Selection,Value,Complete}
 #[repr(C)]struct ReturnExprStep {cursor:super::flow::LocalCursor,need:ReturnExprNeed}
 unsafe extern "C" {
- #[link_name="bootstrap.function_body::return_expr_step"]fn return_expr_step(cursor:super::flow::LocalCursor,source:crate::syntax::wire::SignatureNode,facts:ReturnExprFacts)->ReturnExprStep;
+ #[link_name="bootstrap.function_body_values::impl_return_expr_step"]fn return_expr_step(cursor:super::flow::LocalCursor,source:crate::syntax::wire::SignatureNode,facts:ReturnExprFacts)->ReturnExprStep;
 }
 
 pub(super) mod storage {
@@ -1194,7 +1191,7 @@ pub(super) mod places {
             model
         }
         pub(in crate::check) async fn mutable_argument(&mut self,expr:&Expr,access:Access)->Result<Option<cooperative::Argument>> {
-            let mut cursor=MutableCursor {phase:0};let mut facts=MutableInputFacts::default();
+            let mut cursor=flow::LocalCursor {phase:0};let mut facts=MutableInputFacts::default();
             let mut data=None;let mut place=None;let mut result=None;
             loop {let step=unsafe{mutable_input_step(cursor,facts)};cursor=step.cursor;match step.need {
                 MutableInputNeed::Reference=>{data=unsafe{self.world.call(self.application_reference(expr)).await}?;facts.present=u32::from(data.is_some());},
@@ -1212,7 +1209,7 @@ pub(super) mod places {
             }}
         }
         pub(in crate::check) async fn mutable_returned_argument(&mut self,mut result:Option<Returned>,access:Access,span:Span)->Result<Option<cooperative::Argument>> {
-            let mut cursor=MutableCursor {phase:0};let kind=result.as_ref().map_or(0,Returned::kind);
+            let mut cursor=flow::LocalCursor {phase:0};let kind=result.as_ref().map_or(0,Returned::kind);
             let mut owner=None;let mut value=None;let mut place=None;
             loop {let step=unsafe{mutable_value_step(cursor,kind)};cursor=step.cursor;match step.need {
                 MutableValueNeed::HoldData=>{let Returned::Dataset(data)=result.as_ref().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};owner=Some(self.hold_binding(Binding::ApplicationData(data.clone())));},
@@ -1226,7 +1223,7 @@ pub(super) mod places {
             }}
         }
         async fn owned_reference_argument(&mut self,place:Place,owner:Option<String>,access:Access,span:Span)->Result<Option<cooperative::Argument>> {
-            let mut cursor=MutableCursor {phase:0};let mut facts=OwnedInputFacts {application:u32::from(matches!(place.storage(),Place::ApplicationElement{..})),borrowed:0,available:0,access};
+            let mut cursor=flow::LocalCursor {phase:0};let mut facts=OwnedInputFacts {application:u32::from(matches!(place.storage(),Place::ApplicationElement{..})),borrowed:0,available:0,access};
             let mut value=None;
             loop {let step=unsafe{owned_input_step(cursor,facts)};cursor=step.cursor;match step.need {
                 need @ (OwnedInputNeed::Application|OwnedInputNeed::Model)=>{
@@ -1331,7 +1328,7 @@ pub(super) mod places {
             let env_controls: Vec<TaskEnvControl> = self.env.values().filter_map(|binding| match binding {
                 Binding::Value(value) if value.ty == Ty::scalar(Scalar::Bool) => Some(TaskEnvControl {
                     register: value.regs[0],
-                    value,
+                    value: ptr::from_ref(value).cast(),
                     condition: bounds::Condition::of(value),
                 }),
                 _ => None,
@@ -1452,19 +1449,18 @@ pub(super) mod places {
         matches!(source, view::Source::Task { .. })
     }
 
-    #[repr(C)]#[derive(Clone,Copy)]struct MutableCursor {phase:u32}
     #[repr(C)]#[derive(Clone,Copy,Default)]struct MutableInputFacts {present:u32,place:u32,dataset:u32,owns:u32,continuing:u32}
     #[repr(u32)]enum MutableInputNeed {Reference,Borrowed,IsPlace,Place,Dataset,Application,Owns,Plain,Owned,Evaluate,Returned,Empty}
-    #[repr(C)]struct MutableInputStep {cursor:MutableCursor,need:MutableInputNeed}
+    #[repr(C)]struct MutableInputStep {cursor:flow::LocalCursor,need:MutableInputNeed}
     #[repr(u32)]enum MutableValueNeed {HoldData,BorrowData,Scoped,BindOwner,OwnerPlace,HoldOwner,Reference,Invalid}
-    #[repr(C)]struct MutableValueStep {cursor:MutableCursor,need:MutableValueNeed}
+    #[repr(C)]struct MutableValueStep {cursor:flow::LocalCursor,need:MutableValueNeed}
     #[repr(C)]#[derive(Clone,Copy)]struct OwnedInputFacts {application:u32,borrowed:u32,available:u32,access:Access}
     #[repr(u32)]enum OwnedInputNeed {Application,Model,Borrowed,Prepare,Available,Unavailable,Load,Reference}
-    #[repr(C)]struct OwnedInputStep {cursor:MutableCursor,need:OwnedInputNeed,reading:u32}
+    #[repr(C)]struct OwnedInputStep {cursor:flow::LocalCursor,need:OwnedInputNeed,reading:u32}
     unsafe extern "C" {
-     #[link_name="bootstrap.call_arguments::mutable_input_step"]fn mutable_input_step(cursor:MutableCursor,facts:MutableInputFacts)->MutableInputStep;
-     #[link_name="bootstrap.call_arguments::mutable_value_step"]fn mutable_value_step(cursor:MutableCursor,kind:u32)->MutableValueStep;
-     #[link_name="bootstrap.call_arguments::owned_input_step"]fn owned_input_step(cursor:MutableCursor,facts:OwnedInputFacts)->OwnedInputStep;
+     #[link_name="bootstrap.call_arguments_inputs::impl_mutable_input_step"]fn mutable_input_step(cursor:flow::LocalCursor,facts:MutableInputFacts)->MutableInputStep;
+     #[link_name="bootstrap.call_arguments_inputs::impl_mutable_value_step"]fn mutable_value_step(cursor:flow::LocalCursor,kind:u32)->MutableValueStep;
+     #[link_name="bootstrap.call_arguments_inputs::impl_owned_input_step"]fn owned_input_step(cursor:flow::LocalCursor,facts:OwnedInputFacts)->OwnedInputStep;
     }
 
     type Address = *mut c_void;
@@ -1472,7 +1468,7 @@ pub(super) mod places {
     #[repr(C)]
     struct TaskEnvControl {
         register: Reg,
-        value: *const Value,
+        value: *const c_void,
         condition: bounds::Condition,
     }
 
@@ -1483,7 +1479,7 @@ pub(super) mod places {
             env_controls: *const TaskEnvControl, env_count: usize,
             output: Address, required_ctx: Address,
             required_fn: unsafe extern "C" fn(Address, *const c_void) -> *const c_void,
-            capture_fn: unsafe extern "C" fn(Address, Reg, *const Value, *const c_void),
+            capture_fn: unsafe extern "C" fn(Address, Reg, *const c_void, *const c_void),
             presence: owned_presence::PresenceHost,
         ) -> u32;
     }
@@ -1494,9 +1490,9 @@ pub(super) mod places {
     }
 
     unsafe extern "C" fn capture_task_control(
-        output: Address, register: Reg, value: *const Value, condition: *const c_void,
+        output: Address, register: Reg, value: *const c_void, condition: *const c_void,
     ) {
-        if let Some(value) = unsafe { value.as_ref() } {
+        if let Some(value) = unsafe { value.cast::<Value>().as_ref() } {
             unsafe { owned_presence::capture_input(output, ptr::from_ref(value).cast_mut().cast()) };
         } else {
             let condition = unsafe { &*condition.cast::<bounds::Condition>() }.clone();
@@ -1554,7 +1550,7 @@ pub(super) mod cleanup {
         #[link_name = "bootstrap.ownership_cleanup::cleanup_begin"]
         fn cleanup_begin(subject: model::Item, output: &mut view::Borrow, host: CleanupHost) -> *mut c_void;
         #[link_name = "bootstrap.ownership_cleanup::cleanup_advance"]
-        fn cleanup_advance(top: &mut *mut c_void, stored: bool, host: CleanupHost) -> *const application::Data;
+        fn cleanup_advance(top: &mut *mut c_void, stored: bool, host: CleanupHost) -> *const c_void;
         #[link_name = "bootstrap.ownership_cleanup::cleanup_cancel"]
         fn cleanup_cancel(top: *mut c_void, host: CleanupHost);
     }
@@ -1613,7 +1609,7 @@ pub(super) mod cleanup {
         let mut walk = CleanupWalk(unsafe { cleanup_begin(subject, output, CLEANUP_HOST) });
         let mut stored = false;
         loop {
-            let pending = unsafe { cleanup_advance(&mut walk.0, stored, CLEANUP_HOST).as_ref() };
+            let pending = unsafe { cleanup_advance(&mut walk.0, stored, CLEANUP_HOST).cast::<application::Data>().as_ref() };
             let Some(data) = pending else { return Ok(()); };
             stored = unsafe { builder.world.call(builder.world.stored_borrows(
                 &data.ty, builder.scope.source(), builder.scope.span(), builder.scope.module(), builder.scope.imports(), true,
@@ -1647,7 +1643,7 @@ mod model {
     //! B traverses the original owned payloads; native leaves retain their containers.
     use super::*;
     use application::ElementFacts;
-    use crate::check::owned_presence::{PresenceHost, PRESENCE_HOST, source_compatible, source_either};
+    use crate::check::owned_presence::{PresenceHost, PRESENCE_HOST, source_either};
     use crate::check::owned_presence::path::resolved_ownership_code;
     use std::borrow::Cow;
     use std::ffi::c_void;
@@ -1806,13 +1802,12 @@ mod model {
         #[link_name="bootstrap.ownership_payload::available"] fn source_available(value:Address,host:Host,fields:ir::properties::FieldHost)->u32;
         #[link_name="bootstrap.ownership_payload::all_available"] fn source_all_available(value:Address,host:Host,fields:ir::properties::FieldHost)->u32;
         #[link_name="bootstrap.ownership_payload::borrow"] fn source_borrow(value:Address,host:Host,presence:PresenceHost);
-        #[link_name="bootstrap.ownership_payload::loop_start"] fn source_loop_start(state:*mut LoopCursor,a:Address,b:Address,inputs:Address,context:Address,path:Address,host:Host,compatible:unsafe extern "C" fn(Address,Address,Address,Address,PresenceHost)->u32,active_path:unsafe extern "C" fn(Address,Address,Address)->u32,presence:PresenceHost)->LoopNeed;
+        #[link_name="bootstrap.ownership_payload::loop_start"] fn source_loop_start(state:*mut LoopCursor,a:Address,b:Address,inputs:Address,context:Address,path:Address,host:Host,active_path:unsafe extern "C" fn(Address,Address,Address)->u32,presence:PresenceHost)->LoopNeed;
         #[link_name="bootstrap.ownership_payload::loop_step"] fn source_loop_step(state:*mut LoopCursor,compatible:u32,host:Host)->LoopNeed;
         #[link_name = "bootstrap.ownership_payload::loop_dataset_start"]
         fn source_loop_dataset_start(
             a: Address, b: Address, inputs: Address, context: Address, path: Address,
             before_elements: Address, after_elements: Address,
-            compatible: unsafe extern "C" fn(Address, Address, Address, Address, PresenceHost) -> u32,
             active_path: unsafe extern "C" fn(Address, Address, Address) -> u32, presence: PresenceHost,
         ) -> LoopDatasetNeed;
         #[link_name = "bootstrap.ownership_payload::loop_dataset_child"]
@@ -1824,7 +1819,7 @@ mod model {
         #[link_name="bootstrap.ownership_payload::visit_values"] fn source_values(value:Item,context:Address,visit:unsafe extern "C" fn(Address,Address),host:Host);
         #[link_name = "bootstrap.ownership_payload::data_at"]
         fn source_data_at(value: Address, path: Indices, live: u32, child: unsafe extern "C" fn(Address, u64) -> Address,
-            offsets: PayloadOffsets) -> *mut Data;
+            offsets: PayloadOffsets) -> Address;
         #[link_name = "bootstrap.ownership_payload::resource_paths"]
         fn source_resource_paths(value: Item, live: u32, independent: u32, context: Address,
             visit: unsafe extern "C" fn(Address, Address, u32, Indices) -> u32, host: Host, types: ir::properties::NumericHost) -> u32;
@@ -1854,7 +1849,7 @@ mod model {
         pub(in crate::check) async fn loop_compatible(&self, other: &Self, builder: &mut Builder<'_>, span: Span, path: &bounds::Clause, inputs: &BTreeMap<ValueIdentity, bounds::Proof>) -> Result<bool> {
             let mut active = None::<bounds::Clause>;
             let mut cursor = std::mem::MaybeUninit::<LoopCursor>::uninit();
-            let mut need = unsafe { source_loop_start(cursor.as_mut_ptr(), pointer(self), pointer(other), pointer(inputs), pointer_mut(&mut active), pointer(path), HOST, source_compatible, loop_path, PRESENCE_HOST) };
+            let mut need = unsafe { source_loop_start(cursor.as_mut_ptr(), pointer(self), pointer(other), pointer(inputs), pointer_mut(&mut active), pointer(path), HOST, loop_path, PRESENCE_HOST) };
             while need.kind != 0 {
                 let path = active.as_ref().unwrap();
                 let compatible = unsafe { compare_loop_child(need, builder, span, path, inputs).await }?;
@@ -1903,7 +1898,7 @@ mod model {
 
     fn data_at<'a>(value: &'a OwnedValuePayload, path: &[usize], live: bool) -> Option<&'a Data> {
         // The result is borrowed from the original owner and never retained by B.
-        unsafe { source_data_at(pointer(value), indices(path), u32::from(live), child, PAYLOAD_OFFSETS).as_ref() }
+        unsafe { source_data_at(pointer(value), indices(path), u32::from(live), child, PAYLOAD_OFFSETS).cast::<Data>().as_ref() }
     }
 
     pub(in crate::check) fn live_data_at<'a>(value: &'a OwnedValuePayload, path: &[usize]) -> Option<&'a Data> {
@@ -1918,7 +1913,7 @@ mod model {
         value: &'a mut OwnedValuePayload, path: &[usize],
     ) -> Option<&'a mut Data> {
         // B returns only the single leaf selected through the exclusive owner.
-        unsafe { source_data_at(pointer_mut(value), indices(path), 0, child_mut, PAYLOAD_OFFSETS).as_mut() }
+        unsafe { source_data_at(pointer_mut(value), indices(path), 0, child_mut, PAYLOAD_OFFSETS).cast::<Data>().as_mut() }
     }
 
     pub(in crate::check) fn initial_write(builder: &Builder<'_>, target: LoopTarget<'_>, shape: bool) -> InitialWrite {
@@ -1939,7 +1934,7 @@ mod model {
                 source_loop_dataset_start(
                     pointer(&self.ownership), pointer(&other.ownership), pointer(inputs),
                     pointer_mut(&mut active), pointer(path), pointer(&self.elements), pointer(&other.elements),
-                    source_compatible, loop_path, PRESENCE_HOST,
+                    loop_path, PRESENCE_HOST,
                 )
             };
             match need {
@@ -2037,8 +2032,6 @@ mod model {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.ownership_presence::ownership_select"]
-        fn source_ownership_select(dest: Address, alternatives: Address, count: usize, presence: PresenceHost);
         #[link_name = "bootstrap.ownership_payload::select_presence"]
         fn source_select_presence(
             target: Item, inputs: Address, alternatives: Address, count: usize,
@@ -2047,7 +2040,7 @@ mod model {
             push_proof: unsafe extern "C" fn(Address, Alternative),
             finish_proofs: unsafe extern "C" fn(Item, Address),
             select_child: unsafe extern "C" fn(Item, Address, usize),
-            values: Host,
+            values: Host, presence: PresenceHost,
         );
     }
 
@@ -2094,18 +2087,12 @@ mod model {
         let alternatives: Vec<Alternative> = choices.iter().map(|choice| Alternative {
             owner: pointer(choice.owner.as_ref()), choice: pointer(choice), when: pointer(choice.input.when),
         }).collect();
-        let dest = if target.kind == 3 {
-            pointer_mut(&mut unsafe { &mut *target.node.cast::<Data>() }.ownership)
-        } else {
-            pointer_mut(&mut unsafe { &mut *target.node.cast::<OwnedValuePayload>() }.ownership)
-        };
         let mut selection = Selection { choices: &choices, proofs: Vec::new() };
         unsafe {
-            source_ownership_select(dest, alternatives.as_ptr().cast_mut().cast(), alternatives.len(), PRESENCE_HOST);
             source_select_presence(
                 target, pointer_mut(&mut selection), alternatives.as_ptr().cast_mut().cast(),
                 alternatives.len(), reset_selection_residency, join_selection_residency,
-                selection_proof, install_selected_proofs, select_child, MUT_HOST,
+                selection_proof, install_selected_proofs, select_child, MUT_HOST, PRESENCE_HOST,
             );
         }
     }
@@ -2210,20 +2197,16 @@ mod model {
     #[repr(C)]
     struct LookupNode { item: Item, place: Address, payload: Address, ty: Address, offset: u32, projected: u32 }
 
-    #[derive(Clone, Copy)]
-    #[repr(u32)]
-    enum LookupMode { Collect, TaskWrite }
-
     type LookupMatch = unsafe extern "C" fn(Address, Address) -> u32;
     type LookupCapture = unsafe extern "C" fn(Address, LookupNode, Indices);
-    type LookupVisit = unsafe extern "C" fn(Address, LookupNode, usize, Address, u32, u32, LookupMode, Address, LookupMatch, LookupCapture) -> u32;
+    type LookupVisit = unsafe extern "C" fn(Address, LookupNode, usize, Address, u32, u32, Address, LookupMatch, LookupCapture) -> u32;
 
     unsafe extern "C" {
         #[link_name = "bootstrap.ownership_payload::collect_owned_places"]
-        fn source_collect_places(context: Address, node: LookupNode, mode: LookupMode,
+        fn source_collect_places(context: Address, node: LookupNode,
             matches_place: LookupMatch, capture: LookupCapture, visit_child: LookupVisit, fields: ir::properties::FieldHost) -> u32;
         #[link_name = "bootstrap.ownership_payload::collect_owned_places_in"]
-        fn source_collect_places_in(context: Address, node: LookupNode, mode: LookupMode, stack: Address,
+        fn source_collect_places_in(context: Address, node: LookupNode, stack: Address,
             matches_place: LookupMatch, capture: LookupCapture, visit_child: LookupVisit, fields: ir::properties::FieldHost) -> u32;
         #[link_name = "bootstrap.ownership_payload::find_task_owned_place"]
         fn source_find_task_place(context: Address, count: usize, owner: unsafe extern "C" fn(Address, usize) -> LookupNode,
@@ -2263,7 +2246,7 @@ mod model {
                 let node = LookupNode {
                     item, place: place_pointer(storage), payload: std::ptr::null_mut(), ty, offset: 0, projected: 0,
                 };
-                unsafe { source_collect_places(pointer_mut(&mut context), node, LookupMode::Collect, matches_place, capture_owned_place, visit_lookup_child, ir::properties::FIELD_HOST); }
+                unsafe { source_collect_places(pointer_mut(&mut context), node, matches_place, capture_owned_place, visit_lookup_child, ir::properties::FIELD_HOST); }
             }
             output
         }
@@ -2296,7 +2279,7 @@ mod model {
     }
 
     unsafe extern "C" fn visit_lookup_child(context: Address, parent: LookupNode, index: usize,
-        field_ty: Address, field_offset: u32, offset: u32, mode: LookupMode, stack: Address,
+        field_ty: Address, field_offset: u32, offset: u32, stack: Address,
         matches_place: LookupMatch, capture: LookupCapture) -> u32 {
         let owner = unsafe { &*parent.item.node.cast::<OwnedValuePayload>() };
         let payload = unsafe { owner.payloads[index].as_deref().unwrap_unchecked() };
@@ -2317,7 +2300,7 @@ mod model {
             item, place: place_pointer(place), payload: pointer(payload), ty: field_ty, offset,
             projected: u32::from(projected.is_some()),
         };
-        unsafe { source_collect_places_in(context, node, mode, stack, matches_place, capture, visit_lookup_child, ir::properties::FIELD_HOST) }
+        unsafe { source_collect_places_in(context, node, stack, matches_place, capture, visit_lookup_child, ir::properties::FIELD_HOST) }
     }
 
     struct TaskPlaceLookup<'a, 'b> {

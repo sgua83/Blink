@@ -14,22 +14,9 @@ extern "C" FinishStep finish_step(Cursor state,FinishFacts facts) on cpu { retur
 extern "C" u64 parameter(u64 count,address context,cfn<u32,address,u64> equal) on cpu requires nonzero(equal) { return impl_parameter(count, context, equal); }
 extern "C" BranchStep branch_step(BranchCursor cursor,BranchFacts facts) on cpu { return impl_branch_step(cursor, facts); }
 extern "C" SelectionStep selection_step(SelectionCursor cursor,SelectionFacts facts) on cpu { return impl_selection_step(cursor, facts); }
-extern "C" OwnedStep owned_step(LocalCursor cursor,OwnedFacts facts) on cpu { return impl_owned_step(cursor, facts); }
-extern "C" ReturnedStep returned_step(LocalCursor cursor,ReturnedFacts facts) on cpu { return impl_returned_step(cursor, facts); }
 extern "C" u32 binding_rebound(address nodes,address source,address stored,Slice body,address name,u64 length) on cpu { return impl_binding_rebound(nodes, source, stored, body, name, length); }
 extern "C" void application_captures(SignatureNode statement, address context,
     cfn<void,address,Text> emit) on cpu requires nonzero(emit) { impl_application_captures(statement, context, emit); }
-extern "C" MatchStep match_step(LocalCursor cursor,MatchFacts facts) on cpu { return impl_match_step(cursor, facts); }
-extern "C" MatchBranch match_branch(u64 index,u64 count,u32 kind) on cpu { return impl_match_branch(index, count, kind); }
-extern "C" u32 match_binding(u32 present,address data,u64 length) on cpu { return impl_match_binding(present, data, length); }
-extern "C" MatchArmStep match_arm_step(LocalCursor cursor,MatchArmFacts facts) on cpu { return impl_match_arm_step(cursor, facts); }
-extern "C" TryStep try_step(LocalCursor cursor,TryFacts facts) on cpu { return impl_try_step(cursor, facts); }
-extern "C" TryErrorStep try_error_step(LocalCursor cursor,TryErrorFacts facts) on cpu { return impl_try_error_step(cursor, facts); }
-extern "C" ReadStep read_step(ReadCursor cursor,ReadFacts facts) on cpu { return impl_read_step(cursor, facts); }
-extern "C" ReadMemberStep read_member_step(LocalCursor cursor,ReadMemberFacts facts) on cpu { return impl_read_member_step(cursor, facts); }
-extern "C" u64 read_field(SeekName name,u64 count,address context,cfn<SeekName,address,u64> field) on cpu requires nonzero(field) { return impl_read_field(name, count, context, field); }
-extern "C" ReadIndexStep read_index_step(ReadIndexCursor cursor,ReadIndexFacts facts) on cpu { return impl_read_index_step(cursor, facts); }
-extern "C" ReturnExprStep return_expr_step(LocalCursor cursor,SignatureNode source,ReturnExprFacts facts) on cpu { return impl_return_expr_step(cursor, source, facts); }
 extern "C" MemberStep member_step(LocalCursor cursor,MemberFacts facts) on cpu { return impl_member_step(cursor, facts); }
 extern "C" OwnedIndexStep owned_index_step(LocalCursor cursor,OwnedIndexFacts facts) on cpu { return impl_owned_index_step(cursor, facts); }
 extern "C" SourceValueStep source_value_step(LocalCursor cursor,SignatureNode source,u32 present) on cpu { return impl_source_value_step(cursor, source, present); }

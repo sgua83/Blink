@@ -26,9 +26,6 @@ extern "C" CheckNeed check_arguments(inout CheckCursor cursor, u64 count, addres
     requires nonzero(host.inspect) requires nonzero(host.apply);
 extern "C" Optional<Text> read_input_root(SignatureNode source) on cpu;
 extern "C" ReadInputStep read_input_step(Phase cursor,ReadInputFacts facts) on cpu;
-extern "C" MutableInputStep mutable_input_step(Phase cursor,MutableInputFacts facts) on cpu;
-extern "C" MutableValueStep mutable_value_step(Phase cursor,u32 kind) on cpu;
-extern "C" OwnedInputStep owned_input_step(Phase cursor,OwnedInputFacts facts) on cpu;
 extern "C" CallReferencePlan plan_call_reference(ReferenceKind kind,ReferenceKind base,u32 atomic,CallAccess access) on cpu;
 extern "C" CCallRequest invoke_c_call(inout CCallCursor cursor,CCallInput input,u32 declared,CCallHost host) on cpu
     requires nonzero(host.begin) requires nonzero(host.inspect) requires nonzero(host.hold)

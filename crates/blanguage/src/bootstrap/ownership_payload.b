@@ -282,7 +282,7 @@ extern "C" void borrow(address value,PayloadHost host,bootstrap.ownership_presen
     requires nonzero(presence.drop_payload) {
     borrow_value(value,host,presence.layout,presence.drop_payload);
 }
-extern "C" u32 incomplete(address value,PayloadHost host,FieldHost fields) on cpu
+u32 incomplete(address value,PayloadHost host,FieldHost fields) on cpu
     requires nonzero(host.count) requires nonzero(host.child) requires nonzero(host.state)
     requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part) {
     address ty=owner_ty(value,host.offsets);
@@ -343,30 +343,26 @@ LoopNeed loop_next(address state,LoopCursor original,PayloadHost host) on cpu
 }
 enum LoopPresence:u32 { Mismatch=0; Inactive=1; Active=2; };
 LoopPresence loop_presence(address before,address after,address inputs,address context,address path,
-    cfn<u32,address,address,address,address,bootstrap.ownership_presence::Host> compatible,
     cfn<u32,address,address,address> active_path,bootstrap.ownership_presence::Host presence) on cpu
-    requires nonzero(compatible)
     requires nonzero(active_path)
     requires nonzero(presence.drop_payload)
     requires nonzero(presence.condition_substitute)
     requires nonzero(presence.input_offset)
     requires nonzero(presence.condition_query) {
-    if(compatible(before,after,inputs,path,presence)==0){return LoopPresence::Mismatch;}
+    if(ownership_compatible(before,after,inputs,path,presence)==0){return LoopPresence::Mismatch;}
     return active_path(after,context,path)==0 ? LoopPresence::Inactive : LoopPresence::Active;
 }
 extern "C" LoopNeed loop_start(address state,address before,address after,address inputs,address context,
     address path,PayloadHost host,
-    cfn<u32,address,address,address,address,bootstrap.ownership_presence::Host> compatible,
     cfn<u32,address,address,address> active_path,bootstrap.ownership_presence::Host presence) on cpu
     requires nonzero(host.count)
     requires nonzero(host.child)
-    requires nonzero(compatible)
     requires nonzero(active_path)
     requires nonzero(presence.drop_payload)
     requires nonzero(presence.condition_substitute)
     requires nonzero(presence.input_offset)
     requires nonzero(presence.condition_query) {
-    LoopPresence state_presence=loop_presence(owner_ownership(before,host.offsets),owner_ownership(after,host.offsets),inputs,context,path,compatible,active_path,presence);
+    LoopPresence state_presence=loop_presence(owner_ownership(before,host.offsets),owner_ownership(after,host.offsets),inputs,context,path,active_path,presence);
     if(state_presence!=LoopPresence::Active){
         return LoopNeed(0,u32(state_presence==LoopPresence::Inactive),unsafe_address(0u64),unsafe_address(0u64));
     }
@@ -381,15 +377,13 @@ extern "C" LoopNeed loop_step(address state,u32 compatible,PayloadHost host) on 
 }
 extern "C" LoopDatasetNeed loop_dataset_start(address before,address after,address inputs,address context,
     address path,address before_elements,address after_elements,
-    cfn<u32,address,address,address,address,bootstrap.ownership_presence::Host> compatible,
     cfn<u32,address,address,address> active_path,bootstrap.ownership_presence::Host presence) on cpu
-    requires nonzero(compatible)
     requires nonzero(active_path)
     requires nonzero(presence.drop_payload)
     requires nonzero(presence.condition_substitute)
     requires nonzero(presence.input_offset)
     requires nonzero(presence.condition_query) {
-    LoopPresence state_presence=loop_presence(before,after,inputs,context,path,compatible,active_path,presence);
+    LoopPresence state_presence=loop_presence(before,after,inputs,context,path,active_path,presence);
     if(state_presence==LoopPresence::Mismatch){return LoopDatasetNeed::Mismatch;}
     if(state_presence==LoopPresence::Inactive){return LoopDatasetNeed::Inactive;}
     return (element_modeled(before_elements) || element_modeled(after_elements)) ? LoopDatasetNeed::Elements : LoopDatasetNeed::Residency;
@@ -415,7 +409,7 @@ void reset_data(address data,PayloadHost host) on cpu
     if(count.known!=0){host.length_constant(length,count.value);}else{host.proof_clear(length);}
     host.clear_constant(length);write_uniform(length,0,host.offsets);
 }
-extern "C" void invalidate(address value,PayloadHost host) on cpu
+void invalidate(address value,PayloadHost host) on cpu
     requires nonzero(host.count)
     requires nonzero(host.child)
     requires nonzero(host.clear_constant)
@@ -647,14 +641,17 @@ extern "C" void select_presence(Item target,address inputs,address alternatives,
     cfn<void,Item> reset_residency,cfn<void,Item,Alternative> join_residency,
     cfn<void,address,Alternative> push_proof,cfn<void,Item,address> finish_proofs,
     cfn<void,Item,address,u64> select_child,
-    PayloadHost values) on cpu
+    PayloadHost values,bootstrap.ownership_presence::Host presence) on cpu
     requires nonzero(reset_residency)
     requires nonzero(join_residency)
     requires nonzero(push_proof)
     requires nonzero(finish_proofs)
     requires nonzero(select_child)
     requires nonzero(values.count)
-    requires nonzero(values.child) {
+    requires nonzero(values.child)
+    requires nonzero(presence.drop_payload) {
+    address dest=target.kind==3 ? data_ownership_at(target.node,values.offsets) : owner_ownership(target.node,values.offsets);
+    ownership_select(dest,alternatives,count,presence);
     if(target.kind==3){reset_residency(target);}
     u64 at=0u64;
     while(at<count){
@@ -701,15 +698,15 @@ extern "C" PayloadLeaf payload_leaf(address root,address ty,Indices path,address
     return leaf;
 }
 
-extern "C" u32 collect_owned_places_in(address context,LookupNode node,LookupMode mode,
+extern "C" u32 collect_owned_places_in(address context,LookupNode node,
     address stack_ptr,
     cfn<u32,address,address> matches_place,
     cfn<void,address,LookupNode,Indices> capture,
-    cfn<u32,address,LookupNode,u64,address,u32,u32,LookupMode,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
+    cfn<u32,address,LookupNode,u64,address,u32,u32,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
     FieldHost fields) on cpu
     requires nonzero(matches_place) requires nonzero(capture) requires nonzero(visit_child)
     requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part) {
-    bool task=mode==LookupMode::TaskWrite;
+    bool task=address_bits(stack_ptr)==0u64;
     if(task&&node.item.kind!=4){return 0;}
     if(address_bits(node.place)!=0u64&&matches_place(context,node.place)!=0){
         if(!task){
@@ -730,7 +727,7 @@ extern "C" u32 collect_owned_places_in(address context,LookupNode node,LookupMod
         TypePart part=fields.part(node.ty,i);
         if(contains(part.value,Property::Resources,fields.types)!=0){
             if(!task){push_path_index(unsafe_position<PathStack>(stack_ptr),i);}
-            u32 stop=visit_child(context,node,i,part.value,part.offset,node.offset+part.offset,mode,stack_ptr,matches_place,capture);
+            u32 stop=visit_child(context,node,i,part.value,part.offset,node.offset+part.offset,stack_ptr,matches_place,capture);
             if(!task){unsafe_position<PathStack>(stack_ptr).count-=1u64;}
             if(stop!=0){return 1;}
         }
@@ -739,15 +736,15 @@ extern "C" u32 collect_owned_places_in(address context,LookupNode node,LookupMod
     return 0;
 }
 
-extern "C" u32 collect_owned_places(address context,LookupNode node,LookupMode mode,
+extern "C" u32 collect_owned_places(address context,LookupNode node,
     cfn<u32,address,address> matches_place,
     cfn<void,address,LookupNode,Indices> capture,
-    cfn<u32,address,LookupNode,u64,address,u32,u32,LookupMode,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
+    cfn<u32,address,LookupNode,u64,address,u32,u32,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
     FieldHost fields) on cpu
     requires nonzero(matches_place) requires nonzero(capture) requires nonzero(visit_child)
     requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part) {
     PathStack stack=PathStack(address(),0u64,0u64);
-    u32 stop=collect_owned_places_in(context,node,mode,address_of(stack),matches_place,capture,visit_child,fields);
+    u32 stop=collect_owned_places_in(context,node,address_of(stack),matches_place,capture,visit_child,fields);
     if(address_bits(stack.data)!=0u64){free_bytes(stack.data);}
     return stop;
 }
@@ -755,13 +752,13 @@ extern "C" u32 collect_owned_places(address context,LookupNode node,LookupMode m
 extern "C" void find_task_owned_place(address context,usize count,cfn<LookupNode,address,usize> owner,
     cfn<u32,address,address> matches_place,
     cfn<void,address,LookupNode,Indices> capture,
-    cfn<u32,address,LookupNode,u64,address,u32,u32,LookupMode,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
+    cfn<u32,address,LookupNode,u64,address,u32,u32,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
     FieldHost fields) on cpu
     requires nonzero(owner) requires nonzero(matches_place) requires nonzero(capture) requires nonzero(visit_child)
     requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part) {
     usize index=0u64;
     while(index<count) {
-        if(collect_owned_places_in(context,owner(context,index),LookupMode::TaskWrite,address(),matches_place,capture,visit_child,fields)!=0){return;}
+        if(collect_owned_places_in(context,owner(context,index),address(),matches_place,capture,visit_child,fields)!=0){return;}
         index+=1u64;
     }
 }

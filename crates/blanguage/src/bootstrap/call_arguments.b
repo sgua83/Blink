@@ -13,9 +13,6 @@ extern "C" CheckNeed check_arguments(inout CheckCursor cursor, u64 count, addres
     requires nonzero(host.inspect) requires nonzero(host.apply) { return impl_check_arguments(cursor, count, context, host); }
 extern "C" Optional<Text> read_input_root(SignatureNode source) on cpu { return impl_read_input_root(source); }
 extern "C" ReadInputStep read_input_step(Phase cursor,ReadInputFacts facts) on cpu { return impl_read_input_step(cursor, facts); }
-extern "C" MutableInputStep mutable_input_step(Phase cursor,MutableInputFacts facts) on cpu { return impl_mutable_input_step(cursor, facts); }
-extern "C" MutableValueStep mutable_value_step(Phase cursor,u32 kind) on cpu { return impl_mutable_value_step(cursor, kind); }
-extern "C" OwnedInputStep owned_input_step(Phase cursor,OwnedInputFacts facts) on cpu { return impl_owned_input_step(cursor, facts); }
 extern "C" CallReferencePlan plan_call_reference(ReferenceKind kind,ReferenceKind base,u32 atomic,CallAccess access) on cpu { return impl_plan_call_reference(kind, base, atomic, access); }
 extern "C" CCallRequest invoke_c_call(inout CCallCursor cursor,CCallInput input,u32 declared,CCallHost host) on cpu
     requires nonzero(host.begin) requires nonzero(host.inspect) requires nonzero(host.hold)

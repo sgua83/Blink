@@ -65,13 +65,6 @@ extern "C" void borrow(address value,PayloadHost host,bootstrap.ownership_presen
     requires nonzero(host.view_empty)
     requires nonzero(host.install_source)
     requires nonzero(presence.drop_payload);
-extern "C" u32 incomplete(address value,PayloadHost host,FieldHost fields) on cpu
-    requires nonzero(host.count)
-    requires nonzero(host.child)
-    requires nonzero(host.state)
-    requires nonzero(fields.types.inspect)
-    requires nonzero(fields.types.child)
-    requires nonzero(fields.part);
 enum InitialWrite:u32 { Ready=0; IncompleteShape=1; Unavailable=2; };
 extern "C" InitialWrite initial_write(Item item,u32 shape,PayloadHost host,FieldHost fields) on cpu
     requires nonzero(host.count) requires nonzero(host.child) requires nonzero(host.state)
@@ -84,11 +77,9 @@ struct LoopNeed {u32 kind;u32 value;address before;address after;};
 // kind=0 is the actual final value; kind=3/4 asks for the original Data/Owned child.
 extern "C" LoopNeed loop_start(address state,address before,address after,address inputs,address context,
     address path,PayloadHost host,
-    cfn<u32,address,address,address,address,bootstrap.ownership_presence::Host> compatible,
     cfn<u32,address,address,address> active_path,bootstrap.ownership_presence::Host presence) on cpu
     requires nonzero(host.count)
     requires nonzero(host.child)
-    requires nonzero(compatible)
     requires nonzero(active_path)
     requires nonzero(presence.drop_payload)
     requires nonzero(presence.condition_substitute)
@@ -99,23 +90,13 @@ extern "C" LoopNeed loop_step(address state,u32 compatible,PayloadHost host) on 
 enum LoopDatasetNeed:u32 { Mismatch=0; Inactive=1; Residency=2; Elements=3; };
 extern "C" LoopDatasetNeed loop_dataset_start(address before,address after,address inputs,address context,
     address path,address before_elements,address after_elements,
-    cfn<u32,address,address,address,address,bootstrap.ownership_presence::Host> compatible,
     cfn<u32,address,address,address> active_path,bootstrap.ownership_presence::Host presence) on cpu
-    requires nonzero(compatible)
     requires nonzero(active_path)
     requires nonzero(presence.drop_payload)
     requires nonzero(presence.condition_substitute)
     requires nonzero(presence.input_offset)
     requires nonzero(presence.condition_query);
 extern "C" LoopNeed loop_dataset_child(Item before,Item after) on cpu;
-extern "C" void invalidate(address value,PayloadHost host) on cpu
-    requires nonzero(host.count)
-    requires nonzero(host.child)
-    requires nonzero(host.clear_constant)
-    requires nonzero(host.proof_borrow)
-    requires nonzero(host.proof_clear)
-    requires nonzero(host.length_constant)
-    requires nonzero(host.data_count);
 extern "C" void invalidate_components(address value,Indices components,address borrowed,
     PayloadHost host,FieldHost fields) on cpu
     requires nonzero(host.count)
@@ -164,14 +145,15 @@ extern "C" void select_presence(Item target,address inputs,address alternatives,
     cfn<void,Item> reset_residency,cfn<void,Item,Alternative> join_residency,
     cfn<void,address,Alternative> push_proof,cfn<void,Item,address> finish_proofs,
     cfn<void,Item,address,u64> select_child,
-    PayloadHost values) on cpu
+    PayloadHost values,bootstrap.ownership_presence::Host presence) on cpu
     requires nonzero(reset_residency)
     requires nonzero(join_residency)
     requires nonzero(push_proof)
     requires nonzero(finish_proofs)
     requires nonzero(select_child)
     requires nonzero(values.count)
-    requires nonzero(values.child);
+    requires nonzero(values.child)
+    requires nonzero(presence.drop_payload);
 
 struct PayloadLeaf {
     address ty;
@@ -186,27 +168,26 @@ extern "C" PayloadLeaf payload_leaf(address root,address ty,Indices path,address
     requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part);
 
 struct LookupNode { Item item; address place; address payload; address ty; u32 offset; u32 projected; };
-enum LookupMode:u32 { Collect=0; TaskWrite=1; };
 
-extern "C" u32 collect_owned_places(address context,LookupNode node,LookupMode mode,
+extern "C" u32 collect_owned_places(address context,LookupNode node,
     cfn<u32,address,address> matches_place,
     cfn<void,address,LookupNode,Indices> capture,
-    cfn<u32,address,LookupNode,u64,address,u32,u32,LookupMode,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
+    cfn<u32,address,LookupNode,u64,address,u32,u32,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
     FieldHost fields) on cpu
     requires nonzero(matches_place) requires nonzero(capture) requires nonzero(visit_child)
     requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part);
-extern "C" u32 collect_owned_places_in(address context,LookupNode node,LookupMode mode,
+extern "C" u32 collect_owned_places_in(address context,LookupNode node,
     address stack_ptr,
     cfn<u32,address,address> matches_place,
     cfn<void,address,LookupNode,Indices> capture,
-    cfn<u32,address,LookupNode,u64,address,u32,u32,LookupMode,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
+    cfn<u32,address,LookupNode,u64,address,u32,u32,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
     FieldHost fields) on cpu
     requires nonzero(matches_place) requires nonzero(capture) requires nonzero(visit_child)
     requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part);
 extern "C" void find_task_owned_place(address context,usize count,cfn<LookupNode,address,usize> owner,
     cfn<u32,address,address> matches_place,
     cfn<void,address,LookupNode,Indices> capture,
-    cfn<u32,address,LookupNode,u64,address,u32,u32,LookupMode,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
+    cfn<u32,address,LookupNode,u64,address,u32,u32,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
     FieldHost fields) on cpu
     requires nonzero(owner) requires nonzero(matches_place) requires nonzero(capture) requires nonzero(visit_child)
     requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part);

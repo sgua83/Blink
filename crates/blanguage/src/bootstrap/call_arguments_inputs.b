@@ -275,7 +275,7 @@ ReadInputStep impl_read_input_step(Phase cursor,ReadInputFacts facts) on cpu {
  if(c.phase==9){if(facts.present==0){return ReadInputStep(c,ReadInputNeed::Empty);}if(facts.owner!=0){return ReadInputStep(c,ReadInputNeed::Scoped);}if(facts.kind==3){c.phase=14;return ReadInputStep(c,ReadInputNeed::Application);}return ReadInputStep(c,ReadInputNeed::Resource);}
  return ReadInputStep(c,facts.application!=0 ? ReadInputNeed::OwnedReference : ReadInputNeed::Resource);
 }
-MutableInputStep impl_mutable_input_step(Phase cursor,MutableInputFacts facts) on cpu {
+extern "C" MutableInputStep impl_mutable_input_step(Phase cursor,MutableInputFacts facts) on cpu {
  Phase c=cursor;
  if(c.phase==0){c.phase=1;return MutableInputStep(c,MutableInputNeed::Reference);}
  if(c.phase==1){if(facts.present!=0){return MutableInputStep(c,MutableInputNeed::Borrowed);}c.phase=2;return MutableInputStep(c,MutableInputNeed::IsPlace);}
@@ -285,7 +285,7 @@ MutableInputStep impl_mutable_input_step(Phase cursor,MutableInputFacts facts) o
  if(c.phase==6){return MutableInputStep(c,facts.owns!=0 ? MutableInputNeed::Owned : MutableInputNeed::Plain);}
  return MutableInputStep(c,facts.continuing!=0 ? MutableInputNeed::Returned : MutableInputNeed::Empty);
 }
-MutableValueStep impl_mutable_value_step(Phase cursor,u32 kind) on cpu {
+extern "C" MutableValueStep impl_mutable_value_step(Phase cursor,u32 kind) on cpu {
  Phase c=cursor;
  if(c.phase==0){if(kind==2){c.phase=1;return MutableValueStep(c,MutableValueNeed::HoldData);}if(kind==3){c.phase=3;return MutableValueStep(c,MutableValueNeed::BindOwner);}return MutableValueStep(c,MutableValueNeed::Invalid);}
  if(c.phase==1){c.phase=2;return MutableValueStep(c,MutableValueNeed::BorrowData);}
@@ -294,7 +294,7 @@ MutableValueStep impl_mutable_value_step(Phase cursor,u32 kind) on cpu {
  if(c.phase==4){c.phase=5;return MutableValueStep(c,MutableValueNeed::HoldOwner);}
  return MutableValueStep(c,MutableValueNeed::Reference);
 }
-OwnedInputStep impl_owned_input_step(Phase cursor,OwnedInputFacts facts) on cpu {
+extern "C" OwnedInputStep impl_owned_input_step(Phase cursor,OwnedInputFacts facts) on cpu {
  Phase c=cursor;
  if(c.phase==0){c.phase=1;return OwnedInputStep(c,facts.application!=0 ? OwnedInputNeed::Application : OwnedInputNeed::Model,reads(facts.access) ? 1 : 0);}
  if(c.phase==1){if(facts.borrowed!=0){return OwnedInputStep(c,OwnedInputNeed::Borrowed,0);}c.phase=2;return OwnedInputStep(c,OwnedInputNeed::Prepare,0);}
