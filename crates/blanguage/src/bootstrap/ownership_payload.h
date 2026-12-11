@@ -118,21 +118,16 @@ extern "C" void mark_moved(address value,PayloadHost host,TypeHost types,
     requires nonzero(host.data_clear_residency)
     requires nonzero(types.inspect)
     requires nonzero(presence.drop_payload);
-extern "C" void handles(address value,address context,cfn<u32,address,address> visit,PayloadHost host) on cpu
-    requires nonzero(host.count)
-    requires nonzero(host.child)
-    requires nonzero(host.state)
-    requires nonzero(visit);
 extern "C" address data_at(address value, Indices path, u32 live, cfn<address,address,u64> child, PayloadOffsets offsets) on cpu
     requires nonzero(child);
 
-extern "C" u32 resources(Item item,address context,cfn<u32,address,address> visit,PayloadHost host) on cpu
+extern "C" u32 resources(Item item,u32 retain_moved,address context,cfn<u32,address,address> visit,PayloadHost host) on cpu
     requires nonzero(host.count)
     requires nonzero(host.child)
     requires nonzero(host.state)
     requires nonzero(visit);
 
-struct Alternative { address owner; address choice; address when; };
+struct SelectSource { Item item; address when; address condition; };
 
 extern "C" u32 resource_paths(Item item, u32 live, u32 independent, address context,
     cfn<u32,address,address,u32,Indices> visit, PayloadHost host, TypeHost types) on cpu
@@ -141,16 +136,18 @@ extern "C" u32 resource_paths(Item item, u32 live, u32 independent, address cont
     requires nonzero(visit)
     requires nonzero(types.inspect);
 
-extern "C" void select_presence(Item target,address inputs,address alternatives,u64 count,
-    cfn<void,Item> reset_residency,cfn<void,Item,Alternative> join_residency,
-    cfn<void,address,Alternative> push_proof,cfn<void,Item,address> finish_proofs,
-    cfn<void,Item,address,u64> select_child,
+extern "C" void select_presence(Item target,address builder,address proofs,address sources,u64 count,
+    cfn<address,address,u64> read_child,
+    cfn<address,address,address,address> resolve_owner,
+    cfn<void,Item> reset_residency,cfn<void,Item,address,SelectSource> join_residency,
+    cfn<void,address,address,SelectSource> push_proof,cfn<void,Item,address> finish_proofs,
     PayloadHost values,bootstrap.ownership_presence::Host presence) on cpu
+    requires nonzero(read_child)
+    requires nonzero(resolve_owner)
     requires nonzero(reset_residency)
     requires nonzero(join_residency)
     requires nonzero(push_proof)
     requires nonzero(finish_proofs)
-    requires nonzero(select_child)
     requires nonzero(values.count)
     requires nonzero(values.child)
     requires nonzero(presence.drop_payload);
@@ -169,34 +166,18 @@ extern "C" PayloadLeaf payload_leaf(address root,address ty,Indices path,address
 
 struct LookupNode { Item item; address place; address payload; address ty; u32 offset; u32 projected; };
 
-extern "C" u32 collect_owned_places(address context,LookupNode node,
+extern "C" u32 collect_owned_places(address context,address nodes,usize count,u32 stop_on_first,address stack_ptr,
     cfn<u32,address,address> matches_place,
     cfn<void,address,LookupNode,Indices> capture,
     cfn<u32,address,LookupNode,u64,address,u32,u32,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
     FieldHost fields) on cpu
     requires nonzero(matches_place) requires nonzero(capture) requires nonzero(visit_child)
-    requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part);
-extern "C" u32 collect_owned_places_in(address context,LookupNode node,
-    address stack_ptr,
-    cfn<u32,address,address> matches_place,
-    cfn<void,address,LookupNode,Indices> capture,
-    cfn<u32,address,LookupNode,u64,address,u32,u32,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
-    FieldHost fields) on cpu
-    requires nonzero(matches_place) requires nonzero(capture) requires nonzero(visit_child)
-    requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part);
-extern "C" void find_task_owned_place(address context,usize count,cfn<LookupNode,address,usize> owner,
-    cfn<u32,address,address> matches_place,
-    cfn<void,address,LookupNode,Indices> capture,
-    cfn<u32,address,LookupNode,u64,address,u32,u32,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
-    FieldHost fields) on cpu
-    requires nonzero(owner) requires nonzero(matches_place) requires nonzero(capture) requires nonzero(visit_child)
     requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part);
 
 enum DataInitial:u32 {Left=0;Right=1;Selected=2;};
 enum DataJoin:u32 {Left=0;Right=1;Selected=2;Common=3;};
 extern "C" void join_returned(Item left,Item right,JoinStorage stored,address choice,address presence,
     u32 merge_metadata,address context,PayloadHost values,
-    cfn<void,address,address,address,address,u32,bootstrap.ownership_presence::Host> either,
     cfn<void,address,address,DataInitial,address,u32> initialization,
     cfn<void,address,address,DataJoin,address,u32> residency,
     cfn<void,address,address,address> save,
@@ -209,7 +190,6 @@ extern "C" void join_returned(Item left,Item right,JoinStorage stored,address ch
     requires nonzero(values.proof_join_stored) requires nonzero(values.proof_join_common)
     requires nonzero(values.constant_equal) requires nonzero(values.clear_constant)
     requires nonzero(values.move_child)
-    requires nonzero(either)
     requires nonzero(initialization) requires nonzero(residency)
     requires nonzero(save) requires nonzero(restore) requires nonzero(maximum)
     requires nonzero(elements) requires nonzero(prefixes)
@@ -217,13 +197,11 @@ extern "C" void join_returned(Item left,Item right,JoinStorage stored,address ch
 
 extern "C" void retain_presence(Item left,Item right,address presence,u32 take_right,
     PayloadHost values,
-    cfn<void,address,address,address,address,u32,bootstrap.ownership_presence::Host> either,
     cfn<void,address,address,DataInitial,address,u32> initialization,
     cfn<void,address,address,DataJoin,address,u32> residency,
     bootstrap.ownership_presence::Host presence_host) on cpu
     requires nonzero(values.count)
     requires nonzero(values.child)
-    requires nonzero(either)
     requires nonzero(initialization) requires nonzero(residency)
     requires nonzero(presence_host.drop_payload);
 

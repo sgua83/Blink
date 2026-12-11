@@ -3,8 +3,7 @@ import bootstrap.names;
 import bootstrap.ownership_position;
 import codec.type_layout;
 
-extern "C" u32 ownership_kind(address value) on cpu;
-extern "C" u32 ownership(u32 kind,u32 truth) on cpu;
+extern "C" u32 ownership(address value,u32 truth) on cpu;
 extern "C" u32 possible(u32 truth) on cpu;
 
 extern "C" void resolve_path_residency(address context,address value,address output,usize residency_size,
@@ -20,20 +19,18 @@ extern "C" void resolve_path_model(address context,address value,
 
 enum PathModelKind:u32 { Other=0; Dataset=2; Aggregate=3; };
 struct PathMetadata { address node; address ty; address place; address ownership; PathModelKind kind; };
-struct PathMetadataField { address ty; u32 offset; };
 struct PathMetadataHost {
-    TypeHost types;
-    cfn<PathMetadataField,address,usize> field;
+    FieldHost fields;
     cfn<PathMetadata,address,usize> child;
     cfn<u32,address,address> resolved_kind;
     cfn<void,address,address,u32> apply;
-    cfn<void,address,address,address,PathMetadataField,PathMetadata,u32,u32> project;
+    cfn<void,address,address,address,address,u32,PathMetadata,u32,u32> project;
 };
 // A projected Place is lent by the existing slot owner through its nested visit.
 extern "C" void update_path_metadata(address context,PathMetadata value,address declared,address inherited,
     u32 is_field,u32 forget,u32 resolved,PathMetadataHost host) on cpu
-    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
-    requires nonzero(host.field) requires nonzero(host.child) requires nonzero(host.resolved_kind) requires nonzero(host.apply) requires nonzero(host.project);
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.fields.part) requires nonzero(host.child) requires nonzero(host.resolved_kind) requires nonzero(host.apply) requires nonzero(host.project);
 
 extern "C" u32 path_overlaps(address changed,address value,PositionView positions,cfn<u32,address,address> contains) on cpu
     requires nonzero(contains);

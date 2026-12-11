@@ -881,23 +881,22 @@ mod place {
     unsafe extern "C" fn append_component(output:Address,at:u64){unsafe{&mut *output.cast::<Vec<usize>>()}.push(at as usize);}
     unsafe extern "C" fn append_existing(output:Address,values:Address,at:u64){let value=unsafe{&*values.cast::<Vec<Position>>()}[at as usize].clone();unsafe{&mut *output.cast::<Vec<Position>>()}.push(value);}
     unsafe extern "C" fn append_application(output:Address,value:Address,word:u32){let(scope,index)=unsafe{&*value.cast::<(Position,ownership::ApplicationIndex)>()};let value=scope.application_word(Some(*index),word);unsafe{&mut *output.cast::<Vec<Position>>()}.push(value);}
-    type Scoped=unsafe extern "C" fn(Address,Address,Host)->u32;
-    unsafe extern "C" fn borrow_scope(identity:Address,context:Address,host:Host,apply:Scoped)->u32{
-     let value=Arc::new(view::Borrow::source(view::Source::Data(unsafe{*identity.cast::<ValueIdentity>()})));unsafe{apply(pointer(&value),context,host)}
+    unsafe extern "C" fn append_borrowed_words(output:Address,identity:Address,layout:Address,words:Address,count:u64){
+     let borrow=Arc::new(view::Borrow::source(view::Source::Data(unsafe{*identity.cast::<ValueIdentity>()})));
+     let layout=unsafe{&*layout.cast::<address::Layout>()};
+     let words=unsafe{std::slice::from_raw_parts(words.cast::<u32>(),count as usize)};
+     unsafe{&mut *output.cast::<Vec<Position>>()}.extend(words.iter().map(|&word|Position::Borrowed(borrow.clone(),layout.clone(),word)));
     }
-    unsafe extern "C" fn append_borrowed(output:Address,borrow:Address,layout:Address,word:u32){let value=Position::Borrowed(unsafe{&*borrow.cast::<Arc<view::Borrow>>()}.clone(),unsafe{&*layout.cast::<address::Layout>()}.clone(),word);unsafe{&mut *output.cast::<Vec<Position>>()}.push(value);}
     unsafe extern "C" fn reference_positions(output:Address,borrow:Address,layout:Address,words:Address,count:u64){
      let borrow=unsafe{&*borrow.cast::<view::Borrow>()};let layout=unsafe{&*layout.cast::<address::Layout>()};let words=unsafe{std::slice::from_raw_parts(words.cast::<u32>(),count as usize)};
      unsafe{*output.cast::<Vec<Position>>()=address::borrowed_positions(borrow,layout,words)}
     }
-    unsafe extern "C" fn owned_scope(place:Address,context:Address,host:Host,apply:Scoped)->u32{
-     match unsafe{&*place.cast::<Place>()}.owned_positions(){
-      Some(values)=>{
-       let span=position::SharedPositionSpan{positions:values.as_ptr().cast_mut().cast(),count:values.len()};
-       unsafe{apply(pointer(&span),context,host)}
-      }
-      None=>0,
-     }
+    unsafe extern "C" fn map_owned_positions(output:Address,place:Address,owner:Address)->u32{
+     let Some(selected)=unsafe{&*place.cast::<Place>()}.owned_positions() else {return 0;};
+     let Some(root)=unsafe{&*owner.cast::<Place>()}.owned_positions() else {return 0;};
+     let selected=position::SharedPositionSpan{positions:selected.as_ptr().cast_mut().cast(),count:selected.len()};
+     let root=position::SharedPositionSpan{positions:root.as_ptr().cast_mut().cast(),count:root.len()};
+     unsafe{source_map_positions(output,selected,root,HOST)}
     }
     #[repr(C)]
     #[derive(Clone,Copy)]
@@ -911,21 +910,21 @@ mod place {
      push_position:unsafe extern "C" fn(Address,Address),
      append_existing:unsafe extern "C" fn(Address,Address,u64),
      append_application:unsafe extern "C" fn(Address,Address,u32),
-     borrow_scope:unsafe extern "C" fn(Address,Address,Host,Scoped)->u32,
-     append_borrowed:unsafe extern "C" fn(Address,Address,Address,u32),
+     append_borrowed_words:unsafe extern "C" fn(Address,Address,Address,Address,u64),
      reference_positions:unsafe extern "C" fn(Address,Address,Address,Address,u64),
-     owned_scope:unsafe extern "C" fn(Address,Address,Host,Scoped)->u32,
+     map_owned_positions:unsafe extern "C" fn(Address,Address,Address)->u32,
      position_equal:unsafe extern "C" fn(Address,Address)->u32,
     }
     const HOST: Host = Host {
         scratch: std::ptr::null_mut(), position_layout: POSITION_LAYOUT,
         inspect, equal, reference_word, append_component, push_position,
-        append_existing, append_application, borrow_scope, append_borrowed,
-        reference_positions, owned_scope, position_equal: position::equal,
+        append_existing, append_application, append_borrowed_words,
+        reference_positions, map_owned_positions, position_equal: position::equal,
     };
     unsafe extern "C"{
      #[link_name="bootstrap.ownership_place::has_owned"]fn source_has_owned(value:Address,inspect:unsafe extern "C" fn(Address)->Node)->u32;
      #[link_name="bootstrap.ownership_place::positions"]fn source_positions(output:Address,value:Address,owned:u32,host:Host)->u32;
+     #[link_name="bootstrap.ownership_place::map_positions"]fn source_map_positions(output:Address,selected:position::SharedPositionSpan,root:position::SharedPositionSpan,host:Host)->u32;
      #[link_name="bootstrap.ownership_place::components"]fn source_components(output:Address,value:Address,owner:Address,host:Host)->u32;
      #[link_name="bootstrap.ownership_place::overlaps"]fn source_overlaps(a:Address,b:Address,host:Host)->u32;
     }

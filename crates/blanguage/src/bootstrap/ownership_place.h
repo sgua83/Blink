@@ -20,20 +20,9 @@ struct Host {
  cfn<void,address,address> push_position;
  cfn<void,address,address,u64> append_existing;
  cfn<void,address,address,u32> append_application;
- cfn<u32,address,address,Host,cfn<u32,address,address,Host>
-    requires nonzero(argument2.append_borrowed)>
-    requires nonzero(argument2.append_borrowed)
-    requires nonzero(argument3) borrow_scope;
- cfn<void,address,address,address,u32> append_borrowed;
+ cfn<void,address,address,address,address,u64> append_borrowed_words;
  cfn<void,address,address,address,address,u64> reference_positions;
- cfn<u32,address,address,Host,cfn<u32,address,address,Host>
-    requires nonzero(argument2.append_component)
-    requires nonzero(argument2.owned_scope)
-    requires nonzero(argument2.position_equal)>
-    requires nonzero(argument2.append_component)
-    requires nonzero(argument2.owned_scope)
-    requires nonzero(argument2.position_equal)
-    requires nonzero(argument3) owned_scope;
+ cfn<u32,address,address,address> map_owned_positions;
  cfn<u32,address,address> position_equal;
 };
 
@@ -44,15 +33,16 @@ extern "C" u32 positions(address output,address place,u32 owned,Host host) on cp
     requires nonzero(host.push_position)
     requires nonzero(host.append_existing)
     requires nonzero(host.append_application)
-    requires nonzero(host.borrow_scope)
-    requires nonzero(host.append_borrowed)
+    requires nonzero(host.append_borrowed_words)
     requires nonzero(host.reference_positions);
+extern "C" u32 map_positions(address output,SharedPositionSpan selected,SharedPositionSpan root,Host host) on cpu
+    requires nonzero(host.append_component)
+    requires nonzero(host.position_equal);
 extern "C" u32 components(address output,address place,address owner,Host host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.equal)
     requires nonzero(host.append_component)
-    requires nonzero(host.owned_scope)
-    requires nonzero(host.position_equal);
+    requires nonzero(host.map_owned_positions);
 extern "C" u32 overlaps(address a,address b,Host host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.equal)

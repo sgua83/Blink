@@ -4,9 +4,10 @@ import bootstrap.type_layout;
 import bootstrap.ownership_position;
 
 // The native Ownership value starts with its shared C u32 discriminant.
-extern "C" u32 ownership_kind(address value) on cpu {return unsafe_position<u32>(value);}
+u32 ownership_kind(address value) on cpu {return unsafe_position<u32>(value);}
 
-extern "C" u32 ownership(u32 kind,u32 truth) on cpu {
+extern "C" u32 ownership(address value,u32 truth) on cpu {
+    let kind=ownership_kind(value);
     if(kind==3 && truth!=2){return truth!=0 ? 1 : 0;}
     return kind;
 }
@@ -66,17 +67,30 @@ extern "C" void resolve_path_residency(address context,address value,address out
     free_bytes(stack.data);
 }
 
+void push_path_address(inout Rows rows, address item) on cpu {
+    if (!reserve_one(rows, size_of<address>())) { abort_memory(); }
+    unsafe_position<address>(unsafe_address(address_bits(rows.data) + rows.count * size_of<address>())) = item;
+    rows.count += 1u64;
+}
+
 extern "C" void resolve_path_model(address context,address value,
     cfn<usize,address,address> refine,
     cfn<address,address,usize> child) on cpu
     requires nonzero(refine) requires nonzero(child) {
-    let children=refine(context,value);
-    usize index=0u64;
-    while(index<children){
-        let next=child(value,index);
-        if(next!=address()){resolve_path_model(context,next,refine,child);}
-        index+=1u64;
+    Rows stack = empty_rows();
+    push_path_address(stack, value);
+    while (stack.count > 0u64) {
+        stack.count -= 1u64;
+        address cur = unsafe_position<address>(unsafe_address(address_bits(stack.data) + stack.count * size_of<address>()));
+        usize children = refine(context, cur);
+        usize rem = children;
+        while (rem > 0u64) {
+            rem -= 1u64;
+            let next = child(cur, rem);
+            if (next != address()) { push_path_address(stack, next); }
+        }
     }
+    if (address_bits(stack.data) != 0u64) { free_bytes(stack.data); }
 }
 
 u32 metadata_available(address context,address ownership_value,u32 resolved,PathMetadataHost host) on cpu
@@ -87,8 +101,8 @@ u32 metadata_available(address context,address ownership_value,u32 resolved,Path
 
 extern "C" void update_path_metadata(address context,PathMetadata value,address declared,address inherited,
     u32 is_field,u32 forget,u32 resolved,PathMetadataHost host) on cpu
-    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
-    requires nonzero(host.field) requires nonzero(host.child) requires nonzero(host.resolved_kind) requires nonzero(host.apply) requires nonzero(host.project) {
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.fields.part) requires nonzero(host.child) requires nonzero(host.resolved_kind) requires nonzero(host.apply) requires nonzero(host.project) {
     if(value.kind==PathModelKind::Other){return;}
     address place=value.place;
     if(value.kind==PathModelKind::Dataset){
@@ -99,7 +113,7 @@ extern "C" void update_path_metadata(address context,PathMetadata value,address 
     }
     if(is_field!=0){place=inherited;}
     let ty=declared!=address() ? declared : value.ty;
-    let shape=host.types.inspect(ty);
+    let shape=host.fields.types.inspect(ty);
     if(shape.variants!=0u64 || shape.cleanup!=0 || shape.task!=0){
         if(forget==0 && metadata_available(context,value.ownership,resolved,host)==0){return;}
         if(place!=address()){host.apply(context,place,forget);}
@@ -108,13 +122,13 @@ extern "C" void update_path_metadata(address context,PathMetadata value,address 
     let fields=shape.array!=0 ? u64(shape.count) : shape.fields;
     usize index=0u64;
     while(index<fields){
-        let field=host.field(ty,index);
-        if(contains(field.ty,Property::Resources,host.types)!=0){
+        let field=host.fields.part(ty,index);
+        if(contains(field.value,Property::Resources,host.fields.types)!=0){
             let child=host.child(value.node,index);
             if(place==address()){
-                update_path_metadata(context,child,field.ty,address(),1,forget,resolved,host);
+                update_path_metadata(context,child,field.value,address(),1,forget,resolved,host);
             }else{
-                host.project(context,ty,place,field,child,forget,resolved);
+                host.project(context,ty,place,field.value,field.offset,child,forget,resolved);
             }
         }
         index+=1u64;
@@ -123,15 +137,24 @@ extern "C" void update_path_metadata(address context,PathMetadata value,address 
 
 extern "C" u32 path_overlaps(address changed,address value,PositionView positions,cfn<u32,address,address> contains) on cpu
     requires nonzero(contains) {
-    if(contains(changed,value)!=0){return 1;}
-    let node=inspect_position(value,positions);
-    if(node.kind!=10){return 0;}
-    usize index=0u64;
-    while(index<node.count){
-        if(path_overlaps(changed,position_child(value,index,positions),positions,contains)!=0){return 1;}
-        index+=1u64;
+    Rows stack = empty_rows();
+    push_path_address(stack, value);
+    u32 found = 0;
+    while (stack.count > 0u64) {
+        stack.count -= 1u64;
+        address cur = unsafe_position<address>(unsafe_address(address_bits(stack.data) + stack.count * size_of<address>()));
+        if (contains(changed, cur) != 0) { found = 1; break; }
+        let node = inspect_position(cur, positions);
+        if (node.kind == 10) {
+            usize rem = node.count;
+            while (rem > 0u64) {
+                rem -= 1u64;
+                push_path_address(stack, position_child(cur, rem, positions));
+            }
+        }
     }
-    return 0;
+    if (address_bits(stack.data) != 0u64) { free_bytes(stack.data); }
+    return found;
 }
 
 address residency_work_slot(address work,u64 index) on cpu {

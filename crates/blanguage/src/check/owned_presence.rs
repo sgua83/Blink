@@ -160,14 +160,13 @@ struct EmitHost {
     load: unsafe extern "C" fn(Address, usize) -> Reg,
     scoped_branch: unsafe extern "C" fn(Address, EmitBranch),
     swap_code: unsafe extern "C" fn(Address, Address),
-    fixed_store: unsafe extern "C" fn(Address, Address, usize, Reg),
     branch: unsafe extern "C" fn(Address, Reg, Address, Address),
 }
 
 const EMITTER: EmitHost = EmitHost {
     layout: &PRESENCE_VIEW, constant: emit_constant, compare: emit_compare,
     invert: emit_invert, slot: bool_slot, store: store_bool, load: load_bool,
-    scoped_branch, swap_code, fixed_store, branch: emit_branch,
+    scoped_branch, swap_code, branch: emit_branch,
 };
 
 unsafe extern "C" {
@@ -204,8 +203,7 @@ unsafe extern "C" {
     fn source_available(value: Address, host: PresenceHost) -> u32;
     #[link_name = "bootstrap.ownership_presence::ownership_presence"]
     pub(in crate::check) fn source_presence(output: Address, value: Address, host: PresenceHost);
-    #[link_name = "bootstrap.ownership_presence::ownership_either"]
-    pub(in crate::check) fn source_either(output: Address, a: Address, b: Address, choice: Address, has_choice: u32, host: PresenceHost);
+
     #[link_name = "bootstrap.ownership_presence::ownership_restricted"]
     fn source_restricted(output: Address, value: Address, when: Address, host: PresenceHost);
     #[link_name = "bootstrap.ownership_presence::ownership_compatible"]
@@ -261,14 +259,6 @@ unsafe extern "C" fn scoped_branch(context: Address, work: EmitBranch) {
 unsafe extern "C" fn swap_code(context: Address, code: Address) {
     std::mem::swap(&mut unsafe { &mut *context.cast::<Emission<'_, '_>>() }.builder.code, unsafe { &mut *code.cast::<Vec<Inst>>() });
 }
-unsafe extern "C" fn fixed_store(context: Address, code: Address, slot: usize, value: Reg) {
-    let kind = InstKind::StoreLocal(slot, value);
-    let store = match unsafe { &*context.cast::<Emission<'_, '_>>() }.origin {
-        Some(origin) => Inst::generated(kind, origin.clone()),
-        None => Inst::new(kind),
-    };
-    unsafe { &mut *code.cast::<Vec<Inst>>() }.push(store);
-}
 unsafe extern "C" fn emit_branch(context: Address, condition: Reg, yes: Address, no: Address) {
     let (yes, no) = (std::mem::take(unsafe { &mut *yes.cast::<Vec<Inst>>() }), std::mem::take(unsafe { &mut *no.cast::<Vec<Inst>>() }));
     unsafe { &mut *context.cast::<Emission<'_, '_>>() }.emit(InstKind::If { condition, yes, no });
@@ -291,7 +281,7 @@ impl OutputGuards {
 }
 pub(super) mod path {
     use super::*;
-    use crate::ir::properties::{DATASET_PATH_TYPES, Host as TypeHost};
+    use crate::ir::properties::{FIELD_HOST, FieldHost};
     use ownership::{PositionView, POSITION_VIEW};
     use residency::Residency;
     use std::{ffi::c_void, ptr};
@@ -311,22 +301,17 @@ pub(super) mod path {
     #[repr(C)]
     pub(super) struct Metadata { node: Read, ty: Read, place: Read, ownership: Read, kind: u32 }
     #[repr(C)]
-    struct Field { ty: Read, offset: u32 }
-    #[repr(C)]
     struct MetadataHost {
-        types: TypeHost,
-        field: unsafe extern "C" fn(Read, usize) -> Field,
+        fields: FieldHost,
         child: unsafe extern "C" fn(Read, usize) -> Metadata,
         resolved_kind: unsafe extern "C" fn(Write, Read) -> u32,
         apply: unsafe extern "C" fn(Write, Read, u32),
-        project: unsafe extern "C" fn(Write, Read, Read, Field, Metadata, u32, u32),
+        project: unsafe extern "C" fn(Write, Read, Read, Read, u32, Metadata, u32, u32),
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.ownership_path::ownership_kind"]
-        fn b_ownership_kind(value: Read) -> u32;
         #[link_name = "bootstrap.ownership_path::ownership"]
-        fn b_ownership(kind: u32, truth: u32) -> u32;
+        fn b_ownership(value: Read, truth: u32) -> u32;
         #[link_name = "bootstrap.ownership_path::possible"]
         fn b_possible(truth: u32) -> u32;
         #[link_name = "bootstrap.ownership_path::resolve_path_residency"]
@@ -347,16 +332,12 @@ pub(super) mod path {
 
     fn truth(value: Option<bool>) -> u32 { value.map_or(2, u32::from) }
 
-    pub(in crate::check) fn ownership_code(value: &Ownership) -> u32 {
-        unsafe { b_ownership_kind(read(value)) }
-    }
-
     pub(in crate::check) fn resolved_ownership_code(builder: &Builder<'_>, value: &Ownership, assuming: Option<&bounds::Condition>) -> u32 {
         let known = match value {
             Ownership::Conditional(when) => truth(builder.condition_truth(&when.condition(), assuming)),
             _ => 2,
         };
-        unsafe { b_ownership(ownership_code(value), known) }
+        unsafe { b_ownership(read(value), known) }
     }
 
     pub(in crate::check) fn ownership_in(builder: &Builder<'_>, value: &Ownership, assuming: Option<&bounds::Condition>) -> Ownership {
@@ -448,11 +429,6 @@ pub(super) mod path {
         }
     }
 
-    unsafe extern "C" fn metadata_field(ty: Read, index: usize) -> Field {
-        let (offset, ty) = unsafe { &*ty.cast::<Ty>() }.aggregate_part(index);
-        Field { ty: read(ty), offset }
-    }
-
     unsafe extern "C" fn metadata_child(value: Read, index: usize) -> Metadata {
         let owner = unsafe { &*value.cast::<owned_values::OwnedValuePayload>() };
         Metadata::returned(owner.payloads[index].as_deref().unwrap())
@@ -479,15 +455,15 @@ pub(super) mod path {
         }
     }
 
-    unsafe extern "C" fn metadata_project(context: Write, ty: Read, place: Read, field: Field, value: Metadata, forget: u32, resolved: u32) {
-        let (ty, child, place) = unsafe { (&*ty.cast::<Ty>(), &*field.ty.cast::<Ty>(), &*place.cast::<Place>()) };
-        let components = owned_records::field_components(ty, child, field.offset);
+    unsafe extern "C" fn metadata_project(context: Write, ty: Read, place: Read, child_ty: Read, offset: u32, value: Metadata, forget: u32, resolved: u32) {
+        let (ty, child, place) = unsafe { (&*ty.cast::<Ty>(), &*child_ty.cast::<Ty>(), &*place.cast::<Place>()) };
+        let components = owned_records::field_components(ty, child, offset);
         let place = place.clone().project(child.clone(), &components);
-        unsafe { b_metadata(context, value, field.ty, read(&place), 1, forget, resolved, METADATA); }
+        unsafe { b_metadata(context, value, child_ty, read(&place), 1, forget, resolved, METADATA); }
     }
 
     const METADATA: MetadataHost = MetadataHost {
-        types: DATASET_PATH_TYPES, field: metadata_field, child: metadata_child,
+        fields: FIELD_HOST, child: metadata_child,
         resolved_kind: metadata_resolved_kind, apply: metadata_apply, project: metadata_project,
     };
 

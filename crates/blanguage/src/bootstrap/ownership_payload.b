@@ -115,18 +115,17 @@ void join_value(address left,address right,JoinStorage stored,address choice,Pay
 }
 void dataset_presence(address left,address right,address presence,u32 take_right,address choice,
     PayloadOffsets offsets,
-    cfn<void,address,address,address,address,u32,bootstrap.ownership_presence::Host> either,
     cfn<void,address,address,DataInitial,address,u32> initialization,
     cfn<void,address,address,DataJoin,address,u32> residency,
     bootstrap.ownership_presence::Host presence_host) on cpu
-    requires nonzero(either) requires nonzero(initialization) requires nonzero(residency)
+    requires nonzero(initialization) requires nonzero(residency)
     requires nonzero(presence_host.drop_payload) {
     address left_own=data_ownership_at(left,offsets);
     address right_own=data_ownership_at(right,offsets);
     u32 first=unsafe_position<u32>(left_own)==0 ? 1 : 0;
     u32 second=0;
     if(first==0){second=unsafe_position<u32>(right_own)==0 ? 1 : 0;}
-    either(take_right!=0 ? right_own : left_own,left_own,right_own,presence,1,presence_host);
+    ownership_either(take_right!=0 ? right_own : left_own,left_own,right_own,presence,1,presence_host);
     if(first!=0){
         initialization(left,right,DataInitial::Right,presence,take_right);
         residency(left,right,DataJoin::Right,address(),take_right);
@@ -140,7 +139,6 @@ void dataset_presence(address left,address right,address presence,u32 take_right
 }
 extern "C" void join_returned(Item left,Item right,JoinStorage stored,address choice,address presence,
     u32 merge_metadata,address context,PayloadHost values,
-    cfn<void,address,address,address,address,u32,bootstrap.ownership_presence::Host> either,
     cfn<void,address,address,DataInitial,address,u32> initialization,
     cfn<void,address,address,DataJoin,address,u32> residency,
     cfn<void,address,address,address> save,
@@ -153,7 +151,6 @@ extern "C" void join_returned(Item left,Item right,JoinStorage stored,address ch
     requires nonzero(values.proof_join_stored) requires nonzero(values.proof_join_common)
     requires nonzero(values.constant_equal) requires nonzero(values.clear_constant)
     requires nonzero(values.move_child)
-    requires nonzero(either)
     requires nonzero(initialization) requires nonzero(residency)
     requires nonzero(save) requires nonzero(restore) requires nonzero(maximum)
     requires nonzero(elements) requires nonzero(prefixes)
@@ -165,7 +162,7 @@ extern "C" void join_returned(Item left,Item right,JoinStorage stored,address ch
         if (cur_left.kind == 4) {
             if(merge_metadata!=0){
                 address a=owner_ownership(cur_left.node,values.offsets);address b=owner_ownership(cur_right.node,values.offsets);
-                if(address_bits(presence)!=0u64){either(a,a,b,presence,1,presence_host);}
+                if(address_bits(presence)!=0u64){ownership_either(a,a,b,presence,1,presence_host);}
                 else if(same_ownership(a,b,presence_host.layout)==0){
                     write_ownership_constant(a,0,presence_host.layout,presence_host.drop_payload);
                 }
@@ -190,7 +187,7 @@ extern "C" void join_returned(Item left,Item right,JoinStorage stored,address ch
         } else if (cur_left.kind != 1) {
             if(address_bits(choice)!=0u64){save(context,cur_left.node,cur_right.node);}
             if(merge_metadata!=0){
-                if(address_bits(presence)!=0u64){dataset_presence(cur_left.node,cur_right.node,presence,0,choice,values.offsets,either,initialization,residency,presence_host);}
+                if(address_bits(presence)!=0u64){dataset_presence(cur_left.node,cur_right.node,presence,0,choice,values.offsets,initialization,residency,presence_host);}
                 else{
                     address first=data_ownership_at(cur_left.node,values.offsets);address second=data_ownership_at(cur_right.node,values.offsets);
                     if(same_ownership(first,second,presence_host.layout)==0){
@@ -564,18 +561,13 @@ u32 walk(address value,u32 retain_moved,address context,cfn<u32,address,address>
     }
     return 0;
 }
-extern "C" void handles(address value,address context,cfn<u32,address,address> visit,PayloadHost host) on cpu
-    requires nonzero(host.count)
-    requires nonzero(host.child)
-    requires nonzero(host.state)
-    requires nonzero(visit) { walk(value,1,context,visit,host);}
-extern "C" u32 resources(Item item,address context,cfn<u32,address,address> visit,PayloadHost host) on cpu
+extern "C" u32 resources(Item item,u32 retain_moved,address context,cfn<u32,address,address> visit,PayloadHost host) on cpu
     requires nonzero(host.count)
     requires nonzero(host.child)
     requires nonzero(host.state)
     requires nonzero(visit) {
     if(item.kind==3){return visit(item.node,context);}
-    if(item.kind==4){return walk(item.node,0,context,visit,host);}
+    if(item.kind==4){return walk(item.node,retain_moved,context,visit,host);}
     return 0;
 }
 
@@ -633,45 +625,114 @@ extern "C" u32 resource_paths(Item item, u32 live, u32 independent, address cont
     return stop;
 }
 
-Alternative alternative_at(address alternatives, u64 at) on cpu {
-    return unsafe_position<Alternative>(unsafe_address(address_bits(alternatives) + at * size_of<Alternative>()));
+struct SelectFrame { Item target; u64 first; u64 count; };
+struct SelectPool { Rows frames; Rows sources; Rows alts; };
+
+SelectSource select_source_at(address data, u64 at) on cpu {
+    return unsafe_position<SelectSource>(unsafe_address(address_bits(data) + at * size_of<SelectSource>()));
 }
 
-extern "C" void select_presence(Item target,address inputs,address alternatives,u64 count,
-    cfn<void,Item> reset_residency,cfn<void,Item,Alternative> join_residency,
-    cfn<void,address,Alternative> push_proof,cfn<void,Item,address> finish_proofs,
-    cfn<void,Item,address,u64> select_child,
+void push_select_source(inout Rows rows, SelectSource src) on cpu {
+    if (!reserve_one(rows, size_of<SelectSource>())) { abort_memory(); }
+    unsafe_position<SelectSource>(unsafe_address(address_bits(rows.data) + rows.count * size_of<SelectSource>())) = src;
+    rows.count += 1u64;
+}
+
+void push_select_frame(inout Rows rows, SelectFrame frame) on cpu {
+    if (!reserve_one(rows, size_of<SelectFrame>())) { abort_memory(); }
+    unsafe_position<SelectFrame>(unsafe_address(address_bits(rows.data) + rows.count * size_of<SelectFrame>())) = frame;
+    rows.count += 1u64;
+}
+
+void push_select_alt(inout Rows rows, OwnershipAlternative alt) on cpu {
+    if (!reserve_one(rows, size_of<OwnershipAlternative>())) { abort_memory(); }
+    unsafe_position<OwnershipAlternative>(unsafe_address(address_bits(rows.data) + rows.count * size_of<OwnershipAlternative>())) = alt;
+    rows.count += 1u64;
+}
+
+extern "C" void select_presence(Item target,address builder,address proofs,address sources,u64 count,
+    cfn<address,address,u64> read_child,
+    cfn<address,address,address,address> resolve_owner,
+    cfn<void,Item> reset_residency,cfn<void,Item,address,SelectSource> join_residency,
+    cfn<void,address,address,SelectSource> push_proof,cfn<void,Item,address> finish_proofs,
     PayloadHost values,bootstrap.ownership_presence::Host presence) on cpu
+    requires nonzero(read_child)
+    requires nonzero(resolve_owner)
     requires nonzero(reset_residency)
     requires nonzero(join_residency)
     requires nonzero(push_proof)
     requires nonzero(finish_proofs)
-    requires nonzero(select_child)
     requires nonzero(values.count)
     requires nonzero(values.child)
     requires nonzero(presence.drop_payload) {
-    address dest=target.kind==3 ? data_ownership_at(target.node,values.offsets) : owner_ownership(target.node,values.offsets);
-    ownership_select(dest,alternatives,count,presence);
-    if(target.kind==3){reset_residency(target);}
-    u64 at=0u64;
-    while(at<count){
-        Alternative candidate=alternative_at(alternatives,at);
-        push_proof(inputs,candidate);
-        if(target.kind==3&&unsafe_position<u32>(candidate.owner)!=0){
-            join_residency(target,candidate);
-        }
-        at+=1u64;
+    if (target.kind != 3 && target.kind != 4) { return; }
+    SelectPool pool = SelectPool(empty_rows(), empty_rows(), empty_rows());
+    u64 at = 0u64;
+    while (at < count) {
+        push_select_source(pool.sources, select_source_at(sources, at));
+        at += 1u64;
     }
-    finish_proofs(target,inputs);
-    if(target.kind==4){
-        u64 fields=values.count(target.node);
-        at=0u64;
-        while(at<fields){
-            Item child=returned_item(values.child(target.node,at));
-            if(child.kind==3||child.kind==4){select_child(child,inputs,at);}
-            at+=1u64;
+    push_select_frame(pool.frames, SelectFrame(target, 0u64, count));
+    while (pool.frames.count > 0u64) {
+        pool.frames.count -= 1u64;
+        SelectFrame cur = unsafe_position<SelectFrame>(unsafe_address(address_bits(pool.frames.data) + pool.frames.count * size_of<SelectFrame>()));
+        pool.alts.count = 0u64;
+        at = 0u64;
+        while (at < cur.count) {
+            address src_addr = unsafe_address(address_bits(pool.sources.data) + (cur.first + at) * size_of<SelectSource>());
+            SelectSource src = unsafe_position<SelectSource>(src_addr);
+            if (src.item.kind == cur.target.kind) {
+                address raw_owner = cur.target.kind == 3
+                    ? data_ownership_at(src.item.node, values.offsets)
+                    : owner_ownership(src.item.node, values.offsets);
+                address eff_owner = address_bits(builder) != 0u64
+                    ? resolve_owner(builder, raw_owner, src.condition)
+                    : raw_owner;
+                push_select_alt(pool.alts, OwnershipAlternative(eff_owner, src_addr, src.when));
+            }
+            at += 1u64;
+        }
+        address dest = cur.target.kind == 3
+            ? data_ownership_at(cur.target.node, values.offsets)
+            : owner_ownership(cur.target.node, values.offsets);
+        ownership_select(dest, pool.alts.data, pool.alts.count, presence);
+        if (cur.target.kind == 3) { reset_residency(cur.target); }
+        at = 0u64;
+        while (at < pool.alts.count) {
+            OwnershipAlternative alt = unsafe_position<OwnershipAlternative>(unsafe_address(address_bits(pool.alts.data) + at * size_of<OwnershipAlternative>()));
+            SelectSource src = unsafe_position<SelectSource>(alt.choice);
+            push_proof(proofs, alt.owner, src);
+            if (cur.target.kind == 3 && unsafe_position<u32>(alt.owner) != 0) {
+                join_residency(cur.target, builder, src);
+            }
+            at += 1u64;
+        }
+        finish_proofs(cur.target, proofs);
+        if (cur.target.kind == 4) {
+            u64 fields = values.count(cur.target.node);
+            u64 rem = fields;
+            while (rem > 0u64) {
+                rem -= 1u64;
+                Item child_target = returned_item(values.child(cur.target.node, rem));
+                if (child_target.kind == 3 || child_target.kind == 4) {
+                    u64 child_first = pool.sources.count;
+                    at = 0u64;
+                    while (at < cur.count) {
+                        SelectSource src = select_source_at(pool.sources.data, cur.first + at);
+                        if (src.item.kind == 4) {
+                            Item projected = returned_item(read_child(src.item.node, rem));
+                            push_select_source(pool.sources, SelectSource(projected, src.when, src.condition));
+                        }
+                        at += 1u64;
+                    }
+                    push_select_frame(pool.frames, SelectFrame(child_target, child_first, pool.sources.count - child_first));
+                }
+            }
         }
     }
+    if (address_bits(pool.alts.data) != 0u64) { free_bytes(pool.alts.data); }
+    if (address_bits(pool.sources.data) != 0u64) { free_bytes(pool.sources.data); }
+    if (address_bits(pool.frames.data) != 0u64) { free_bytes(pool.frames.data); }
 }
 
 extern "C" PayloadLeaf payload_leaf(address root,address ty,Indices path,address context,
@@ -698,15 +759,14 @@ extern "C" PayloadLeaf payload_leaf(address root,address ty,Indices path,address
     return leaf;
 }
 
-extern "C" u32 collect_owned_places_in(address context,LookupNode node,
-    address stack_ptr,
+u32 collect_owned_place_node(address context,LookupNode node,u32 stop_on_first,address stack_ptr,
     cfn<u32,address,address> matches_place,
     cfn<void,address,LookupNode,Indices> capture,
     cfn<u32,address,LookupNode,u64,address,u32,u32,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
     FieldHost fields) on cpu
     requires nonzero(matches_place) requires nonzero(capture) requires nonzero(visit_child)
     requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part) {
-    bool task=address_bits(stack_ptr)==0u64;
+    bool task=stop_on_first!=0;
     if(task&&node.item.kind!=4){return 0;}
     if(address_bits(node.place)!=0u64&&matches_place(context,node.place)!=0){
         if(!task){
@@ -736,63 +796,75 @@ extern "C" u32 collect_owned_places_in(address context,LookupNode node,
     return 0;
 }
 
-extern "C" u32 collect_owned_places(address context,LookupNode node,
+extern "C" u32 collect_owned_places(address context,address nodes,usize count,u32 stop_on_first,address stack_ptr,
     cfn<u32,address,address> matches_place,
     cfn<void,address,LookupNode,Indices> capture,
     cfn<u32,address,LookupNode,u64,address,u32,u32,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
     FieldHost fields) on cpu
     requires nonzero(matches_place) requires nonzero(capture) requires nonzero(visit_child)
     requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part) {
-    PathStack stack=PathStack(address(),0u64,0u64);
-    u32 stop=collect_owned_places_in(context,node,address_of(stack),matches_place,capture,visit_child,fields);
-    if(address_bits(stack.data)!=0u64){free_bytes(stack.data);}
-    return stop;
-}
-
-extern "C" void find_task_owned_place(address context,usize count,cfn<LookupNode,address,usize> owner,
-    cfn<u32,address,address> matches_place,
-    cfn<void,address,LookupNode,Indices> capture,
-    cfn<u32,address,LookupNode,u64,address,u32,u32,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
-    FieldHost fields) on cpu
-    requires nonzero(owner) requires nonzero(matches_place) requires nonzero(capture) requires nonzero(visit_child)
-    requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part) {
+    PathStack local_stack=PathStack(address(),0u64,0u64);
+    bool own_stack=stop_on_first==0&&address_bits(stack_ptr)==0u64;
+    address active_stack=own_stack ? address_of(local_stack) : stack_ptr;
     usize index=0u64;
-    while(index<count) {
-        if(collect_owned_places_in(context,owner(context,index),address(),matches_place,capture,visit_child,fields)!=0){return;}
+    u32 stopped=0;
+    while(index<count){
+        LookupNode node=unsafe_position<LookupNode>(unsafe_address(address_bits(nodes)+index*size_of<LookupNode>()));
+        if(collect_owned_place_node(context,node,stop_on_first,active_stack,matches_place,capture,visit_child,fields)!=0){
+            stopped=1;
+            break;
+        }
         index+=1u64;
     }
+    if(own_stack&&address_bits(local_stack.data)!=0u64){free_bytes(local_stack.data);}
+    return stopped;
 }
 
 extern "C" void retain_presence(Item left,Item right,address presence,u32 take_right,
     PayloadHost values,
-    cfn<void,address,address,address,address,u32,bootstrap.ownership_presence::Host> either,
     cfn<void,address,address,DataInitial,address,u32> initialization,
     cfn<void,address,address,DataJoin,address,u32> residency,
     bootstrap.ownership_presence::Host presence_host) on cpu
     requires nonzero(values.count)
     requires nonzero(values.child)
-    requires nonzero(either)
     requires nonzero(initialization) requires nonzero(residency)
     requires nonzero(presence_host.drop_payload) {
-    if(left.kind!=right.kind){return;}
-    if(left.kind==3){
-        dataset_presence(left.node,right.node,presence,take_right,address(),values.offsets,either,initialization,residency,presence_host);
-        retain_presence(returned_item(data_known_element(left.node,values.offsets)),
-            returned_item(data_known_element(right.node,values.offsets)),
-            presence,take_right,values,either,initialization,residency,presence_host);
-    }else if(left.kind==4){
-        address left_own=owner_ownership(left.node,values.offsets);
-        address right_own=owner_ownership(right.node,values.offsets);
-        either(take_right!=0 ? right_own : left_own,left_own,right_own,presence,1,presence_host);
-        address retained=take_right!=0 ? right.node : left.node;
-        u64 count=values.count(retained);
-        u64 i=0u64;
-        while(i<count){
-            retain_presence(returned_item(values.child(left.node,i)),returned_item(values.child(right.node,i)),
-                presence,take_right,values,either,initialization,residency,presence_host);
-            i+=1u64;
+    JoinStack stack = JoinStack(address(), 0u64, 0u64);
+    Item cur_left = left;
+    Item cur_right = right;
+    while (true) {
+        if(cur_left.kind==cur_right.kind){
+            if(cur_left.kind==3){
+                dataset_presence(cur_left.node,cur_right.node,presence,take_right,address(),values.offsets,initialization,residency,presence_host);
+                Item elem_left=returned_item(data_known_element(cur_left.node,values.offsets));
+                Item elem_right=returned_item(data_known_element(cur_right.node,values.offsets));
+                if(elem_left.kind==elem_right.kind&&(elem_left.kind==3||elem_left.kind==4)){
+                    push_join_pair(stack,PayloadPair(elem_left,elem_right));
+                }
+            }else if(cur_left.kind==4){
+                address left_own=owner_ownership(cur_left.node,values.offsets);
+                address right_own=owner_ownership(cur_right.node,values.offsets);
+                ownership_either(take_right!=0 ? right_own : left_own,left_own,right_own,presence,1,presence_host);
+                address retained=take_right!=0 ? cur_right.node : cur_left.node;
+                u64 count=values.count(retained);
+                u64 rem=count;
+                while(rem>0u64){
+                    rem-=1u64;
+                    Item child_left=returned_item(values.child(cur_left.node,rem));
+                    Item child_right=returned_item(values.child(cur_right.node,rem));
+                    if(child_left.kind==child_right.kind&&(child_left.kind==3||child_left.kind==4)){
+                        push_join_pair(stack,PayloadPair(child_left,child_right));
+                    }
+                }
+            }
         }
+        if (stack.count == 0u64) { break; }
+        stack.count -= 1u64;
+        PayloadPair next = unsafe_position<PayloadPair>(unsafe_address(address_bits(stack.data) + stack.count * size_of<PayloadPair>()));
+        cur_left = next.left;
+        cur_right = next.right;
     }
+    if (address_bits(stack.data) != 0u64) { free_bytes(stack.data); }
 }
 
 extern "C" void join_place_candidates(address context,u64 count,

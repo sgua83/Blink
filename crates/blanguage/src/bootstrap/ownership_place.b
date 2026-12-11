@@ -1,8 +1,5 @@
 module bootstrap.ownership_place;
 import bootstrap.fact_key;
-struct ComponentContext { address owner; address output; };
-struct PositionMap { address selected; address output; };
-struct BorrowedOutput { Node node; address output; };
 
 u64 place_word(address values,u64 index,u32 wide) on cpu {
     usize data=address_bits(values);
@@ -20,19 +17,12 @@ extern "C" u32 has_owned(address place,cfn<Node,address> inspect) on cpu
     requires nonzero(inspect) {
  return inspect(place).kind==2 ? 0 : 1;
 }
-extern "C" u32 fill_borrowed(address borrow,address data,Host host) on cpu
-    requires nonzero(host.append_borrowed) {
- BorrowedOutput context=unsafe_position<BorrowedOutput>(data);u64 at=0u64;
- while(at<context.node.words){host.append_borrowed(context.output,borrow,context.node.layout,u32(place_word(context.node.word_values,at,0)));at+=1u64;}
- return 1;
-}
 extern "C" u32 positions(address output,address place,u32 owned,Host host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.push_position)
     requires nonzero(host.append_existing)
     requires nonzero(host.append_application)
-    requires nonzero(host.borrow_scope)
-    requires nonzero(host.append_borrowed)
+    requires nonzero(host.append_borrowed_words)
     requires nonzero(host.reference_positions) {
  Node node=host.inspect(place);
  u64 count=node.words;
@@ -48,7 +38,7 @@ extern "C" u32 positions(address output,address place,u32 owned,Host host) on cp
   if(node.kind==7){count=node.data;}
  }
  if(count==0u64){return 1;}
- if(owned==0&&node.kind==1){BorrowedOutput context=BorrowedOutput(node,output);return host.borrow_scope(node.primary,address_of(context),host,c_function(fill_borrowed));}
+ if(owned==0&&node.kind==1){host.append_borrowed_words(output,node.primary,node.layout,node.word_values,node.words);return 1;}
  u64 at=0u64;
  while(at<count){
   if(node.kind==5||node.kind==6){push_place_position(output,PlacePosition(1,place_word(node.word_values,at,1),0u64,0,address(),address()),host);}
@@ -80,45 +70,31 @@ u32 map_words(address output,Node selected,Node root,Host host) on cpu
  }
  return 1;
 }
-extern "C" u32 map_positions(address root,address data,Host host) on cpu
+extern "C" u32 map_positions(address output,SharedPositionSpan selected,SharedPositionSpan root,Host host) on cpu
     requires nonzero(host.append_component)
-    requires nonzero(host.owned_scope)
     requires nonzero(host.position_equal) {
- PositionMap context=unsafe_position<PositionMap>(data);
- SharedPositionSpan selected_span=unsafe_position<SharedPositionSpan>(context.selected);
- SharedPositionSpan root_span=unsafe_position<SharedPositionSpan>(root);
  usize stride=host.position_layout.position.stride;
  u64 at=0u64;
- while(at<selected_span.count){
-  address left=position_frame(selected_span.positions,at,stride);
+ while(at<selected.count){
+  address left=position_frame(selected.positions,at,stride);
   u64 found=0u64;
-  while(found<root_span.count){
-   if(host.position_equal(left,position_frame(root_span.positions,found,stride))!=0){break;}
+  while(found<root.count){
+   if(host.position_equal(left,position_frame(root.positions,found,stride))!=0){break;}
    found+=1u64;
   }
-  if(found==root_span.count){return 0;}
-  host.append_component(context.output,found);at+=1u64;
+  if(found==root.count){return 0;}
+  host.append_component(output,found);at+=1u64;
  }
  return 1;
-}
-extern "C" u32 selected_positions(address selected,address data,Host host) on cpu
-    requires nonzero(host.append_component)
-    requires nonzero(host.owned_scope)
-    requires nonzero(host.position_equal) {
- ComponentContext context=unsafe_position<ComponentContext>(data);
- PositionMap next=PositionMap(selected,context.output);
- return host.owned_scope(context.owner,address_of(next),host,c_function(map_positions));
 }
 extern "C" u32 components(address output,address place,address owner,Host host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.equal)
     requires nonzero(host.append_component)
-    requires nonzero(host.owned_scope)
-    requires nonzero(host.position_equal) {
+    requires nonzero(host.map_owned_positions) {
  Node selected=host.inspect(place);Node root=host.inspect(owner);
  if((selected.kind==0&&(selected.flags&1)!=0)||(root.kind==0&&(root.flags&1)!=0)){
-  ComponentContext context=ComponentContext(owner,output);
-  return host.owned_scope(place,address_of(context),host,c_function(selected_positions));
+  return host.map_owned_positions(output,place,owner);
  }
  u32 matches=0;
  if(selected.kind==0&&root.kind==0){matches=host.equal(0,selected.primary,root.primary);}
@@ -205,11 +181,11 @@ u32 reference_overlap(Node a, Node b, Host host) on cpu
  return 0;
 }
 
-address place_storage(address value, Host host) on cpu requires nonzero(host.inspect) {
+Node place_storage(address value, Host host) on cpu requires nonzero(host.inspect) {
  address cur = value;
  while (true) {
   Node node = host.inspect(cur);
-  if (node.kind != 7) { return cur; }
+  if (node.kind != 7) { return node; }
   cur = node.primary;
  }
 }
@@ -218,13 +194,11 @@ extern "C" u32 overlaps(address a,address b,Host host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.equal)
     requires nonzero(host.reference_word) {
- Node left=host.inspect(a);Node right=host.inspect(b);
+ Node left=place_storage(a,host);Node right=place_storage(b,host);
  if(left.kind==0&&right.kind==0){return reference_overlap(left,right,host);}
  if(left.kind==1&&right.kind==1){
   return common_sources(left,right)!=0&&left.high>=right.low&&right.high>=left.low&&common_words(left,right)!=0 ? 1 : 0;
  }
- if(left.kind==7){return overlaps(left.primary,place_storage(b,host),host);}
- if(right.kind==7){return overlaps(place_storage(a,host),right.primary,host);}
  if(left.kind==5&&right.kind==5){return common_words(left,right);}
  if(left.kind==8&&right.kind==8){return left.first==right.first&&left.second==right.second&&common_words(left,right)!=0 ? 1 : 0;}
  return 0;

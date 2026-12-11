@@ -840,14 +840,15 @@ extern "C" void emit_presence_branch(address context,EmitBranch work,address rig
     requires nonzero(host.load)
     requires nonzero(host.scoped_branch)
     requires nonzero(host.swap_code)
-    requires nonzero(host.fixed_store)
     requires nonzero(host.branch) {
     host.swap_code(context,right);
     u64 rhs=emit_presence(context,work.value,host);
     host.store(context,work.slot,rhs);
     host.swap_code(context,right);
     u64 bit=host.constant(context,work.either,0);
-    host.fixed_store(context,fixed,work.slot,bit);
+    host.swap_code(context,fixed);
+    host.store(context,work.slot,bit);
+    host.swap_code(context,fixed);
     if(work.either==0){
         host.branch(context,work.condition,right,fixed);
     }else{

@@ -13,7 +13,6 @@ struct EmitHost {
     cfn<u64,address,u64> load;
     cfn<void,address,EmitBranch> scoped_branch;
     cfn<void,address,address> swap_code;
-    cfn<void,address,address,u64,u64> fixed_store;
     cfn<void,address,u64,address,address> branch;
 };
 
@@ -106,7 +105,6 @@ extern "C" void emit_presence_branch(address context,EmitBranch work,address rig
     requires nonzero(host.load)
     requires nonzero(host.scoped_branch)
     requires nonzero(host.swap_code)
-    requires nonzero(host.fixed_store)
     requires nonzero(host.branch);
 
 struct TaskEnvControl { u64 register; address value; address no; address yes; };
