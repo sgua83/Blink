@@ -37,20 +37,13 @@ pub(crate) fn encode<T: Native>(value: &T, writer: &mut Writer) {
 pub(crate) type ReleaseRelation = unsafe extern "C" fn(Address);
 
 #[cfg(feature = "linker")]
-#[derive(Default)]
-#[repr(C)]
-struct RelationRows {
-    records: Slot,
-    root: u64,
-    count: u64,
-    capacity: u64,
+pub(crate) struct Relations<const INDEXED: bool> {
+    state: Slot,
 }
 
 #[cfg(feature = "linker")]
-#[derive(Default)]
-pub(crate) struct Relations<const INDEXED: bool> {
-    rows: RelationRows,
-    release: Option<ReleaseRelation>,
+impl<const INDEXED: bool> Default for Relations<INDEXED> {
+    fn default() -> Self { Self { state: ptr::null_mut() } }
 }
 
 #[cfg(feature = "linker")]
@@ -61,37 +54,45 @@ pub(crate) type DecodedRelations = Relations<false>;
 
 #[cfg(feature = "linker")]
 impl<const INDEXED: bool> Relations<INDEXED> {
-    pub(crate) fn writable(&mut self, release: ReleaseRelation) -> Slot {
-        self.release = Some(release);
-        slot(&mut self.rows)
-    }
+    pub(crate) fn writable(&mut self, _: ReleaseRelation) -> Slot { slot(&mut self.state) }
 
     pub(crate) fn clear(&mut self) {
         unsafe extern "C" {
             #[link_name = "bootstrap.contract_borrow_codec::contract_clear_relations"]
-            fn clear(rows: Slot, indexed: u32, release: ReleaseRelation);
+            fn clear(tables: Slot, indexed: u32);
         }
-        if let Some(release) = self.release.take() {
-            unsafe { clear(slot(&mut self.rows), u32::from(INDEXED), release) };
-        }
+        if !self.state.is_null() { unsafe { clear(slot(&mut self.state), u32::from(INDEXED)) }; }
     }
 }
 
 #[cfg(feature = "linker")]
 impl<const INDEXED: bool> Drop for Relations<INDEXED> {
-    fn drop(&mut self) {
-        self.clear();
-    }
+    fn drop(&mut self) { self.clear(); }
 }
 
 #[cfg(feature = "linker")]
-pub(crate) unsafe fn encoded_relations(output: Slot, release: ReleaseRelation) -> Slot {
-    let relations = unsafe { &mut *ptr::addr_of_mut!((*output.cast::<Writer>()).1) };
-    relations.writable(release)
+unsafe extern "C" fn no_release(_: Address) {}
+
+#[cfg(feature = "linker")]
+pub(crate) unsafe fn encoded_tables(output: Slot) -> Slot {
+    slot(unsafe { &mut *ptr::addr_of_mut!((*output.cast::<Writer>()).1.state) })
 }
 
 #[cfg(feature = "linker")]
-pub(crate) use reading::decoded_relations;
+pub(crate) unsafe fn decoded_tables(context: Slot) -> Slot {
+    unsafe { reading::decoded_relations(context, no_release) }
+}
+
+#[cfg(feature = "linker")]
+pub(crate) unsafe extern "C" fn writer_slice(output: Slot) -> Bytes {
+    let bytes = unsafe { &(*output.cast::<Writer>()).0 };
+    Bytes { data: bytes.as_ptr(), count: bytes.len() }
+}
+
+#[cfg(feature = "linker")]
+pub(crate) unsafe extern "C" fn writer_truncate(output: Slot, len: usize) {
+    unsafe { (*output.cast::<Writer>()).0.truncate(len) };
+}
 
 pub(crate) fn decode<T: Native>(reader: &mut Reader<'_>) -> Result<T> {
     reading::with_context(reader, |context| {
@@ -1679,8 +1680,13 @@ pub(crate) mod borrow {
         TaskOutput { task: Box<Borrow>, projection: TaskProjection } = 11,
     }
 
+    pub(crate) trait PublishedOrigin: Native + Clone {
+        unsafe extern "C" fn write_arc(value: Address, output: Slot);
+        unsafe extern "C" fn read_arc(context: Slot, output: Slot) -> ReadStatus;
+    }
+
     crate::codec::contracts::native_codecs!(
-        [(Borrow: Native, Origin: Native + Clone, Relation: PublishedRelation, Guard: Native, Completion: Native)],
+        [(Borrow: Native, Origin: PublishedOrigin, Relation: PublishedRelation, Guard: Native, Completion: Native)],
         Source<Borrow, Origin, Relation, Guard, Completion>
     );
 
@@ -1694,7 +1700,7 @@ pub(crate) mod borrow {
         }, {});
 
     #[repr(C)]
-    struct DecodedRelation { status: ReadStatus, graph: Address }
+    pub(super) struct DecodedRelation { pub(super) status: ReadStatus, pub(super) graph: Address }
 
     unsafe extern "C" fn build_relation<Relation: PublishedRelation>(context: Slot) -> DecodedRelation {
         let mut graph = <Relation as Native>::empty();
@@ -1717,24 +1723,26 @@ pub(crate) mod borrow {
             write_completions: Write, write_projection: Write,
             append: unsafe extern "C" fn(Slot, *const u8, usize));
         #[link_name = "bootstrap.contract_borrow_codec::contract_write_borrow_source_relation"]
-        fn write_relation(output: Slot, relations: Slot, graph: Address, root: usize,
+        fn write_relation(output: Slot, tables: Slot, graph: Address, root: usize,
             compare: unsafe extern "C" fn(Address, Address) -> i32,
             write: Write, release: super::ReleaseRelation,
+            output_bytes: unsafe extern "C" fn(Slot) -> Bytes,
             append: unsafe extern "C" fn(Slot, *const u8, usize));
         #[link_name = "bootstrap.contract_borrow_codec::contract_read_borrow_source"]
-        fn read_source(input: Bytes, position: *mut usize, context: Slot, relations: Slot,
+        fn read_source(input: Bytes, position: *mut usize, context: Slot, tables: Slot,
             output: Slot, payload_offset: usize, id_size: usize, vec_size: usize,
             out_graph: &mut Address, out_root: &mut usize,
             read_id: Read, read_indices: Read, read_origin: Read, read_borrow: Read,
             read_fields: Read, read_index: Read, read_outputs: Read, read_guards: Read,
             read_completions: Read, read_projection: Read,
             read_relation: unsafe extern "C" fn(Slot) -> DecodedRelation,
+            release_relation: super::ReleaseRelation,
             drop_origin: unsafe extern "C" fn(Slot), drop_borrow: unsafe extern "C" fn(Slot),
             drop_fields: unsafe extern "C" fn(Slot), drop_outputs: unsafe extern "C" fn(Slot),
             drop_guards: unsafe extern "C" fn(Slot)) -> ReadStatus;
     }
 
-    impl<Borrow: Native, Origin: Native + Clone, Relation: PublishedRelation, Guard: Native, Completion: Native> Native
+    impl<Borrow: Native, Origin: PublishedOrigin, Relation: PublishedRelation, Guard: Native, Completion: Native> Native
         for Source<Borrow, Origin, Relation, Guard, Completion>
     {
         fn empty() -> Self { Self::Unresolved }
@@ -1742,16 +1750,16 @@ pub(crate) mod borrow {
             if let Self::Relation(graph, root) = self {
                 let selected = Arc::into_raw(Arc::clone(graph));
                 unsafe {
-                    write_relation(destination, super::encoded_relations(destination, release_relation::<Relation>),
+                    write_relation(destination, super::encoded_tables(destination),
                         selected.cast(), *root, compare_relation::<Relation>, write_value::<Relation>,
-                        release_relation::<Relation>, append);
+                        release_relation::<Relation>, super::writer_slice, append);
                 }
                 return;
             }
             unsafe {
                 write_source(super::address(self), align_of::<Self>(), size_of::<ValueIdentity>(), size_of::<Vec<usize>>(), destination,
                     write_value::<ValueIdentity>, write_value::<Vec<Option<Selector>>>,
-                    write_value::<Arc<Origin>>, write_value::<Box<Borrow>>,
+                    Origin::write_arc, write_value::<Box<Borrow>>,
                     write_value::<Vec<usize>>, write_value::<Option<Selector>>,
                     write_value::<Vec<Borrow>>, write_value::<Vec<Guard>>,
                     write_value::<Vec<Completion>>, write_value::<TaskProjection>, append);
@@ -1762,15 +1770,15 @@ pub(crate) mod borrow {
             let (mut out_graph, mut out_root) = (std::ptr::null(), 0usize);
             let mut decoded = std::mem::MaybeUninit::<Self>::uninit();
             let status = unsafe {
-                read_source(bytes, position, context, super::decoded_relations(context, release_relation::<Relation>),
+                read_source(bytes, position, context, super::decoded_tables(context),
                     decoded.as_mut_ptr().cast(), align_of::<Self>(), size_of::<ValueIdentity>(), size_of::<Vec<usize>>(),
                     &mut out_graph, &mut out_root,
                     super::read_proof::<ValueIdentity>, super::read_proof::<Vec<Option<Selector>>>,
-                    super::read_proof::<Arc<Origin>>, super::read_payload::<Borrow>,
+                    Origin::read_arc, super::read_payload::<Borrow>,
                     super::read_proof::<Vec<usize>>, super::read_proof::<Option<Selector>>,
                     super::read_proof::<Vec<Borrow>>, super::read_proof::<Vec<Guard>>,
                     super::read_proof::<Vec<Completion>>, super::read_proof::<TaskProjection>,
-                    build_relation::<Relation>,
+                    build_relation::<Relation>, release_relation::<Relation>,
                     super::release_value::<Arc<Origin>>, super::release_value::<Box<Borrow>>,
                     super::release_value::<Vec<usize>>, super::release_value::<Vec<Borrow>>,
                     super::release_value::<Vec<Guard>>)
@@ -1803,7 +1811,7 @@ pub(crate) mod borrow {
     impl<Borrow, Origin, Relation, Guard, Completion> Native
         for storage::EdgeTree<Source<Borrow, Origin, Relation, Guard, Completion>>
     where
-        Borrow: Native, Origin: Native + Clone, Relation: PublishedRelation, Guard: Native, Completion: Native,
+        Borrow: Native, Origin: PublishedOrigin, Relation: PublishedRelation, Guard: Native, Completion: Native,
         Source<Borrow, Origin, Relation, Guard, Completion>: storage::BorrowEdgeKey,
     {
         fn empty() -> Self { Self::new() }
@@ -1968,16 +1976,72 @@ pub(crate) mod addresses {
         }
     }
 
-    crate::codec::contracts::projected_record!(@ [(Storage: PublicAddressStorage, Positions: Default)],
-        Origin<Storage, Positions>,
-        "bootstrap.contract_value_codec::contract_write_value", "bootstrap.contract_value_codec::contract_read_value", {
-            root: Root<Storage>,
-            layout: Layout,
-            base: Layout,
-            words: Arc<[u32]>,
-            writable: bool,
-            initialized: Arc<[bool]>,
-        }, { positions: Default::default() });
+    type OriginParts<S> = ((Root<S>, Layout, Layout), (Arc<[u32]>, bool, Arc<[bool]>));
+    unsafe extern "C" {
+        #[link_name = "bootstrap.contract_borrow_codec::contract_write_address_origin"]
+        fn write_origin(output: super::Slot, tables: super::Slot, source: super::Address, arc_ptr: super::Address,
+            write_body: super::Write, release_arc: Option<super::ReleaseRelation>,
+            output_bytes: unsafe extern "C" fn(super::Slot) -> super::Bytes,
+            output_truncate: unsafe extern "C" fn(super::Slot, usize),
+            append: unsafe extern "C" fn(super::Slot, *const u8, usize));
+        #[link_name = "bootstrap.contract_borrow_codec::contract_read_address_origin"]
+        fn read_origin(input: super::Bytes, position: *mut usize, context: super::Slot, tables: super::Slot,
+            read_body: unsafe extern "C" fn(super::Slot) -> super::borrow::DecodedRelation,
+            release_origin: super::ReleaseRelation, out_arc: &mut super::Address) -> crate::codec::ReadStatus;
+    }
+    unsafe extern "C" fn write_origin_body<S: PublicAddressStorage, P>(value: super::Address, output: super::Slot) {
+        let o = unsafe { &*value.cast::<Origin<S, P>>() };
+        unsafe {
+            super::write_triple(output,
+                super::TripleFields { first: super::address(&o.root).cast_mut(), second: super::address(&o.layout).cast_mut(), third: super::address(&o.base).cast_mut() },
+                super::TripleWriter { first: super::write_value::<Root<S>>, second: super::write_value::<Layout>, third: super::write_value::<Layout> });
+            super::write_triple(output,
+                super::TripleFields { first: super::address(&o.words).cast_mut(), second: super::address(&o.writable).cast_mut(), third: super::address(&o.initialized).cast_mut() },
+                super::TripleWriter { first: super::write_value::<Arc<[u32]>>, second: super::write_value::<bool>, third: super::write_value::<Arc<[bool]>> });
+        }
+    }
+    unsafe extern "C" fn build_origin<S: PublicAddressStorage, P: Default>(context: super::Slot) -> super::borrow::DecodedRelation {
+        let mut parts = <OriginParts<S> as super::Native>::empty();
+        let status = unsafe { super::read_value::<OriginParts<S>>(context, super::slot(&mut parts)) };
+        if status != crate::codec::ReadStatus::Success { return super::borrow::DecodedRelation { status, graph: std::ptr::null() }; }
+        let ((root, layout, base), (words, writable, initialized)) = parts;
+        super::borrow::DecodedRelation { status, graph: Arc::into_raw(Arc::new(Origin { root, layout, base, words, positions: P::default(), writable, initialized })).cast() }
+    }
+    unsafe extern "C" fn release_origin<S, P>(ptr: super::Address) { unsafe { drop(Arc::from_raw(ptr.cast::<Origin<S, P>>())) }; }
+    impl<Storage: PublicAddressStorage + Clone, Positions: Default + Clone> super::Native for Origin<Storage, Positions> {
+        fn empty() -> Self {
+            Self { root: super::empty(), layout: super::empty(), base: super::empty(), words: super::empty(), positions: Default::default(), writable: false, initialized: super::empty() }
+        }
+        unsafe fn write(&self, destination: super::Slot) {
+            unsafe { write_origin(destination, super::encoded_tables(destination), super::address(self), std::ptr::null(),
+                write_origin_body::<Storage, Positions>, None, super::writer_slice, super::writer_truncate, super::append) };
+        }
+        unsafe fn read(context: super::Slot, destination: &mut Self) -> crate::codec::ReadStatus {
+            let (bytes, position) = unsafe { super::input(context) };
+            let mut out_arc = std::ptr::null();
+            let status = unsafe { read_origin(bytes, position, context, super::decoded_tables(context), build_origin::<Storage, Positions>, release_origin::<Storage, Positions>, &mut out_arc) };
+            if status == crate::codec::ReadStatus::Success { *destination = unsafe { (&*out_arc.cast::<Self>()).clone() }; }
+            status
+        }
+    }
+    impl<Storage: PublicAddressStorage + Clone, Positions: Default + Clone> super::borrow::PublishedOrigin for Origin<Storage, Positions> {
+        unsafe extern "C" fn write_arc(value: super::Address, destination: super::Slot) {
+            let raw = Arc::into_raw(Arc::clone(unsafe { &*value.cast::<Arc<Self>>() })).cast();
+            unsafe { write_origin(destination, super::encoded_tables(destination), raw, raw,
+                write_origin_body::<Storage, Positions>, Some(release_origin::<Storage, Positions>), super::writer_slice, super::writer_truncate, super::append) };
+        }
+        unsafe extern "C" fn read_arc(context: super::Slot, destination: super::Slot) -> crate::codec::ReadStatus {
+            let (bytes, position) = unsafe { super::input(context) };
+            let mut out_arc = std::ptr::null();
+            let status = unsafe { read_origin(bytes, position, context, super::decoded_tables(context), build_origin::<Storage, Positions>, release_origin::<Storage, Positions>, &mut out_arc) };
+            if status == crate::codec::ReadStatus::Success {
+                let ptr = out_arc.cast::<Self>();
+                unsafe { Arc::increment_strong_count(ptr); destination.cast::<Arc<Self>>().write(Arc::from_raw(ptr)) };
+            }
+            status
+        }
+    }
+    crate::codec::contracts::native_codecs!([(Storage: PublicAddressStorage + Clone, Positions: Default + Clone)], Origin<Storage, Positions>);
 }
 
 #[cfg(feature = "linker")]

@@ -94,7 +94,7 @@ l	s	output_bindings	bootstrap/output_bindings.b	native_rows;fact_key;proof_facts
 l	s	condition_index	bootstrap/condition_index.b	native_rows;proof_facts;clause_storage;fact_key;ordered_tree	
 l	s	clause_storage	bootstrap/clause_storage.b	native_rows;proof_facts;fact_key;numeric_bounds;output_bindings;ordered_tree	
 l	s	contract_codec	bootstrap/contract_codec.b	proof_origins;value_wire;fact_key;proof_facts;ordered_tree;proof_range_storage;clause_storage;condition_evaluation	
-l	s	contract_borrow_codec	bootstrap/contract_borrow_codec.b	value_wire;ordered_tree;proof_facts	
+l	s	contract_borrow_codec	bootstrap/contract_borrow_codec.b	native_rows;value_wire;ordered_tree;proof_facts	
 l	s	contract_value_codec	bootstrap/contract_value_codec.b	value_wire;contract_codec	
 l	s	contract_ordinary_codec	bootstrap/contract_ordinary_codec.b	builtin_type;value_wire;value_format;contract_codec;ordered_tree;proof_facts;proof_columns;proof_origins;proof_ranges;clause_storage;condition_evaluation;native_rows;condition_contract;condition_codec;condition_order	
 l	s	condition_codec	bootstrap/condition_codec.b	native_rows;value_wire;contract_codec;condition_index;clause_storage;proof_facts;ordered_tree	
