@@ -241,7 +241,7 @@ c	s	generic_instance	bootstrap/generic_instance.b	generic_match;generic_speciali
 c	s	generic_diagnostics	bootstrap/generic_diagnostics.b	native_rows;names	
 c	s	participation	bootstrap/participation.b	native_rows	
 c	s	program_description	bootstrap/program_description.b	shared_ir_dataflow;ir_inspection;shared_type_layout;ordered_tree;layout	
-c	s	cli	bootstrap/cli.b	artifact_buffer;artifact_encoding;native_code_bridge;spirv_observation_catalog;spirv_observation_image;spirv_observation;spirv_reports;spirv_file;export_output;program_description;host_file;metadata_read;build_digest;number_text;command_arguments;process_core	
+c	s	cli	bootstrap/cli.b	artifact_buffer;artifact_encoding;native_code_bridge;spirv_observation_catalog;spirv_observation_image;spirv_observation;spirv_reports;spirv_file;export_output;program_description;host_file;metadata_read;build_digest;number_text;command_arguments;process_core;native_rows;unicode_scalar	
 c	s	numeric_literal	bootstrap/numeric_literal.b		
 c	s	build_graph	bootstrap/build_graph.b	ordered_tree	
 c	s	build_schedule	bootstrap/build_schedule.b	native_rows	

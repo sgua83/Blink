@@ -19,26 +19,101 @@ import blink.windows.process_core;
 import blink.windows.process;
 import blink.windows.environment;
 import blink.windows.error;
+import blink.windows.native_rows;
+import blink.unicode_scalar;
 
-extern "C" address malloc(u64 length) on cpu from "ucrtbase.dll";
-extern "C" void free(address data) on cpu from "ucrtbase.dll";
+ArtifactSink buffer_sink(address buffer) on cpu {
+    return ArtifactSink(buffer, c_function(append_encoded));
+}
 
-extern "C" void run_object_command(address command, address imports, u64 count,
+address cli_ptr_add(address base, u64 offset) on cpu {
+    return unsafe_address(address_bits(base) + offset);
+}
+
+void cli_ensure_rows(inout Rows rows, u64 needed, u64 stride) on cpu requires nonzero(stride) {
+    if (needed <= rows.capacity) { return; }
+    u64 cap = rows.capacity;
+    if (cap == 0u64) { cap = 8u64; }
+    while (cap < needed) {
+        if (cap > 0x7fffffffffffffffu64) { abort_memory(); }
+        cap = cap * 2u64;
+    }
+    if (cap > 0xffffffffffffffffu64 / stride) { abort_memory(); }
+    u64 total = cap * stride;
+    address next = address_bits(rows.data) == 0u64 ? alloc_bytes(total) : realloc_bytes(rows.data, total);
+    if (address_bits(next) == 0u64) { abort_memory(); }
+    rows.data = next;
+    rows.capacity = cap;
+}
+
+void cli_push_u64(inout Rows rows, u64 value) on cpu {
+    cli_ensure_rows(rows, rows.count + 1u64, 8u64);
+    unsafe_position<u64>(cli_ptr_add(rows.data, rows.count * 8u64)) = value;
+    rows.count += 1u64;
+}
+
+void cli_push_cpu(inout Rows rows, u16 group, u8 number) on cpu {
+    u64 stride = size_of<CliProcessor>();
+    cli_ensure_rows(rows, rows.count + 1u64, stride);
+    unsafe_position<CliProcessor>(cli_ptr_add(rows.data, rows.count * stride)) = CliProcessor(group, number, u8(0));
+    rows.count += 1u64;
+}
+
+struct OperandStore {
+    Rows imports;
+    Rows instances;
+    Rows processors;
+};
+
+OperandStore empty_operands() on cpu {
+    return OperandStore(empty_rows(), empty_rows(), empty_rows());
+}
+
+CliOperands operand_view(OperandStore store) on cpu {
+    return CliOperands(
+        store.imports.data, store.imports.count,
+        store.instances.data, store.instances.count,
+        store.processors.data, store.processors.count
+    );
+}
+
+void free_operands(OperandStore store) on cpu {
+    free_bytes(store.imports.data);
+    free_bytes(store.instances.data);
+    free_bytes(store.processors.data);
+}
+
+bool cli_valid_utf8(address data, u64 len) on cpu {
+    u64 pos = 0u64;
+    while (pos < len) {
+        u64 avail = len - pos;
+        u32 b0 = u32(unsafe_position<u8>(cli_ptr_add(data, pos)));
+        u32 b1 = avail > 1u64 ? u32(unsafe_position<u8>(cli_ptr_add(data, pos + 1u64))) : 0;
+        u32 b2 = avail > 2u64 ? u32(unsafe_position<u8>(cli_ptr_add(data, pos + 2u64))) : 0;
+        u32 b3 = avail > 3u64 ? u32(unsafe_position<u8>(cli_ptr_add(data, pos + 3u64))) : 0;
+        Utf8Prefix p = utf8_prefix(b0, b1, b2, b3, avail);
+        if (p.issue != Utf8Issue::None || p.bytes == 0) { return false; }
+        pos += u64(p.bytes);
+    }
+    return true;
+}
+
+extern "C" CompileError run_object_command(address command, address imports, u64 count,
     address context, ObjectCommandHost host) on cpu
-    requires nonzero(host.import_interface) requires nonzero(host.diagnostic) requires nonzero(host.compile) {
+    requires nonzero(host.import_interface) requires nonzero(host.compile) {
     // Imports preceding a syntax error keep their original I/O order.
     u64 cursor = 0u64;
     while (cursor < count) {
-        address item = unsafe_address(address_bits(imports) + cursor * size_of<u64>());
-        if (host.import_interface(context, unsafe_position<u64>(item)) == 0) { return; }
+        address item = cli_ptr_add(imports, cursor * size_of<u64>());
+        if (host.import_interface(context, unsafe_position<u64>(item)) == 0) { return CompileError::None; }
         cursor += 1u64;
     }
     CompileCommandLine line = unsafe_position<CompileCommandLine>(command);
     if (line.error != CompileError::None) {
-        host.diagnostic(context, line.error, line.error_index);
-        return;
+        return line.error;
     }
     host.compile(context, command);
+    return CompileError::None;
 }
 
 void export_byte(inout ExportSpan output, u8 value) on cpu {
@@ -111,134 +186,132 @@ ExportSpan export_key_name(ExportSpan stem, u64 key) on cpu {
     return name;
 }
 
-bool write_export_bytes(ExportHost host,ExportSpan name,ExportSpan bytes) on cpu
-    requires nonzero(host.io_error) {
-    OutputIo result = write_export_output(host.directory,name.data,name.length,bytes.data,bytes.length);
+bool write_export_bytes(ExportHost host, ExportSpan name, ExportSpan bytes, inout ExportOutcome outcome) on cpu {
+    OutputIo result = write_export_output(host.directory, name.data, name.length, bytes.data, bytes.length);
     if (result.kind == 0) { return true; }
-    host.io_error(host.context,result.kind,result.status);
+    outcome.io_kind = result.kind;
+    outcome.io_status = result.status;
     return false;
 }
 
-bool write_export_buffer(ExportHost host,ExportSpan name,read ArtifactBuffer buffer) on cpu
-    requires nonzero(host.io_error) {
+bool write_export_buffer(ExportHost host, ExportSpan name, read ArtifactBuffer buffer, inout ExportOutcome outcome) on cpu {
     if (buffer.failed) {
-        host.io_error(host.context,2,8);
+        outcome.io_kind = 2;
+        outcome.io_status = 8;
         return false;
     }
-    return write_export_bytes(host,name,ExportSpan(buffer.data,buffer.length));
+    return write_export_bytes(host, name, ExportSpan(buffer.data, buffer.length), outcome);
 }
 
-bool export_shader(ExportHost host, ExportSpan stem, ExportSpan words) on cpu
-    requires nonzero(host.spirv_error) requires nonzero(host.io_error) {
-    Encoding encoded = encode_spirv(words.data,words.length);
+bool export_shader(ExportHost host, ExportSpan stem, ExportSpan words, inout ExportOutcome outcome) on cpu
+    requires nonzero(host.spirv_error) {
+    Encoding encoded = encode_spirv(words.data, words.length);
     bool written = false;
     if (encoded.status == EncodeStatus::Ready) {
         ExportSpan name = stem;
         export_ascii(name, ".spv");
         // The native Windows word span already has the on-disk byte order.
-        ExportSpan binary = ExportSpan(words.data,words.length * 4u64);
-        if (write_export_bytes(host,name,binary)) {
+        ExportSpan binary = ExportSpan(words.data, words.length * 4u64);
+        if (write_export_bytes(host, name, binary, outcome)) {
             export_ascii(name, ".json");
-            ExportSpan json = ExportSpan(encoded.data,encoded.length);
-            written = write_export_bytes(host,name,json);
+            ExportSpan json = ExportSpan(encoded.data, encoded.length);
+            written = write_export_bytes(host, name, json, outcome);
         }
     } else if (encoded.status == EncodeStatus::FormatError) {
-        host.spirv_error(host.context,encoded.word_offset,ExportSpan(encoded.data,encoded.length));
+        host.spirv_error(host.context, encoded.word_offset, ExportSpan(encoded.data, encoded.length));
     } else {
         array<u8,36> reason = "cannot allocate SPIR-V export buffer";
-        host.spirv_error(host.context,encoded.word_offset,ExportSpan(address_of(reason[0]),36u64));
+        host.spirv_error(host.context, encoded.word_offset, ExportSpan(address_of(reason[0]), 36u64));
     }
     release_artifact_bytes(encoded.data);
     return written;
 }
 
-bool export_named_shader<const N:u32 in {4,5,7,8,9,10,13,14}>(ExportHost host, ExportSpan stem, read array<u8,N> suffix, ExportSpan words) on cpu
-    requires nonzero(host.spirv_error) requires nonzero(host.io_error) {
+bool export_named_shader<const N:u32 in {4,5,7,8,9,10,13,14}>(ExportHost host, ExportSpan stem, read array<u8,N> suffix, ExportSpan words, inout ExportOutcome outcome) on cpu
+    requires nonzero(host.spirv_error) {
     ExportSpan name = stem;
     export_ascii(name, suffix);
-    return export_shader(host, name, words);
+    return export_shader(host, name, words, outcome);
 }
 
-bool export_optional_shader<const N:u32 in {4,5,9,10,13,14}>(ExportHost host, ExportSpan stem, read array<u8,N> suffix, ExportSpan words) on cpu
-    requires nonzero(host.spirv_error) requires nonzero(host.io_error) {
-    return address_bits(words.data) == 0u64 || export_named_shader(host, stem, suffix, words);
+bool export_optional_shader<const N:u32 in {4,5,9,10,13,14}>(ExportHost host, ExportSpan stem, read array<u8,N> suffix, ExportSpan words, inout ExportOutcome outcome) on cpu
+    requires nonzero(host.spirv_error) {
+    return address_bits(words.data) == 0u64 || export_named_shader(host, stem, suffix, words, outcome);
 }
 
 ExportSpan export_shader_words(ShaderWords value) on cpu { return ExportSpan(value.data,value.count); }
 ExportSpan export_words(Words value) on cpu { return ExportSpan(value.data,value.count); }
 
-bool export_gpu_sort(ExportHost host, ExportSpan name, address shaders, u64 count) on cpu
-    requires nonzero(host.gpu.words) requires nonzero(host.spirv_error) requires nonzero(host.io_error) {
+bool export_gpu_sort(ExportHost host, ExportSpan name, address shaders, u64 count, inout ExportOutcome outcome) on cpu
+    requires nonzero(host.gpu.words) requires nonzero(host.spirv_error) {
     if (count == 0u64) { return true; }
-    if (!export_named_shader(host, name, ".scan", export_shader_words(host.gpu.words(shaders, 16u64)))) { return false; }
-    if (!export_named_shader(host, name, ".tail", export_shader_words(host.gpu.words(shaders, 17u64)))) { return false; }
-    if (!export_named_shader(host, name, ".add", export_shader_words(host.gpu.words(shaders, 18u64)))) { return false; }
-    if (!export_named_shader(host, name, ".gather", export_shader_words(host.gpu.words(shaders, 19u64)))) { return false; }
+    if (!export_named_shader(host, name, ".scan", export_shader_words(host.gpu.words(shaders, 16u64)), outcome)) { return false; }
+    if (!export_named_shader(host, name, ".tail", export_shader_words(host.gpu.words(shaders, 17u64)), outcome)) { return false; }
+    if (!export_named_shader(host, name, ".add", export_shader_words(host.gpu.words(shaders, 18u64)), outcome)) { return false; }
+    if (!export_named_shader(host, name, ".gather", export_shader_words(host.gpu.words(shaders, 19u64)), outcome)) { return false; }
     u64 index = 20u64;
     while (index < count) {
-        if (!export_shader(host, export_key_name(name, index - 20u64), export_shader_words(host.gpu.words(shaders, index)))) { return false; }
+        if (!export_shader(host, export_key_name(name, index - 20u64), export_shader_words(host.gpu.words(shaders, index)), outcome)) { return false; }
         index += 1u64;
     }
     u64 pass = 0u64;
     while (pass < 8u64) {
         ExportSpan shift = export_stage_name(name, pass * 4u64);
-        if (!export_named_shader(host, shift, ".histogram", export_shader_words(host.gpu.words(shaders, pass)))) { return false; }
-        if (!export_named_shader(host, shift, ".scatter", export_shader_words(host.gpu.words(shaders, 8u64 + pass)))) { return false; }
+        if (!export_named_shader(host, shift, ".histogram", export_shader_words(host.gpu.words(shaders, pass)), outcome)) { return false; }
+        if (!export_named_shader(host, shift, ".scatter", export_shader_words(host.gpu.words(shaders, 8u64 + pass)), outcome)) { return false; }
         pass += 1u64;
     }
     return true;
 }
 
-bool export_gpu_image(ExportHost host, ExportSpan stem, address image, u64 count, inout ArtifactBuffer layout) on cpu
-    requires nonzero(host.gpu.stage) requires nonzero(host.gpu.words)
-    requires nonzero(host.spirv_error) requires nonzero(host.io_error) {
+bool export_gpu_image(ExportHost host, ExportSpan stem, address image, u64 count, inout ArtifactBuffer layout, inout ExportOutcome outcome) on cpu
+    requires nonzero(host.gpu.stage) requires nonzero(host.gpu.words) requires nonzero(host.spirv_error) {
     u64 index = 0u64;
     while (index < count) {
         StageView stage = host.gpu.stage(image, index);
         describe_gpu_stage(ReportSink(address_of(layout),c_function(append_encoded)),index,stage.shared_bytes);
         ExportSpan name = export_stage_name(stem, index);
-        if (!export_shader(host, name, export_shader_words(stage.shaders.main))) { return false; }
-        if (!export_optional_shader(host, name, ".tail", export_shader_words(stage.shaders.tail))) { return false; }
-        if (!export_optional_shader(host, name, ".add", export_words(stage.scan_add))) { return false; }
-        if (!export_optional_shader(host, name, ".dispatch", export_words(stage.dispatch))) { return false; }
-        if (!export_optional_shader(host, name, ".selection", export_shader_words(stage.shaders.selector))) { return false; }
+        if (!export_shader(host, name, export_shader_words(stage.shaders.main), outcome)) { return false; }
+        if (!export_optional_shader(host, name, ".tail", export_shader_words(stage.shaders.tail), outcome)) { return false; }
+        if (!export_optional_shader(host, name, ".add", export_words(stage.scan_add), outcome)) { return false; }
+        if (!export_optional_shader(host, name, ".dispatch", export_words(stage.dispatch), outcome)) { return false; }
+        if (!export_optional_shader(host, name, ".selection", export_shader_words(stage.shaders.selector), outcome)) { return false; }
         if (address_bits(stage.finish_words.data) != 0u64) {
             ExportSpan finish = name;
             export_byte(finish, u8(46));
             export_text(finish, ExportSpan(stage.finish_name.bytes,stage.finish_name.count));
-            if (!export_shader(host, finish, export_words(stage.finish_words))) { return false; }
+            if (!export_shader(host, finish, export_words(stage.finish_words), outcome)) { return false; }
         }
 
         AdditionalEntries extra = select_entries(stage.shaders,stage.additional,host.gpu);
-        if (!export_gpu_sort(host, name, stage.additional, extra.sort)) { return false; }
+        if (!export_gpu_sort(host, name, stage.additional, extra.sort, outcome)) { return false; }
         if (extra.single_group < stage.shaders.additional_count &&
             !export_named_shader(host, name, ".single-group",
-                export_shader_words(host.gpu.words(stage.additional,extra.single_group)))) { return false; }
+                export_shader_words(host.gpu.words(stage.additional,extra.single_group)), outcome)) { return false; }
         if (extra.root.kind == TerminalKind::Alternate &&
             !export_named_shader(host, name, ".terminal-root",
-                export_shader_words(host.gpu.words(stage.additional,extra.root.index)))) { return false; }
+                export_shader_words(host.gpu.words(stage.additional,extra.root.index)), outcome)) { return false; }
         if (extra.tail.kind == TerminalKind::Alternate &&
             !export_named_shader(host, name, ".terminal-tail",
-                export_shader_words(host.gpu.words(stage.additional,extra.tail.index)))) { return false; }
+                export_shader_words(host.gpu.words(stage.additional,extra.tail.index)), outcome)) { return false; }
         index += 1u64;
     }
     return true;
 }
 
-bool export_native(ExportHost host, ExportSpan stem, address code, bool relocations) on cpu
-    requires nonzero(host.native_error) requires nonzero(host.native.decode)
-    requires nonzero(host.native.origin) requires nonzero(host.io_error) {
+bool export_native(ExportHost host, ExportSpan stem, address code, bool relocations, inout ExportOutcome outcome) on cpu
+    requires nonzero(host.native.decode) requires nonzero(host.native.origin) {
     ExportSpan name = stem;
     export_ascii(name, ".x64");
     EncodedBytes raw = native_code_owner_bytes(code);
-    if (!write_export_bytes(host,name,ExportSpan(raw.data,raw.length))) { return false; }
+    if (!write_export_bytes(host, name, ExportSpan(raw.data, raw.length), outcome)) { return false; }
     export_ascii(name, ".json");
     ArtifactBuffer json = ArtifactBuffer(address(),0u64,0u64,false);
-    let status = write_native_code_owner(code,host.native,0u64,ArtifactSink(address_of(json),c_function(append_encoded)));
+    let status = write_native_code_owner(code,host.native,0u64,buffer_sink(address_of(json)));
     if (status != NativeEncoding::Ready && status != NativeEncoding::DecodeFailed) {
-        host.native_error(host.context,status);
+        outcome.native_status = status;
     }
-    bool written = status == NativeEncoding::Ready && write_export_buffer(host,name,json);
+    bool written = status == NativeEncoding::Ready && write_export_buffer(host, name, json, outcome);
     release_artifact_bytes(json.data);
     if (!written) { return false; }
     if (!relocations) { return true; }
@@ -246,73 +319,71 @@ bool export_native(ExportHost host, ExportSpan stem, address code, bool relocati
     export_ascii(name, ".reloc");
     RelocationText encoded = encode_owner_relocations(code);
     if (encoded.failed != 0) {
-        host.io_error(host.context,2,8);
+        outcome.io_kind = 2;
+        outcome.io_status = 8;
         return false;
     }
-    written = write_export_bytes(host,name,ExportSpan(encoded.bytes.data,encoded.bytes.length));
+    written = write_export_bytes(host, name, ExportSpan(encoded.bytes.data, encoded.bytes.length), outcome);
     release_artifact_bytes(encoded.bytes.data);
     return written;
 }
 
 bool export_named_native<const N:u32 in {4,5,7,8,10}>(ExportHost host, ExportSpan stem, read array<u8,N> suffix,
-    address code, bool relocations) on cpu requires nonzero(host.native_error)
-    requires nonzero(host.native.decode) requires nonzero(host.native.origin) requires nonzero(host.io_error) {
+    address code, bool relocations, inout ExportOutcome outcome) on cpu
+    requires nonzero(host.native.decode) requires nonzero(host.native.origin) {
     ExportSpan name = stem;
     export_ascii(name, suffix);
-    return export_native(host, name, code, relocations);
+    return export_native(host, name, code, relocations, outcome);
 }
 
-bool export_cpu_sort(ExportHost host, ExportSpan name, ImageStage stage) on cpu
-    requires nonzero(host.native_error) requires nonzero(host.native.decode)
-    requires nonzero(host.native.origin) requires nonzero(host.io_error) {
-    if (!export_native(host, name, stage.initialize.data, true)) { return false; }
+bool export_cpu_sort(ExportHost host, ExportSpan name, ImageStage stage, inout ExportOutcome outcome) on cpu
+    requires nonzero(host.native.decode) requires nonzero(host.native.origin) {
+    if (!export_native(host, name, stage.initialize.data, true, outcome)) { return false; }
     u64 remaining = stage.initialize.length - 1u64;
     u64 key = 0u64;
     while (remaining != 0u64) {
         address code = unsafe_address(address_bits(stage.initialize.data) + remaining * stage.stride);
-        if (!export_native(host, export_key_name(name, key), code, false)) { return false; }
+        if (!export_native(host, export_key_name(name, key), code, false, outcome)) { return false; }
         remaining -= 1u64;
         key += 1u64;
     }
-    return export_named_native(host, name, ".histogram", stage.first, false)
-        && export_named_native(host, name, ".scatter", stage.second, false)
-        && export_named_native(host, name, ".gather", stage.third, false);
+    return export_named_native(host, name, ".histogram", stage.first, false, outcome)
+        && export_named_native(host, name, ".scatter", stage.second, false, outcome)
+        && export_named_native(host, name, ".gather", stage.third, false, outcome);
 }
 
-bool export_cpu_element(ExportHost host, ExportSpan name, ImageStage stage, bool custom_scan) on cpu
-    requires nonzero(host.native_error) requires nonzero(host.native.decode)
-    requires nonzero(host.native.origin) requires nonzero(host.io_error) {
-    if (!export_native(host, name, stage.first, true)) { return false; }
+bool export_cpu_element(ExportHost host, ExportSpan name, ImageStage stage, bool custom_scan, inout ExportOutcome outcome) on cpu
+    requires nonzero(host.native.decode) requires nonzero(host.native.origin) {
+    if (!export_native(host, name, stage.first, true, outcome)) { return false; }
     if (stage.continuation == ImageContinuation::ReductionTail) {
-        return export_named_native(host, name, ".tail", stage.second, true);
+        return export_named_native(host, name, ".tail", stage.second, true, outcome);
     }
     if (stage.continuation == ImageContinuation::ScanAdd) {
-        return export_named_native(host, name, ".add", stage.second, false);
+        return export_named_native(host, name, ".add", stage.second, false, outcome);
     }
     if (stage.continuation == ImageContinuation::CompactScatter) {
-        return export_named_native(host, name, ".scatter", stage.second, false);
+        return export_named_native(host, name, ".scatter", stage.second, false, outcome);
     }
     if (stage.continuation == ImageContinuation::SegmentedFinish) {
-        return export_named_native(host, name, ".finish", stage.second, false);
+        return export_named_native(host, name, ".finish", stage.second, false, outcome);
     }
     if (stage.continuation == ImageContinuation::Scan) {
-        if (!export_named_native(host, name, ".prefix", stage.second, true)) { return false; }
-        if (custom_scan) { return export_named_native(host, name, ".add", stage.third, true); }
-        return export_named_native(host, name, ".finish", stage.third, true);
+        if (!export_named_native(host, name, ".prefix", stage.second, true, outcome)) { return false; }
+        if (custom_scan) { return export_named_native(host, name, ".add", stage.third, true, outcome); }
+        return export_named_native(host, name, ".finish", stage.third, true, outcome);
     }
     return true;
 }
 
-bool export_cpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
-    requires nonzero(host.cpu_stage) requires nonzero(host.native_error)
-    requires nonzero(host.native.decode) requires nonzero(host.native.origin) requires nonzero(host.io_error) {
+bool export_cpu_image(ExportHost host, ExportSpan stem, address image, u64 count, inout ExportOutcome outcome) on cpu
+    requires nonzero(host.cpu_stage) requires nonzero(host.native.decode) requires nonzero(host.native.origin) {
     u64 index = 0u64;
     while (index < count) {
         ExportCpuStage stage = host.cpu_stage(image, index);
         ExportSpan name = export_stage_name(stem, index);
         if (stage.image.kind == ImageStageKind::Sort) {
-            if (!export_cpu_sort(host, name, stage.image)) { return false; }
-        } else if (!export_cpu_element(host, name, stage.image, stage.custom_scan)) {
+            if (!export_cpu_sort(host, name, stage.image, outcome)) { return false; }
+        } else if (!export_cpu_element(host, name, stage.image, stage.custom_scan, outcome)) {
             return false;
         }
         index += 1u64;
@@ -320,60 +391,66 @@ bool export_cpu_image(ExportHost host, ExportSpan stem, address image, u64 count
     return true;
 }
 
-bool export_target(ExportHost host,ExportSpan stem,ExportTarget target,inout ArtifactBuffer layout) on cpu
+bool export_target(ExportHost host, ExportSpan stem, ExportTarget target, inout ArtifactBuffer layout, inout ExportOutcome outcome) on cpu
     requires nonzero(host.open_image) requires nonzero(host.close_image)
     requires nonzero(host.gpu.stage) requires nonzero(host.gpu.words)
-    requires nonzero(host.spirv_error) requires nonzero(host.io_error)
-    requires nonzero(host.cpu_stage) requires nonzero(host.native_error)
+    requires nonzero(host.spirv_error)
+    requires nonzero(host.cpu_stage)
     requires nonzero(host.native.decode) requires nonzero(host.native.origin) {
-    let image=host.open_image(host.context,target);
-    if(image.data==address()){return false;}
+    let image = host.open_image(host.context, target);
+    if (image.data == address()) { return false; }
     bool written = false;
     if (target == ExportTarget::Gpu) {
-        written = export_gpu_image(host,stem,image.data,image.length,layout);
+        written = export_gpu_image(host, stem, image.data, image.length, layout, outcome);
     } else {
-        written = export_cpu_image(host,stem,image.data,image.length);
+        written = export_cpu_image(host, stem, image.data, image.length, outcome);
     }
     host.close_image(host.context);
     return written;
 }
 
-void export_selected(ExportTarget target,ExportSpan stem,ExportHost host,inout ArtifactBuffer layout) on cpu
+void export_selected(ExportTarget target, ExportSpan stem, ExportHost host, inout ArtifactBuffer layout, inout ExportOutcome outcome) on cpu
     requires nonzero(host.open_image) requires nonzero(host.close_image)
     requires nonzero(host.gpu.stage) requires nonzero(host.gpu.words)
-    requires nonzero(host.spirv_error) requires nonzero(host.io_error)
-    requires nonzero(host.cpu_stage) requires nonzero(host.native_error)
+    requires nonzero(host.spirv_error)
+    requires nonzero(host.cpu_stage)
     requires nonzero(host.native.decode) requires nonzero(host.native.origin)
     requires nonzero(host.layout_json) {
-    if (target != ExportTarget::Cpu && !export_target(host,stem,ExportTarget::Gpu,layout)) { return; }
-    if (target != ExportTarget::Gpu && !export_target(host,stem,ExportTarget::Cpu,layout)) { return; }
+    if (target != ExportTarget::Cpu && !export_target(host, stem, ExportTarget::Gpu, layout, outcome)) { return; }
+    if (target != ExportTarget::Gpu && !export_target(host, stem, ExportTarget::Cpu, layout, outcome)) { return; }
     ExportSpan file = stem;
-    export_ascii(file,".layout");
-    if (write_export_buffer(host,file,layout)) {
+    export_ascii(file, ".layout");
+    if (write_export_buffer(host, file, layout, outcome)) {
         layout.length = 0u64;
-        host.layout_json(host.context,ArtifactSink(address_of(layout),c_function(append_encoded)));
-        export_ascii(file,".json");
-        write_export_buffer(host,file,layout);
+        host.layout_json(host.context, buffer_sink(address_of(layout)));
+        export_ascii(file, ".json");
+        write_export_buffer(host, file, layout, outcome);
     }
 }
 
-extern "C" void export_program_artifacts(ExportTarget target, ExportSpan name, u64 ordinal, ExportHost host) on cpu
+extern "C" ExportOutcome export_program_artifacts(ExportTarget target, ExportSpan name, u64 ordinal, ExportHost host) on cpu
     requires nonzero(host.open_image) requires nonzero(host.close_image)
     requires nonzero(host.gpu.stage) requires nonzero(host.gpu.words)
-    requires nonzero(host.spirv_error) requires nonzero(host.io_error)
-    requires nonzero(host.cpu_stage) requires nonzero(host.native_error)
+    requires nonzero(host.spirv_error)
+    requires nonzero(host.cpu_stage)
     requires nonzero(host.native.decode) requires nonzero(host.native.origin)
     requires nonzero(host.layout_json) {
+    ExportOutcome outcome = ExportOutcome(0, 0, NativeEncoding::Ready);
     // The largest suffix contains three decimal u64s and fixed punctuation.
-    address names=malloc(name.length+85u64);
-    if(names==address()){host.io_error(host.context,1,8);return;}
-    ExportSpan stem=ExportSpan(names,0u64);
-    export_stem(stem,name,ordinal);
-    ArtifactBuffer layout = ArtifactBuffer(address(),0u64,0u64,false);
-    append_encoded(address_of(layout),host.layout.data,host.layout.length);
-    export_selected(target,stem,host,layout);
+    address names = alloc_bytes(name.length + 85u64);
+    if (names == address()) {
+        outcome.io_kind = 1;
+        outcome.io_status = 8;
+        return outcome;
+    }
+    ExportSpan stem = ExportSpan(names, 0u64);
+    export_stem(stem, name, ordinal);
+    ArtifactBuffer layout = ArtifactBuffer(address(), 0u64, 0u64, false);
+    append_encoded(address_of(layout), host.layout.data, host.layout.length);
+    export_selected(target, stem, host, layout, outcome);
     release_artifact_bytes(layout.data);
-    free(names);
+    free_bytes(names);
+    return outcome;
 }
 
 void command_message<const N:u32>(address context, cfn<void,address,address,u64> emit, read array<u8,N> text) on cpu
@@ -559,110 +636,131 @@ brun [--gpu-timestamps] gpu-image <file.bll|package.blplugin> <entry> <output-di
     }
 }
 
-extern "C" void render_compile_error(CompileError error, u64 index, CompileDiagnosticHost host) on cpu
-    requires nonzero(host.text) requires nonzero(host.argument) {
+void query_literal<const N:u32>(ArtifactSink sink,read array<u8,N> text) on cpu requires nonzero(sink.append) {
+    sink.append(sink.context,address_of(text[0]),u64(N));
+}
+void query_raw(ArtifactSink sink,EncodedBytes text) on cpu requires nonzero(sink.append) {
+    sink.append(sink.context,text.data,text.length);
+}
+
+void render_compile_error_into(CompileError error, EncodedBytes argument, ArtifactSink sink) on cpu
+    requires nonzero(sink.append) {
     if (error == CompileError::MissingResourceOperand) {
-        host.argument(host.context, index);
-        command_message(host.context, host.text, "缺少参数");
+        query_raw(sink, argument);
+        query_literal(sink, "缺少参数");
     } else if (error == CompileError::ResourceText) {
-        command_message(host.context, host.text, "编译资源参数不是UTF-8文本");
+        query_literal(sink, "编译资源参数不是UTF-8文本");
     } else if (error == CompileError::DuplicateJobs) {
-        command_message(host.context, host.text, "--jobs不能重复指定");
+        query_literal(sink, "--jobs不能重复指定");
     } else if (error == CompileError::DuplicateCpus) {
-        command_message(host.context, host.text, "--cpus不能重复指定");
+        query_literal(sink, "--cpus不能重复指定");
     } else if (error == CompileError::DuplicateParameterLimit) {
-        command_message(host.context, host.text, "--max-parameter-bytes不能重复指定");
+        query_literal(sink, "--max-parameter-bytes不能重复指定");
     } else if (error == CompileError::EmptyNumber) {
-        command_message(host.context, host.text, "cannot parse integer from empty string");
+        query_literal(sink, "cannot parse integer from empty string");
     } else if (error == CompileError::InvalidNumber) {
-        command_message(host.context, host.text, "invalid digit found in string");
+        query_literal(sink, "invalid digit found in string");
     } else if (error == CompileError::Overflow) {
-        command_message(host.context, host.text, "number too large to fit in target type");
+        query_literal(sink, "number too large to fit in target type");
     } else if (error == CompileError::ZeroJobs) {
-        command_message(host.context, host.text, "number would be zero for non-zero type");
+        query_literal(sink, "number would be zero for non-zero type");
     } else if (error == CompileError::CpuSyntax) {
-        command_message(host.context, host.text, "CPU写为组:编号");
+        query_literal(sink, "CPU写为组:编号");
     } else if (error == CompileError::ResourceConflict) {
-        command_message(host.context, host.text, "--jobs与--cpus选择一种编译资源声明");
+        query_literal(sink, "--jobs与--cpus选择一种编译资源声明");
     } else if (error == CompileError::InputsUsage) {
-        command_message(host.context, host.text, "用法：bc inputs <compiled.obj|entry.blbi>");
+        query_literal(sink, "用法：bc inputs <compiled.obj|entry.blbi>");
     } else if (error == CompileError::CommandText) {
-        command_message(host.context, host.text, "命令不是UTF-8文本");
+        query_literal(sink, "命令不是UTF-8文本");
     } else if (error == CompileError::MissingSource) {
-        command_message(host.context, host.text, "缺少 .b 文件");
+        query_literal(sink, "缺少 .b 文件");
     } else if (error == CompileError::UnknownCommand) {
-        command_message(host.context, host.text, "未知命令 ");
-        host.argument(host.context, index);
-        command_message(host.context, host.text, "；编译使用 bc -c，链接使用 blink");
+        query_literal(sink, "未知命令 ");
+        query_raw(sink, argument);
+        query_literal(sink, "；编译使用 bc -c，链接使用 blink");
     } else if (error == CompileError::MissingOptionOperand) {
-        command_message(host.context, host.text, "编译选项缺少参数");
+        query_literal(sink, "编译选项缺少参数");
     } else if (error == CompileError::OptionText) {
-        command_message(host.context, host.text, "编译选项不是UTF-8文本");
+        query_literal(sink, "编译选项不是UTF-8文本");
     } else if (error == CompileError::UnknownOption) {
-        command_message(host.context, host.text, "未知编译选项 ");
-        host.argument(host.context, index);
+        query_literal(sink, "未知编译选项 ");
+        query_raw(sink, argument);
     } else if (error == CompileError::EntryText) {
-        command_message(host.context, host.text, "入口不是UTF-8文本");
+        query_literal(sink, "入口不是UTF-8文本");
     } else if (error == CompileError::InstanceText) {
-        command_message(host.context, host.text, "实例不是UTF-8文本");
+        query_literal(sink, "实例不是UTF-8文本");
     } else if (error == CompileError::MissingOutput) {
-        command_message(host.context, host.text, "缺少 -o 目标文件路径");
+        query_literal(sink, "缺少 -o 目标文件路径");
     } else if (error == CompileError::CodeUsage) {
-        command_message(host.context, host.text, "usage: bc code <entry.blbi> [--observations <ranges.blcr>] [--source-range start:end] | bc code --image <deployment.blri> [--observations <ranges.blcr>] [--source-range start:end]");
+        query_literal(sink, "usage: bc code <entry.blbi> [--observations <ranges.blcr>] [--source-range start:end] | bc code --image <deployment.blri> [--observations <ranges.blcr>] [--source-range start:end]");
     } else if (error == CompileError::ObjectCodeUsage) {
-        command_message(host.context, host.text, "usage: bc code --object <compiled.obj> [--observations <ranges.blcf>] [--section number | --function exact-symbol] [--source-range start:end]");
+        query_literal(sink, "usage: bc code --object <compiled.obj> [--observations <ranges.blcf>] [--section number | --function exact-symbol] [--source-range start:end]");
     } else if (error == CompileError::IrUsage || error == CompileError::IrOption) {
         if (error == CompileError::IrOption) {
-            command_message(host.context, host.text, "未知IR选项 ");
-            host.argument(host.context, index);
-            command_message(host.context, host.text, "；");
+            query_literal(sink, "未知IR选项 ");
+            query_raw(sink, argument);
+            query_literal(sink, "；");
         }
-        command_message(host.context, host.text, "用法：bc ir <module.b> [-I root] [--module | --program name | --entry name] [--function qualified-name | --stage index] [--import object|archive] [--instance name]");
+        query_literal(sink, "用法：bc ir <module.b> [-I root] [--module | --program name | --entry name] [--function qualified-name | --stage index] [--import object|archive] [--instance name]");
     } else if (error == CompileError::IrModeRepeated) {
-        command_message(host.context, host.text, "IR编译模式只能指定一次");
+        query_literal(sink, "IR编译模式只能指定一次");
     } else if (error == CompileError::IrFunctionRepeated) {
-        command_message(host.context, host.text, "--function不能重复指定");
+        query_literal(sink, "--function不能重复指定");
     } else if (error == CompileError::IrStageRepeated) {
-        command_message(host.context, host.text, "--stage不能重复指定");
+        query_literal(sink, "--stage不能重复指定");
     } else if (error == CompileError::IrFunctionMode) {
-        command_message(host.context, host.text, "--function用于普通应用／模块，--stage用于--program");
+        query_literal(sink, "--function用于普通应用／模块，--stage用于--program");
     } else if (error == CompileError::IrStageMode) {
-        command_message(host.context, host.text, "--stage需要--program");
+        query_literal(sink, "--stage需要--program");
     } else if (error == CompileError::IrInstanceMode) {
-        command_message(host.context, host.text, "--instance用于模块；入口实例直接写在--entry／--program值中");
+        query_literal(sink, "--instance用于模块；入口实例直接写在--entry／--program值中");
     } else if (error == CompileError::LayoutUsage || error == CompileError::LayoutOption) {
         if (error == CompileError::LayoutOption) {
-            command_message(host.context, host.text, "未知布局选项 ");
-            host.argument(host.context, index);
-            command_message(host.context, host.text, "；");
+            query_literal(sink, "未知布局选项 ");
+            query_raw(sink, argument);
+            query_literal(sink, "；");
         }
-        command_message(host.context, host.text, "用法：bc layout <module.h|module.b> <type> [-I module-root] [--field path]");
+        query_literal(sink, "用法：bc layout <module.h|module.b> <type> [-I module-root] [--field path]");
     } else if (error == CompileError::X64Usage || error == CompileError::X64Option) {
         if (error == CompileError::X64Option) {
-            command_message(host.context, host.text, "未知x64查询选项 ");
-            host.argument(host.context, index);
-            command_message(host.context, host.text, "；");
+            query_literal(sink, "未知x64查询选项 ");
+            query_raw(sink, argument);
+            query_literal(sink, "；");
         }
-        command_message(host.context, host.text, "用法：bc x64 <instruction-bytes> [--ip file-base-ip] [--offset bytes] [--length bytes]");
+        query_literal(sink, "用法：bc x64 <instruction-bytes> [--ip file-base-ip] [--offset bytes] [--length bytes]");
     } else if (error == CompileError::X64Repeated) {
-        host.argument(host.context, index);
-        command_message(host.context, host.text, "不能重复指定");
+        query_raw(sink, argument);
+        query_literal(sink, "不能重复指定");
     } else if (error == CompileError::SpirvUsage) {
-        command_message(host.context, host.text, "usage: bc spirv <module.spv>");
+        query_literal(sink, "usage: bc spirv <module.spv>");
     } else if (error == CompileError::X64RangeStart) {
-        command_message(host.context, host.text, "指令范围起点超出文件");
+        query_literal(sink, "指令范围起点超出文件");
     } else if (error == CompileError::X64RangeOverflow) {
-        command_message(host.context, host.text, "指令范围溢出");
+        query_literal(sink, "指令范围溢出");
     } else if (error == CompileError::X64RangeOutside) {
-        command_message(host.context, host.text, "指令范围超出文件");
+        query_literal(sink, "指令范围超出文件");
     } else if (error == CompileError::BootstrapUsage) {
-        command_message(host.context, host.text, "用法：bc bootstrap < request");
+        query_literal(sink, "用法：bc bootstrap < request");
     }
 }
 
-extern "C" void write_compile_help(address context, cfn<void,address,address,u64> emit) on cpu
-    requires nonzero(emit) {
-    command_message(context, emit, "Blink compiler\nbc --version\nbc inputs <compiled.obj|entry.blbi>\nbc code <entry.blbi> [--observations <ranges.blcr>]\nbc code --image <deployment.blri> [--observations <ranges.blcr>]\nbc code --object <compiled.obj> [--observations <ranges.blcf>] [--section number | --function exact-symbol]\nbc x64 <instruction-bytes> [--ip file-base-ip] [--offset bytes] [--length bytes]\nbc spirv <module.spv>\nbc ir <module.b> [-I root] [--module | --program name | --entry name] [--function qualified-name | --stage index] [--import object|archive] [--instance name]\nbc layout <module.h|module.b> <type> [-I module-root] [--field path]\nGlobal compile options before command: [--jobs N | --cpus group:number,...] [--max-parameter-bytes N]\nbc -c <module.b> -o <output.obj> [-I module-root] [--entry main | --program name | --module] [--import module.obj|library.lib] [--instance function<args>]\nbc -c <module.b> --cpu|--gpu <program> -o <entry.blbi> [-I module-root] [--import module.obj|library.lib|package.blplugin]\nbc check <module.b> [module-root] [program<args>]\nbc build <module.b> <output-directory> [module-root] [program<args>]\nLink separately: blink <input.obj> -o <output.exe|output.dll>\nblink --bll <entry.blbi> -o <library.bll>\nblink --image <entry.blbi> [<module.obj|archive.lib|package.blplugin>...] -o <deployment.blri>\nblink --stack-report <application.obj|library.lib>... -o <report.txt> [--stack-budget bytes]\nBootstrap worker: BLINK_BOOTSTRAP_JOBSERVER=1 uses the inherited Cargo jobserver\n");
+extern "C" EncodedBytes format_compile_error(CompileError error, EncodedBytes argument) on cpu {
+    ArtifactBuffer buf = ArtifactBuffer(address(), 0u64, 0u64, false);
+    render_compile_error_into(error, argument, buffer_sink(address_of(buf)));
+    u64 len = completed_artifact_length(address_of(buf));
+    return EncodedBytes(buf.data, len);
+}
+
+void write_compile_help_stdout() on cpu {
+    ArtifactBuffer buf = ArtifactBuffer(address(), 0u64, 0u64, false);
+    query_literal(buffer_sink(address_of(buf)), "Blink compiler\nbc --version\nbc inputs <compiled.obj|entry.blbi>\nbc code <entry.blbi> [--observations <ranges.blcr>]\nbc code --image <deployment.blri> [--observations <ranges.blcr>]\nbc code --object <compiled.obj> [--observations <ranges.blcf>] [--section number | --function exact-symbol]\nbc x64 <instruction-bytes> [--ip file-base-ip] [--offset bytes] [--length bytes]\nbc spirv <module.spv>\nbc ir <module.b> [-I root] [--module | --program name | --entry name] [--function qualified-name | --stage index] [--import object|archive] [--instance name]\nbc layout <module.h|module.b> <type> [-I module-root] [--field path]\nGlobal compile options before command: [--jobs N | --cpus group:number,...] [--max-parameter-bytes N]\nbc -c <module.b> -o <output.obj> [-I module-root] [--entry main | --program name | --module] [--import module.obj|library.lib] [--instance function<args>]\nbc -c <module.b> --cpu|--gpu <program> -o <entry.blbi> [-I module-root] [--import module.obj|library.lib|package.blplugin]\nbc check <module.b> [module-root] [program<args>]\nbc build <module.b> <output-directory> [module-root] [program<args>]\nLink separately: blink <input.obj> -o <output.exe|output.dll>\nblink --bll <entry.blbi> -o <library.bll>\nblink --image <entry.blbi> [<module.obj|archive.lib|package.blplugin>...] -o <deployment.blri>\nblink --stack-report <application.obj|library.lib>... -o <report.txt> [--stack-budget bytes]\nBootstrap worker: BLINK_BOOTSTRAP_JOBSERVER=1 uses the inherited Cargo jobserver\n");
+    u64 len = completed_artifact_length(address_of(buf));
+    write_host_bytes(GetStdHandle(STD_OUTPUT_HANDLE), buf.data, len);
+    release_artifact_bytes(buf.data);
+}
+
+extern "C" void release_cli_bytes(address data) on cpu {
+    release_artifact_bytes(data);
 }
 
 enum ResourceOption:u32 { None=0; Jobs=1; Cpus=2; ParameterLimit=3; };
@@ -681,8 +779,7 @@ ResourceOption resource_option(CommandArgument argument) on cpu {
     return ResourceOption::None;
 }
 
-CompileError parse_cpus(CommandArgument argument, OperandSink operands) on cpu
-    requires nonzero(operands.processor) {
+CompileError parse_cpus(CommandArgument argument, inout OperandStore operands) on cpu {
     u64 begin = 0u64;
     while (begin <= argument.length) {
         u64 end = begin;
@@ -698,7 +795,7 @@ CompileError parse_cpus(CommandArgument argument, OperandSink operands) on cpu
         if (group.error != NumberError::None) { return compile_number_error(group.error); }
         ParsedNumber number = unsigned_number<10>(argument.bytes, colon + 1u64, end, 255u64);
         if (number.error != NumberError::None) { return compile_number_error(number.error); }
-        operands.processor(operands.context, u16(group.value), u8(number.value));
+        cli_push_cpu(operands.processors, u16(group.value), u8(number.value));
         begin = end + 1u64;
     }
     return CompileError::None;
@@ -722,8 +819,7 @@ CompileCommand compiler_command(CommandArgument argument) on cpu {
     return CompileCommand::Unknown;
 }
 
-CompileCommandLine parse_object_options(address arguments, u64 count, OperandSink operands, CompileCommandLine line) on cpu
-    requires nonzero(operands.import_path) requires nonzero(operands.instance_name) {
+CompileCommandLine parse_object_options(address arguments, u64 count, inout OperandStore operands, CompileCommandLine line) on cpu {
     CompileCommandLine result = line;
     u64 index = line.source_index + 1u64;
     while (index < count) {
@@ -754,10 +850,10 @@ CompileCommandLine parse_object_options(address arguments, u64 count, OperandSin
                 result.entry_index = operand;
             }
         } else if (is_token(option, "--import")) {
-            operands.import_path(operands.context,operand);
+            cli_push_u64(operands.imports, operand);
         } else if (is_token(option, "--instance")) {
             if (argument.text == 0u64) { result.error = CompileError::InstanceText; return result; }
-            operands.instance_name(operands.context,operand);
+            cli_push_u64(operands.instances, operand);
         } else {
             result.error = CompileError::UnknownOption;
             return result;
@@ -768,8 +864,7 @@ CompileCommandLine parse_object_options(address arguments, u64 count, OperandSin
     return result;
 }
 
-CompileCommandLine parse_compile_arguments(address arguments, u64 count, OperandSink operands, u32 inherited) on cpu
-    requires nonzero(operands.import_path) requires nonzero(operands.instance_name) requires nonzero(operands.processor) {
+CompileCommandLine parse_compile_arguments(address arguments, u64 count, inout OperandStore operands, u32 inherited) on cpu {
     CompileCommandLine result = CompileCommandLine(
         CompileCommand::Unknown, CompileError::None, CompileError::None, 0,
         0u64, count, count, count, count, count, EntryMode::Application, CompilerResources::Available, 0u64, 0u64);
@@ -850,29 +945,33 @@ CompileCommandLine parse_compile_arguments(address arguments, u64 count, Operand
     return result;
 }
 
-void run_artifact_command(address paths,CompileCommandLine line,CompileDispatchHost host) on cpu
-    requires nonzero(host.inputs) requires nonzero(host.spirv) requires nonzero(host.artifact_read_error) {
-    let path = path_at(paths,line.source_index);
+void run_artifact_command(address paths, CompileCommandLine line, CompileDispatchHost host, inout DispatchOutcome outcome) on cpu
+    requires nonzero(host.inputs) requires nonzero(host.spirv) {
+    let path = path_at(paths, line.source_index);
     if (line.command == CompileCommand::Spirv) {
-        let result = bootstrap.spirv_file::read_path(path.data,u64(path.length));
+        let result = bootstrap.spirv_file::read_path(path.data, u64(path.length));
         if (result.result != bootstrap.spirv_file::FileResult::Report) {
-            host.artifact_read_error(host.context,result.open_status,result.read_error.kind,result.read_error.native_code);
+            outcome.open_status = result.open_status;
+            outcome.read_kind = result.read_error.kind;
+            outcome.read_code = result.read_error.native_code;
         } else {
-            host.spirv(host.context,result.report);
+            host.spirv(host.context, result.report);
         }
         return;
     }
-    let file = read_host_file(path.data,u64(path.length));
+    let file = read_host_file(path.data, u64(path.length));
     let bytes = file.bytes;
     if (file.open_status != 0 || bytes.error.kind != 0) {
-        host.artifact_read_error(host.context,file.open_status,bytes.error.kind,bytes.error.native_code);
+        outcome.open_status = file.open_status;
+        outcome.read_kind = bytes.error.kind;
+        outcome.read_code = bytes.error.native_code;
     } else {
-        let artifact = EncodedBytes(bytes.data,bytes.length);
-        let input = read_artifact_input(ReadBytes(bytes.data,bytes.length));
-        array<u64,4> digest = array<u64,4>(0u64,0u64,0u64,0u64);
+        let artifact = EncodedBytes(bytes.data, bytes.length);
+        let input = read_artifact_input(ReadBytes(bytes.data, bytes.length));
+        array<u64,4> digest = array<u64,4>(0u64, 0u64, 0u64, 0u64);
         address fingerprint = address_of(digest[0]);
-        if (input.record.present != 0u64) { sha256(bytes.data,bytes.length,fingerprint); }
-        host.inputs(host.context,artifact,input,fingerprint);
+        if (input.record.present != 0u64) { sha256(bytes.data, bytes.length, fingerprint); }
+        host.inputs(host.context, artifact, input, fingerprint);
     }
     if (bytes.data != address()) { release_host_bytes(bytes.data); }
 }
@@ -889,41 +988,47 @@ u32 inherited_bootstrap_resources() on cpu {
     return u32(units==1 && value[0]==u16(49));
 }
 
-extern "C" void run_compile_command(address arguments,address paths,u64 count, OperandSink operands,
+extern "C" DispatchOutcome run_compile_command(address arguments, address paths, u64 count,
     CompileDispatchHost host) on cpu
-    requires nonzero(operands.import_path) requires nonzero(operands.instance_name) requires nonzero(operands.processor)
-    requires nonzero(host.diagnostic) requires nonzero(host.version) requires nonzero(host.help)
+    requires nonzero(host.version)
     requires nonzero(host.inputs) requires nonzero(host.raw_query)
-    requires nonzero(host.artifact_read_error)
     requires nonzero(host.spirv) requires nonzero(host.with_compiler)
     requires nonzero(host.typed_query) requires nonzero(host.object) requires nonzero(host.program_command)
     requires nonzero(host.bootstrap_build) {
+    DispatchOutcome outcome = DispatchOutcome(CompileError::None, 0, 0, 0, 0u64);
+    OperandStore operands = empty_operands();
     CompileCommandLine line = parse_compile_arguments(arguments, count, operands, inherited_bootstrap_resources());
     if (line.prefix_error != CompileError::None) {
-        host.diagnostic(host.context, line.prefix_error, line.error_index);
-        return;
+        outcome.error = line.prefix_error;
+        outcome.error_index = line.error_index;
+        free_operands(operands);
+        return outcome;
     }
 
     CompileCommand command = line.command;
     if (command == CompileCommand::Version) {
         host.version(host.context);
     } else if (command == CompileCommand::Help) {
-        host.help(host.context);
+        write_compile_help_stdout();
     } else if (command == CompileCommand::X64 || command == CompileCommand::Code) {
-        host.raw_query(host.context,command);
+        host.raw_query(host.context, command);
     } else if (command == CompileCommand::Inputs || command == CompileCommand::Spirv) {
         if (line.error != CompileError::None) {
-            host.diagnostic(host.context, line.error, line.error_index);
+            outcome.error = line.error;
+            outcome.error_index = line.error_index;
         } else {
-            run_artifact_command(paths,line,host);
+            run_artifact_command(paths, line, host, outcome);
         }
     } else {
-        cfn<void,address,address,address> action = host.program_command;
+        CliOperands view = operand_view(operands);
+        cfn<void,address,address,address,address> action = host.program_command;
         if (command == CompileCommand::Layout || command == CompileCommand::Ir) { action = host.typed_query; }
         else if (command == CompileCommand::Object) { action = host.object; }
         else if (command == CompileCommand::BootstrapBuild) { action = host.bootstrap_build; }
-        host.with_compiler(host.context, address_of(line), action);
+        host.with_compiler(host.context, address_of(line), address_of(view), action);
     }
+    free_operands(operands);
+    return outcome;
 }
 
 struct BootstrapReader { address data; u64 remaining; bool valid; };
@@ -958,11 +1063,21 @@ BootstrapBytes bootstrap_field<const WIDTH:u32>(inout BootstrapReader reader) on
     return bootstrap_take<WIDTH>(reader,count);
 }
 
+struct BootstrapPlanOwner {
+    address stdin_bytes;
+    address library_bytes;
+    Rows modules;
+    Rows instances;
+};
+
+BootstrapPlanView empty_bootstrap_plan(BootstrapPlanKind kind, u32 status) on cpu {
+    return BootstrapPlanView(address(), address(), 0u64, address(), 0u64, BootstrapBytes(address(), 0u64), kind, status);
+}
+
 // Counts and member indices are little-endian u64. Paths contain Windows
 // UTF-16 code units and instance fields contain UTF-8 bytes.
-BootstrapPlanKind decode_bootstrap_plan(BootstrapBytes bytes,BootstrapPlanHost host) on cpu
-    requires nonzero(host.module) requires nonzero(host.instance) {
-    BootstrapReader reader = BootstrapReader(bytes.data,bytes.count,true);
+BootstrapPlanKind decode_bootstrap_plan(BootstrapBytes bytes, inout Rows modules, inout Rows instances) on cpu {
+    BootstrapReader reader = BootstrapReader(bytes.data, bytes.count, true);
     u64 units = bootstrap_number(reader);
     // Keep the released seed request layout: slot two is zero for compiler-only work.
     if (bootstrap_number(reader) != 0u64) { return BootstrapPlanKind::Invalid; }
@@ -972,83 +1087,131 @@ BootstrapPlanKind decode_bootstrap_plan(BootstrapBytes bytes,BootstrapPlanHost h
         BootstrapBytes root = bootstrap_field<2>(reader);
         BootstrapBytes output = bootstrap_field<2>(reader);
         BootstrapBytes dependencies = bootstrap_field<8>(reader);
-        u64 instances = bootstrap_number(reader);
+        u64 count = bootstrap_number(reader);
         if (!reader.valid) { return BootstrapPlanKind::Invalid; }
-        host.module(host.context,source,root,output,dependencies);
+        u64 inst_start = instances.count;
         u64 instance = 0u64;
-        while (instance < instances) {
+        while (instance < count) {
             BootstrapBytes name = bootstrap_field<1>(reader);
             if (!reader.valid) { return BootstrapPlanKind::Invalid; }
-            if (host.instance(host.context,name)==0) { return BootstrapPlanKind::Instance; }
+            if (!cli_valid_utf8(name.data, name.count)) { return BootstrapPlanKind::Instance; }
+            u64 bstride = size_of<BootstrapBytes>();
+            cli_ensure_rows(instances, instances.count + 1u64, bstride);
+            unsafe_position<BootstrapBytes>(cli_ptr_add(instances.data, instances.count * bstride)) = name;
+            instances.count += 1u64;
             instance += 1u64;
         }
+        u64 mstride = size_of<BootstrapModuleView>();
+        cli_ensure_rows(modules, modules.count + 1u64, mstride);
+        unsafe_position<BootstrapModuleView>(cli_ptr_add(modules.data, modules.count * mstride)) = BootstrapModuleView(
+            source, root, output, dependencies, inst_start, count
+        );
+        modules.count += 1u64;
         unit += 1u64;
     }
-
     return reader.valid && reader.remaining == 0u64 ? BootstrapPlanKind::Complete : BootstrapPlanKind::Invalid;
 }
 
-BootstrapPlanResult receive_bootstrap_library(BootstrapPlanHost host) on cpu requires nonzero(host.library) {
-    let key="BLINK_BOOTSTRAP_LIBRARY";
-    let capacity=bootstrap_variable(key,address(),0);
-    if(capacity==0){return BootstrapPlanResult(BootstrapPlanKind::Library,GetLastError());}
-    let bytes=malloc(u64(capacity)*size_of<u16>());
-    if(bytes==address()){return BootstrapPlanResult(BootstrapPlanKind::Library,8);}
+extern "C" BootstrapPlanView load_bootstrap_plan() on cpu {
+    let request = read_host_bytes(GetStdHandle(STD_INPUT_HANDLE));
+    if (request.error.kind != 0) {
+        if (request.data != address()) { release_host_bytes(request.data); }
+        let status = request.error.kind == 4 ? request.error.native_code : (request.error.kind == 2 ? 8 : 534);
+        return empty_bootstrap_plan(BootstrapPlanKind::Input, status);
+    }
+    Rows modules = empty_rows();
+    Rows instances = empty_rows();
+    let kind = decode_bootstrap_plan(BootstrapBytes(request.data, request.length), modules, instances);
+    if (kind != BootstrapPlanKind::Complete) {
+        release_host_bytes(request.data);
+        free_bytes(modules.data);
+        free_bytes(instances.data);
+        return empty_bootstrap_plan(kind, 0);
+    }
+    let key = "BLINK_BOOTSTRAP_LIBRARY";
+    let capacity = bootstrap_variable(key, address(), 0);
+    if (capacity == 0) {
+        u32 err = GetLastError();
+        release_host_bytes(request.data);
+        free_bytes(modules.data);
+        free_bytes(instances.data);
+        return empty_bootstrap_plan(BootstrapPlanKind::Library, err);
+    }
+    let lib_bytes = alloc_bytes(u64(capacity) * size_of<u16>());
+    if (lib_bytes == address()) {
+        release_host_bytes(request.data);
+        free_bytes(modules.data);
+        free_bytes(instances.data);
+        return empty_bootstrap_plan(BootstrapPlanKind::Library, 8);
+    }
     SetLastError(0);
-    let written=bootstrap_variable(key,bytes,capacity);
-    let status=GetLastError();
-    if(written>=capacity || status!=0) {
-        free(bytes);
-        return BootstrapPlanResult(BootstrapPlanKind::Library,status==0?122:status);
+    let written = bootstrap_variable(key, lib_bytes, capacity);
+    let status = GetLastError();
+    if (written >= capacity || status != 0) {
+        free_bytes(lib_bytes);
+        release_host_bytes(request.data);
+        free_bytes(modules.data);
+        free_bytes(instances.data);
+        return empty_bootstrap_plan(BootstrapPlanKind::Library, status == 0 ? 122 : status);
     }
-    host.library(host.context,BootstrapBytes(bytes,u64(written)*size_of<u16>()));
-    free(bytes);
-    return BootstrapPlanResult(BootstrapPlanKind::Complete,0);
+    let owner = alloc_bytes(size_of<BootstrapPlanOwner>());
+    if (owner == address()) { abort_memory(); }
+    unsafe_position<BootstrapPlanOwner>(owner) = BootstrapPlanOwner(request.data, lib_bytes, modules, instances);
+    return BootstrapPlanView(
+        owner, modules.data, modules.count, instances.data, instances.count,
+        BootstrapBytes(lib_bytes, u64(written) * size_of<u16>()),
+        BootstrapPlanKind::Complete, 0
+    );
 }
 
-extern "C" BootstrapPlanResult read_bootstrap_plan(BootstrapPlanHost host) on cpu
-    requires nonzero(host.module) requires nonzero(host.instance) requires nonzero(host.library) {
-    let request=read_host_bytes(GetStdHandle(STD_INPUT_HANDLE));
-    if(request.error.kind!=0){
-        if(request.data!=address()){release_host_bytes(request.data);}
-        let status=request.error.kind==4 ? request.error.native_code : (request.error.kind==2 ? 8 : 534);
-        return BootstrapPlanResult(BootstrapPlanKind::Input,status);
-    }
-    let kind=decode_bootstrap_plan(BootstrapBytes(request.data,request.length),host);
-    release_host_bytes(request.data);
-    if(kind!=BootstrapPlanKind::Complete){return BootstrapPlanResult(kind,0);}
-    return receive_bootstrap_library(host);
+extern "C" void release_bootstrap_plan(address owner) on cpu {
+    if (owner == address()) { return; }
+    BootstrapPlanOwner plan = unsafe_position<BootstrapPlanOwner>(owner);
+    if (plan.stdin_bytes != address()) { release_host_bytes(plan.stdin_bytes); }
+    free_bytes(plan.library_bytes);
+    free_bytes(plan.modules.data);
+    free_bytes(plan.instances.data);
+    free_bytes(owner);
 }
 
-extern "C" void run_program_command(CompileCommand command, u64 arguments, u64 entry, u64 output, ProgramCommandHost host) on cpu
+extern "C" ProgramOutcome run_program_command(
+    CompileCommand command, address paths, u64 arguments, u64 entry, u64 output, ProgramCommandHost host
+) on cpu
     requires nonzero(host.compile) requires nonzero(host.report_generics) requires nonzero(host.describe)
-    requires nonzero(host.output_directory) requires nonzero(host.output_error) requires nonzero(host.export_program_artifacts) requires nonzero(host.report_library) {
+    requires nonzero(host.export_program_artifacts) requires nonzero(host.report_library) {
+    ProgramOutcome outcome = ProgramOutcome(0, 0, 0);
     bool build = command == CompileCommand::Build;
     ProgramRequest request = entry < arguments ? ProgramRequest::Entry : (build ? ProgramRequest::All : ProgramRequest::Check);
     ProgramResults programs = host.compile(host.context, request, entry);
-    if (programs.success == 0) { return; }
-    if (programs.generics != 0 && host.report_generics(host.context) == 0) { return; }
+    if (programs.success == 0) { return outcome; }
+    if (programs.generics != 0 && host.report_generics(host.context) == 0) { return outcome; }
     u64 index = 0u64;
     while (index < programs.count) {
-        if (host.describe(host.context, index, build ? 1 : 0) == 0) { return; }
+        if (host.describe(host.context, index, build ? 1 : 0) == 0) { return outcome; }
         index += 1u64;
     }
     if (build) {
-        OutputDirectory directory = host.output_directory(host.context,output);
-        if (directory.data == address()) { return; }
+        if (output >= arguments) {
+            outcome.missing_output = 1;
+            return outcome;
+        }
+        let path = path_at(paths, output);
+        OutputDirectory directory = OutputDirectory(path.data, u64(path.length));
         u32 status = prepare_export_directory(directory);
         if (status != 0) {
-            host.output_error(host.context,1,status);
-            return;
+            outcome.io_kind = 1;
+            outcome.io_status = status;
+            return outcome;
         }
         index = 0u64;
         while (index < programs.count) {
-            if (host.export_program_artifacts(host.context,directory,index) == 0) { return; }
+            if (host.export_program_artifacts(host.context, directory, index) == 0) { return outcome; }
             index += 1u64;
         }
     } else if (programs.count == 0u64) {
         host.report_library(host.context);
     }
+    return outcome;
 }
 
 CodeCommandLine parse_code_arguments(address arguments, u64 count) on cpu {
@@ -1121,8 +1284,7 @@ CodeCommandLine parse_code_arguments(address arguments, u64 count) on cpu {
     return line;
 }
 
-IrCommandLine parse_ir_arguments(address arguments, u64 count, OperandSink operands) on cpu
-    requires nonzero(operands.import_path) requires nonzero(operands.instance_name) {
+IrCommandLine parse_ir_arguments(address arguments, u64 count, inout OperandStore operands) on cpu {
     IrCommandLine line = IrCommandLine(
         EntryMode::Module, CompileError::None, count, count, count, count, 0u64, 0u64, 0u64, 0u64);
     bool explicit_mode = false;
@@ -1163,11 +1325,11 @@ IrCommandLine parse_ir_arguments(address arguments, u64 count, OperandSink opera
             line.stage = stage.value;
             line.has_stage = 1u64;
         } else if (is_token(option, "--import")) {
-            operands.import_path(operands.context,operand);
+            cli_push_u64(operands.imports, operand);
             line.imports += 1u64;
         } else if (is_token(option, "--instance")) {
             if (value.text == 0u64) { line.error = CompileError::IrUsage; return line; }
-            operands.instance_name(operands.context,operand);
+            cli_push_u64(operands.instances, operand);
             line.instances += 1u64;
             has_instances = true;
         } else {
@@ -1277,12 +1439,6 @@ X64Range resolve_x64_range(X64CommandLine line, u64 file_size) on cpu {
     return X64Range(end, line.ip + line.offset, CompileError::None);
 }
 
-void query_literal<const N:u32>(ArtifactSink sink,read array<u8,N> text) on cpu requires nonzero(sink.append) {
-    sink.append(sink.context,address_of(text[0]),u64(N));
-}
-void query_raw(ArtifactSink sink,EncodedBytes text) on cpu requires nonzero(sink.append) {
-    sink.append(sink.context,text.data,text.length);
-}
 void query_text(ArtifactSink sink,CommandArgument text) on cpu requires nonzero(sink.append) {
     json_string(sink,EncodedBytes(text.bytes,text.length));
 }
@@ -1314,157 +1470,221 @@ void query_ip(ArtifactSink sink,u64 ip) on cpu requires nonzero(sink.append) {
     sink.append(sink.context,address_of(digits[0]),16u64);
     query_literal(sink,"\"");
 }
-void code_query(address args,u64 count,QueryHost host) on cpu
-    requires nonzero(host.sink.append) requires nonzero(host.diagnostic)
-    requires nonzero(host.read) requires nonzero(host.code) {
-    CodeCommandLine line=parse_code_arguments(args,count);
-    if(line.error!=CompileError::None){host.diagnostic(host.context,line.error,line.source_index);return;}
-    if(line.input==CodeInput::Object && host.read(host.context,QueryFile::Input,line.source_index).ready==0){return;}
-    bool observed=line.observations_index!=count;
-    if(observed && host.read(host.context,QueryFile::Observations,line.observations_index).ready==0){return;}
-    bool source=line.query==CodeQuery::Source;
-    CodeOperation operation;
-    if(line.input==CodeInput::Image){
-        if(host.read(host.context,QueryFile::Input,line.source_index).ready==0){return;}
-        operation=source ? CodeOperation::ImageSource : CodeOperation::ImageCode;
-    }else if(line.input==CodeInput::Object){
-        operation=source ? CodeOperation::ObjectSource : (observed ? CodeOperation::ObjectObservedCode : CodeOperation::ObjectCode);
-    }else{
-        operation=source ? CodeOperation::EntrySource : CodeOperation::EntryCode;
+bool read_query_file(address paths, u64 index, inout HostBytes out, inout QueryOutcome outcome) on cpu {
+    let path = path_at(paths, index);
+    let file = read_host_file(path.data, u64(path.length));
+    if (file.open_status != 0 || file.bytes.error.kind != 0) {
+        if (file.bytes.data != address()) { release_host_bytes(file.bytes.data); }
+        outcome.open_status = file.open_status;
+        outcome.read_kind = file.bytes.error.kind;
+        outcome.read_code = file.bytes.error.native_code;
+        return false;
     }
-    QueryValue value=host.code(host.context,CodeRequest(operation,line.selector,line.source_index,line.selected,line.range_start,line.range_end));
-    if(value.ready==0){return;}
-    query_raw(host.sink,value.json);
-    query_literal(host.sink,"\n");
-}
-void x64_query(address args,u64 count,QueryHost host) on cpu
-    requires nonzero(host.sink.append) requires nonzero(host.diagnostic) requires nonzero(host.resolve)
-    requires nonzero(host.read) requires nonzero(host.path) requires nonzero(host.x64) {
-    if(count<2u64){host.diagnostic(host.context,CompileError::X64Usage,0u64);return;}
-    if(host.resolve(host.context,QueryPathKind::Source,1u64)==0){return;}
-    X64CommandLine line=parse_x64_arguments(args,count);
-    if(line.error!=CompileError::None){host.diagnostic(host.context,line.error,line.error_index);return;}
-    QueryRead bytes=host.read(host.context,QueryFile::Resolved,0u64);
-    if(bytes.ready==0){return;}
-    X64Range range=resolve_x64_range(line,bytes.length);
-    if(range.error!=CompileError::None){host.diagnostic(host.context,range.error,line.error_index);return;}
-    QueryValue value=host.x64(host.context,line.offset,range.end,range.start_ip);
-    if(value.ready==0){return;}
-    ArtifactSink sink=host.sink;
-    QueryPathView path=host.path(host.context,QueryPathKind::Source,0u64);
-    query_literal(sink,"{\"kind\":\"x64_query\",\"source_path\":");
-    query_path_text(sink,path);
-    query_literal(sink,",\"source_path_encoded_bytes\":");
-    json_hex(sink,path.data);
-    query_literal(sink,",\"file_base_ip\":");
-    query_ip(sink,line.ip);
-    query_literal(sink,",\"offset_bytes\":");
-    decimal(sink,line.offset);
-    query_literal(sink,",\"length_bytes\":");
-    decimal(sink,range.end-line.offset);
-    query_literal(sink,",\"decode\":");
-    query_raw(sink,value.json);
-    query_literal(sink,"}\n");
-}
-void layout_query(address args,u64 count,QueryHost host) on cpu
-    requires nonzero(host.sink.append) requires nonzero(host.diagnostic) requires nonzero(host.resolve)
-    requires nonzero(host.path) requires nonzero(host.layout) {
-    if(count<2u64){host.diagnostic(host.context,CompileError::LayoutUsage,0u64);return;}
-    if(host.resolve(host.context,QueryPathKind::Source,1u64)==0){return;}
-    LayoutCommandLine line=parse_layout_arguments(args,count);
-    if(line.error!=CompileError::None){host.diagnostic(host.context,line.error,line.error_index);return;}
-    if(host.resolve(host.context,QueryPathKind::Root,line.root_index)==0){return;}
-    QueryValue value=host.layout(host.context,2u64,line.field_index,count);
-    if(value.ready==0){return;}
-    ArtifactSink sink=host.sink;
-    query_literal(sink,"{\"kind\":\"type_layout\",\"phase\":\"checked_type\",");
-    query_paths(sink,host.path(host.context,QueryPathKind::Source,0u64),host.path(host.context,QueryPathKind::Root,0u64));
-    query_literal(sink,",\"request\":");
-    query_text(sink,argument_at(args,2u64));
-    query_literal(sink,",\"root_type\":");
-    json_string(sink,value.name);
-    query_literal(sink,",\"field\":");
-    query_optional(sink,args,count,line.field_index);
-    query_literal(sink,",\"offset_bytes\":");
-    decimal(sink,value.offset);
-    query_literal(sink,",\"layout\":");
-    query_raw(sink,value.json);
-    query_literal(sink," }\n");
-}
-void ir_query(address args,u64 count,OperandSink operands,QueryHost host) on cpu
-    requires nonzero(operands.import_path) requires nonzero(operands.instance_name)
-    requires nonzero(host.sink.append) requires nonzero(host.diagnostic) requires nonzero(host.resolve)
-    requires nonzero(host.path) requires nonzero(host.instance) requires nonzero(host.import_interface) requires nonzero(host.ir) {
-    if(count<2u64){host.diagnostic(host.context,CompileError::IrUsage,0u64);return;}
-    if(host.resolve(host.context,QueryPathKind::Source,1u64)==0){return;}
-    IrCommandLine line=parse_ir_arguments(args,count,operands);
-    u64 index=0u64;
-    // Canonicalize imports observed before a later syntax error.
-    while(index<line.imports){
-        if(host.resolve(host.context,QueryPathKind::Import,index)==0){return;}
-        index+=1u64;
-    }
-    if(line.error!=CompileError::None){host.diagnostic(host.context,line.error,line.error_index);return;}
-    if(host.resolve(host.context,QueryPathKind::Root,line.root_index)==0){return;}
-    index=0u64;
-    while(index<line.imports){
-        if(host.import_interface(host.context,index)==0){return;}
-        index+=1u64;
-    }
-    QueryValue value=host.ir(host.context,IrSelection(line.mode,count,line.entry_index,line.function_index,line.stage,line.has_stage));
-    if(value.ready==0){return;}
-    ArtifactSink sink=host.sink;
-    query_literal(sink,"{\"kind\":\"ir_query\",\"phase\":");
-    if(line.mode==EntryMode::Application){query_literal(sink,"\"finalized_application_ir\",");}
-    else if(line.mode==EntryMode::Program){query_literal(sink,"\"optimized_program_ir\",");}
-    else{query_literal(sink,"\"finalized_module_ir\",");}
-    query_paths(sink,host.path(host.context,QueryPathKind::Source,0u64),host.path(host.context,QueryPathKind::Root,0u64));
-    query_literal(sink,",\"mode\":");
-    if(line.mode==EntryMode::Application){query_literal(sink,"\"application\"");}
-    else if(line.mode==EntryMode::Program){query_literal(sink,"\"program\"");}
-    else{query_literal(sink,"\"module\"");}
-    query_literal(sink,",\"entry\":");
-    if(line.entry_index==count || argument_at(args,line.entry_index).length==0u64){query_literal(sink,"null");}
-    else{query_text(sink,argument_at(args,line.entry_index));}
-    query_literal(sink,",\"function\":");
-    query_optional(sink,args,count,line.function_index);
-    query_literal(sink,",\"stage\":");
-    if(line.has_stage==0u64){query_literal(sink,"null");}
-    else{decimal(sink,line.stage);}
-    query_literal(sink,",\"imports\":[");
-    index=0u64;
-    while(index<line.imports){
-        if(index!=0u64){query_literal(sink,",");}
-        query_path_text(sink,host.path(host.context,QueryPathKind::Import,index));
-        index+=1u64;
-    }
-    query_literal(sink,"],\"imports_encoded_bytes\":[");
-    index=0u64;
-    while(index<line.imports){
-        if(index!=0u64){query_literal(sink,",");}
-        json_hex(sink,host.path(host.context,QueryPathKind::Import,index).data);
-        index+=1u64;
-    }
-    query_literal(sink,"],\"instances\":[");
-    index=0u64;
-    while(index<line.instances){
-        if(index!=0u64){query_literal(sink,",");}
-        json_string(sink,host.instance(host.context,index));
-        index+=1u64;
-    }
-    query_literal(sink,"],\"ir\":");
-    query_raw(sink,value.json);
-    query_literal(sink,"}\n");
+    out = file.bytes;
+    return true;
 }
 
-extern "C" void run_observation_query(CompileCommand command,address arguments,u64 count,OperandSink operands,QueryHost host) on cpu
-    requires nonzero(operands.import_path) requires nonzero(operands.instance_name)
-    requires nonzero(host.sink.append) requires nonzero(host.diagnostic)
-    requires nonzero(host.resolve) requires nonzero(host.read) requires nonzero(host.path)
-    requires nonzero(host.instance) requires nonzero(host.import_interface)
+void code_query(address args, address paths, u64 count, QueryHost host, ArtifactSink sink, inout QueryOutcome outcome) on cpu
+    requires nonzero(sink.append) requires nonzero(host.code) {
+    CodeCommandLine line = parse_code_arguments(args, count);
+    if (line.error != CompileError::None) {
+        outcome.error = line.error;
+        outcome.error_index = line.source_index;
+        return;
+    }
+    HostBytes input_bytes = HostBytes(address(), 0u64, HostReadError(0, 0));
+    HostBytes obs_bytes = HostBytes(address(), 0u64, HostReadError(0, 0));
+    bool observed = line.observations_index != count;
+    if (line.input == CodeInput::Object && !read_query_file(paths, line.source_index, input_bytes, outcome)) { return; }
+    if (observed && !read_query_file(paths, line.observations_index, obs_bytes, outcome)) {
+        if (input_bytes.data != address()) { release_host_bytes(input_bytes.data); }
+        return;
+    }
+    bool source = line.query == CodeQuery::Source;
+    CodeOperation operation;
+    if (line.input == CodeInput::Image) {
+        if (!read_query_file(paths, line.source_index, input_bytes, outcome)) {
+            if (obs_bytes.data != address()) { release_host_bytes(obs_bytes.data); }
+            return;
+        }
+        operation = source ? CodeOperation::ImageSource : CodeOperation::ImageCode;
+    } else if (line.input == CodeInput::Object) {
+        operation = source ? CodeOperation::ObjectSource : (observed ? CodeOperation::ObjectObservedCode : CodeOperation::ObjectCode);
+    } else {
+        operation = source ? CodeOperation::EntrySource : CodeOperation::EntryCode;
+    }
+    QueryValue value = host.code(
+        host.context,
+        CodeRequest(operation, line.selector, line.source_index, line.selected, line.range_start, line.range_end),
+        EncodedBytes(input_bytes.data, input_bytes.length),
+        EncodedBytes(obs_bytes.data, obs_bytes.length),
+        u32(observed)
+    );
+    if (input_bytes.data != address()) { release_host_bytes(input_bytes.data); }
+    if (obs_bytes.data != address()) { release_host_bytes(obs_bytes.data); }
+    if (value.ready == 0) { return; }
+    query_raw(sink, value.json);
+    query_literal(sink, "\n");
+}
+
+void x64_query(address args, address paths, u64 count, QueryHost host, ArtifactSink sink, inout QueryOutcome outcome) on cpu
+    requires nonzero(sink.append) requires nonzero(host.resolve) requires nonzero(host.path) requires nonzero(host.x64) {
+    if (count < 2u64) { outcome.error = CompileError::X64Usage; outcome.error_index = 0u64; return; }
+    if (host.resolve(host.context, QueryPathKind::Source, 1u64) == 0) { return; }
+    X64CommandLine line = parse_x64_arguments(args, count);
+    if (line.error != CompileError::None) { outcome.error = line.error; outcome.error_index = line.error_index; return; }
+    HostBytes file_bytes = HostBytes(address(), 0u64, HostReadError(0, 0));
+    if (!read_query_file(paths, 1u64, file_bytes, outcome)) { return; }
+    X64Range range = resolve_x64_range(line, file_bytes.length);
+    if (range.error != CompileError::None) {
+        if (file_bytes.data != address()) { release_host_bytes(file_bytes.data); }
+        outcome.error = range.error;
+        outcome.error_index = line.error_index;
+        return;
+    }
+    u64 slice_len = range.end - line.offset;
+    address slice_ptr = slice_len != 0u64 ? cli_ptr_add(file_bytes.data, line.offset) : address();
+    QueryValue value = host.x64(host.context, EncodedBytes(slice_ptr, slice_len), range.start_ip);
+    if (file_bytes.data != address()) { release_host_bytes(file_bytes.data); }
+    if (value.ready == 0) { return; }
+    QueryPathView path = host.path(host.context, QueryPathKind::Source, 0u64);
+    query_literal(sink, "{\"kind\":\"x64_query\",\"source_path\":");
+    query_path_text(sink, path);
+    query_literal(sink, ",\"source_path_encoded_bytes\":");
+    json_hex(sink, path.data);
+    query_literal(sink, ",\"file_base_ip\":");
+    query_ip(sink, line.ip);
+    query_literal(sink, ",\"offset_bytes\":");
+    decimal(sink, line.offset);
+    query_literal(sink, ",\"length_bytes\":");
+    decimal(sink, slice_len);
+    query_literal(sink, ",\"decode\":");
+    query_raw(sink, value.json);
+    query_literal(sink, "}\n");
+}
+
+void layout_query(address args, u64 count, QueryHost host, ArtifactSink sink, inout QueryOutcome outcome) on cpu
+    requires nonzero(sink.append) requires nonzero(host.resolve) requires nonzero(host.path) requires nonzero(host.layout) {
+    if (count < 2u64) { outcome.error = CompileError::LayoutUsage; outcome.error_index = 0u64; return; }
+    if (host.resolve(host.context, QueryPathKind::Source, 1u64) == 0) { return; }
+    LayoutCommandLine line = parse_layout_arguments(args, count);
+    if (line.error != CompileError::None) { outcome.error = line.error; outcome.error_index = line.error_index; return; }
+    if (host.resolve(host.context, QueryPathKind::Root, line.root_index) == 0) { return; }
+    QueryValue value = host.layout(host.context, 2u64, line.field_index, count);
+    if (value.ready == 0) { return; }
+    query_literal(sink, "{\"kind\":\"type_layout\",\"phase\":\"checked_type\",");
+    query_paths(sink, host.path(host.context, QueryPathKind::Source, 0u64), host.path(host.context, QueryPathKind::Root, 0u64));
+    query_literal(sink, ",\"request\":");
+    query_text(sink, argument_at(args, 2u64));
+    query_literal(sink, ",\"root_type\":");
+    json_string(sink, value.name);
+    query_literal(sink, ",\"field\":");
+    query_optional(sink, args, count, line.field_index);
+    query_literal(sink, ",\"offset_bytes\":");
+    decimal(sink, value.offset);
+    query_literal(sink, ",\"layout\":");
+    query_raw(sink, value.json);
+    query_literal(sink, " }\n");
+}
+
+void ir_query(address args, u64 count, QueryHost host, ArtifactSink sink, inout QueryOutcome outcome) on cpu
+    requires nonzero(sink.append) requires nonzero(host.resolve) requires nonzero(host.path)
+    requires nonzero(host.import_interface) requires nonzero(host.ir) {
+    if (count < 2u64) { outcome.error = CompileError::IrUsage; outcome.error_index = 0u64; return; }
+    if (host.resolve(host.context, QueryPathKind::Source, 1u64) == 0) { return; }
+    OperandStore operands = empty_operands();
+    IrCommandLine line = parse_ir_arguments(args, count, operands);
+    u64 index = 0u64;
+    // Canonicalize imports observed before a later syntax error.
+    while (index < line.imports) {
+        u64 arg_idx = unsafe_position<u64>(cli_ptr_add(operands.imports.data, index * 8u64));
+        if (host.resolve(host.context, QueryPathKind::Import, arg_idx) == 0) { free_operands(operands); return; }
+        index += 1u64;
+    }
+    if (line.error != CompileError::None) {
+        outcome.error = line.error;
+        outcome.error_index = line.error_index;
+        free_operands(operands);
+        return;
+    }
+    if (host.resolve(host.context, QueryPathKind::Root, line.root_index) == 0) { free_operands(operands); return; }
+    index = 0u64;
+    while (index < line.imports) {
+        if (host.import_interface(host.context, index) == 0) { free_operands(operands); return; }
+        index += 1u64;
+    }
+    QueryValue value = host.ir(
+        host.context,
+        IrSelection(line.mode, count, line.entry_index, line.function_index, line.stage, line.has_stage),
+        operands.instances.data,
+        operands.instances.count
+    );
+    if (value.ready == 0) { free_operands(operands); return; }
+    query_literal(sink, "{\"kind\":\"ir_query\",\"phase\":");
+    if (line.mode == EntryMode::Application) { query_literal(sink, "\"finalized_application_ir\","); }
+    else if (line.mode == EntryMode::Program) { query_literal(sink, "\"optimized_program_ir\","); }
+    else { query_literal(sink, "\"finalized_module_ir\","); }
+    query_paths(sink, host.path(host.context, QueryPathKind::Source, 0u64), host.path(host.context, QueryPathKind::Root, 0u64));
+    query_literal(sink, ",\"mode\":");
+    if (line.mode == EntryMode::Application) { query_literal(sink, "\"application\""); }
+    else if (line.mode == EntryMode::Program) { query_literal(sink, "\"program\""); }
+    else { query_literal(sink, "\"module\""); }
+    query_literal(sink, ",\"entry\":");
+    if (line.entry_index == count || argument_at(args, line.entry_index).length == 0u64) { query_literal(sink, "null"); }
+    else { query_text(sink, argument_at(args, line.entry_index)); }
+    query_literal(sink, ",\"function\":");
+    query_optional(sink, args, count, line.function_index);
+    query_literal(sink, ",\"stage\":");
+    if (line.has_stage == 0u64) { query_literal(sink, "null"); }
+    else { decimal(sink, line.stage); }
+    query_literal(sink, ",\"imports\":[");
+    index = 0u64;
+    while (index < line.imports) {
+        if (index != 0u64) { query_literal(sink, ","); }
+        query_path_text(sink, host.path(host.context, QueryPathKind::Import, index));
+        index += 1u64;
+    }
+    query_literal(sink, "],\"imports_encoded_bytes\":[");
+    index = 0u64;
+    while (index < line.imports) {
+        if (index != 0u64) { query_literal(sink, ","); }
+        json_hex(sink, host.path(host.context, QueryPathKind::Import, index).data);
+        index += 1u64;
+    }
+    query_literal(sink, "],\"instances\":[");
+    index = 0u64;
+    while (index < line.instances) {
+        if (index != 0u64) { query_literal(sink, ","); }
+        u64 inst_idx = unsafe_position<u64>(cli_ptr_add(operands.instances.data, index * 8u64));
+        query_text(sink, argument_at(args, inst_idx));
+        index += 1u64;
+    }
+    query_literal(sink, "],\"ir\":");
+    query_raw(sink, value.json);
+    query_literal(sink, "}\n");
+    free_operands(operands);
+}
+
+extern "C" QueryOutcome run_observation_query(CompileCommand command, address arguments, address paths, u64 count, QueryHost host) on cpu
+    requires nonzero(host.resolve) requires nonzero(host.path)
+    requires nonzero(host.import_interface)
     requires nonzero(host.code) requires nonzero(host.ir) requires nonzero(host.layout) requires nonzero(host.x64) {
-    if(command==CompileCommand::Code){code_query(arguments,count,host);}
-    else if(command==CompileCommand::X64){x64_query(arguments,count,host);}
-    else if(command==CompileCommand::Layout){layout_query(arguments,count,host);}
-    else{ir_query(arguments,count,operands,host);}
+    ArtifactBuffer out = ArtifactBuffer(address(), 0u64, 0u64, false);
+    QueryOutcome outcome = QueryOutcome(EncodedBytes(address(), 0u64), CompileError::None, 0, 0, 0, 0u64);
+    ArtifactSink sink = buffer_sink(address_of(out));
+    if (command == CompileCommand::Code) { code_query(arguments, paths, count, host, sink, outcome); }
+    else if (command == CompileCommand::X64) { x64_query(arguments, paths, count, host, sink, outcome); }
+    else if (command == CompileCommand::Layout) { layout_query(arguments, count, host, sink, outcome); }
+    else { ir_query(arguments, count, host, sink, outcome); }
+    if (outcome.error != CompileError::None || outcome.open_status != 0 || outcome.read_kind != 0) {
+        release_artifact_bytes(out.data);
+        return outcome;
+    }
+    u64 len = completed_artifact_length(address_of(out));
+    if (len == 0u64) {
+        release_artifact_bytes(out.data);
+        return outcome;
+    }
+    outcome.output = EncodedBytes(out.data, len);
+    return outcome;
 }

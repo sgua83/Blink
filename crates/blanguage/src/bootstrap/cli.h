@@ -64,24 +64,19 @@ enum CompileError:u32 {
     BootstrapUsage=45;
 };
 
-struct CompileDiagnosticHost {
-    address context;
-    cfn<void,address,address,u64> text;
-    cfn<void,address,u64> argument;
-};
-
-extern "C" void render_compile_error(CompileError error, u64 index, CompileDiagnosticHost host) on cpu
-    requires nonzero(host.text) requires nonzero(host.argument);
-extern "C" void write_compile_help(address context, cfn<void,address,address,u64> emit) on cpu
-    requires nonzero(emit);
+extern "C" EncodedBytes format_compile_error(CompileError error, EncodedBytes argument) on cpu;
+extern "C" void release_cli_bytes(address data) on cpu;
 
 enum EntryMode:u32 { Module=0; Application=1; Program=2; GpuProgram=3; CpuProgram=4; };
 
-struct OperandSink {
-    address context;
-    cfn<void,address,u64> import_path;
-    cfn<void,address,u64> instance_name;
-    cfn<void,address,u16,u8> processor;
+struct CliProcessor { u16 group; u8 number; u8 reserved; };
+struct CliOperands {
+    address imports;
+    u64 import_count;
+    address instances;
+    u64 instance_count;
+    address processors;
+    u64 processor_count;
 };
 
 enum CompilerResources:u32 { Available=0; Workers=1; Processors=2; Inherited=3; };
@@ -111,6 +106,12 @@ struct ExportCpuStage {
     bool custom_scan;
 };
 
+struct ExportOutcome {
+    u32 io_kind;
+    u32 io_status;
+    NativeEncoding native_status;
+};
+
 struct ExportHost {
     address context;
     OutputDirectory directory;
@@ -121,83 +122,95 @@ struct ExportHost {
     cfn<void,address,u64,ExportSpan> spirv_error;
     ExportSpan layout;
     NativeCodeSource native;
-    cfn<void,address,NativeEncoding> native_error;
     cfn<void,address,ArtifactSink> layout_json;
-    cfn<void,address,u32,u32> io_error;
 };
 
-extern "C" void export_program_artifacts(ExportTarget target, ExportSpan name, u64 ordinal, ExportHost host) on cpu
+extern "C" ExportOutcome export_program_artifacts(ExportTarget target, ExportSpan name, u64 ordinal, ExportHost host) on cpu
     requires nonzero(host.open_image) requires nonzero(host.close_image)
     requires nonzero(host.gpu.stage) requires nonzero(host.gpu.words)
-    requires nonzero(host.spirv_error) requires nonzero(host.io_error)
-    requires nonzero(host.cpu_stage) requires nonzero(host.native_error)
+    requires nonzero(host.spirv_error)
+    requires nonzero(host.cpu_stage)
     requires nonzero(host.native.decode) requires nonzero(host.native.origin) requires nonzero(host.layout_json);
+
+struct DispatchOutcome {
+    CompileError error;
+    u32 open_status;
+    u32 read_kind;
+    u32 read_code;
+    u64 error_index;
+};
 
 struct CompileDispatchHost {
     address context;
-    cfn<void,address,CompileError,u64> diagnostic;
     cfn<void,address> version;
-    cfn<void,address> help;
     cfn<void,address,EncodedBytes,ArtifactInput,address> inputs;
     cfn<void,address,CompileCommand> raw_query;
-    cfn<void,address,u32,u32,u32> artifact_read_error;
     cfn<void,address,SpirvByteEncoding> spirv;
-    cfn<void,address,address,cfn<void,address,address,address>> with_compiler;
-    cfn<void,address,address,address> typed_query;
-    cfn<void,address,address,address> object;
-    cfn<void,address,address,address> program_command;
-    cfn<void,address,address,address> bootstrap_build;
+    cfn<void,address,address,address,cfn<void,address,address,address,address>> with_compiler;
+    cfn<void,address,address,address,address> typed_query;
+    cfn<void,address,address,address,address> object;
+    cfn<void,address,address,address,address> program_command;
+    cfn<void,address,address,address,address> bootstrap_build;
 };
 
-// Arguments and operand storage belong to the caller for the synchronous command.
-extern "C" void run_compile_command(address arguments,address paths,u64 count, OperandSink operands,
+// Arguments are borrowed for the synchronous command; parsed operands are owned by B.
+extern "C" DispatchOutcome run_compile_command(address arguments,address paths,u64 count,
     CompileDispatchHost host) on cpu
-    requires nonzero(operands.import_path) requires nonzero(operands.instance_name) requires nonzero(operands.processor)
-    requires nonzero(host.diagnostic) requires nonzero(host.version) requires nonzero(host.help)
+    requires nonzero(host.version)
     requires nonzero(host.inputs) requires nonzero(host.raw_query)
-    requires nonzero(host.artifact_read_error)
     requires nonzero(host.spirv) requires nonzero(host.with_compiler)
     requires nonzero(host.typed_query) requires nonzero(host.object) requires nonzero(host.program_command)
     requires nonzero(host.bootstrap_build);
 
 struct BootstrapBytes { address data; u64 count; };
-struct BootstrapPlanHost {
-    address context;
-    cfn<void,address,BootstrapBytes,BootstrapBytes,BootstrapBytes,BootstrapBytes> module;
-    cfn<u32,address,BootstrapBytes> instance;
-    cfn<void,address,BootstrapBytes> library;
+struct BootstrapModuleView {
+    BootstrapBytes source;
+    BootstrapBytes root;
+    BootstrapBytes output;
+    BootstrapBytes dependencies;
+    u64 instance_start;
+    u64 instance_count;
 };
 enum BootstrapPlanKind:u32 { Complete=0; Invalid=1; Instance=2; Library=3; Input=4; };
-struct BootstrapPlanResult { BootstrapPlanKind kind; u32 status; };
-extern "C" BootstrapPlanResult read_bootstrap_plan(BootstrapPlanHost host) on cpu
-    requires nonzero(host.module) requires nonzero(host.instance) requires nonzero(host.library);
+struct BootstrapPlanView {
+    address owner;
+    address modules;
+    u64 module_count;
+    address instances;
+    u64 instance_count;
+    BootstrapBytes library;
+    BootstrapPlanKind kind;
+    u32 status;
+};
+extern "C" BootstrapPlanView load_bootstrap_plan() on cpu;
+extern "C" void release_bootstrap_plan(address owner) on cpu;
 
 enum ProgramRequest:u32 { Check=0; All=1; Entry=2; };
 struct ProgramResults { u64 count; u32 generics; u32 success; };
+struct ProgramOutcome { u32 missing_output; u32 io_kind; u32 io_status; };
 struct ProgramCommandHost {
     address context;
     cfn<ProgramResults,address,ProgramRequest,u64> compile;
     cfn<u32,address> report_generics;
     cfn<u32,address,u64,u32> describe;
-    cfn<OutputDirectory,address,u64> output_directory;
-    cfn<void,address,u32,u32> output_error;
     cfn<u32,address,OutputDirectory,u64> export_program_artifacts;
     cfn<void,address> report_library;
 };
-extern "C" void run_program_command(CompileCommand command, u64 arguments, u64 entry, u64 output, ProgramCommandHost host) on cpu
+extern "C" ProgramOutcome run_program_command(
+    CompileCommand command, address paths, u64 arguments, u64 entry, u64 output, ProgramCommandHost host
+) on cpu
     requires nonzero(host.compile) requires nonzero(host.report_generics) requires nonzero(host.describe)
-    requires nonzero(host.output_directory) requires nonzero(host.output_error) requires nonzero(host.export_program_artifacts) requires nonzero(host.report_library);
+    requires nonzero(host.export_program_artifacts) requires nonzero(host.report_library);
 
 struct ObjectCommandHost {
     cfn<u32,address,u64> import_interface;
-    cfn<void,address,CompileError,u64> diagnostic;
     cfn<void,address,address> compile;
 };
 
 // The parsed import indices and command line are borrowed for this call.
-extern "C" void run_object_command(address command, address imports, u64 count,
+extern "C" CompileError run_object_command(address command, address imports, u64 count,
     address context, ObjectCommandHost host) on cpu
-    requires nonzero(host.import_interface) requires nonzero(host.diagnostic) requires nonzero(host.compile);
+    requires nonzero(host.import_interface) requires nonzero(host.compile);
 
 enum CodeInput:u32 { Entry=0; Image=1; Object=2; };
 enum CodeQuery:u32 { Code=0; Source=1; };
@@ -229,7 +242,6 @@ struct IrCommandLine {
 };
 
 enum QueryPathKind:u32 { Source=0; Root=1; Import=2; };
-enum QueryFile:u32 { Input=0; Resolved=1; Observations=2; };
 enum CodeOperation:u32 {
     EntryCode=0; EntrySource=1; ImageCode=2; ImageSource=3;
     ObjectCode=4; ObjectObservedCode=5; ObjectSource=6;
@@ -250,29 +262,30 @@ struct IrSelection {
     u64 stage;
     u64 has_stage;
 };
-struct QueryRead { u64 length; u32 ready; };
 struct QueryPathView { EncodedBytes data; u32 text; };
 struct QueryValue { EncodedBytes json; EncodedBytes name; u64 offset; u32 ready; };
+struct QueryOutcome {
+    EncodedBytes output;
+    CompileError error;
+    u32 open_status;
+    u32 read_kind;
+    u32 read_code;
+    u64 error_index;
+};
 struct QueryHost {
     address context;
-    ArtifactSink sink;
-    cfn<void,address,CompileError,u64> diagnostic;
     cfn<u32,address,QueryPathKind,u64> resolve;
-    cfn<QueryRead,address,QueryFile,u64> read;
     cfn<QueryPathView,address,QueryPathKind,u64> path;
-    cfn<EncodedBytes,address,u64> instance;
     cfn<u32,address,u64> import_interface;
-    cfn<QueryValue,address,CodeRequest> code;
-    cfn<QueryValue,address,IrSelection> ir;
+    cfn<QueryValue,address,CodeRequest,EncodedBytes,EncodedBytes,u32> code;
+    cfn<QueryValue,address,IrSelection,address,u64> ir;
     cfn<QueryValue,address,u64,u64,u64> layout;
-    cfn<QueryValue,address,u64,u64,u64> x64;
+    cfn<QueryValue,address,EncodedBytes,u64> x64;
 };
 
-extern "C" void run_observation_query(CompileCommand command,address arguments,u64 count,OperandSink operands,QueryHost host) on cpu
-    requires nonzero(operands.import_path) requires nonzero(operands.instance_name)
-    requires nonzero(host.sink.append) requires nonzero(host.diagnostic)
-    requires nonzero(host.resolve) requires nonzero(host.read) requires nonzero(host.path)
-    requires nonzero(host.instance) requires nonzero(host.import_interface)
+extern "C" QueryOutcome run_observation_query(CompileCommand command,address arguments,address paths,u64 count,QueryHost host) on cpu
+    requires nonzero(host.resolve) requires nonzero(host.path)
+    requires nonzero(host.import_interface)
     requires nonzero(host.code) requires nonzero(host.ir) requires nonzero(host.layout) requires nonzero(host.x64);
 
 struct LayoutCommandLine {
