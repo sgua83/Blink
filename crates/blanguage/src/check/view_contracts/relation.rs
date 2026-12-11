@@ -267,16 +267,20 @@ struct RelationOutput {
 }
 
 #[repr(C)]
-struct MinPartKey {
-    tag: u64,
-    first_clause: Borrowed,
-    second_clause: Borrowed,
+struct MinLayout {
+    nodes: WalkSlice,
+    node_stride: usize,
+    node_seeds: usize,
+    edge_stride: usize,
+    edge_op: usize,
+    edge_when: usize,
+    write_stride: usize,
+    write_when: usize,
 }
 
 #[repr(C)]
 struct RelationMinimizeHost {
     variable: unsafe extern "C" fn(Borrowed, usize) -> u32,
-    part_key: unsafe extern "C" fn(Borrowed, u32, usize, usize) -> MinPartKey,
     compare: unsafe extern "C" fn(Borrowed, u32, usize, usize, usize, usize) -> i32,
     remap_inputs: unsafe extern "C" fn(Slot, *const usize, usize),
 }
@@ -292,57 +296,8 @@ unsafe extern "C" {
     #[link_name = "bootstrap.relation_minimize::minimize_relation"]
     fn minimize_relation(
         graph: Borrowed, destination: Slot, limits: WalkLimits, root: usize, bindings: Borrowed,
-        source: RelationSource, output: RelationOutput, host: RelationMinimizeHost,
+        layout: MinLayout, source: RelationSource, output: RelationOutput, host: RelationMinimizeHost,
     ) -> usize;
-}
-
-unsafe extern "C" fn minimize_part_key(graph: Borrowed, part: u32, a0: usize, a1: usize) -> MinPartKey {
-    let graph = unsafe { &*graph.cast::<RelationView<'_>>() }.base;
-    match part {
-        0 => MinPartKey {
-            tag: u64::from(!graph.nodes[a0].seeds.empty()),
-            first_clause: ptr::null(),
-            second_clause: ptr::null(),
-        },
-        1 => {
-            let edge = &graph.nodes[a0].edges[a1];
-            let mut tag = match &edge.op {
-                Op::Identity => 0u64,
-                Op::Position(o) => 1u64 | ((o.words.len() as u64) << 8),
-                Op::Read { word, epoch, frame } => {
-                    2u64 | ((*word as u64) << 8)
-                        | (((epoch.key().unwrap_or(usize::MAX) as u64) & 0xffff) << 32)
-                        | (u64::from(frame.is_some()) << 48)
-                }
-                Op::Element { fields, index } => 3u64 | ((fields.len() as u64) << 8) | (u64::from(index.is_some()) << 48),
-                Op::Projection(fields) => 4u64 | ((fields.len() as u64) << 8),
-                Op::Resources => 5u64,
-                Op::Owners => 6u64,
-                Op::Select(indices) => 7u64 | ((indices.len() as u64) << 8),
-                Op::Initial { frame, .. } => 8u64 | (u64::from(frame.is_some()) << 48),
-            };
-            let (first_clause, second_clause) = match &edge.when {
-                RelationPath::Guard(c) => (ptr::from_ref(c).cast(), ptr::null()),
-                RelationPath::Cases(c) => {
-                    tag |= 1u64 << 63;
-                    (ptr::from_ref(&c.cases[0]).cast(), ptr::from_ref(&c.cases[1]).cast())
-                }
-            };
-            MinPartKey { tag, first_clause, second_clause }
-        }
-        _ => {
-            let write = &graph.frames[a0].writes[a1];
-            let tag = match &write.fields {
-                None => 0u64,
-                Some(fs) => 1u64 | ((fs.len() as u64) << 8) | ((fs.first().map_or(0, |&(w, _)| w) as u64) << 32),
-            };
-            MinPartKey {
-                tag,
-                first_clause: ptr::from_ref(&write.when.cases[0]).cast(),
-                second_clause: ptr::from_ref(&write.when.cases[1]).cast(),
-            }
-        }
-    }
 }
 
 fn compare_epoch_snapshots(left: &Epoch, right: &Epoch) -> std::cmp::Ordering {
@@ -428,9 +383,18 @@ impl Graph {
         let view = RelationView { base: &self, tail: &[], residual: None };
         let values = RelationValues::Unchanged;
         let mut selected = SelectedRelation { source: view, values, result: Self::default() };
+        let layout = MinLayout {
+            nodes: WalkSlice::of(&self.nodes),
+            node_stride: std::mem::size_of::<Node>(),
+            node_seeds: std::mem::offset_of!(Node, seeds),
+            edge_stride: std::mem::size_of::<Edge>(),
+            edge_op: std::mem::offset_of!(Edge, op),
+            edge_when: std::mem::offset_of!(Edge, when),
+            write_stride: std::mem::size_of::<Write>(),
+            write_when: std::mem::offset_of!(Write, when),
+        };
         let host = RelationMinimizeHost {
             variable: plan_variable,
-            part_key: minimize_part_key,
             compare: minimize_compare,
             remap_inputs: minimize_inputs,
         };
@@ -438,7 +402,7 @@ impl Graph {
             minimize_relation(
                 ptr::from_ref(&view).cast(), ptr::from_mut(&mut selected).cast(),
                 view.limits(), root, ptr::from_ref(&values).cast(),
-                RelationSource::GRAPH, SelectedRelation::OUTPUT, host,
+                layout, RelationSource::GRAPH, SelectedRelation::OUTPUT, host,
             )
         };
         if next == usize::MAX { (self, root) } else { (selected.result, next) }
@@ -1085,16 +1049,14 @@ unsafe extern "C" {
     #[link_name = "bootstrap.relation_order::prepare_content_history"]
     fn prepare_content_history(
         uses: WalkSlice, calls: WalkSlice, call_stride: usize, call_memory: usize,
-        call_deferred: usize, context: Slot,
-        usage: unsafe extern "C" fn(Borrowed, usize) -> MemoryUseFacts,
-        append: unsafe extern "C" fn(Slot, ContentWriteSite),
-    );
+        call_deferred: usize, usage: unsafe extern "C" fn(Borrowed, usize) -> MemoryUseFacts,
+    ) -> WalkSlice;
 
-    #[link_name = "bootstrap.relation_order::visit_content_history"]
-    fn visit_content_history(
-        history: WalkSlice, limit: usize, context: Slot,
-        project: unsafe extern "C" fn(Slot, ContentWriteSite),
-    );
+    #[link_name = "bootstrap.relation_order::drop_content_history"]
+    fn drop_content_history(history: WalkSlice);
+
+    #[link_name = "bootstrap.relation_order::content_history_prefix"]
+    fn content_history_prefix(history: WalkSlice, limit: usize) -> usize;
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -1102,40 +1064,23 @@ pub(super) struct ContentHistory(Vec<ContentWriteSite>);
 
 impl ContentHistory {
     pub(super) fn new(function: &Function) -> Self {
-        unsafe extern "C" fn append(context: Slot, site: ContentWriteSite) {
-            unsafe { &mut *context.cast::<Vec<ContentWriteSite>>() }.push(site);
-        }
-        let mut sites = Vec::new();
-        unsafe {
+        let raw = unsafe {
             prepare_content_history(
                 WalkSlice::of(&function.uses), WalkSlice::of(&function.calls), size_of::<Call>(),
                 std::mem::offset_of!(Call, memory), std::mem::offset_of!(Call, deferred),
-                ptr::from_mut(&mut sites).cast(), memory_use_facts, append,
-            );
-        }
+                memory_use_facts,
+            )
+        };
+        let sites = if raw.count == 0 { Vec::new() }
+            else { unsafe { std::slice::from_raw_parts(raw.data.cast::<ContentWriteSite>(), raw.count) }.to_vec() };
+        unsafe { drop_content_history(raw) };
         Self(sites)
     }
 
-    pub(super) fn visit<F>(&self, function: &Function, limit: usize, project: F)
-    where
-        F: FnMut(usize, Option<(usize, &Call)>),
-    {
-        struct Projection<'a, F> {
-            calls: &'a [Call],
-            apply: F,
-        }
-        unsafe extern "C" fn project_at<F: FnMut(usize, Option<(usize, &Call)>)>(
-            context: Slot, site: ContentWriteSite,
-        ) {
-            let context = unsafe { &mut *context.cast::<Projection<'_, F>>() };
-            let call = context.calls.get(site.call).map(|call| (site.call, call));
-            (context.apply)(site.memory, call);
-        }
-
-        let mut context = Projection { calls: &function.calls, apply: project };
-        unsafe {
-            visit_content_history(WalkSlice::of(&self.0), limit,
-                ptr::from_mut(&mut context).cast(), project_at::<F>);
+    pub(super) fn visit<F: FnMut(usize, Option<(usize, &Call)>)>(&self, function: &Function, limit: usize, mut project: F) {
+        let prefix = unsafe { content_history_prefix(WalkSlice::of(&self.0), limit) };
+        for site in self.0[..prefix].iter().rev() {
+            project(site.memory, function.calls.get(site.call).map(|call| (site.call, call)));
         }
     }
 }
@@ -1180,33 +1125,23 @@ impl Function {
     }
 }
 
+#[repr(C)]
+struct ExitWriteRange {
+    first: usize,
+    start: usize,
+}
+
 unsafe extern "C" {
-    #[link_name = "bootstrap.relation_order::visit_exit_writes"]
-    fn visit_exit_writes(events: WalkSlice, memory: usize, context: Slot,
-        visit: unsafe extern "C" fn(Slot, usize, usize, usize));
+    #[link_name = "bootstrap.relation_order::exit_write_range"]
+    fn exit_write_range(events: WalkSlice, memory: usize) -> ExitWriteRange;
 }
 
 impl ExitContents {
-    pub(super) fn replay<F>(&self, memory: usize, apply: F)
-    where
-        F: FnMut(usize, &[ExitWrite]),
-    {
-        struct Replay<'a, F> {
-            writes: &'a [ExitWrite],
-            apply: F,
-        }
-
-        unsafe extern "C" fn visit<F: FnMut(usize, &[ExitWrite])>(
-            context: Slot, at: usize, first: usize, end: usize,
-        ) {
-            let replay = unsafe { &mut *context.cast::<Replay<'_, F>>() };
-            (replay.apply)(at, &replay.writes[first..end]);
-        }
-
-        let mut replay = Replay { writes: &self.writes, apply };
-        unsafe {
-            visit_exit_writes(WalkSlice::of(&self.events), memory,
-                ptr::from_mut(&mut replay).cast(), visit::<F>);
+    pub(super) fn replay<F: FnMut(usize, &[ExitWrite])>(&self, memory: usize, mut apply: F) {
+        let mut range = unsafe { exit_write_range(WalkSlice::of(&self.events), memory) };
+        for event in &self.events[range.first..] {
+            apply(event.at, &self.writes[range.start..event.end]);
+            range.start = event.end;
         }
     }
 }
@@ -2217,6 +2152,8 @@ unsafe extern "C" {
         same_source: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
         prove: unsafe extern "C" fn(Slot, WalkSlice) -> PathEquivalence,
     ) -> PathEquivalence;
+    #[link_name = "bootstrap.condition_topology::equivalent"]
+    fn equivalent_path(left: &bounds::Clause, right: &bounds::Clause) -> u32;
     #[link_name = "bootstrap.compiled_relation::solve_relation"]
     fn solve_relation(
         context: Slot, schedule: EvaluationPlan, source_stride: usize, source_condition: usize,
@@ -2243,7 +2180,7 @@ impl RelationSolve<'_, '_> {
         unsafe {
             solve_relation(
                 ptr::from_mut(self).cast(), plan, sources.traversal().1, sources.condition_offset(),
-                Self::evaluate, Self::observe, RoundEdges::same_source, Self::equivalent_path,
+                Self::evaluate, Self::observe, RoundEdges::same_source, equivalent_path,
                 relation_wire::release_value::<Borrow>,
             );
         }
@@ -2294,9 +2231,6 @@ impl RelationSolve<'_, '_> {
         }
     }
 
-    unsafe extern "C" fn equivalent_path(left: &bounds::Clause, right: &bounds::Clause) -> u32 {
-        u32::from(right.equivalent(left))
-    }
 }
 
 #[derive(Default)]
@@ -2516,11 +2450,10 @@ unsafe extern "C" {
     #[link_name = "bootstrap.relation_order::replay_initial_write"]
     fn replay_initial_write(
         context: Slot, path: &bounds::Clause, targets: BorrowEdgeGroup, fields: WalkSlice,
-        when: &bounds::Condition, publish: u32,
+        when: &bounds::Condition, earlier: *mut bounds::Condition, publish: u32,
         target: unsafe extern "C" fn(Slot, &Origin, u32) -> u32,
         field: unsafe extern "C" fn(Slot, Borrowed, usize, &bounds::Clause) -> ReadReplayField,
         emit: unsafe extern "C" fn(Slot, usize, &bounds::Clause),
-        advance: unsafe extern "C" fn(Slot, &bounds::Clause, &bounds::Clause, &bounds::Clause),
         query: unsafe extern "C" fn(&bounds::Clause) -> u32,
     ) -> WriteReplay;
 }
@@ -2543,10 +2476,11 @@ impl InitialReplay<'_, '_, '_> {
         let path = self.edge.when.path();
         let publish = u32::from(self.output.is_some());
         // The synchronous B visitor borrows both path handles and the original target tree.
+        let earlier = ptr::from_mut(&mut self.earlier);
         let decision = unsafe {
             replay_initial_write(
-                ptr::from_mut(self).cast(), path, targets, fields, &write.when, publish,
-                Self::target, Self::field, Self::emit, Self::advance, bounds::condition_query,
+                ptr::from_mut(self).cast(), path, targets, fields, &write.when, earlier, publish,
+                Self::target, Self::field, Self::emit, bounds::condition_query,
             )
         };
         self.target = None;
@@ -2610,20 +2544,13 @@ impl InitialReplay<'_, '_, '_> {
         }
     }
 
-    unsafe extern "C" fn advance(context: Slot, unwritten: &bounds::Clause, hit: &bounds::Clause, miss: &bounds::Clause) {
-        let replay = unsafe { &mut *context.cast::<Self>() };
-        let no = bounds::Clause::either(&bounds::Clause::both(replay.edge.when.path(), unwritten), miss);
-        let earlier = std::mem::take(&mut replay.earlier);
-        replay.earlier = earlier.logical(bounds::Condition::paths(hit.clone(), no).negate(), false);
-    }
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.relation_order::replay_content_write"]
     fn replay_content_write(
-        context: Slot, path: &bounds::Clause, written: &bounds::Clause, fields: WalkSlice,
+        context: Slot, path: &bounds::Clause, when: &bounds::Condition, targets: BorrowEdgeGroup, fields: WalkSlice,
         bound: unsafe extern "C" fn(Slot) -> u32,
-        targets: unsafe extern "C" fn(Slot) -> BorrowEdgeGroup,
         target: unsafe extern "C" fn(Slot, &Origin, &bounds::Clause, u32) -> u32,
         field: unsafe extern "C" fn(Slot, Borrowed, usize, *const bounds::Clause) -> ReadReplayField,
         add: unsafe extern "C" fn(Slot, usize, *const bounds::Clause) -> u32,
@@ -2650,14 +2577,15 @@ struct ReadHistory<'a, 'g> {
 impl ReadHistory<'_, '_> {
     fn write(&mut self, write: &Write) -> WriteReplay {
         let fields = WalkSlice::optional(write.fields.as_deref());
+        let targets = (&self.query.node(write.target).sources).into();
         let path = self.path;
         let mut replay = ReadHistoryWrite {
-            read: self, write, bound: None, target: None, not_written: None, incoming: Edges::default(),
+            read: self, write, bound: None, target: None, incoming: Edges::default(),
         };
         unsafe {
             replay_content_write(
-                ptr::from_mut(&mut replay).cast(), path, write.when.path(true), fields,
-                ReadHistoryWrite::bound, ReadHistoryWrite::targets, ReadHistoryWrite::target,
+                ptr::from_mut(&mut replay).cast(), path, &write.when, targets, fields,
+                ReadHistoryWrite::bound, ReadHistoryWrite::target,
                 ReadHistoryWrite::field, ReadHistoryWrite::add, ReadHistoryWrite::publish,
                 bounds::condition_query,
             )
@@ -2670,14 +2598,10 @@ struct ReadHistoryWrite<'a, 'r, 'g> {
     write: &'a Write,
     bound: Option<(&'g address::Origin, u32)>,
     target: Option<ContentWrite<'r>>,
-    not_written: Option<bounds::Clause>,
     incoming: Edges<Origin>,
 }
 
 impl ReadHistoryWrite<'_, '_, '_> {
-    fn unwritten(&mut self) -> &bounds::Clause {
-        self.not_written.get_or_insert_with(|| self.write.when.assume(self.read.path, false))
-    }
 
     unsafe extern "C" fn bound(context: Slot) -> u32 {
         let replay = unsafe { &mut *context.cast::<Self>() };
@@ -2699,11 +2623,6 @@ impl ReadHistoryWrite<'_, '_, '_> {
         } else {
             0
         }
-    }
-
-    unsafe extern "C" fn targets(context: Slot) -> BorrowEdgeGroup {
-        let replay = unsafe { &*context.cast::<Self>() };
-        (&replay.read.query.node(replay.write.target).sources).into()
     }
 
     unsafe extern "C" fn target(context: Slot, source: &Origin, selected: &bounds::Clause, opaque: u32) -> u32 {
@@ -2754,9 +2673,8 @@ impl ReadHistoryWrite<'_, '_, '_> {
             // Opaque writes always carry the selected target path.
             replay.incoming.union_when(Origin::External, unsafe { path.unwrap_unchecked() });
         } else {
-            let query = replay.read.query;
-            let value = query.node(value);
-            if value.empty() && !replay.unwritten().possible() { return 0; }
+            let value = replay.read.query.node(value);
+            if value.empty() { return 0; }
             if let Some(path) = path {
                 replay.incoming.union_restricted(&value.sources, path);
             } else {
@@ -2766,14 +2684,12 @@ impl ReadHistoryWrite<'_, '_, '_> {
         1
     }
 
-    unsafe extern "C" fn publish(context: Slot, miss: *const bounds::Clause, delayed: u32) {
+    unsafe extern "C" fn publish(context: Slot, miss_path: *const bounds::Clause, delayed: u32) {
         let replay = unsafe { &mut *context.cast::<Self>() };
         replay.read.delayed |= delayed != 0;
-        let miss_path;
-        let (written, unwritten) = if let Some(miss) = unsafe { miss.as_ref() } {
-            miss_path = bounds::Clause::either(replay.unwritten(), miss);
+        let (written, unwritten) = if let Some(miss_path) = unsafe { miss_path.as_ref() } {
             // The incoming sources already have their selected write paths.
-            (None, &miss_path)
+            (None, miss_path)
         } else {
             (Some(replay.write.when.path(true)), replay.write.when.path(false))
         };

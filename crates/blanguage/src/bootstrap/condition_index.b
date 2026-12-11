@@ -172,31 +172,33 @@ u64 hash_fact_key(address key) on cpu {
     return h ^ (h >> 31u64);
 }
 
-u64 hash_condition_shape(NodeFields shape) on cpu {
-    if (shape.kind == NodeKind::Impossible) { return 0x9e3779b97f4a7c15u64; }
-    if (shape.kind == NodeKind::Facts) {
-        OrderedTree tree = unsafe_position<OrderedTree>(shape.facts);
-        u64 count = tree.count;
-        if (count == 0u64) { return 0x517cc1b727220a95u64; }
-        u64 base = address_bits(tree.records) + size_of<OrderedNode>();
-        if (count == 1u64) {
-            u64 kh = hash_fact_key(unsafe_address(base));
-            u64 h = (0x517cc1b727220a95u64 ^ kh) * 0xbf58476d1ce4e5b9u64;
-            return h ^ (h >> 31u64);
-        }
-        u64 stride = size_of<OrderedNode>() + size_of<FactKey>();
-        u64 sum = 0u64;
-        u64 x = 0u64;
-        u64 i = 0u64;
-        while (i < count) {
-            u64 kh = hash_fact_key(unsafe_address(base + i * stride));
-            sum += kh;
-            x ^= kh;
-            i += 1u64;
-        }
-        u64 h = (0x517cc1b727220a95u64 ^ count ^ sum ^ (x * 0x9e3779b97f4a7c15u64)) * 0xbf58476d1ce4e5b9u64;
+u64 hash_facts_tree(address facts) on cpu {
+    OrderedTree tree = unsafe_position<OrderedTree>(facts);
+    u64 count = tree.count;
+    if (count == 0u64) { return 0x517cc1b727220a95u64; }
+    u64 base = address_bits(tree.records) + size_of<OrderedNode>();
+    if (count == 1u64) {
+        u64 kh = hash_fact_key(unsafe_address(base));
+        u64 h = (0x517cc1b727220a95u64 ^ kh) * 0xbf58476d1ce4e5b9u64;
         return h ^ (h >> 31u64);
     }
+    u64 stride = size_of<OrderedNode>() + size_of<FactKey>();
+    u64 sum = 0u64;
+    u64 x = 0u64;
+    u64 i = 0u64;
+    while (i < count) {
+        u64 kh = hash_fact_key(unsafe_address(base + i * stride));
+        sum += kh;
+        x ^= kh;
+        i += 1u64;
+    }
+    u64 h = (0x517cc1b727220a95u64 ^ count ^ sum ^ (x * 0x9e3779b97f4a7c15u64)) * 0xbf58476d1ce4e5b9u64;
+    return h ^ (h >> 31u64);
+}
+
+u64 hash_condition_shape(NodeFields shape) on cpu {
+    if (shape.kind == NodeKind::Impossible) { return 0x9e3779b97f4a7c15u64; }
+    if (shape.kind == NodeKind::Facts) { return hash_facts_tree(shape.facts); }
     u64 h = u64(u32(shape.kind)) ^ (shape.first * 0x9e3779b97f4a7c15u64) ^ (shape.second * 0xbf58476d1ce4e5b9u64);
     h = (h ^ (h >> 30u64)) * 0x94d049bb133111ebu64;
     return h ^ (h >> 31u64);
@@ -463,23 +465,15 @@ extern "C" usize intern_contract_decision(address tree,ContractDecision value) o
         if (slot.value == 0u64) {
             let cells_bytes = value.count * size_of<ContractDecisionCell>();
             address arena = unsafe_position<DecisionIndex>(index_owner).arena;
-            address saved = address();
-            if (owned_var) {
-                saved = scratch_alloc(arena, size_of<ContractDecision>() + cells_bytes);
-                address cells = unsafe_address(address_bits(saved) + size_of<ContractDecision>());
-                copy_bytes(cells, value.cells, cells_bytes);
-                unsafe_position<ContractDecision>(saved) = ContractDecision(value.variable, cells, value.count);
-            } else {
-                saved = scratch_alloc(arena, size_of<OwnedContractDecision>() + cells_bytes);
-                address variable = address_of(unsafe_position<OwnedContractDecision>(saved).variable);
-                address cells = unsafe_address(address_bits(saved) + size_of<OwnedContractDecision>());
-                copy_bytes(variable, value.variable, size_of<ContractVariableKey>());
-                copy_bytes(cells, value.cells, cells_bytes);
-                unsafe_position<OwnedContractDecision>(saved).decision = ContractDecision(variable, cells, value.count);
-                u64 new_bits = address_bits(variable);
-                u64 new_idx = ((new_bits >> 4u64) ^ (new_bits >> 11u64)) & 127u64;
-                unsafe_position<HashSlot>(unsafe_address(cache_base + (new_idx << 4u64))) = HashSlot(new_bits, var_hash);
-            }
+            address saved = scratch_alloc(arena, size_of<OwnedContractDecision>() + cells_bytes);
+            address variable = address_of(unsafe_position<OwnedContractDecision>(saved).variable);
+            address cells = unsafe_address(address_bits(saved) + size_of<OwnedContractDecision>());
+            copy_bytes(variable, value.variable, size_of<ContractVariableKey>());
+            copy_bytes(cells, value.cells, cells_bytes);
+            unsafe_position<OwnedContractDecision>(saved).decision = ContractDecision(variable, cells, value.count);
+            u64 new_bits = address_bits(variable);
+            u64 new_idx = ((new_bits >> 4u64) ^ (new_bits >> 11u64)) & 127u64;
+            unsafe_position<HashSlot>(unsafe_address(cache_base + (new_idx << 4u64))) = HashSlot(new_bits, var_hash);
 
             if (rows.count == rows.capacity) {
                 u64 new_cap = rows.capacity == 0u64 ? 32u64 : rows.capacity * 2u64;

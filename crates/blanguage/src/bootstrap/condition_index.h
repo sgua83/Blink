@@ -38,4 +38,5 @@ extern "C" usize intern_contract_decision(address tree,ContractDecision value) o
 extern "C" ContractDecision contract_decision_at(address tree,usize node) on cpu;
 extern "C" void drop_contract_decisions(address tree) on cpu;
 
+u64 hash_facts_tree(address facts) on cpu;
 NodeFields condition_fields(ConditionNodes nodes,usize index) on compute;

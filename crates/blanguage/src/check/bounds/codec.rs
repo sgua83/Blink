@@ -529,9 +529,10 @@ impl Drop for TraversalStack {
 // A source edge owns its established path. Reads may also supply an independent
 // exclusion path from their execution or write history.
 #[derive(Clone)]
+#[repr(C, u32)]
 pub(crate) enum RelationPath {
-    Guard(Clause),
-    Cases(Condition),
+    Guard(Clause) = 0,
+    Cases(Condition) = 1,
 }
 
 impl RelationPath {

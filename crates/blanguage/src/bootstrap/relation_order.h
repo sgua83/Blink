@@ -23,18 +23,18 @@ enum ReadReplayCoverage:u32 { Disjoint=0; Partial=1; Complete=2; Delayed=3; };
 struct ReadReplayField { usize value; ReadReplayCoverage coverage; };
 
 extern "C" u32 replay_initial_write(address context, address path, RelationTargets targets, WalkSlice fields,
-    address when, u32 publish, cfn<u32,address,address,u32> match_target,
+    address when, address earlier, u32 publish, cfn<u32,address,address,u32> match_target,
     cfn<ReadReplayField,address,address,usize,address> field_at, cfn<void,address,usize,address> emit,
-    cfn<void,address,address,address,address> advance, cfn<u32,address> query) on cpu
-    requires nonzero(match_target) requires nonzero(field_at) requires nonzero(emit) requires nonzero(advance)
+    cfn<u32,address> query) on cpu
+    requires nonzero(match_target) requires nonzero(field_at) requires nonzero(emit)
     requires nonzero(query);
 
-extern "C" u32 replay_content_write(address context, address path, address written, WalkSlice fields,
-    cfn<u32,address> bound, cfn<RelationTargets,address> read_targets,
+extern "C" u32 replay_content_write(address context, address path, address when, RelationTargets targets,
+    WalkSlice fields, cfn<u32,address> bound,
     cfn<u32,address,address,address,u32> match_target, cfn<ReadReplayField,address,address,usize,address> field_at,
     cfn<u32,address,usize,address> add, cfn<void,address,address,u32> publish,
     cfn<u32,address> query) on cpu
-    requires nonzero(bound) requires nonzero(read_targets) requires nonzero(match_target) requires nonzero(field_at)
+    requires nonzero(bound) requires nonzero(match_target) requires nonzero(field_at)
     requires nonzero(add) requires nonzero(publish) requires nonzero(query);
 
 struct CarriedScope {
@@ -96,13 +96,13 @@ struct ContentWriteSite {
     usize call;
 };
 
-extern "C" void prepare_content_history(WalkSlice uses, WalkSlice calls, usize call_stride, usize call_memory,
-    usize call_deferred, address context, cfn<MemoryUseFacts,address,usize> usage,
-    cfn<void,address,ContentWriteSite> append) on cpu
-    requires nonzero(usage) requires nonzero(append);
+extern "C" WalkSlice prepare_content_history(WalkSlice uses, WalkSlice calls, usize call_stride, usize call_memory,
+    usize call_deferred, cfn<MemoryUseFacts,address,usize> usage) on cpu
+    requires nonzero(usage);
 
-extern "C" void visit_content_history(WalkSlice history, usize limit, address context,
-    cfn<void,address,ContentWriteSite> project) on cpu requires nonzero(project);
+extern "C" void drop_content_history(WalkSlice history) on cpu;
+
+extern "C" usize content_history_prefix(WalkSlice history, usize limit) on cpu;
 
 extern "C" void collect_stored_returns(WalkSlice uses, address context,
     cfn<u32,address,usize> marked, cfn<void,address,usize> accept) on cpu
@@ -116,8 +116,12 @@ struct ExitEvent {
     usize end;
 };
 
-extern "C" void visit_exit_writes(WalkSlice events, usize memory, address context,
-    cfn<void,address,usize,usize,usize> visit) on cpu requires nonzero(visit);
+struct ExitWriteRange {
+    usize first;
+    usize start;
+};
+
+extern "C" ExitWriteRange exit_write_range(WalkSlice events, usize memory) on cpu;
 
 extern "C" void collect_address_captures(WalkSlice snapshots, usize snapshot_stride, usize scalar_offset,
     address index, address path, address context, cfn<u32,address,usize,address> candidate,
