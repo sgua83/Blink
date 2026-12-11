@@ -65,13 +65,14 @@ StageSyntax inspect_stage(SignatureNode source) on cpu {
     }
     return syntax;
 }
-extern "C" StageDispatch impl_advance_stage_sequence(inout u32 started, u32 returned, address context, StageSequenceHost host)
-    on cpu requires nonzero(host.next) requires nonzero(host.begin) requires nonzero(host.outputs) {
+extern "C" StageDispatch impl_advance_stage_sequence(inout u32 started, u32 returned, address context,
+    cfn<StageSequenceSource,address> next_fn, cfn<void,address> begin, cfn<void,address> outputs)
+    on cpu requires nonzero(next_fn) requires nonzero(begin) requires nonzero(outputs) {
     if (returned != 0) { return StageDispatch(0,empty_stage_syntax()); }
-    if (started != 0) { host.outputs(context); }
-    let next = host.next(context);
+    if (started != 0) { outputs(context); }
+    let next = next_fn(context);
     if (next.present == 0) { return StageDispatch(0,empty_stage_syntax()); }
-    host.begin(context);
+    begin(context);
     started = 1;
     return StageDispatch(1,inspect_stage(next.source));
 }

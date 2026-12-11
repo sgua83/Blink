@@ -11,8 +11,6 @@ extern "C" Cursor start() on cpu { return impl_start(); }
 extern "C" BeginStep begin_step(Cursor state,BeginFacts facts) on cpu { return impl_begin_step(state, facts); }
 extern "C" SequenceStep sequence_step(Cursor state,u64 count,u32 possible,u32 continuing) on cpu { return impl_sequence_step(state, count, possible, continuing); }
 extern "C" FinishStep finish_step(Cursor state,FinishFacts facts) on cpu { return impl_finish_step(state, facts); }
-extern "C" u32 allocate_written(address context,WrittenHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.allocate) requires nonzero(host.finish) { return impl_allocate_written(context, host); }
 extern "C" u64 parameter(u64 count,address context,cfn<u32,address,u64> equal) on cpu requires nonzero(equal) { return impl_parameter(count, context, equal); }
 extern "C" BranchStep branch_step(BranchCursor cursor,BranchFacts facts) on cpu { return impl_branch_step(cursor, facts); }
 extern "C" void selection_merge(SelectionMergeInput input,SelectionMergeHost host) on cpu
@@ -74,7 +72,6 @@ extern "C" LexicalStep lexical_block_step(Cursor cursor,u64 count,u32 continuing
 extern "C" SourceStatementStep source_statement_step(LocalCursor cursor,SignatureNode source,SourceStatementFacts facts) on cpu { return impl_source_statement_step(cursor, source, facts); }
 extern "C" ReadPlaceStep read_place_step(Cursor cursor,ReadPlaceFacts facts) on cpu { return impl_read_place_step(cursor, facts); }
 extern "C" NameValueStep name_value_step(LocalCursor cursor,NameValueFacts facts) on cpu { return impl_name_value_step(cursor, facts); }
-extern "C" u32 source_is_place(SignatureNode source,SourcePlaceQueryHost host) on cpu requires nonzero(host.binding) { return impl_source_is_place(source, host); }
 extern "C" WritePlaceStep write_place_step(Cursor cursor,WritePlaceFacts facts) on cpu { return impl_write_place_step(cursor, facts); }
 extern "C" WritableStorage writable_storage(u32 kind,u32 access,u32 current) on cpu { return impl_writable_storage(kind, access, current); }
 extern "C" MutablePlaceStep mutable_place_step(MutablePlaceCursor cursor,MutablePlaceFacts facts) on cpu { return impl_mutable_place_step(cursor, facts); }
@@ -104,8 +101,6 @@ extern "C" DatasetProjection dataset_projection(SignatureNode source,DatasetProj
 extern "C" u32 dataset_element_words(u32 base,address components,u64 count,usize stride,usize byte_offset,address output,u32 access,u32 requested) on cpu { return impl_dataset_element_words(base, components, count, stride, byte_offset, output, access, requested); }
 extern "C" StageRootRequest route_stage_root(SignatureNode source, address context, cfn<u32,address,StageRootQuery,Text> query)
     on cpu requires nonzero(query) { return impl_route_stage_root(source, context, query); }
-extern "C" StageDispatch advance_stage_sequence(inout u32 started, u32 returned, address context, StageSequenceHost host)
-    on cpu requires nonzero(host.next) requires nonzero(host.begin) requires nonzero(host.outputs) { return impl_advance_stage_sequence(started, returned, context, host); }
 extern "C" StageControlRequest advance_stage_control(inout StageControlCursor cursor, StageSyntax syntax,
     inout StageControlFacts facts, address context, cfn<u32,address,StageControlAction,u32,u64,inout<StageControlFacts>> apply)
     on cpu requires nonzero(apply) { return impl_advance_stage_control(cursor, syntax, facts, context, apply); }
@@ -137,7 +132,6 @@ extern "C" u32 value_kernel_signature(SignatureNode declaration,u32 invocation,u
 extern "C" ValueKernelStep advance_value_kernel(inout ValueCursor cursor, inout ValueKernelFacts facts,
     address context, cfn<u32,address,ValueKernelStep,inout<ValueKernelFacts>> apply) on cpu requires nonzero(apply) { return impl_advance_value_kernel(cursor, facts, context, apply); }
 extern "C" CollectiveFieldSyntax collective_field_syntax(SignatureNode source) on cpu { return impl_collective_field_syntax(source); }
-extern "C" u32 collective_project(SignatureNode source,address context,CollectiveProjectionHost host) on cpu requires nonzero(host.root) requires nonzero(host.field) { return impl_collective_project(source, context, host); }
 extern "C" CollectivePrefixInput collective_prefix_input(SignatureNode source) on cpu { return impl_collective_prefix_input(source); }
 extern "C" u32 collective_read_access(u32 access,u64 components,address context,cfn<u32,address,u64> initialized) on cpu requires nonzero(initialized) { return impl_collective_read_access(access, components, context, initialized); }
 extern "C" NumericStep advance_numeric(ValueKind kind, CollectiveOperator operation, inout LocalCursor cursor, inout NumericFacts facts,
@@ -155,7 +149,6 @@ extern "C" u64 tile_find_input(u64 count,u64 binding,u32 word,address context,cf
 extern "C" TileWidthStep tile_width_step(LocalCursor cursor,TileWidthFacts facts) on cpu { return impl_tile_width_step(cursor, facts); }
 extern "C" TilePublishStep tile_publish_step(LocalCursor cursor,TilePublishFacts facts) on cpu { return impl_tile_publish_step(cursor, facts); }
 extern "C" TileCollectiveStep tile_collective_step(CollectiveOperator operation,LocalCursor cursor,TileCollectiveFacts facts) on cpu { return impl_tile_collective_step(operation, cursor, facts); }
-extern "C" u32 tile_project(SignatureNode source,address context,TileProjectionHost host) on cpu requires nonzero(host.root) requires nonzero(host.member) requires nonzero(host.invalid) { return impl_tile_project(source, context, host); }
 extern "C" u32 tile_root(u32 function,u32 cooperative,u64 root,u64 depth) on cpu { return impl_tile_root(function, cooperative, root, depth); }
 extern "C" u32 tile_barrier_allowed(u64 arguments,u32 root,u64 tiles) on cpu { return impl_tile_barrier_allowed(arguments, root, tiles); }
 extern "C" TileLowerStep tile_lower_step(LocalCursor cursor,TileLowerFacts facts) on cpu { return impl_tile_lower_step(cursor, facts); }

@@ -36,13 +36,13 @@ struct FinishFacts {
  u64 slots;u64 scalars;u64 guards;
 };
 struct WrittenItem {u32 present;u32 kind;u64 fields;};
-struct WrittenHost {cfn<WrittenItem,address> next;cfn<void,address,u64> allocate;cfn<void,address> finish;};
 extern "C" Cursor impl_start() on cpu;
 extern "C" BeginStep impl_begin_step(Cursor state,BeginFacts facts) on cpu;
 extern "C" SequenceStep impl_sequence_step(Cursor state,u64 count,u32 possible,u32 continuing) on cpu;
 extern "C" FinishStep impl_finish_step(Cursor state,FinishFacts facts) on cpu;
-extern "C" u32 impl_allocate_written(address context,WrittenHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.allocate) requires nonzero(host.finish);
+extern "C" u32 impl_allocate_written(address context,
+ cfn<WrittenItem,address> next,cfn<void,address,u64> allocate,cfn<void,address> finish) on cpu
+ requires nonzero(next) requires nonzero(allocate) requires nonzero(finish);
 extern "C" u64 impl_parameter(u64 count,address context,cfn<u32,address,u64> equal) on cpu requires nonzero(equal);
 struct BranchCursor { u32 phase; };
 struct BranchFacts { u32 truth; u32 outer_control; u32 condition_uniform; u32 yes_live; u32 no_live; };

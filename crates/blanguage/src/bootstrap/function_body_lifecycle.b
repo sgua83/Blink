@@ -375,14 +375,15 @@ extern "C" FinishStep impl_finish_step(Cursor state,FinishFacts facts) on cpu {
  if(c.phase==41){c.phase=42;if(facts.top!=0){return FinishStep(c,FinishNeed::Publish);}}
  return FinishStep(c,FinishNeed::Complete);
 }
-extern "C" u32 impl_allocate_written(address context,WrittenHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.allocate) requires nonzero(host.finish) {
+extern "C" u32 impl_allocate_written(address context,
+ cfn<WrittenItem,address> next,cfn<void,address,u64> allocate,cfn<void,address> finish) on cpu
+ requires nonzero(next) requires nonzero(allocate) requires nonzero(finish) {
  u32 consumer=0;
  while(true){
-  WrittenItem item=host.next(context);if(item.present==0){return consumer;}
+  WrittenItem item=next(context);if(item.present==0){return consumer;}
   if(item.kind!=2){consumer=1;}
-  u64 index=0u64;while(index<item.fields){host.allocate(context,index);index+=1u64;}
-  host.finish(context);
+  u64 index=0u64;while(index<item.fields){allocate(context,index);index+=1u64;}
+  finish(context);
  }
 }
 extern "C" u64 impl_parameter(u64 count,address context,cfn<u32,address,u64> equal) on cpu requires nonzero(equal) {

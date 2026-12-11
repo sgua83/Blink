@@ -44,17 +44,15 @@ struct NamedStep {NamedCursor cursor;NamedNeed need;};
 extern "C" NamedStep named_reference_step(NamedCursor cursor,NamedFacts facts) on cpu;
 struct ReferenceContract {u32 present;u32 kind;u32 predicate;address name;address condition;};
 struct ReferenceCondition {u32 kind;address name;address left;address right;};
-struct ReferenceHost {
- cfn<ReferenceContract,address> next;
- cfn<void,address> append;
- cfn<Text,address,u64> parameter;
- cfn<Text,address> name;
- cfn<void,address,Text,u64> rename;
- cfn<ReferenceCondition,address> condition;
-};
-extern "C" void reference_contracts(address context,u64 parameters,ReferenceHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.append) requires nonzero(host.parameter)
- requires nonzero(host.name) requires nonzero(host.rename) requires nonzero(host.condition);
+extern "C" void reference_contracts(address context,u64 parameters,
+ cfn<ReferenceContract,address> next,
+ cfn<void,address> append,
+ cfn<Text,address,u64> parameter,
+ cfn<Text,address> name,
+ cfn<void,address,Text,u64> rename,
+ cfn<ReferenceCondition,address> condition) on cpu
+ requires nonzero(next) requires nonzero(append) requires nonzero(parameter)
+ requires nonzero(name) requires nonzero(rename) requires nonzero(condition);
 struct AddressCursor {u32 phase;};
 struct AddressFacts {u32 cpu;u32 application;u32 external;u32 declaration;};
 enum AddressNeed:u32 {BadTarget=0;Application=1;Signature=2;ExternalKind=3;ExternalTarget=4;NativeTarget=5;Emit=7;Declaration=8;Reference=9;Complete=10;};

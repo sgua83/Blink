@@ -155,8 +155,8 @@ bool reference_same_text(Text left,Text right) on cpu {
  while(i<left.length){if(unsafe_position<u8>(unsafe_address(address_bits(left.bytes)+i))!=unsafe_position<u8>(unsafe_address(address_bits(right.bytes)+i))){return false;}i+=1u64;}
  return true;
 }
-void rename_argument(address value,u64 index,u64 end,ReferenceHost host) on cpu
- requires nonzero(host.rename) {
+void rename_argument(address value,u64 index,u64 end,cfn<void,address,Text,u64> rename) on cpu
+ requires nonzero(rename) {
     array<u8,28> bytes;
     u64 storage=address_bits(address_of(bytes[0]));
     u64 begin=28u64;
@@ -171,31 +171,40 @@ void rename_argument(address value,u64 index,u64 end,ReferenceHost host) on cpu
     for(i in 0..8){
         unsafe_position<u8>(unsafe_address(storage+begin+u64(i)))=prefix[i];
     }
-    host.rename(value,Text(unsafe_address(storage+begin),28u64-begin),end);
+    rename(value,Text(unsafe_address(storage+begin),28u64-begin),end);
 }
-void reference_name(address value,address context,u64 parameters,ReferenceHost host) on cpu
- requires nonzero(host.parameter) requires nonzero(host.name) requires nonzero(host.rename) {
- Text name=host.name(value);u64 base=0u64;
+void reference_name(address value,address context,u64 parameters,
+ cfn<Text,address,u64> parameter,cfn<Text,address> read_name,cfn<void,address,Text,u64> rename) on cpu
+ requires nonzero(parameter) requires nonzero(read_name) requires nonzero(rename) {
+ Text name=read_name(value);u64 base=0u64;
  while(base<name.length){if(unsafe_position<u8>(unsafe_address(address_bits(name.bytes)+base))==u8(46)){break;}base+=1u64;}
  Text root=Text(name.bytes,base);u64 index=0u64;
- while(index<parameters){if(reference_same_text(root,host.parameter(context,index))){u64 end=base;if(base<name.length&&base+1u64==name.length){end=name.length;}rename_argument(value,index,end,host);return;}index+=1u64;}
+ while(index<parameters){if(reference_same_text(root,parameter(context,index))){u64 end=base;if(base<name.length&&base+1u64==name.length){end=name.length;}rename_argument(value,index,end,rename);return;}index+=1u64;}
 }
-void reference_condition(address value,address context,u64 parameters,ReferenceHost host) on cpu
- requires nonzero(host.parameter) requires nonzero(host.name) requires nonzero(host.rename) requires nonzero(host.condition) {
- ReferenceCondition node=host.condition(value);
- if(node.kind==0){reference_name(node.name,context,parameters,host);}
- else if(node.kind==3 || node.kind==4){reference_condition(node.left,context,parameters,host);}
- else if(node.kind==5){reference_condition(node.left,context,parameters,host);reference_condition(node.right,context,parameters,host);}
+void reference_condition(address value,address context,u64 parameters,
+ cfn<Text,address,u64> parameter,cfn<Text,address> read_name,cfn<void,address,Text,u64> rename,
+ cfn<ReferenceCondition,address> condition) on cpu
+ requires nonzero(parameter) requires nonzero(read_name) requires nonzero(rename) requires nonzero(condition) {
+ ReferenceCondition node=condition(value);
+ if(node.kind==0){reference_name(node.name,context,parameters,parameter,read_name,rename);}
+ else if(node.kind==3 || node.kind==4){reference_condition(node.left,context,parameters,parameter,read_name,rename,condition);}
+ else if(node.kind==5){reference_condition(node.left,context,parameters,parameter,read_name,rename,condition);reference_condition(node.right,context,parameters,parameter,read_name,rename,condition);}
 }
-extern "C" void reference_contracts(address context,u64 parameters,ReferenceHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.append) requires nonzero(host.parameter)
- requires nonzero(host.name) requires nonzero(host.rename) requires nonzero(host.condition) {
- ReferenceContract value=host.next(context);
+extern "C" void reference_contracts(address context,u64 parameters,
+ cfn<ReferenceContract,address> next,
+ cfn<void,address> append,
+ cfn<Text,address,u64> parameter,
+ cfn<Text,address> name,
+ cfn<void,address,Text,u64> rename,
+ cfn<ReferenceCondition,address> condition) on cpu
+ requires nonzero(next) requires nonzero(append) requires nonzero(parameter)
+ requires nonzero(name) requires nonzero(rename) requires nonzero(condition) {
+ ReferenceContract value=next(context);
  while(value.present!=0){
-  if(value.predicate==1&&value.kind==0){reference_name(value.name,context,parameters,host);host.append(context);}
-  else if(value.predicate==2&&value.kind==1){host.append(context);}
-  else if(value.predicate==3){reference_name(value.name,context,parameters,host);reference_condition(value.condition,context,parameters,host);host.append(context);}
-  value=host.next(context);
+  if(value.predicate==1&&value.kind==0){reference_name(value.name,context,parameters,parameter,name,rename);append(context);}
+  else if(value.predicate==2&&value.kind==1){append(context);}
+  else if(value.predicate==3){reference_name(value.name,context,parameters,parameter,name,rename);reference_condition(value.condition,context,parameters,parameter,name,rename,condition);append(context);}
+  value=next(context);
  }
 }
 extern "C" AddressStep address_value_step(AddressCursor cursor,AddressFacts facts) on cpu {

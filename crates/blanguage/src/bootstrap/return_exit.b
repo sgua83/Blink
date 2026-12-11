@@ -36,11 +36,12 @@ extern "C" OutputSelection select_output(address context,usize index,usize count
     return OutputSelection(at,OutputKind::End,0);
 }
 
-extern "C" u32 check_element_guards(address context,usize count,GuardHost host) on cpu
-    requires nonzero(host.advance) requires nonzero(host.initialized) requires nonzero(host.defer) {
+extern "C" u32 check_element_guards(address context,usize count,
+    cfn<u32,address> advance,cfn<u32,address> initialized,cfn<u32,address> defer) on cpu
+    requires nonzero(advance) requires nonzero(initialized) requires nonzero(defer) {
     usize at=0u64;
     while(at<count){
-        if(host.advance(context)!=0 && host.initialized(context)==0 && host.defer(context)==0){return 0;}
+        if(advance(context)!=0 && initialized(context)==0 && defer(context)==0){return 0;}
         at+=1u64;
     }
     return 1;
@@ -244,23 +245,28 @@ usize emit_origin_identity(NativeEmitter code) on cpu
     return register;
 }
 
-extern "C" void task_return_origin(NativeEmitter code, TaskOriginInput input, TaskOriginHost host) on cpu
-    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(host.input)
-    requires nonzero(host.next) requires nonzero(host.guard) requires nonzero(host.bind)
-    requires nonzero(host.store) {
+extern "C" void task_return_origin(NativeEmitter code, TaskOriginInput input, address context,
+    cfn<u32,address,usize> read_input,
+    cfn<TaskOriginSource,address,u32> next,
+    cfn<TaskOriginGuard,address,address> guard_fn,
+    cfn<void,address,address,address,usize> bind,
+    cfn<void,address,usize,u32,usize> store) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(read_input)
+    requires nonzero(next) requires nonzero(guard_fn) requires nonzero(bind)
+    requires nonzero(store) {
     bool select = input.open == 0 && input.active > 1u64;
     bool direct = true;
     if (select) {
         usize index = 0u64;
         while (index < input.active && direct) {
-            direct = host.input(host.context, index) != 0;
+            direct = read_input(context, index) != 0;
             index += 1u64;
         }
     }
 
     usize exit = emit_origin_identity(code);
     usize result = exit;
-    TaskOriginSource source = host.next(host.context, u32(select));
+    TaskOriginSource source = next(context, u32(select));
     while (source.source != address()) {
         usize origin = exit;
         if (select && source.active != 0) {
@@ -268,15 +274,15 @@ extern "C" void task_return_origin(NativeEmitter code, TaskOriginInput input, Ta
             if (direct) {
                 guard = TaskOriginGuard(1, emit_comparison(code, u8(0), input.register, source.input));
             } else {
-                guard = host.guard(host.context, source.source);
+                guard = guard_fn(context, source.source);
             }
             if (guard.present != 0) {
                 origin = emit_origin_identity(code);
                 result = emit_select_word(code, guard.register, origin, result);
             }
         }
-        host.bind(host.context, source.source, source.path, origin);
-        source = host.next(host.context, u32(select));
+        bind(context, source.source, source.path, origin);
+        source = next(context, u32(select));
     }
-    host.store(host.context, input.index, u32(input.slot) * 4, result);
+    store(context, input.index, u32(input.slot) * 4, result);
 }

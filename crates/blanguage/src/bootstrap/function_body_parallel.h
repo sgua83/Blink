@@ -14,13 +14,9 @@ enum StageForm:u32 { Invalid=0; Parallel=1; Expression=2; Let=3; If=4; For=5; Re
 struct StageSyntax { StageForm form; Text name; u64 expression; Optional<u64> extra; Slice body; Slice alternate; };
 struct StageSequenceSource { u32 present; SignatureNode source; };
 struct StageDispatch { u32 present; StageSyntax syntax; };
-struct StageSequenceHost {
-    cfn<StageSequenceSource,address> next;
-    cfn<void,address> begin;
-    cfn<void,address> outputs;
-};
-extern "C" StageDispatch impl_advance_stage_sequence(inout u32 started, u32 returned, address context, StageSequenceHost host)
-    on cpu requires nonzero(host.next) requires nonzero(host.begin) requires nonzero(host.outputs);
+extern "C" StageDispatch impl_advance_stage_sequence(inout u32 started, u32 returned, address context,
+    cfn<StageSequenceSource,address> next_fn, cfn<void,address> begin, cfn<void,address> outputs)
+    on cpu requires nonzero(next_fn) requires nonzero(begin) requires nonzero(outputs);
 enum StageControlPhase:u32 { Start=0; Annotation=1; LetValue=2; Condition=3; IfBody=4; First=5; Last=6; Iteration=7; };
 struct StageControlCursor { StageControlPhase phase; u32 index; u32 last; };
 struct StageControlFacts { u32 literal; u32 same_type; u32 bits; u32 returned; };

@@ -25,8 +25,9 @@ struct TileCollectiveFacts {u64 arguments;u32 root;u32 atomic;u32 input;u32 nume
 enum TileCollectiveNeed:u32 {View=0;Read=1;Type=2;CommonProof=3;SumProof=4;Publish=5;BadRoot=6;BadAtomic=7;BadType=8;};
 struct TileCollectiveStep {LocalCursor cursor;TileCollectiveNeed need;};
 extern "C" TileCollectiveStep impl_tile_collective_step(CollectiveOperator operation,LocalCursor cursor,TileCollectiveFacts facts) on cpu;
-struct TileProjectionHost {cfn<u32,address,u64,Text> root;cfn<u32,address,u64,Text> member;cfn<u32,address,u64> invalid;};
-extern "C" u32 impl_tile_project(SignatureNode source,address context,TileProjectionHost host) on cpu requires nonzero(host.root) requires nonzero(host.member) requires nonzero(host.invalid);
+extern "C" u32 impl_tile_project(SignatureNode source,address context,
+ cfn<u32,address,u64,Text> root,cfn<u32,address,u64,Text> member,cfn<u32,address,u64> invalid) on cpu
+ requires nonzero(root) requires nonzero(member) requires nonzero(invalid);
 extern "C" u32 impl_tile_root(u32 function,u32 cooperative,u64 root,u64 depth) on cpu;
 extern "C" u32 impl_tile_barrier_allowed(u64 arguments,u32 root,u64 tiles) on cpu;
 struct TileLowerFacts {u32 present;u32 actual;u32 fixed;};

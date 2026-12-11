@@ -1,5 +1,7 @@
 module bootstrap.function_body_diagnostics;
 import bootstrap.names;
+import bootstrap.stage_diagnostics;
+import bootstrap.check_surface_diagnostics;
 import blink.windows.native_rows;
 
 void emit_static<const N:u32>(address context, cfn<void,address,u32,NameBytes> emit, u32 code, read array<u8,N> text) on cpu
@@ -181,10 +183,12 @@ void format_body_constant(u32 status, NameBytes name, address context, cfn<void,
 }
 
 extern "C" void format_body_diagnostic(
-    u32 domain, u32 status, NameBytes name, address context,
+    u32 domain, u32 status, NameBytes name, NameBytes extra, address context,
     cfn<void,address,u32,NameBytes> emit) on cpu
     requires nonzero(emit) {
     if (domain == 0) { format_body_place(status, name, context, emit); return; }
     if (domain == 1) { format_body_invocation(status, name, context, emit); return; }
-    format_body_constant(status, name, context, emit);
+    if (domain == 2) { format_body_constant(status, name, context, emit); return; }
+    if (domain < 7) { format_stage_diagnostic(domain, status, name, extra, context, emit); return; }
+    format_surface_diagnostic(domain, status, name, context, emit);
 }

@@ -224,11 +224,11 @@ extern "C" NameValueStep impl_name_value_step(LocalCursor cursor,NameValueFacts 
  if(c.phase==4){if(facts.present==0){return NameValueStep(c,NameValueNeed::Unknown);}c.phase=5;return NameValueStep(c,NameValueNeed::FunctionKind);}
  return NameValueStep(c,facts.constant!=0 ? NameValueNeed::ModuleConstant : NameValueNeed::Unknown);
 }
-extern "C" u32 impl_source_is_place(SignatureNode source,SourcePlaceQueryHost host) on cpu requires nonzero(host.binding) {
+extern "C" u32 impl_source_is_place(SignatureNode source,address context,cfn<u32,address,Text> ensures memory(read) binding) on cpu requires nonzero(binding) {
  u64 offset=source.offset;
  while(true){ExprNode expression=binding_node<ExprNode>(source.storage.nodes,offset);
   match(expression.kind){
-   ExprKind::Name(name){u32 kind=host.binding(host.context,name);return kind==1||kind==2||kind==3||kind==5 ? 1 : 0;}
+   ExprKind::Name(name){u32 kind=binding(context,name);return kind==1||kind==2||kind==3||kind==5 ? 1 : 0;}
    ExprKind::Member(value){offset=value.base.offset;}
    ExprKind::Index(unused){return 1;}
    ExprKind::Specialize(value){address bytes=binding_at(value.name.kind==0 ? source.storage.source : source.storage.text,value.name.range.start);return local_spelling(bytes,value.name.range.end-value.name.range.start,"unsafe_position") ? 1 : 0;}

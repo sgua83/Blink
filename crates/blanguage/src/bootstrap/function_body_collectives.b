@@ -116,25 +116,26 @@ extern "C" CollectiveFieldSyntax impl_collective_field_syntax(SignatureNode sour
  }
  return result;
 }
-extern "C" u32 impl_collective_project(SignatureNode source,address context,CollectiveProjectionHost host) on cpu requires nonzero(host.root) requires nonzero(host.field) {
+extern "C" u32 impl_collective_project(SignatureNode source,address context,
+ cfn<u32,address,u64> root,cfn<u32,address,Text> field) on cpu requires nonzero(root) requires nonzero(field) {
  ExprNode expression=binding_node<ExprNode>(source.storage.nodes,source.offset);
  match(expression.kind){
- ExprKind::Member(value){if(impl_collective_project(SignatureNode(source.storage,value.base.offset),context,host)==0){return 0;}return host.field(context,value.field);}
- ExprKind::Number(unused){return host.root(context,source.offset);}
- ExprKind::StaticU32(unused){return host.root(context,source.offset);}
- ExprKind::Bool(unused){return host.root(context,source.offset);}
- ExprKind::Name(unused){return host.root(context,source.offset);}
- ExprKind::Index(unused){return host.root(context,source.offset);}
- ExprKind::Call(unused){return host.root(context,source.offset);}
- ExprKind::Invoke(unused){return host.root(context,source.offset);}
- ExprKind::Construct(unused){return host.root(context,source.offset);}
- ExprKind::Specialize(unused){return host.root(context,source.offset);}
- ExprKind::FunctionRef(unused){return host.root(context,source.offset);}
- ExprKind::Cooperate(unused){return host.root(context,source.offset);}
- ExprKind::Target(unused){return host.root(context,source.offset);}
- ExprKind::Unary(unused){return host.root(context,source.offset);}
- ExprKind::Binary(unused){return host.root(context,source.offset);}
- ExprKind::Select(unused){return host.root(context,source.offset);}
+ ExprKind::Member(value){if(impl_collective_project(SignatureNode(source.storage,value.base.offset),context,root,field)==0){return 0;}return field(context,value.field);}
+ ExprKind::Number(unused){return root(context,source.offset);}
+ ExprKind::StaticU32(unused){return root(context,source.offset);}
+ ExprKind::Bool(unused){return root(context,source.offset);}
+ ExprKind::Name(unused){return root(context,source.offset);}
+ ExprKind::Index(unused){return root(context,source.offset);}
+ ExprKind::Call(unused){return root(context,source.offset);}
+ ExprKind::Invoke(unused){return root(context,source.offset);}
+ ExprKind::Construct(unused){return root(context,source.offset);}
+ ExprKind::Specialize(unused){return root(context,source.offset);}
+ ExprKind::FunctionRef(unused){return root(context,source.offset);}
+ ExprKind::Cooperate(unused){return root(context,source.offset);}
+ ExprKind::Target(unused){return root(context,source.offset);}
+ ExprKind::Unary(unused){return root(context,source.offset);}
+ ExprKind::Binary(unused){return root(context,source.offset);}
+ ExprKind::Select(unused){return root(context,source.offset);}
 
  }
 }

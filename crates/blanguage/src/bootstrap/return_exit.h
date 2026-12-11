@@ -12,9 +12,9 @@ struct ParameterFacts {u32 dataset;u32 tile;u32 writable;u32 write;u32 binding;u
 struct OutputSelection {usize index;OutputKind kind;u32 guarded;};
 extern "C" OutputSelection select_output(address context,usize index,usize count,cfn<ParameterFacts,address,usize> describe) on cpu
     requires nonzero(describe);
-struct GuardHost {cfn<u32,address> advance;cfn<u32,address> initialized;cfn<u32,address> defer;};
-extern "C" u32 check_element_guards(address context,usize count,GuardHost host) on cpu
-    requires nonzero(host.advance) requires nonzero(host.initialized) requires nonzero(host.defer);
+extern "C" u32 check_element_guards(address context,usize count,
+    cfn<u32,address> advance,cfn<u32,address> initialized,cfn<u32,address> defer) on cpu
+    requires nonzero(advance) requires nonzero(initialized) requires nonzero(defer);
 
 enum CheckPass:u32 {Own=0;View=1;};
 extern "C" u32 check_outputs(address context,CheckPass phase,cfn<ReturnedKind,address> next,cfn<u32,address,ReturnedKind> visit) on cpu
@@ -75,17 +75,14 @@ extern "C" void selection_result(SelectionResultInput input, SelectionHost host)
 struct TaskOriginInput { usize register; usize index; usize slot; usize active; u32 open; };
 struct TaskOriginSource { address source; address path; u32 active; usize input; };
 struct TaskOriginGuard { u32 present; usize register; };
-struct TaskOriginHost {
-    address context;
-    cfn<u32,address,usize> input;
-    cfn<TaskOriginSource,address,u32> next;
-    cfn<TaskOriginGuard,address,address> guard;
-    cfn<void,address,address,address,usize> bind;
-    cfn<void,address,usize,u32,usize> store;
-};
 extern "C" usize task_origin_index(NativeEmitter code) on cpu
     requires nonzero(code.reg) requires nonzero(code.emit);
-extern "C" void task_return_origin(NativeEmitter code, TaskOriginInput input, TaskOriginHost host) on cpu
-    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(host.input)
-    requires nonzero(host.next) requires nonzero(host.guard) requires nonzero(host.bind)
-    requires nonzero(host.store);
+extern "C" void task_return_origin(NativeEmitter code, TaskOriginInput input, address context,
+    cfn<u32,address,usize> read_input,
+    cfn<TaskOriginSource,address,u32> next,
+    cfn<TaskOriginGuard,address,address> guard_fn,
+    cfn<void,address,address,address,usize> bind,
+    cfn<void,address,usize,u32,usize> store) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(read_input)
+    requires nonzero(next) requires nonzero(guard_fn) requires nonzero(bind)
+    requires nonzero(store);

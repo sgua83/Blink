@@ -67,14 +67,16 @@ extern "C" TileCollectiveStep impl_tile_collective_step(CollectiveOperator opera
  if(c.phase==4&&facts.proof!=0){result.cursor.phase=5;result.need=TileCollectiveNeed::SumProof;return result;}
  return result;
 }
-extern "C" u32 impl_tile_project(SignatureNode source,address context,TileProjectionHost host) on cpu requires nonzero(host.root) requires nonzero(host.member) requires nonzero(host.invalid) {
+extern "C" u32 impl_tile_project(SignatureNode source,address context,
+ cfn<u32,address,u64,Text> root,cfn<u32,address,u64,Text> member,cfn<u32,address,u64> invalid) on cpu
+ requires nonzero(root) requires nonzero(member) requires nonzero(invalid) {
  ExprNode expression=binding_node<ExprNode>(source.storage.nodes,source.offset);
  match(expression.kind){
- ExprKind::Name(value){return host.root(context,source.offset,value);}
- ExprKind::Member(value){if(impl_tile_project(SignatureNode(source.storage,value.base.offset),context,host)==0){return 0;}return host.member(context,source.offset,value.field);}
+ ExprKind::Name(value){return root(context,source.offset,value);}
+ ExprKind::Member(value){if(impl_tile_project(SignatureNode(source.storage,value.base.offset),context,root,member,invalid)==0){return 0;}return member(context,source.offset,value.field);}
  ExprKind::Number(unused){} ExprKind::StaticU32(unused){} ExprKind::Bool(unused){} ExprKind::Call(unused){} ExprKind::Index(unused){} ExprKind::Invoke(unused){} ExprKind::Construct(unused){} ExprKind::Specialize(unused){} ExprKind::FunctionRef(unused){} ExprKind::Cooperate(unused){} ExprKind::Target(unused){} ExprKind::Unary(unused){} ExprKind::Binary(unused){} ExprKind::Select(unused){}
  }
- return host.invalid(context,source.offset);
+ return invalid(context,source.offset);
 }
 extern "C" u32 impl_tile_root(u32 function,u32 cooperative,u64 root,u64 depth) on cpu {return (function!=0?(cooperative!=0&&root==depth):depth==1u64)?1:0;}
 extern "C" u32 impl_tile_barrier_allowed(u64 arguments,u32 root,u64 tiles) on cpu {return arguments==0u64&&root!=0&&tiles!=0u64?1:0;}

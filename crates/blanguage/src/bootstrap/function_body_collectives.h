@@ -15,11 +15,11 @@ extern "C" u32 impl_value_kernel_signature(SignatureNode declaration,u32 invocat
 extern "C" ValueKernelStep impl_advance_value_kernel(inout ValueCursor cursor, inout ValueKernelFacts facts,
     address context, cfn<u32,address,ValueKernelStep,inout<ValueKernelFacts>> apply) on cpu requires nonzero(apply);
 struct CollectiveFieldSyntax {u32 member;u32 named;Text name;};
-struct CollectiveProjectionHost {cfn<u32,address,u64> root;cfn<u32,address,Text> field;};
 enum CollectivePrefixKind:u32 {Plain=0;Arity=1;Prefix=2;WrongName=3;};
 struct CollectivePrefixInput {CollectivePrefixKind kind;u64 root;u64 count;Text name;};
 extern "C" CollectiveFieldSyntax impl_collective_field_syntax(SignatureNode source) on cpu;
-extern "C" u32 impl_collective_project(SignatureNode source,address context,CollectiveProjectionHost host) on cpu requires nonzero(host.root) requires nonzero(host.field);
+extern "C" u32 impl_collective_project(SignatureNode source,address context,
+ cfn<u32,address,u64> root,cfn<u32,address,Text> field) on cpu requires nonzero(root) requires nonzero(field);
 extern "C" CollectivePrefixInput impl_collective_prefix_input(SignatureNode source) on cpu;
 extern "C" u32 impl_collective_read_access(u32 access,u64 components,address context,cfn<u32,address,u64> initialized) on cpu requires nonzero(initialized);
 enum ValueKind:u32 {Reduce=0;Scan=1;SegmentedScan=2;SegmentedReduce=3;};

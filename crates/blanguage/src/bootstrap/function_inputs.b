@@ -166,16 +166,20 @@ DomainWorkKind domain_access_error(DomainAccessError error) on cpu {
     return DomainWorkKind::UniformAccess;
 }
 
-DomainWorkKind domain_storage_error(DomainWork work, DomainParameterHost host, u32 resolved) on cpu
-    requires nonzero(host.query) {
-    if (resolved != 0 && host.query(host.context, DomainQuery::Owns) != 0) { return DomainWorkKind::Owned; }
-    if (work.binding.view_check != 0 && host.query(host.context, DomainQuery::Views) != 0) { return DomainWorkKind::Views; }
+DomainWorkKind domain_storage_error(DomainWork work, address context,
+    cfn<u32,address,DomainQuery> ensures memory(read) query, u32 resolved) on cpu
+    requires nonzero(query) {
+    if (resolved != 0 && query(context, DomainQuery::Owns) != 0) { return DomainWorkKind::Owned; }
+    if (work.binding.view_check != 0 && query(context, DomainQuery::Views) != 0) { return DomainWorkKind::Views; }
     if (work.binding.access_error != DomainAccessError::None) { return domain_access_error(work.binding.access_error); }
     return DomainWorkKind::Done;
 }
 
-extern "C" DomainWork domain_parameters(DomainWork previous,usize count,u32 gpu,DomainParameterHost host,
-    codec.value_format::Host types) on cpu requires nonzero(host.inspect) requires nonzero(host.query) requires nonzero(host.place)
+extern "C" DomainWork domain_parameters(DomainWork previous,usize count,u32 gpu,address context,
+    cfn<DomainInputFields,address,usize> inspect,
+    cfn<u32,address,DomainQuery> ensures memory(read) query,
+    cfn<void,address,usize,DomainPlace> place,
+    codec.value_format::Host types) on cpu requires nonzero(inspect) requires nonzero(query) requires nonzero(place)
     requires nonzero(types.type_name) requires nonzero(types.argument) {
     DomainWork work = previous;
     usize index = work.index;
@@ -183,7 +187,7 @@ extern "C" DomainWork domain_parameters(DomainWork previous,usize count,u32 gpu,
     if (work.kind == DomainWorkKind::Texture || work.kind == DomainWorkKind::Dataset) { index += 1u64; }
     while (index < count) {
         if (resolved == 0) {
-            DomainInputFields input = host.inspect(host.context, index);
+            DomainInputFields input = inspect(context, index);
             Parameter form = input.bound != 0 ? input.form : parameter_form(input.source,types);
             DomainBinding binding = domain_binding(form, input.access, gpu, input.bound);
             work = DomainWork(index, DomainWorkKind::Resolve, binding, form, 0);
@@ -193,28 +197,28 @@ extern "C" DomainWork domain_parameters(DomainWork previous,usize count,u32 gpu,
                     return work;
                 }
                 if (form == Parameter::Texture) {
-                    host.place(host.context, index, DomainPlace::Texture);
+                    place(context, index, DomainPlace::Texture);
                     work.kind = DomainWorkKind::Texture;
                     return work;
                 }
-                host.place(host.context, index, DomainPlace::Acceleration);
+                place(context, index, DomainPlace::Acceleration);
                 index += 1u64;
                 continue;
             }
             if (input.layout == 0) { return work; }
         }
-        DomainWorkKind error = domain_storage_error(work, host, resolved);
+        DomainWorkKind error = domain_storage_error(work, context, query, resolved);
         if (error != DomainWorkKind::Done) {
             work.kind = error;
             return work;
         }
         if (work.form == Parameter::Dataset) {
             work.kind = DomainWorkKind::Dataset;
-            u32 size = host.query(host.context, DomainQuery::Size);
-            work.stride = align_uniform(size, host.query(host.context, DomainQuery::Alignment));
+            u32 size = query(context, DomainQuery::Size);
+            work.stride = align_uniform(size, query(context, DomainQuery::Alignment));
             return work;
         }
-        host.place(host.context, index, DomainPlace::Uniform);
+        place(context, index, DomainPlace::Uniform);
         resolved = 0;
         index += 1u64;
     }
@@ -304,24 +308,26 @@ extern "C" ProgramNeed prepare_program_input(inout u32 phase,address source,code
     return ProgramNeed::Done;
 }
 
-extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,u64 count,address context,BindingHost host,
-    codec.value_format::Host types) on cpu requires nonzero(host.parameter) requires nonzero(host.apply)
+extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,u64 count,address context,
+    cfn<address,address,u64> ensures memory(read) parameter,
+    cfn<u32,address,BindingAction,BindingCursor> apply,
+    codec.value_format::Host types) on cpu requires nonzero(parameter) requires nonzero(apply)
     requires nonzero(types.type_name) requires nonzero(types.argument) {
     if(cursor.phase==0) {
-        if(mode.application!=0&&host.apply(context,BindingAction::Frame,cursor)==0) { return BindingNeed::Failed; }
-        host.apply(context,BindingAction::Calls,cursor);
-        if(mode.cooperative!=0) { host.apply(context,BindingAction::Cooperative,cursor); }
+        if(mode.application!=0&&apply(context,BindingAction::Frame,cursor)==0) { return BindingNeed::Failed; }
+        apply(context,BindingAction::Calls,cursor);
+        if(mode.cooperative!=0) { apply(context,BindingAction::Cooperative,cursor); }
         cursor.phase=1;
     }
     if(cursor.phase==2) {
-        host.apply(context,BindingAction::Bind,cursor);
+        apply(context,BindingAction::Bind,cursor);
         cursor.data+=1u64;
         cursor.index+=1u64;
         cursor.phase=1;
     }
     if(cursor.phase==3) {
         if(cursor.form==Parameter::Tile) {
-            host.apply(context,BindingAction::Tile,cursor);
+            apply(context,BindingAction::Tile,cursor);
             cursor.index+=1u64;
             cursor.phase=1;
         } else {
@@ -335,14 +341,14 @@ extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,u64
     }
     if(cursor.phase==1) {
         while(cursor.index<count) {
-            cursor.form=parameter_form(host.parameter(context,cursor.index),types);
+            cursor.form=parameter_form(parameter(context,cursor.index),types);
             if(cursor.form==Parameter::Acceleration) {
-                host.apply(context,BindingAction::Acceleration,cursor);
-                host.apply(context,BindingAction::Bind,cursor);
+                apply(context,BindingAction::Acceleration,cursor);
+                apply(context,BindingAction::Bind,cursor);
                 cursor.acceleration+=1u64;
             } else if(cursor.form==Parameter::Texture) {
-                host.apply(context,BindingAction::Texture,cursor);
-                host.apply(context,BindingAction::Bind,cursor);
+                apply(context,BindingAction::Texture,cursor);
+                apply(context,BindingAction::Bind,cursor);
                 cursor.texture+=1u64;
             } else if(cursor.form==Parameter::Dataset) {
                 cursor.phase=2;
@@ -357,8 +363,8 @@ extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,u64
         return BindingNeed::Elements;
     }
     if(cursor.phase==5) {
-        host.apply(context,BindingAction::BindElements,cursor);
-        host.apply(context,BindingAction::Resources,cursor);
+        apply(context,BindingAction::BindElements,cursor);
+        apply(context,BindingAction::Resources,cursor);
         cursor.phase=6;
         return BindingNeed::Resolve;
     }
@@ -367,11 +373,11 @@ extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,u64
         return BindingNeed::Assume;
     }
     if(cursor.phase==7) {
-        host.apply(context,BindingAction::Arrays,cursor);
+        apply(context,BindingAction::Arrays,cursor);
         cursor.phase=8;
         return BindingNeed::Outputs;
     }
-    if(mode.application!=0&&mode.c_abi==0&&host.apply(context,BindingAction::Completions,cursor)==0) {
+    if(mode.application!=0&&mode.c_abi==0&&apply(context,BindingAction::Completions,cursor)==0) {
         return BindingNeed::Failed;
     }
     return BindingNeed::Done;
@@ -496,14 +502,16 @@ extern "C" OrdinaryNeed prepare_ordinary(u32 previous,Mode mode,CallAccess acces
     return OrdinaryNeed::Done;
 }
 
-extern "C" u32 prepare_completions(u64 first,address context,CompletionHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.publish) {
+extern "C" u32 prepare_completions(u64 first,address context,
+    cfn<CompletionFacts,address> next,
+    cfn<u32,address,CompletionSource,u64,u64> publish) on cpu
+    requires nonzero(next) requires nonzero(publish) {
     while(true) {
-        let row=host.next(context);
+        let row=next(context);
         if(row.present==0) { return 1; }
         if(row.nested!=0) {
-            if(host.publish(context,CompletionSource::Returned,first+2u64*row.parent,row.component)==0) { return 0; }
-        } else if(host.publish(context,CompletionSource::Input,row.input,0u64)==0) {
+            if(publish(context,CompletionSource::Returned,first+2u64*row.parent,row.component)==0) { return 0; }
+        } else if(publish(context,CompletionSource::Input,row.input,0u64)==0) {
             return 0;
         }
     }
@@ -515,21 +523,24 @@ extern "C" void prepare_return(u32 application,u32 c_abi,u32 has_result,address 
     }
 }
 
-extern "C" ApplicationParameterInput prepare_application_dataset(CallAccess access, ApplicationParameterHost host) on cpu
-    requires nonzero(host.frame) requires nonzero(host.register) requires nonzero(host.scope) {
+extern "C" ApplicationParameterInput prepare_application_dataset(CallAccess access, address context,
+    cfn<u32,address> frame,
+    cfn<usize,address,DatasetParameterWord> register,
+    cfn<usize,address> scope) on cpu
+    requires nonzero(frame) requires nonzero(register) requires nonzero(scope) {
     u32 owned = access == CallAccess::Value ? 1 : 0;
-    if (owned != 0 && host.frame(host.context) == 0) {
+    if (owned != 0 && frame(context) == 0) {
         return ApplicationParameterInput(0u64, 0u64, 0u64, access, 0, 0);
     }
-    usize root = host.register(host.context, DatasetParameterWord::Root);
-    usize length = host.register(host.context, DatasetParameterWord::Length);
-    usize scope = 0u64;
+    usize root = register(context, DatasetParameterWord::Root);
+    usize length = register(context, DatasetParameterWord::Length);
+    usize out_scope = 0u64;
     u32 output = 0;
     if (access == CallAccess::Write) {
-        scope = host.scope(host.context);
+        out_scope = scope(context);
         output = 1;
     }
-    return ApplicationParameterInput(root, length, scope, owned != 0 ? CallAccess::InOut : access, owned, output);
+    return ApplicationParameterInput(root, length, out_scope, owned != 0 ? CallAccess::InOut : access, owned, output);
 }
 
 extern "C" DatasetParameterRegisters dataset_parameter_registers(usize root, usize length, u32 borrowed,

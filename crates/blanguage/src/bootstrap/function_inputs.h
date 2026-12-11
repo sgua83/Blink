@@ -79,14 +79,11 @@ enum DomainWorkKind:u32 {
     Owned=5; Views=6; AccelerationAccess=7; DatasetAccess=8; UniformAccess=9;
 };
 struct DomainWork { usize index; DomainWorkKind kind; DomainBinding binding; Parameter form; u32 stride; };
-struct DomainParameterHost {
-    address context;
-    cfn<DomainInputFields,address,usize> inspect;
-    cfn<u32,address,DomainQuery> ensures memory(read) query;
-    cfn<void,address,usize,DomainPlace> place;
-};
-extern "C" DomainWork domain_parameters(DomainWork previous,usize count,u32 gpu,DomainParameterHost host,
-    codec.value_format::Host types) on cpu requires nonzero(host.inspect) requires nonzero(host.query) requires nonzero(host.place)
+extern "C" DomainWork domain_parameters(DomainWork previous,usize count,u32 gpu,address context,
+    cfn<DomainInputFields,address,usize> inspect,
+    cfn<u32,address,DomainQuery> ensures memory(read) query,
+    cfn<void,address,usize,DomainPlace> place,
+    codec.value_format::Host types) on cpu requires nonzero(inspect) requires nonzero(query) requires nonzero(place)
     requires nonzero(types.type_name) requires nonzero(types.argument);
 
 enum DomainStage:u32 { Declaration=0; Parallel=1; };
@@ -114,12 +111,10 @@ extern "C" ProgramNeed prepare_program_input(inout u32 phase,address source,code
 struct BindingCursor { u64 index; u64 data; u64 texture; u64 acceleration; u32 phase; Parameter form; };
 enum BindingAction:u32 { Frame=0; Calls=1; Cooperative=2; Acceleration=3; Texture=4; Bind=5; Tile=6; BindElements=7; Resources=8; Arrays=9; Completions=10; };
 enum BindingNeed:u32 { Failed=0; Dataset=1; Type=2; Ordinary=3; Elements=4; Resolve=5; Assume=6; Outputs=7; Done=8; };
-struct BindingHost {
-    cfn<address,address,u64> ensures memory(read) parameter;
-    cfn<u32,address,BindingAction,BindingCursor> apply;
-};
-extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,u64 count,address context,BindingHost host,
-    codec.value_format::Host types) on cpu requires nonzero(host.parameter) requires nonzero(host.apply)
+extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,u64 count,address context,
+    cfn<address,address,u64> ensures memory(read) parameter,
+    cfn<u32,address,BindingAction,BindingCursor> apply,
+    codec.value_format::Host types) on cpu requires nonzero(parameter) requires nonzero(apply)
     requires nonzero(types.type_name) requires nonzero(types.argument);
 extern "C" void resource_parameters(u64 count,address context,cfn<address,address,u64> ensures memory(read) inspect,
     cfn<void,address,u64,address> publish) on cpu requires nonzero(inspect) requires nonzero(publish);
@@ -142,26 +137,21 @@ extern "C" OrdinaryNeed prepare_ordinary(u32 previous,Mode mode,CallAccess acces
 
 struct CompletionFacts { u32 present; u32 nested; u64 parent; u64 component; u64 input; };
 enum CompletionSource:u32 { Input=0; Returned=1; };
-struct CompletionHost {
-    cfn<CompletionFacts,address> next;
-    cfn<u32,address,CompletionSource,u64,u64> publish;
-};
-extern "C" u32 prepare_completions(u64 first,address context,CompletionHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.publish);
+extern "C" u32 prepare_completions(u64 first,address context,
+    cfn<CompletionFacts,address> next,
+    cfn<u32,address,CompletionSource,u64,u64> publish) on cpu
+    requires nonzero(next) requires nonzero(publish);
 enum ReturnAction:u32 { Inspect=0; Publish=1; };
 extern "C" void prepare_return(u32 application,u32 c_abi,u32 has_result,address context,cfn<u32,address,ReturnAction> apply) on cpu
     requires nonzero(apply);
 
 enum DatasetParameterWord:u32 { Root=0; Length=1; Stride=2; Offset=3; };
 struct ApplicationParameterInput { usize root; usize length; usize scope; CallAccess access; u32 owned; u32 output; };
-struct ApplicationParameterHost {
-    address context;
-    cfn<u32,address> frame;
-    cfn<usize,address,DatasetParameterWord> register;
-    cfn<usize,address> scope;
-};
-extern "C" ApplicationParameterInput prepare_application_dataset(CallAccess access, ApplicationParameterHost host) on cpu
-    requires nonzero(host.frame) requires nonzero(host.register) requires nonzero(host.scope);
+extern "C" ApplicationParameterInput prepare_application_dataset(CallAccess access, address context,
+    cfn<u32,address> frame,
+    cfn<usize,address,DatasetParameterWord> register,
+    cfn<usize,address> scope) on cpu
+    requires nonzero(frame) requires nonzero(register) requires nonzero(scope);
 
 struct DatasetParameterRegisters {
     array<usize,4> registers; u32 count; DatasetParameterWord stride; DatasetParameterWord offset;
