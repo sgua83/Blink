@@ -14,6 +14,8 @@ struct RestoredObjectHandle {
     RestoreObjectStatus status;
     u32 has_invalid_utf8;
     u32 invalid_contract;
+    u32 missing_library;
+    u32 library_io_status;
     ReadBytes invalid_utf8;
 };
 
@@ -25,9 +27,6 @@ extern "C" RestoredObjectHandle object_store_restore(
     u64 format,
     RestoreMode mode,
     u32 is_native,
-    address reused_libs,
-    u64 reused_lib_count,
-    u32 has_reused_libs,
     address contract_ctx,
     cfn<DecodedContract,address,ReadBytes,u32> decode_contract,
     cfn<void,address,address,u64> release_contract

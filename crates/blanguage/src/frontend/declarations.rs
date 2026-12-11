@@ -2,7 +2,7 @@
 use crate::{
     codec,
     frontend::{Definition, NameResolution},
-    object::{self, CompiledInterface, Kind, Object, Requirement},
+    object::{self, CompiledInterface, Object, Requirement},
     syntax::wire,
 };
 use std::{collections::BTreeMap, ffi::c_void, marker::PhantomData, ops::{Deref, Index}, sync::{Arc, OnceLock}};
@@ -483,10 +483,6 @@ pub(crate) struct ContractDefinitions {
 }
 
 impl ContractDefinitions {
-    pub(crate) fn new(imports: BTreeMap<String, Vec<u8>>, exports: BTreeMap<String, Vec<u8>>) -> Self {
-        Self { imports: contract_table(imports), exports: contract_table(exports) }
-    }
-
     pub(crate) fn get(&self, name: &str) -> Option<&Vec<u8>> {
         self.imports.compiled(&self.exports, name).and_then(|slot| slot.get())
     }
@@ -533,14 +529,8 @@ impl OrderedDirectory<Imported> {
 }
 
 impl Directory<Imported> {
-    fn interface(&mut self, CompiledInterface { name, kind, definitions }: CompiledInterface) -> codec::Result<()> {
-        let Kind::Module { interface: header, requirements, .. } = kind else {
-            return Err(format!("{name} 不是独立模块产物").into());
-        };
-        self.insert_provider(&name, Imported {
-            interface: ModuleInterface { header, requirements },
-            definitions: Arc::new(PublishedContracts::ready(ContractDefinitions::new(BTreeMap::new(), definitions))),
-        })
+    fn interface(&mut self, interface: CompiledInterface) -> codec::Result<()> {
+        self.object(&interface.0)
     }
 
     pub(crate) fn object(&mut self, object: &Object) -> codec::Result<()> {

@@ -1,6 +1,6 @@
 //! COFF 节、符号与 AMD64 重定位；Blink 元数据不替代标准重定位表。
 use super::*;
-use std::{collections::BTreeMap, ffi::c_void, ptr, slice, sync::Arc};
+use std::{ffi::c_void, ptr};
 const FORMAT: u32 = 95;
 
 #[repr(u32)]
@@ -178,19 +178,6 @@ impl MetadataReadError {
         }
     }
 }
-#[repr(u64)]
-#[derive(Clone, Copy)]
-enum ReadObjectKind { Application, Library, Module }
-#[repr(u64)]
-#[derive(Clone, Copy)]
-enum ReadRequirementKind { Invocation, Domain, Host }
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct MetadataReadHeader {
-    name: ReadBytes, kind: ReadObjectKind, interface: ReadBytes, prefix: ReadBytes, header: ReadBytes, binding: ReadBytes,
-    requirements: u64, stack: u64, error: MetadataReadError,
-}
-
 pub(super) fn encode(o: &Object) -> Result<Vec<u8>> {
     encode_build(o, None)
 }
@@ -246,7 +233,7 @@ impl CoffError {
 }
 
 pub(super) fn decode(b: &super::ObjectBytes, mode: ReadMode) -> Result<Object> {
-    Reader::new(b)?.restore(None, None, mode)
+    Reader::new(b)?.restore(None, mode)
 }
 
 pub(crate) struct ReuseInputs<'a> {
@@ -261,15 +248,7 @@ impl<'a> ReuseInputs<'a> {
     }
 
     pub(crate) fn restore(self) -> Result<Option<Object>> {
-        let owned = OwnedMetadata(unsafe { read_reuse_libraries(self.reuse.0.state, u64::from(FORMAT)) });
-        owned.check()?;
-        for &raw in owned.libraries() {
-            let path = Path::new(unsafe { validated_text(raw) });
-            if path.is_absolute() && !path.try_exists()? {
-                return Ok(None);
-            }
-        }
-        self.reader.restore(None, Some((self.reuse.0.state, owned.libraries())), ReadMode::Full).map(Some)
+        self.reader.restore_raw(None, self.reuse.0.state, RestoreMode::Full, Some(self.reader.bytes.clone()))
     }
 }
 
@@ -293,21 +272,8 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
         unsafe { input.input(bytes) }
     }
     /// 从库成员借用公开接口与合同。完整对象负责代码、重定位和诊断材料。
-    pub(crate) fn interface(&self) -> Result<(String, Kind, BTreeMap<String, Vec<u8>>)> {
-        let owned = OwnedMetadata(unsafe {
-            read_object_interface(ReadBytes::new(self.bytes.as_ref()), ReadBytes::new(self.headers), u64::from(FORMAT))
-        });
-        owned.check()?;
-        let (name, kind) = owned.identity();
-        let mut bindings = BTreeMap::new();
-        for row in owned.bindings() {
-            let key = unsafe { validated_text(row.name) }.to_owned();
-            let contract = crate::codec::contracts::compiled_function::read_function_contract(
-                unsafe { row.value.borrowed() }, false,
-            )?;
-            bindings.insert(key, contract);
-        }
-        Ok((name, kind, bindings))
+    pub(crate) fn interface(&self) -> Result<Object> {
+        Ok(self.restore_raw(None, ptr::null_mut(), RestoreMode::InterfaceOnly, None)?.unwrap())
     }
 }
 impl<'a> Reader<'a, super::ObjectBytes> {
@@ -321,7 +287,7 @@ impl<'a> Reader<'a, super::ObjectBytes> {
     }
     /// 非根资源侧库来自原编译产物；其C符号沿真实ABI恢复，不消费B公开合同。
     pub(crate) fn native(&self, name: &str) -> Result<Object> {
-        self.restore(Some(name), None, ReadMode::Link { stack: false })
+        self.restore(Some(name), ReadMode::Link { stack: false })
     }
 }
 
@@ -333,32 +299,11 @@ unsafe fn validated_text<'a>(bytes: ReadBytes) -> &'a str {
 }
 
 #[repr(u32)]
-enum RestoreMode { Full = 0, LinkNoStack = 1, LinkWithStack = 2 }
+enum RestoreMode { Full = 0, LinkNoStack = 1, LinkWithStack = 2, InterfaceOnly = 3 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RestoreObjectStatus { format: ReadError, object: ObjectReadError, metadata: MetadataReadError }
-
-#[repr(C)]
-struct RestoredRequirement { name: ReadBytes, kind: ReadRequirementKind }
-
-#[repr(C)]
-struct RestoredBinding { name: ReadBytes, value: ReadBytes, consumed: u32, reserved: u32 }
-
-#[repr(C)]
-struct RestoredMetadata {
-    status: RestoreObjectStatus,
-    has_invalid_utf8: u32,
-    invalid_utf8: ReadBytes,
-    header: MetadataReadHeader,
-    requirements: *const RestoredRequirement,
-    requirement_count: usize,
-    libraries: *const ReadBytes,
-    library_count: usize,
-    bindings: *const RestoredBinding,
-    binding_count: usize,
-    owner: *mut c_void,
-}
 
 fn check_restore_status(status: RestoreObjectStatus, has_invalid_utf8: u32, invalid_utf8: ReadBytes) -> Result<()> {
     status.format.check()?;
@@ -368,54 +313,6 @@ fn check_restore_status(status: RestoreObjectStatus, has_invalid_utf8: u32, inva
         return Err(std::str::from_utf8(unsafe { invalid_utf8.borrowed() }).unwrap_err().into());
     }
     Ok(())
-}
-
-struct OwnedMetadata(RestoredMetadata);
-impl Drop for OwnedMetadata {
-    fn drop(&mut self) { unsafe { release_restored_object(self.0.owner); } }
-}
-
-impl OwnedMetadata {
-    fn check(&self) -> Result<()> {
-        check_restore_status(self.0.status, self.0.has_invalid_utf8, self.0.invalid_utf8)
-    }
-
-    fn slice<'a, T>(ptr: *const T, count: usize) -> &'a [T] {
-        if count == 0 { &[] } else { unsafe { slice::from_raw_parts(ptr, count) } }
-    }
-
-    fn libraries(&self) -> &[ReadBytes] { Self::slice(self.0.libraries, self.0.library_count) }
-    fn bindings(&self) -> &[RestoredBinding] { Self::slice(self.0.bindings, self.0.binding_count) }
-
-    fn identity(&self) -> (String, Kind) {
-        let header = self.0.header;
-        let text = |value| unsafe { validated_text(value) };
-        let kind = match header.kind {
-            ReadObjectKind::Application => Kind::Application { stack_bytes: header.stack as u32 },
-            ReadObjectKind::Library => Kind::Library {
-                prefix: text(header.prefix).to_owned(),
-                header: text(header.header).to_owned(),
-                binding: text(header.binding).to_owned(),
-            },
-            ReadObjectKind::Module => {
-                let mut requirements = BTreeMap::new();
-                for row in Self::slice(self.0.requirements, self.0.requirement_count) {
-                    let kind = match row.kind {
-                        ReadRequirementKind::Invocation => Requirement::Invocation,
-                        ReadRequirementKind::Domain => Requirement::Domain,
-                        ReadRequirementKind::Host => Requirement::Host,
-                    };
-                    requirements.insert(text(row.name).to_owned(), kind);
-                }
-                Kind::Module {
-                    interface: text(header.interface).into(),
-                    requirements: Arc::new(requirements),
-                    stack_bytes: header.stack as u32,
-                }
-            }
-        };
-        (text(header.name).to_owned(), kind)
-    }
 }
 
 #[repr(C)]
@@ -432,20 +329,16 @@ struct RestoredObjectHandle {
     status: RestoreObjectStatus,
     has_invalid_utf8: u32,
     invalid_contract: u32,
+    missing_library: u32,
+    library_io_status: u32,
     invalid_utf8: ReadBytes,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.object_read::begin_reuse_inputs"]
     fn begin_reuse_inputs(input: ReadBytes, headers: ReadBytes, format: u64) -> ReusePrepared;
-    #[link_name = "bootstrap.object_read::read_reuse_libraries"]
-    fn read_reuse_libraries(state: *mut c_void, format: u64) -> RestoredMetadata;
     #[link_name = "bootstrap.object_read::release_reuse_inputs"]
     fn release_reuse_inputs(state: *mut c_void);
-    #[link_name = "bootstrap.object_read::read_object_interface"]
-    fn read_object_interface(input: ReadBytes, headers: ReadBytes, format: u64) -> RestoredMetadata;
-    #[link_name = "bootstrap.object_read::release_restored_object"]
-    fn release_restored_object(owner: *mut c_void);
     #[link_name = "bootstrap.object_restore::object_store_restore"]
     fn object_store_restore(
         input: ReadBytes,
@@ -455,9 +348,6 @@ unsafe extern "C" {
         format: u64,
         mode: RestoreMode,
         is_native: u32,
-        reused_libs: *const ReadBytes,
-        reused_lib_count: u64,
-        has_reused_libs: u32,
         contract_ctx: *mut c_void,
         decode_contract: Option<unsafe extern "C" fn(*mut c_void, ReadBytes, u32) -> DecodedContract>,
         release_contract: Option<unsafe extern "C" fn(*mut c_void, *const u8, u64)>,
@@ -491,27 +381,17 @@ unsafe extern "C" fn release_contract_cb(_ctx: *mut c_void, raw_ptr: *const u8, 
     }
 }
 
-impl Reader<'_, super::ObjectBytes> {
-    fn restore(
-        &self, native: Option<&str>, reuse: Option<(*mut c_void, &[ReadBytes])>, mode: ReadMode,
-    ) -> Result<Object> {
-        let restore_mode = match mode {
-            ReadMode::Full => RestoreMode::Full,
-            ReadMode::Link { stack: false } => RestoreMode::LinkNoStack,
-            ReadMode::Link { stack: true } => RestoreMode::LinkWithStack,
-        };
-        let (reuse_state, reused_ptr, reused_cnt, has_reused_libs) = match reuse {
-            Some((state, libs)) => (state, libs.as_ptr(), libs.len() as u64, 1),
-            None => (ptr::null_mut(), ptr::null(), 0, 0),
-        };
+impl<Input: AsRef<[u8]> + ?Sized> Reader<'_, Input> {
+    fn restore_raw(
+        &self, native: Option<&str>, reuse_state: *mut c_void, mode: RestoreMode, backing: Option<super::ObjectBytes>,
+    ) -> Result<Option<Object>> {
         let mut contract_error: Option<Box<dyn std::error::Error>> = None;
         let out = unsafe {
             object_store_restore(
                 ReadBytes::new(self.bytes.as_ref()),
                 ReadBytes::new(self.headers),
                 native.map_or_else(ReadBytes::default, |name| ReadBytes::new(name.as_bytes())),
-                reuse_state, u64::from(FORMAT), restore_mode, u32::from(native.is_some()),
-                reused_ptr, reused_cnt, has_reused_libs,
+                reuse_state, u64::from(FORMAT), mode, u32::from(native.is_some()),
                 ptr::from_mut(&mut contract_error).cast(),
                 Some(decode_contract_cb), Some(release_contract_cb),
             )
@@ -520,8 +400,25 @@ impl Reader<'_, super::ObjectBytes> {
         if out.invalid_contract != 0 {
             return Err(contract_error.unwrap());
         }
+        if out.library_io_status != 0 {
+            return Err(std::io::Error::from_raw_os_error(out.library_io_status as i32).into());
+        }
+        if out.missing_library != 0 {
+            return Ok(None);
+        }
         let handle = NonNull::new(out.object).expect("B object_store_restore returned null");
-        Ok(unsafe { Object::from_handle(handle, Some(self.bytes.clone())) })
+        Ok(Some(unsafe { Object::from_handle(handle, backing) }))
+    }
+}
+
+impl Reader<'_, super::ObjectBytes> {
+    fn restore(&self, native: Option<&str>, mode: ReadMode) -> Result<Object> {
+        let restore_mode = match mode {
+            ReadMode::Full => RestoreMode::Full,
+            ReadMode::Link { stack: false } => RestoreMode::LinkNoStack,
+            ReadMode::Link { stack: true } => RestoreMode::LinkWithStack,
+        };
+        Ok(self.restore_raw(native, ptr::null_mut(), restore_mode, Some(self.bytes.clone()))?.unwrap())
     }
 }
 

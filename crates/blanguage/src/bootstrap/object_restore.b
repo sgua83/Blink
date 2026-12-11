@@ -1,6 +1,9 @@
 module bootstrap.object_restore;
 import blink.windows.native_rows;
 import blink.windows.coff;
+import blink.windows.path;
+import blink.windows.path_core;
+import blink.windows.system;
 import bootstrap.bindings;
 import bootstrap.metadata_read;
 import bootstrap.object_read;
@@ -245,6 +248,71 @@ void restore_archive_and_identity(address obj, address ro_ptr, address reused_li
     }
 }
 
+bool is_absolute_windows_path(UnitSpan path) on cpu {
+    LexicalPrefix pre = lexical_prefix(path, false);
+    if (pre.end == 0u64) { return false; }
+    if (pre.end == 2u64) {
+        return path.length > 2u64 && lexical_separator(unit(path, 2u64), false);
+    }
+    return true;
+}
+
+bool check_reuse_library(ReadBytes raw, inout u32 missing, inout u32 io_status) on cpu {
+    if (raw.length == 0u64 || raw.bytes == address()) { return true; }
+    if (raw.length > 2147483647u64) { io_status = 87; return false; }
+    i32 needed = MultiByteToWideChar(65001, 0, raw.bytes, i32(raw.length), address(), i32(0));
+    if (needed <= i32(0)) { return true; }
+    u64 units = u64(needed);
+    address wide = alloc_bytes((units + 1u64) * 2u64);
+    if (wide == address()) { io_status = 8; return false; }
+    MultiByteToWideChar(65001, 0, raw.bytes, i32(raw.length), wide, needed);
+    unsafe_position<u16>(unsafe_address(address_bits(wide) + units * 2u64)) = u16(0);
+    if (!is_absolute_windows_path(UnitSpan(wide, units))) {
+        free_bytes(wide);
+        return true;
+    }
+    u64 k = 0u64;
+    while (k < units) {
+        if (unsafe_position<u16>(unsafe_address(address_bits(wide) + k * 2u64)) == u16(0)) {
+            free_bytes(wide);
+            io_status = 87;
+            return false;
+        }
+        k += 1u64;
+    }
+    result<bool,ExistsError> exists = native_path_exists(wide);
+    free_bytes(wide);
+    match (exists) {
+        Ok(present) {
+            if (!present) { missing = 1; return false; }
+            return true;
+        }
+        Err(err) {
+            match (err) {
+                ExistsError::Query(code) { io_status = code; }
+                ExistsError::Close(closing) { io_status = closing.code; }
+            }
+            return false;
+        }
+    }
+}
+
+void restore_interface_symbols_into(address obj, address ro_ptr, address contracts_buf) on cpu {
+    address bindings = unsafe_position<RestoredObject>(ro_ptr).bindings;
+    u64 binding_count = unsafe_position<RestoredObject>(ro_ptr).binding_count;
+    u64 i = 0u64;
+    while (i < binding_count) {
+        RestoredBinding rb = unsafe_position<RestoredBinding>(obj_row_ptr(bindings, i, size_of<RestoredBinding>()));
+        BindingBytes cname = copy_read_bytes(obj, rb.name);
+        BindingBytes ccontract = unsafe_position<BindingBytes>(obj_row_ptr(contracts_buf, i, size_of<BindingBytes>()));
+        Rows srows = unsafe_position<ObjectStore>(obj).symbols;
+        address sslot = obj_push_row(srows, size_of<ObjSymbol>());
+        unsafe_position<ObjectStore>(obj).symbols = srows;
+        unsafe_position<ObjSymbol>(sslot) = ObjSymbol(cname, ccontract, 0u64, 0, 0);
+        i += 1u64;
+    }
+}
+
 extern "C" RestoredObjectHandle object_store_restore(
     ReadBytes input,
     ReadBytes headers,
@@ -253,16 +321,44 @@ extern "C" RestoredObjectHandle object_store_restore(
     u64 format,
     RestoreMode mode,
     u32 is_native,
-    address reused_libs,
-    u64 reused_lib_count,
-    u32 has_reused_libs,
     address contract_ctx,
     cfn<DecodedContract,address,ReadBytes,u32> decode_contract,
     cfn<void,address,address,u64> release_contract
 ) on cpu {
+    ReadBytes none = ReadBytes(address(), 0u64);
+    RestoreObjectStatus ok_status = RestoreObjectStatus(0, 0, 0);
+    address libs_owner = address();
+    address reused_libs = address();
+    u64 reused_lib_count = 0u64;
+    u32 has_reused_libs = 0;
+    if (reuse_state != address()) {
+        RestoredObject libs_ro = restore_from_reuse(reuse_state, none, none, none, format, RestoreMode::LibrariesOnly);
+        if (libs_ro.status.format != 0 || libs_ro.status.object != 0 || libs_ro.status.metadata != 0 || libs_ro.has_invalid_utf8 != 0) {
+            RestoredObjectHandle fail = RestoredObjectHandle(address(), libs_ro.status, libs_ro.has_invalid_utf8, 0, 0, 0, libs_ro.invalid_utf8);
+            release_restored_object(libs_ro.owner);
+            return fail;
+        }
+        u64 li = 0u64;
+        while (li < libs_ro.library_count) {
+            ReadBytes lib = unsafe_position<ReadBytes>(obj_row_ptr(libs_ro.libraries, li, size_of<ReadBytes>()));
+            u32 missing = 0;
+            u32 io_status = 0;
+            if (!check_reuse_library(lib, missing, io_status)) {
+                release_restored_object(libs_ro.owner);
+                return RestoredObjectHandle(address(), ok_status, 0, 0, missing, io_status, none);
+            }
+            li += 1u64;
+        }
+        libs_owner = libs_ro.owner;
+        reused_libs = libs_ro.libraries;
+        reused_lib_count = libs_ro.library_count;
+        has_reused_libs = 1;
+    }
+
     RestoredObject ro = restore_from_reuse(reuse_state, input, headers, native_name, format, mode);
     if (ro.status.format != 0 || ro.status.object != 0 || ro.status.metadata != 0 || ro.has_invalid_utf8 != 0) {
-        RestoredObjectHandle fail = RestoredObjectHandle(address(), ro.status, ro.has_invalid_utf8, 0, ro.invalid_utf8);
+        RestoredObjectHandle fail = RestoredObjectHandle(address(), ro.status, ro.has_invalid_utf8, 0, 0, 0, ro.invalid_utf8);
+        release_restored_object(libs_owner);
         release_restored_object(ro.owner);
         return fail;
     }
@@ -277,18 +373,25 @@ extern "C" RestoredObjectHandle object_store_restore(
         if (ok == 0) {
             free_bytes(contracts_buf);
             object_store_destroy(obj);
+            release_restored_object(libs_owner);
             release_restored_object(ro.owner);
-            return RestoredObjectHandle(address(), RestoreObjectStatus(0, 0, 0), 0, 1, ReadBytes(address(), 0u64));
+            return RestoredObjectHandle(address(), ok_status, 0, 1, 0, 0, none);
         }
     }
 
     address ro_ptr = address_of(ro);
     restore_archive_and_identity(obj, ro_ptr, reused_libs, reused_lib_count, has_reused_libs);
-    restore_sections_into(obj, ro_ptr);
-    restore_symbols_into(obj, ro_ptr, is_native, contracts_buf);
-    free_bytes(contracts_buf);
-    restore_frames_into(obj, ro_ptr);
+    if (mode == RestoreMode::InterfaceOnly) {
+        restore_interface_symbols_into(obj, ro_ptr, contracts_buf);
+        free_bytes(contracts_buf);
+    } else {
+        restore_sections_into(obj, ro_ptr);
+        restore_symbols_into(obj, ro_ptr, is_native, contracts_buf);
+        free_bytes(contracts_buf);
+        restore_frames_into(obj, ro_ptr);
+    }
 
+    release_restored_object(libs_owner);
     release_restored_object(ro.owner);
-    return RestoredObjectHandle(obj, RestoreObjectStatus(0, 0, 0), 0, 0, ReadBytes(address(), 0u64));
+    return RestoredObjectHandle(obj, ok_status, 0, 0, 0, 0, none);
 }

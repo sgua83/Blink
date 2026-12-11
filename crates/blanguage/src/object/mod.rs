@@ -144,23 +144,6 @@ pub(crate) enum Requirement {
     Host,
 }
 
-#[derive(Clone)]
-pub(crate) enum Kind {
-    Module {
-        interface: Arc<str>,
-        requirements: Arc<BTreeMap<String, Requirement>>,
-        stack_bytes: u32,
-    },
-    Application {
-        stack_bytes: u32,
-    },
-    Library {
-        prefix: String,
-        header: String,
-        binding: String,
-    },
-}
-
 /// B-owned compiled object container. All sections, relocations, symbols, imports,
 /// stack frames, section code layouts, and archive/resource metadata live inside `bootstrap.object_store::ObjectStore`.
 pub struct Object {
@@ -493,11 +476,7 @@ impl Input {
     }
 }
 /// The compiled declarations and contracts consumed by source compilation.
-pub struct CompiledInterface {
-    pub(crate) name: String,
-    pub(crate) kind: Kind,
-    pub(crate) definitions: BTreeMap<String, Vec<u8>>,
-}
+pub struct CompiledInterface(pub(crate) Object);
 
 impl CompiledInterface {
     /// Reads source-facing interfaces in the original COFF input order.
@@ -518,8 +497,7 @@ impl CompiledInterface {
 }
 
 fn read_interface(bytes: &[u8]) -> Result<CompiledInterface> {
-    let (name, kind, definitions) = coff::Reader::new(bytes)?.interface()?;
-    Ok(CompiledInterface { name, kind, definitions })
+    Ok(CompiledInterface(coff::Reader::new(bytes)?.interface()?))
 }
 
 fn read_member_interface(name: &str, bytes: &[u8]) -> Result<CompiledInterface> {
