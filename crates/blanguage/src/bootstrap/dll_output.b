@@ -303,9 +303,10 @@ struct DllEntryInput {
     usize datasets;
     u32 uniforms;
 };
-struct DllEntrySink {
-    address context;
-    cfn<void,address,LayoutText> export_name;
+struct DllPackedExports {
+    address data;
+    u64 length;
+    u64 count;
 };
 struct DllObject {
     LayoutText prefix;
@@ -508,10 +509,46 @@ LayoutText dll_export(address owner,u64 index) on cpu {
     return LayoutText(name.bytes,name.length);
 }
 
-DllEntryResult encode_entries(DllEntryInput input,DllEntrySink sink) on cpu
-    requires nonzero(input.function_name) requires nonzero(sink.export_name) {
+void pack_dll_u32_le(address dst, u32 v) on cpu {
+    unsafe_position<u8>(dst) = u8(v & 255);
+    unsafe_position<u8>(advance_text(dst, 1u64)) = u8((v >> 8) & 255);
+    unsafe_position<u8>(advance_text(dst, 2u64)) = u8((v >> 16) & 255);
+    unsafe_position<u8>(advance_text(dst, 3u64)) = u8((v >> 24) & 255);
+}
+
+void pack_dll_item(inout DllPackedExports out, LayoutText name, bool write) on cpu {
+    if (write) {
+        pack_dll_u32_le(advance_text(out.data, out.length), u32(name.length));
+        if (name.length > 0u64) {
+            copy_bytes(advance_text(out.data, out.length + 4u64), name.bytes, name.length);
+        }
+    }
+    out.length += 4u64 + name.length;
+    out.count += 1u64;
+}
+
+void collect_dll_exports(address owner, LayoutText factory, inout DllPackedExports out, bool write) on cpu {
+    pack_dll_item(out, dll_export(owner, 0u64), write);
+    pack_dll_item(out, dll_export(owner, 1u64), write);
+    pack_dll_item(out, dll_export(owner, 2u64), write);
+    if (factory.bytes != address()) { pack_dll_item(out, factory, write); }
+}
+
+DllPackedExports pack_dll_exports(address owner, LayoutText factory) on cpu {
+    DllPackedExports out = DllPackedExports(address(), 0u64, 0u64);
+    collect_dll_exports(owner, factory, out, false);
+    if (out.length == 0u64) { return out; }
+    address buf = alloc_bytes(out.length);
+    out = DllPackedExports(buf, 0u64, 0u64);
+    collect_dll_exports(owner, factory, out, true);
+    return out;
+}
+
+DllEntryResult encode_entries(DllEntryInput input) on cpu
+    requires nonzero(input.function_name) {
     let empty=EntryObject(address(),0u64,0);
-    if(input.datasets>4294967295u64){return DllEntryResult(empty,EntryStatus::NumberRange,0);}
+    let no_archive=DllEntryArchive(empty,address(),0u64,0u64);
+    if(input.datasets>4294967295u64){return DllEntryResult(no_archive,EntryStatus::NumberRange,0);}
     u64 index=0u64;
     u32 addresses=0;
     while(index<input.datasets){
@@ -519,7 +556,7 @@ DllEntryResult encode_entries(DllEntryInput input,DllEntrySink sink) on cpu
         index+=1u64;
     }
     let layout=library_run_layout(u32(input.datasets),addresses,input.uniforms);
-    if(layout.capacity==0u64){return DllEntryResult(empty,EntryStatus::StackRange,0);}
+    if(layout.capacity==0u64){return DllEntryResult(no_archive,EntryStatus::StackRange,0);}
     // At most five image sections, two three-section calls and one leaf entry.
     let section_bytes=12u64*size_of<CoffSection>();
     let definitions=3u64*size_of<BindingDefinition>();
@@ -549,14 +586,12 @@ DllEntryResult encode_entries(DllEntryInput input,DllEntrySink sink) on cpu
         object.count,object.defined,cfn<CoffSection,address>(),c_function(next_dll_definition),cfn<BindingRelocation,address,u64>());
     let coff=with_output(input_rows,CoffWork(owner,c_function(write_dll_entry),address()));
     let entry=unsafe_position<DllObject>(owner).entry;
+    DllPackedExports packed=DllPackedExports(address(),0u64,0u64);
     if(coff==0 && entry.error==0){
-        sink.export_name(sink.context,dll_export(owner,0u64));
-        sink.export_name(sink.context,dll_export(owner,1u64));
-        sink.export_name(sink.context,dll_export(owner,2u64));
-        if(input.factory.bytes!=address()){sink.export_name(sink.context,input.factory);}
+        packed=pack_dll_exports(owner,input.factory);
     }
     free_bytes(owner);
-    return DllEntryResult(entry,EntryStatus::Complete,coff);
+    return DllEntryResult(DllEntryArchive(entry,packed.data,packed.length,packed.count),EntryStatus::Complete,coff);
 }
 
 extern "C" DllProduct compile_product(InterfaceInput input,DllTarget target,DllProductHost host) on cpu
@@ -565,35 +600,50 @@ extern "C" DllProduct compile_product(InterfaceInput input,DllTarget target,DllP
     requires nonzero(host.interface.values.buffer)
     requires nonzero(host.interface.values.uniform) requires nonzero(host.interface.types.inspect)
     requires nonzero(host.interface.types.child) requires nonzero(host.cpu) requires nonzero(host.gpu)
-    requires nonzero(host.build_factory) requires nonzero(host.function_name) requires nonzero(host.export_name) {
+    requires nonzero(host.build_factory) requires nonzero(host.function_name) {
     let empty=absent_text();
-    let no_entry=DllEntryResult(EntryObject(address(),0u64,0),EntryStatus::Complete,0);
+    let no_archive=DllEntryArchive(EntryObject(address(),0u64,0),address(),0u64,0u64);
     if(!dll_identifier(input.prefix)){
-        return DllProduct(InterfaceResult(0u64,input.prefix,InterfaceStatus::Identifier),no_entry,0u64);
+        return DllProduct(no_archive,input.prefix,0u64,2,0);
     }
     let interface=write_interface(input,host.interface);
-    if(interface.status!=InterfaceStatus::Complete){return DllProduct(interface,no_entry,0u64);}
+    if(interface.status!=InterfaceStatus::Complete){
+        return DllProduct(no_archive,interface.invalid,0u64,u32(interface.status),0);
+    }
     if(interface.uniforms>4294967295u64){
-        return DllProduct(interface,DllEntryResult(no_entry.entry,EntryStatus::NumberRange,0),0u64);
+        return DllProduct(no_archive,empty,0u64,3,0);
     }
     DllCpuProduct cpu=DllCpuProduct(empty,0u64,true);
     DllFactoryProduct factory=DllFactoryProduct(empty,empty,0u64,true);
     if(target!=DllTarget::Gpu){
         cpu=host.cpu(host.context);
-        if(!cpu.complete){return DllProduct(interface,no_entry,0u64);}
+        if(!cpu.complete){return DllProduct(no_archive,empty,0u64,0,0);}
         if(host.resources!=address()){
             factory=host.build_factory(host.context,host.resources);
-            if(!factory.complete){return DllProduct(interface,no_entry,0u64);}
+            if(!factory.complete){return DllProduct(no_archive,empty,0u64,0,0);}
         }
     }
     DllGpuProduct gpu=DllGpuProduct(empty,true);
     if(target!=DllTarget::Cpu){
         gpu=host.gpu(host.context);
-        if(!gpu.complete){return DllProduct(interface,no_entry,0u64);}
+        if(!gpu.complete){return DllProduct(no_archive,empty,0u64,0,0);}
     }
     let functions=factory.factory.bytes==address() ? cpu.functions : factory.functions;
     let entry=encode_entries(DllEntryInput(input.prefix,cpu.image,gpu.image,factory.range_table,factory.factory,
-        host.context,host.function_name,functions,host.interface.dataset_flags,input.datasets,u32(interface.uniforms)),
-        DllEntrySink(host.context,host.export_name));
-    return DllProduct(interface,entry,factory.functions);
+        host.context,host.function_name,functions,host.interface.dataset_flags,input.datasets,u32(interface.uniforms)));
+    u32 status = entry.status == EntryStatus::Complete ? 0 : (entry.status == EntryStatus::NumberRange ? 3 : 4);
+    return DllProduct(entry.archive,empty,factory.functions,status,entry.coff);
+}
+
+usize copy_dll_err(address out, usize cap, address src, usize len) on cpu {
+    let n = len < cap ? len : cap;
+    if (n > 0u64) { copy_bytes(out, src, n); }
+    return n;
+}
+
+extern "C" usize format_dll_error(u32 status, address out, usize cap) on cpu {
+    if (status == 1) { array<u8, 113> msg = "DLL 数据接口目前支持纯值 dataset 与 uniform；view、纹理和加速结构需要原生 Rust 资源 API"; return copy_dll_err(out, cap, address_of(msg[0]), 113u64); }
+    if (status == 3) { array<u8, 47> msg = "out of range integral type conversion attempted"; return copy_dll_err(out, cap, address_of(msg[0]), 47u64); }
+    if (status == 4) { array<u8, 66> msg = "算法 DLL 宿主入口超出 Windows x64 栈位移或代码范围"; return copy_dll_err(out, cap, address_of(msg[0]), 66u64); }
+    return 0u64;
 }

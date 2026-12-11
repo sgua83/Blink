@@ -93,29 +93,28 @@ struct BoundTask {
     TaskKey key; TaskText name; usize type_index; usize entry;
 };
 
-u32 bind_body(address context,usize index,TaskText symbol,address bindings,Host ir,
-    cfn<BindBody,address,usize> body_of,cfn<u32,address,usize,Span,TaskText,address,AddressBook> rewrite) on cpu
-    requires nonzero(ir.inspect) requires nonzero(body_of) requires nonzero(rewrite) {
-    let body=body_of(context,index);
+u32 bind_body(address context,usize index,BindBody body,TaskText symbol,address bindings,Host ir,
+    cfn<u32,address,usize,Span,TaskText,address,AddressBook> rewrite) on cpu
+    requires nonzero(ir.inspect) requires nonzero(rewrite) {
     let addresses=collect_addresses(body.code,body.registers,ir);
     let status=addresses.found==0 ? 0 : rewrite(context,index,body.code,symbol,bindings,addresses);
     release_addresses(addresses);
     return status;
 }
 
-extern "C" u32 bind(address context,u32 root,usize functions,TaskText prefix,Host ir,
-    cfn<BindBody,address,usize> body,cfn<u32,address,usize,Span,TaskText,address,AddressBook> rewrite,
+extern "C" u32 bind(address context,BindBody root_body,u32 has_root,address bodies,usize functions,TaskText prefix,Host ir,
+    cfn<u32,address,usize,Span,TaskText,address,AddressBook> rewrite,
     cfn<void,address,TaskText,usize> publish) on cpu
-    requires nonzero(ir.inspect) requires nonzero(body) requires nonzero(rewrite)
-    requires nonzero(publish) {
+    requires nonzero(ir.inspect) requires nonzero(rewrite) requires nonzero(publish) {
     array<u8,11> suffix="_task_start";
     TaskText symbol=join(prefix,TaskText(address_of(suffix[0]),11u64));
     ReadList bindings=ReadList(ReadStorage(address(),0u64),0u64);
     let table=address_of(bindings);
-    u32 status=root==0 ? 0 : bind_body(context,NO_REGISTER,symbol,table,ir,body,rewrite);
+    u32 status=has_root==0 ? 0 : bind_body(context,NO_REGISTER,root_body,symbol,table,ir,rewrite);
     usize index=0u64;
     while(status==0 && index<functions) {
-        status=bind_body(context,index,symbol,table,ir,body,rewrite);
+        let body=unsafe_position<BindBody>(advance(bodies,index*size_of<BindBody>()));
+        status=bind_body(context,index,body,symbol,table,ir,rewrite);
         index+=1u64;
     }
     index=0u64;
@@ -182,11 +181,6 @@ TaskText lookup(AddressBook book,usize index) on cpu {
     return unsafe_position<TaskText>(row_at(book.rows,index));
 }
 
-u32 reject(address context,StartError error,RewriteHost host) on cpu requires nonzero(host.error) {
-    host.error(context,error);
-    return 1;
-}
-
 bool same_task_text(TaskText left,TaskText right) on cpu {
     if(left.count!=right.count){return false;}
     if(left.count==0u64){return (left.data==address())==(right.data==address());}
@@ -201,12 +195,12 @@ bool same_task_key(TaskKey left,TaskKey right,RewriteHost host) on cpu
 
 u32 bind_start(address context,CallSite call,AddressBook book,address bindings,RewriteHost host,write BoundTask destination) on cpu
     requires nonzero(host.same_type) requires nonzero(host.create)
-    requires nonzero(host.error) ensures initialized(destination,returned==0) {
-    if(call.input==address()){return reject(context,StartError::Input,host);}
-    if(call.worker==NO_REGISTER){return reject(context,StartError::Worker,host);}
+    ensures initialized(destination,returned==0) {
+    if(call.input==address()){return 1;}
+    if(call.worker==NO_REGISTER){return 2;}
     let worker=lookup(book,call.worker);
-    if(worker.data==address()){return reject(context,StartError::Address,host);}
-    if(call.result==address()){return reject(context,StartError::Result,host);}
+    if(worker.data==address()){return 3;}
+    if(call.result==address()){return 4;}
     let key=TaskKey(worker,call.input,call.result,lookup(book,call.selector));
     let table=unsafe_position<ReadList>(bindings);
     let stride=size_of<BoundTask>();
@@ -232,7 +226,7 @@ extern "C" u32 rewrite_block(address block,Span original,address context,Address
     requires nonzero(host.ir.inspect) requires nonzero(host.block) requires nonzero(host.storage)
     requires nonzero(host.detach) requires nonzero(host.keep) requires nonzero(host.release)
     requires nonzero(host.same_type) requires nonzero(host.create)
-    requires nonzero(host.error) requires nonzero(host.reg) requires nonzero(host.entry_address)
+    requires nonzero(host.reg) requires nonzero(host.entry_address)
     requires nonzero(host.emit) requires nonzero(host.start) {
     SelectionTail tail=SelectionTail(host.block(block),0u64);
     bool detached=false;
@@ -303,10 +297,14 @@ bool publish_position(address context,usize field,usize parameter,TaskText origi
     return true;
 }
 
-Role entry_role(TaskText name,EntryNames names) on cpu {
- if(same_task_text(name,names.frame)){return Role::Frame;}
- if(same_task_text(name,names.return_source)){return Role::ReturnSource;}
- if(same_task_text(name,names.completion)){return Role::Completion;}
+bool is_literal<const N:u32>(TaskText name, array<u8, N> lit) on cpu {
+ return name.count == usize(N) && same_bytes(name.data, address_of(lit[0]), usize(N));
+}
+
+Role entry_role(TaskText name) on cpu {
+ if(is_literal(name,"__blink_frame")){return Role::Frame;}
+ if(is_literal(name,"__blink_task_return_source")){return Role::ReturnSource;}
+ if(is_literal(name,"__blink_task_completion")){return Role::Completion;}
  return Role::Ordinary;
 }
 
@@ -575,11 +573,9 @@ extern "C" View inspect_entry(Node node) on cpu {
 }
 
 
-EntryStatus build_entry(inout EntryBody body,address context,EntrySpec spec,EntryNames names,Host ir,
- cfn<EntryParameter,address,usize> read_parameter,cfn<EntrySlot,address,u32,usize> read_field,
+u32 build_entry(inout EntryBody body,address context,EntrySpec spec,TaskText worker,TaskText selector,Host ir,
  cfn<u32,address,usize,address,u32> check_valid,cfn<void,address,usize,usize,TaskText> publish) on cpu
- requires nonzero(ir.inspect) requires nonzero(read_parameter) requires nonzero(read_field) requires nonzero(check_valid)
- requires nonzero(publish) {
+ requires nonzero(ir.inspect) requires nonzero(check_valid) requires nonzero(publish) {
  let input_buffer=EntryAddress(2u64,3u64);
  let output_buffer=EntryAddress(4u64,5u64);
  let u32_scalar=u8(u32(BuiltinScalar::U32));
@@ -600,15 +596,17 @@ EntryStatus build_entry(inout EntryBody body,address context,EntrySpec spec,Entr
   result_type=entry_type(body,result,ir);
   result_bytes=u32(result.a);
  }
+ array<u8,16> owned_prefix_bytes="owned-reference:";
+ let owned_prefix=TaskText(address_of(owned_prefix_bytes[0]),16u64);
  usize position=spec.first_type+TASK_TYPE_COUNT;
  usize index=0u64;
  usize argument=0u64;
- while(index<spec.parameters){
-  EntryParameter parameter=read_parameter(context,index);
+ while(index<spec.parameter_count){
+  EntryParameter parameter=unsafe_position<EntryParameter>(advance(spec.parameters,index*size_of<EntryParameter>()));
   let layout=ir.inspect(parameter.type);
-  let role=entry_role(TaskText(layout.first.data,layout.first.count),names);
+  let role=entry_role(TaskText(layout.first.data,layout.first.count));
   if(role==Role::ReturnSource){
-   if(spec.result.data==address()){return EntryStatus::MissingResult;}
+   if(spec.result.data==address()){return 11;}
    let abi=entry_type(body,layout,ir);   entry_reference(body,abi,CallAccess::Write,output_buffer,result_bytes);
   }else if(role==Role::Frame){
    if(layout.a!=0){
@@ -616,26 +614,27 @@ EntryStatus build_entry(inout EntryBody body,address context,EntrySpec spec,Entr
     entry_value(body,abi,0u64,2u64);
    }
   }else{
-   if(argument==(spec.inputs+spec.outputs)){
-    return role==Role::Completion ? EntryStatus::MissingCompletion : EntryStatus::MissingArgument;
+   if(argument==(spec.input_count+spec.output_count)){
+    return role==Role::Completion ? 12 : 13;
    }
-   let output=argument>=spec.inputs;
-   let field_index=output ? argument-spec.inputs : argument;
-   let field=read_field(context,u32(output),field_index);
+   let output=argument>=spec.input_count;
+   let field_index=output ? argument-spec.input_count : argument;
+   let slots=output ? spec.outputs : spec.inputs;
+   let field=unsafe_position<EntrySlot>(advance(slots,field_index*size_of<EntrySlot>()));
    let buffer=output ? output_buffer : input_buffer;
    argument+=1u64;
    if(role==Role::Completion){
     let abi=entry_type(body,layout,ir);    entry_reference(body,abi,CallAccess::InOut,buffer,field.offset);
    }else if(parameter.reference!=0){
-    if(check_valid(context,index,field.ty,parameter.reference)==0){return EntryStatus::BadAddress;}
+    if(check_valid(context,index,field.ty,parameter.reference)==0){return 14;}
     let low=entry_load(body,u32_scalar,buffer,field.offset);
     let high=entry_load(body,u32_scalar,buffer,field.offset+u32(size_of<u32>()));
     let abi=entry_type(body,layout,ir);    entry_reference(body,abi,parameter.access,EntryAddress(low,high),0);
-    if(!output && publish_position(context,field_index,index,field.name,names.owned_position,position,parameter.access,publish)){
+    if(!output && publish_position(context,field_index,index,field.name,owned_prefix,position,parameter.access,publish)){
      position+=1u64;
     }
    }else{
-    if(check_valid(context,index,field.ty,0)==0){return EntryStatus::BadType;}
+    if(check_valid(context,index,field.ty,0)==0){return 15;}
     usize first=0u64;
     if(layout.second.count!=0u64){
      let component=ir.inspect(node_at(layout.second,0u64,N_COMPONENT));
@@ -655,7 +654,7 @@ EntryStatus build_entry(inout EntryBody body,address context,EntrySpec spec,Entr
   }
   index+=1u64;
  }
- if(argument<(spec.inputs+spec.outputs)){return EntryStatus::Unused;}
+ if(argument<(spec.input_count+spec.output_count)){return 16;}
  let first=body.registers.count;
  usize part=0u64;
  while(part<results.count){
@@ -665,7 +664,7 @@ EntryStatus build_entry(inout EntryBody body,address context,EntrySpec spec,Entr
  }
  usize error=0u64;
  if(spec.fallible!=0){error=entry_register(body,u8(u32(BuiltinScalar::U64)));}
- body.worker=EntryInvoke(EntryTarget(entry_name(names.worker)),Span(address(),body.arguments.count,size_of<EntryArgument>()),
+ body.worker=EntryInvoke(EntryTarget(entry_name(worker)),Span(address(),body.arguments.count,size_of<EntryArgument>()),
      Span(address(),results.count,size_of<usize>()),result_type,first,error,spec.fallible);
  entry_call(body,address_of(body.worker));
  if(spec.fallible!=0){entry_failure(body,error);}
@@ -675,32 +674,50 @@ EntryStatus build_entry(inout EntryBody body,address context,EntrySpec spec,Entr
   entry_store(body,output_buffer,u32(component.a),first+part);
   part+=1u64;
  }
- if(names.selector.data!=address()){
+ if(selector.data!=address()){
   entry_value(body,pointer,input_buffer.low,2u64);
   entry_value(body,pointer,output_buffer.low,2u64);
-  body.selector=EntryInvoke(EntryTarget(entry_name(names.selector)),Span(address(),2u64,size_of<EntryArgument>()),empty_span(),empty_node(),0u64,0u64,0);
+  body.selector=EntryInvoke(EntryTarget(entry_name(selector)),Span(address(),2u64,size_of<EntryArgument>()),empty_span(),empty_node(),0u64,0u64,0);
   entry_call(body,address_of(body.selector));
  }
- return EntryStatus::Complete;
+ return 0;
 }
 
-extern "C" EntryCreate emit_entry(address context,EntrySpec spec,EntryNames names,Host ir,
- cfn<EntryParameter,address,usize> parameter,cfn<EntrySlot,address,u32,usize> field,
+extern "C" EntryCreate emit_entry(address context,EntrySpec spec,TaskText worker,TaskText selector,Host ir,
  cfn<u32,address,usize,address,u32> valid,cfn<void,address,usize,usize,TaskText> publish_position) on cpu
- requires nonzero(ir.inspect) requires nonzero(parameter) requires nonzero(field) requires nonzero(valid)
- requires nonzero(publish_position) {
+ requires nonzero(ir.inspect) requires nonzero(valid) requires nonzero(publish_position) {
  let owner=alloc_bytes(size_of<EntryBody>());
  let storage=ReadList(ReadStorage(address(),0u64),0u64);
  let empty_call=EntryInvoke(EntryTarget(TaskText(address(),0u64)),empty_span(),empty_span(),empty_node(),0u64,0u64,0);
  unsafe_position<EntryBody>(owner)=EntryBody(storage,storage,storage,storage,address(),empty_call,empty_call,
      EntryInstruction(entry_view(0),empty_pointer()),empty_node(),0u64);
- let status=build_entry(unsafe_position<EntryBody>(owner),context,spec,names,ir,parameter,field,valid,publish_position);
- if(status!=EntryStatus::Complete){
+ let status=build_entry(unsafe_position<EntryBody>(owner),context,spec,worker,selector,ir,valid,publish_position);
+ if(status!=0){
   release_entry(address_bits(owner));
   return EntryCreate(0u64,status);
  }
  finish_entry(unsafe_position<EntryBody>(owner));
  return EntryCreate(address_bits(owner),status);
+}
+
+usize copy_task_err(address out, usize cap, address src, usize len) on cpu {
+ let n = len < cap ? len : cap;
+ if (n > 0u64) { copy_bytes(out, src, n); }
+ return n;
+}
+
+extern "C" usize format_task_error(u32 status, address out, usize cap) on cpu {
+ if (status == 1) { array<u8,39> msg="task start needs an actual input packet"; return copy_task_err(out,cap,address_of(msg[0]),39u64); }
+ if (status == 2) { array<u8,31> msg="task start needs a bound worker"; return copy_task_err(out,cap,address_of(msg[0]),31u64); }
+ if (status == 3) { array<u8,36> msg="missing actual task function address"; return copy_task_err(out,cap,address_of(msg[0]),36u64); }
+ if (status == 4) { array<u8,30> msg="missing task start result type"; return copy_task_err(out,cap,address_of(msg[0]),30u64); }
+ if (status == 11) { array<u8,37> msg="missing result for task return source"; return copy_task_err(out,cap,address_of(msg[0]),37u64); }
+ if (status == 12) { array<u8,35> msg="missing task input completion field"; return copy_task_err(out,cap,address_of(msg[0]),35u64); }
+ if (status == 13) { array<u8,21> msg="missing task argument"; return copy_task_err(out,cap,address_of(msg[0]),21u64); }
+ if (status == 14) { array<u8,50> msg="task reference needs the original position address"; return copy_task_err(out,cap,address_of(msg[0]),50u64); }
+ if (status == 15) { array<u8,53> msg="task input layout differs from the ordinary parameter"; return copy_task_err(out,cap,address_of(msg[0]),53u64); }
+ if (status == 16) { array<u8,20> msg="unused task argument"; return copy_task_err(out,cap,address_of(msg[0]),20u64); }
+ return 0u64;
 }
 
 extern "C" EntryProduct view_entry(usize owner) on cpu {

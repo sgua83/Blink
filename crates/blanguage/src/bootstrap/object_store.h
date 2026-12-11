@@ -169,6 +169,12 @@ extern "C" void object_store_set_archive(
     address exports, u64 export_count
 ) on cpu;
 
+extern "C" void object_store_attach_entry_archive(
+    address obj, BindingBytes bytes, u32 runtime,
+    address packed_exports, u64 packed_length, u64 export_count
+) on cpu;
+extern "C" void release_entry_archive_exports(address packed_exports) on cpu;
+
 extern "C" void object_store_set_resource(
     address obj, BindingBytes prefix, u32 types, u32 programs,
     BindingBytes abi, address codes, u64 code_count

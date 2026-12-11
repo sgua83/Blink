@@ -116,9 +116,6 @@ struct CompletionImage {
 
 struct CompletionHost {
     address output;
-    cfn<CompletionField,address,u32> field;
-    cfn<CompletionLimit,address,usize> limit;
-    cfn<CompletionInterval,address,usize> interval;
     cfn<CompletionStorage,address,u64,u64,u32> reserve;
     cfn<void,address,u64,u64,u32> relocate;
 };
@@ -197,7 +194,6 @@ extern "C" ProgramCallImage emit_program_call(ProgramCallInput input, ProgramCal
     requires nonzero(host.ir.inspect) requires nonzero(host.reserve);
 
 extern "C" CompletionImage emit_completion(address fields, u32 count, CompletionHost host) on cpu
-    requires nonzero(host.field) requires nonzero(host.limit) requires nonzero(host.interval)
     requires nonzero(host.reserve) requires nonzero(host.relocate);
 
 // The create entry owns a 72-byte Win64 call frame and needs 128 output bytes.

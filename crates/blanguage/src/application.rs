@@ -117,7 +117,7 @@ impl Unit<'_> {
             functions, factory_entry_count, &self.imports, &prefix,
         )?;
         if let Some((archive, factory)) = compiled_resources {
-            built.object.set_archive(archive);
+            built.object.attach_archive(archive, root.is_some())?;
             factory.emit(&mut built.object, built.factory_entries, built.factory_entry_count);
         }
         Ok(built.object)
@@ -143,9 +143,6 @@ mod wire{
   pub(super) result: *const super::Ty,
   pub(super) selector: Text,
  }
- #[allow(dead_code)] // Produced by bootstrap.task_lower.
- #[repr(u32)]
- pub(super) enum StartError { Input, Worker, Address, Result }
  #[repr(C)]
  pub(super) struct CreatedTask {
   pub(super) entry: usize,
@@ -172,7 +169,6 @@ mod wire{
   pub(super) release: unsafe extern "C" fn(super::SelectionTail),
   pub(super) same_type: unsafe extern "C" fn(*const super::Ty, *const super::Ty) -> u32,
   pub(super) create: unsafe extern "C" fn(*mut c_void, TaskKey) -> CreatedTask,
-  pub(super) error: unsafe extern "C" fn(*mut c_void, StartError),
   pub(super) reg: unsafe extern "C" fn(*mut c_void, super::Scalar) -> usize,
   pub(super) entry_address: unsafe extern "C" fn(*mut Vec<super::Inst>, usize, Text),
   pub(super) emit: unsafe extern "C" fn(*mut Vec<super::Inst>, *mut super::InstKind),
@@ -180,51 +176,40 @@ mod wire{
   pub(super) start: unsafe extern "C" fn(*mut Vec<super::Inst>, *mut super::Inst, StartRewrite),
  }
  #[repr(C)]pub(super)struct EntrySpec {
-  pub(super) parameters: usize,
-  pub(super) inputs: usize,
-  pub(super) outputs: usize,
+  pub(super) parameters: *const EntryParameter,
+  pub(super) parameter_count: usize,
+  pub(super) inputs: *const EntrySlot,
+  pub(super) input_count: usize,
+  pub(super) outputs: *const EntrySlot,
+  pub(super) output_count: usize,
   pub(super) result: super::ir::dataflow::Node,
   pub(super) pointer: super::ir::dataflow::Node,
   pub(super) first_type: usize,
   pub(super) fallible: u32,
- }
- #[repr(C)]pub(super)struct EntryNames {
-  pub(super) frame: Text,
-  pub(super) return_source: Text,
-  pub(super) completion: Text,
-  pub(super) owned_position: Text,
-  pub(super) worker: Text,
-  pub(super) selector: Text,
  }
  #[repr(C)]pub(super)struct EntryParameter {
   pub(super) ty: super::ir::dataflow::Node,
   pub(super) access: super::Access,
   pub(super) reference: u32,
  }
- #[repr(C)]pub(super)struct EntrySlot { pub(super) ty: *const super::Ty, pub(super) name: Text, pub(super) offset: u32 }
- #[allow(dead_code)] // Produced by bootstrap.task_lower.
- #[repr(u32)]pub(super)enum EntryStatus {
-  Complete, MissingResult, MissingCompletion, MissingArgument, BadAddress, BadType, Unused,
- }
+ #[repr(C)]pub(super)struct EntrySlot { pub(super) ty: *const c_void, pub(super) name: Text, pub(super) offset: u32 }
  #[repr(C)]pub(super)struct EntryCreate {
   pub(super) owner: usize,
-  pub(super) status: EntryStatus,
+  pub(super) status: u32,
  }
  unsafe extern "C"{
   #[link_name="bootstrap.task_lower::bind"]
-  pub(super) fn bind(context: *mut c_void, root: u32, functions: usize, prefix: Text, ir: super::ir::dataflow::Host,
-   body: unsafe extern "C" fn(*mut c_void, usize) -> BindBody,
+  pub(super) fn bind(context: *mut c_void, root_body: BindBody, has_root: u32, bodies: *const BindBody, functions: usize, prefix: Text, ir: super::ir::dataflow::Host,
    rewrite: unsafe extern "C" fn(*mut c_void, usize, super::ir::dataflow::Span, Text, *mut c_void, AddressBook) -> u32,
    publish: unsafe extern "C" fn(*mut c_void, Text, usize)) -> u32;
   #[link_name="bootstrap.task_lower::rewrite_block"]
   pub(super) fn rewrite_block(block: *mut Vec<super::Inst>, original: super::ir::dataflow::Span, context: *mut c_void, book: AddressBook, symbol: Text, bindings: *mut c_void, host: RewriteHost) -> u32;
   #[link_name="bootstrap.task_lower::emit_entry"]
-  pub(super) fn emit_entry(context: *mut c_void, spec: EntrySpec, names: EntryNames, ir: super::ir::dataflow::Host,
-   parameter: unsafe extern "C" fn(*mut c_void, usize) -> EntryParameter,
-   field: unsafe extern "C" fn(*mut c_void, u32, usize) -> EntrySlot,
+  pub(super) fn emit_entry(context: *mut c_void, spec: EntrySpec, worker: Text, selector: Text, ir: super::ir::dataflow::Host,
    valid: unsafe extern "C" fn(*mut c_void, usize, *const super::Ty, u32) -> u32,
    publish_position: unsafe extern "C" fn(*mut c_void, usize, usize, Text)) -> EntryCreate;
-
+  #[link_name="bootstrap.task_lower::format_task_error"]
+  pub(super) fn format_task_error(status: u32, out: *mut u8, cap: usize) -> usize;
  }
 }
 use wire as w;
@@ -249,6 +234,12 @@ struct TaskTypes {
  added: Vec<Ty>,
 }
 
+fn format_b_error(format: unsafe extern "C" fn(u32, *mut u8, usize) -> usize, status: u32) -> String {
+ let mut buf = [0u8; 256];
+ let len = unsafe { format(status, buf.as_mut_ptr(), buf.len()) };
+ unsafe { std::str::from_utf8_unchecked(&buf[..len]) }.to_owned()
+}
+
 struct TaskBindingInput<'a, 'src> {
  root: Option<&'src ValueCode>,
  root_output: Option<ValueCode>,
@@ -256,7 +247,7 @@ struct TaskBindingInput<'a, 'src> {
  jobs: &'a mut Vec<NativeFunction<'src>>,
  imports: &'a BTreeMap<String, Vec<u8>>,
  types: TaskTypes,
- error: Option<&'static str>,
+ error: Option<String>,
 }
 
 fn prepare_functions<'src>(
@@ -265,21 +256,22 @@ fn prepare_functions<'src>(
  definitions: &'src [FunctionBody],
  imports: &BTreeMap<String, Vec<u8>>,
  resources: Option<&Resources>,
-) -> Result<(Option<Cow<'src, ValueCode>>, Vec<NativeFunction<'src>>, Vec<Ty>), &'static str> {
+) -> Result<(Option<Cow<'src, ValueCode>>, Vec<NativeFunction<'src>>, Vec<Ty>), String> {
  let mut jobs: Vec<_> = definitions.iter().map(NativeFunction::Borrowed).collect();
  let Some(resources) = resources.filter(|resources| resources.task_starts) else {
   return Ok((root.map(Cow::Borrowed), jobs, Vec::new()));
  };
 
- let count = jobs.len();
- let has_root = u32::from(root.is_some());
+ let view = |b: &ValueCode| w::BindBody { code: ir::dataflow::Span::slice(&b.code), registers: b.registers.len() };
+ let bodies: Vec<w::BindBody> = definitions.iter().map(|d| view(&d.body)).collect();
+ let root_body = root.map_or(w::BindBody { code: ir::dataflow::Span::EMPTY, registers: 0 }, view);
  let mut input = TaskBindingInput {
   root, root_output: None, definitions, jobs: &mut jobs, imports,
   types: TaskTypes { original_count: resources.types.len(), added: Vec::new() },
   error: None,
  };
- unsafe { w::bind(ptr::from_mut(&mut input).cast(), has_root, count, w::Text::from_str(prefix),
-  ir::dataflow::HOST, inspect_body, rewrite_body, publish_task) };
+ unsafe { w::bind(ptr::from_mut(&mut input).cast(), root_body, u32::from(root.is_some()),
+  bodies.as_ptr(), bodies.len(), w::Text::from_str(prefix), ir::dataflow::HOST, rewrite_body, publish_task) };
  if let Some(error) = input.error { return Err(error); }
  let TaskBindingInput { root_output, types, .. } = input;
  let body = match root_output {
@@ -287,16 +279,6 @@ fn prepare_functions<'src>(
   None => root.map(Cow::Borrowed),
  };
  Ok((body, jobs, types.added))
-}
-
-unsafe extern "C" fn inspect_body(context: *mut c_void, index: usize) -> w::BindBody {
- let input = unsafe { &*context.cast::<TaskBindingInput<'_, '_>>() };
- let body = if index == usize::MAX {
-  input.root.unwrap()
- } else {
-  &input.definitions[index].body
- };
- w::BindBody { code: ir::dataflow::Span::slice(&body.code), registers: body.registers.len() }
 }
 
 unsafe extern "C" fn rewrite_body(context: *mut c_void, index: usize, original: ir::dataflow::Span,
@@ -326,18 +308,19 @@ fn bind_task_entries(
  body: &mut ValueCode, original: ir::dataflow::Span, addresses: w::AddressBook,
  functions: &[FunctionBody], imports: &BTreeMap<String, Vec<u8>>, types: &mut TaskTypes,
  bindings: *mut c_void, symbol: w::Text,
-) -> Result<(), &'static str> {
+) -> Result<(), String> {
  let mut rewrite = TaskRewrite { registers: &mut body.registers, functions, imports, types, error: None };
  let mut instruction = std::mem::MaybeUninit::uninit();
  let host = w::RewriteHost {
   ir: ir::dataflow::HOST, block: optimize::instruction_span, storage: optimize::instruction_storage,
   detach: optimize::selection_start, keep: optimize::selection_keep, release: optimize::selection_release,
   same_type: same_task_type, create: create_binding,
-  error: binding_error, reg: binding_register, entry_address, emit: emit_binding,
+  reg: binding_register, entry_address, emit: emit_binding,
   instruction: instruction.as_mut_ptr(), start: rewrite_task_start,
  };
- unsafe { w::rewrite_block(&mut body.code, original, ptr::from_mut(&mut rewrite).cast(), addresses, symbol, bindings, host) };
+ let status = unsafe { w::rewrite_block(&mut body.code, original, ptr::from_mut(&mut rewrite).cast(), addresses, symbol, bindings, host) };
  if let Some(error) = rewrite.error { return Err(error); }
+ if status != 0 { return Err(format_b_error(w::format_task_error, status)); }
  crate::optimize::value_code(body);
  Ok(())
 }
@@ -347,7 +330,7 @@ struct TaskRewrite<'a> {
  functions: &'a [FunctionBody],
  imports: &'a BTreeMap<String, Vec<u8>>,
  types: &'a mut TaskTypes,
- error: Option<&'static str>,
+ error: Option<String>,
 }
 
 unsafe extern "C" fn binding_register(context: *mut c_void, scalar: Scalar) -> usize {
@@ -379,49 +362,19 @@ unsafe extern "C" fn rewrite_task_start(
  unsafe { &mut *block }.push(instruction);
 }
 
-#[derive(Clone, Copy)]
-struct TaskKey<'a> {
- worker: &'a str,
- input: &'a Ty,
- start: &'a Ty,
- selector: Option<&'a str>,
-}
-
-impl TaskKey<'_> {
- unsafe fn borrowed<'a>(key: w::TaskKey) -> TaskKey<'a> {
-  TaskKey {
-   worker: unsafe { key.worker.as_str() },
-   input: unsafe { &*key.input },
-   start: unsafe { &*key.result },
-   selector: (!key.selector.bytes.is_null()).then(|| unsafe { key.selector.as_str() }),
-  }
- }
-}
-
 unsafe extern "C" fn same_task_type(left: *const Ty, right: *const Ty) -> u32 {
  u32::from(unsafe { *left == *right })
 }
 
 unsafe extern "C" fn create_binding(context: *mut c_void, key: w::TaskKey) -> w::CreatedTask {
  let state = unsafe { &mut *context.cast::<TaskRewrite<'_>>() };
- let key = unsafe { TaskKey::borrowed(key) };
- match new_binding(key, state.functions, state.imports, state.types) {
+ match unsafe { new_binding(key, state.functions, state.imports, state.types) } {
   Ok((entry, type_index)) => w::CreatedTask { entry, type_index, status: 0 },
   Err(error) => {
    state.error = Some(error);
-   w::CreatedTask { entry: 0, type_index: 0, status: 1 }
+   w::CreatedTask { entry: 0, type_index: 0, status: 5 }
   }
  }
-}
-
-unsafe extern "C" fn binding_error(context: *mut c_void, error: w::StartError) {
- let state = unsafe { &mut *context.cast::<TaskRewrite<'_>>() };
- state.error = Some(match error {
-  w::StartError::Input => "task start needs an actual input packet",
-  w::StartError::Worker => "task start needs a bound worker",
-  w::StartError::Address => "missing actual task function address",
-  w::StartError::Result => "missing task start result type",
- });
 }
 
 type Signature<'a>=(Cow<'a,[CallParameter]>,Option<Cow<'a,Ty>>,bool);
@@ -433,20 +386,22 @@ fn signature<'a>(worker:&str,functions:&'a[FunctionBody],imports:&BTreeMap<Strin
   Ok((Cow::Owned(parameters),result.map(Cow::Owned),fallible))
  }
 }
-fn new_binding(
- key: TaskKey<'_>, functions: &[FunctionBody], imports: &BTreeMap<String, Vec<u8>>,
+unsafe fn new_binding(
+ key: w::TaskKey, functions: &[FunctionBody], imports: &BTreeMap<String, Vec<u8>>,
  types: &mut TaskTypes,
-) -> Result<(usize, usize), &'static str> {
- let (parameters, result, fallible) = signature(key.worker, functions, imports)?;
+) -> Result<(usize, usize), String> {
+ let (worker, input, start) = unsafe { (key.worker.as_str(), &*key.input, &*key.result) };
+ let selector = (!key.selector.bytes.is_null()).then(|| unsafe { key.selector.as_str() });
+ let (parameters, result, fallible) = signature(worker, functions, imports)?;
  let completion = match result.as_deref() {
   Some(result) => result.task_wait_layout(),
   None => Ty::unit().task_wait_layout(),
  }.ok_or("task result layout is too large")?;
- let output = key.input.arguments.last().unwrap();
+ let output = input.arguments.last().unwrap();
  let layout = types.added.len();
  let index = types.original_count + layout;
- types.added.extend([key.input.clone(), completion, key.start.clone()]);
- let code = task_entry(key.worker, &parameters, result.as_deref(), fallible, key.input, output, key.selector,
+ types.added.extend([input.clone(), completion, start.clone()]);
+ let code = task_entry(worker, &parameters, result.as_deref(), fallible, input, output, selector,
      index, layout, &mut types.added)?;
  Ok((code, index))
 }
@@ -457,25 +412,8 @@ fn argument(scalar: Scalar, reg: usize) -> CallArgument {
 
 struct TaskEntry<'a> {
  parameters: &'a [CallParameter],
- input: &'a Ty,
- output: &'a Ty,
  layout: usize,
  layouts: &'a mut Vec<Ty>,
-}
-
-unsafe extern "C" fn entry_parameter(context: *mut c_void, index: usize) -> w::EntryParameter {
- let state = unsafe { &*context.cast::<TaskEntry<'_>>() };
- let (ty, access) = parameter(&state.parameters[index]);
- w::EntryParameter {
-  ty: ir::dataflow::Node::ty(ty), access: access.unwrap_or(Access::Value), reference: u32::from(access.is_some()),
- }
-}
-
-unsafe extern "C" fn entry_field(context: *mut c_void, output: u32, index: usize) -> w::EntrySlot {
- let state = unsafe { &*context.cast::<TaskEntry<'_>>() };
- let layout = if output != 0 { state.output } else { state.input };
- let (name, offset, ty) = &layout.fields[index];
- w::EntrySlot { ty: ty.as_ref(), name: w::Text::from_str(name), offset: *offset }
 }
 
 unsafe extern "C" fn entry_valid(context: *mut c_void, index: usize, ty: *const Ty, reference: u32) -> u32 {
@@ -494,37 +432,36 @@ unsafe extern "C" fn publish_position(context: *mut c_void, field: usize, index:
  state.layouts.push(parameter(&state.parameters[index]).0.clone());
 }
 
+fn entry_slots(ty: &Ty) -> Vec<w::EntrySlot> {
+ ty.fields.iter().map(|(name, offset, ty)| w::EntrySlot { ty: ptr::from_ref(ty.as_ref()).cast(), name: w::Text::from_str(name), offset: *offset }).collect()
+}
+
 fn task_entry(
  worker: &str, parameters: &[CallParameter], result: Option<&Ty>,
  fallible: bool, input: &Ty, output: &Ty, selector: Option<&str>,
  first_type: usize, layout: usize, layouts: &mut Vec<Ty>,
-) -> Result<usize, &'static str> {
+) -> Result<usize, String> {
  let pointer = Ty::vector(Scalar::U32, 2);
- let mut state = TaskEntry { parameters, input, output, layout, layouts };
+ let param_rows: Vec<w::EntryParameter> = parameters.iter().map(|p| {
+  let (ty, access) = parameter(p);
+  w::EntryParameter { ty: ir::dataflow::Node::ty(ty), access: access.unwrap_or(Access::Value), reference: u32::from(access.is_some()) }
+ }).collect();
+ let input_slots = entry_slots(input);
+ let output_slots = entry_slots(output);
+ let mut state = TaskEntry { parameters, layout, layouts };
  let spec = w::EntrySpec {
-  parameters: parameters.len(), inputs: input.fields.len(), outputs: output.fields.len(),
+  parameters: param_rows.as_ptr(), parameter_count: param_rows.len(),
+  inputs: input_slots.as_ptr(), input_count: input_slots.len(),
+  outputs: output_slots.as_ptr(), output_count: output_slots.len(),
   result: result.map_or(ir::dataflow::Node::EMPTY, ir::dataflow::Node::ty),
   pointer: ir::dataflow::Node::ty(&pointer),
   first_type, fallible: u32::from(fallible),
  };
- let names = w::EntryNames {
-  frame: w::Text::from_str("__blink_frame"),
-  return_source: w::Text::from_str(Ty::TASK_RETURN_SOURCE),
-  completion: w::Text::from_str(Ty::TASK_COMPLETION),
-  owned_position: w::Text::from_str(Ty::TASK_OWNED_REFERENCE_PREFIX),
-  worker: w::Text::from_str(worker), selector: selector.map_or(w::Text::EMPTY, w::Text::from_str),
- };
- let product = unsafe { w::emit_entry(ptr::from_mut(&mut state).cast(), spec, names, ir::dataflow::HOST,
-  entry_parameter, entry_field, entry_valid, publish_position) };
- match product.status {
-  w::EntryStatus::Complete => Ok(product.owner),
-  w::EntryStatus::MissingResult => Err("missing result for task return source"),
-  w::EntryStatus::MissingCompletion => Err("missing task input completion field"),
-  w::EntryStatus::MissingArgument => Err("missing task argument"),
-  w::EntryStatus::BadAddress => Err("task reference needs the original position address"),
-  w::EntryStatus::BadType => Err("task input layout differs from the ordinary parameter"),
-  w::EntryStatus::Unused => Err("unused task argument"),
- }
+ let product = unsafe { w::emit_entry(ptr::from_mut(&mut state).cast(), spec,
+  w::Text::from_str(worker), selector.map_or(w::Text::EMPTY, w::Text::from_str),
+  ir::dataflow::HOST, entry_valid, publish_position) };
+ if product.status != 0 { return Err(format_b_error(w::format_task_error, product.status)); }
+ Ok(product.owner)
 }
 
 unsafe extern "C" {
@@ -541,10 +478,10 @@ pub(crate) fn resource_prefix(name: &str) -> String {
     }
 }
 mod factory {
-    use super::{ElementCompletion, Resources};
+    use super::{Resources, format_b_error};
     use crate::ir::{dataflow::{self, Span}, layout::Text};
     use crate::object::{self, BindingBytes, Object};
-    use std::{ffi::c_void, ptr};
+    use std::ffi::c_void;
 
     #[derive(Clone, Copy)]
     #[repr(C)]
@@ -570,12 +507,12 @@ mod factory {
         fn write_range_name(prefix: Text, index: usize, output: *mut u8) -> usize;
         #[link_name = "bootstrap.resource_factory::encode_wrappers"]
         fn encode_wrappers(
-            input: WrapperInput, resources: *const c_void, ir: dataflow::Host,
-            program: unsafe extern "C" fn(*const c_void, usize) -> ProgramCallInput,
-            fields: unsafe extern "C" fn(*const c_void, usize) -> Span,
-            field: unsafe extern "C" fn(*const c_void, u32) -> CompletionField,
-            exports: *mut c_void, export_name: unsafe extern "C" fn(*mut c_void, Text),
+            input: WrapperInput, programs: *const ProgramCallInput,
+            completion_counts: *const usize, completion_fields: *const CompletionField,
+            ir: dataflow::Host,
         ) -> WrapperResult;
+        #[link_name = "bootstrap.resource_factory::format_wrapper_error"]
+        fn format_wrapper_error(status: u32, out: *mut u8, cap: usize) -> usize;
     }
 
     pub(super) fn range_name(prefix: &str, index: usize) -> String {
@@ -623,14 +560,10 @@ mod factory {
         completions: usize,
     }
 
-    #[repr(u32)]
-    #[allow(dead_code)] // Returned by Blink's wrapper encoder.
-    enum WrapperStatus { Complete, NumberRange, ProgramStack, CompletionStack }
-
     #[repr(C)]
     struct WrapperResult {
         archive: object::EntryArchive,
-        status: WrapperStatus,
+        status: u32,
         coff: object::CoffError,
     }
 
@@ -651,66 +584,36 @@ mod factory {
         limits: Span,
     }
 
-    unsafe extern "C" fn program_input(context: *const c_void, index: usize) -> ProgramCallInput {
-        let resources = unsafe { &*context.cast::<Resources>() };
-        let program = &resources.programs[index].1;
-        ProgramCallInput {
-            index,
-            datasets: program.buffers.len(),
-            textures: program.textures.len(),
-            uniforms: Span::slice(&program.uniforms),
-        }
-    }
-
-    unsafe extern "C" fn completion_input(context: *const c_void, index: usize) -> Span {
-        let resources = unsafe { &*context.cast::<Resources>() };
-        Span::slice(&resources.completions[index])
-    }
-
-    unsafe extern "C" fn completion_field(fields: *const c_void, index: u32) -> CompletionField {
-        let field = unsafe { &*fields.cast::<ElementCompletion>().add(index as usize) };
-        CompletionField {
-            offset: field.offset,
-            known_mask: field.known_bits.0,
-            known_value: field.known_bits.1,
-            intervals: Span::slice(&field.intervals),
-            limits: Span::slice(&field.limits),
-        }
-    }
-
-    unsafe extern "C" fn export_name(context: *mut c_void, name: Text) {
-        let exports = unsafe { &mut *context.cast::<Vec<String>>() };
-        exports.push(unsafe { name.as_str() }.to_owned());
-    }
-
     pub(super) fn wrappers(
         factory: &ResourceFactory, resources: &Resources, root: bool, tasks: bool,
-    ) -> object::Result<object::PreparedArchive> {
+    ) -> object::Result<object::EntryArchive> {
+        let programs: Vec<ProgramCallInput> = resources.programs.iter().enumerate().map(|(index, (_, p))| ProgramCallInput {
+            index, datasets: p.buffers.len(), textures: p.textures.len(), uniforms: Span::slice(&p.uniforms),
+        }).collect();
+        let completion_counts: Vec<usize> = resources.completions.iter().map(Vec::len).collect();
+        let completion_fields: Vec<CompletionField> = resources.completions.iter().flatten().map(|field| CompletionField {
+            offset: field.offset, known_mask: field.known_bits.0, known_value: field.known_bits.1,
+            intervals: Span::slice(&field.intervals), limits: Span::slice(&field.limits),
+        }).collect();
         let input = WrapperInput {
             prefix: factory.info.prefix, factory: factory.info.names.factory,
             types: factory.info.types,
             root: u32::from(root),
             tasks: u32::from(tasks),
-            programs: resources.programs.len(),
-            completions: resources.completions.len(),
+            programs: programs.len(),
+            completions: completion_counts.len(),
         };
-        let mut exports = Vec::new();
-        let result = unsafe { encode_wrappers(input, ptr::from_ref(resources).cast(),
-            dataflow::HOST, program_input, completion_input, completion_field,
-            ptr::from_mut(&mut exports).cast(), export_name) };
-        match result.status {
-            WrapperStatus::Complete => {}
-            WrapperStatus::NumberRange => return Err("out of range integral type conversion attempted".into()),
-            WrapperStatus::ProgramStack => return Err("应用程序包装超出 Windows x64 栈位移或代码范围".into()),
-            WrapperStatus::CompletionStack => return Err("应用完成包装超出 Windows x64 栈位移或代码范围".into()),
-        }
+        let result = unsafe { encode_wrappers(
+            input, programs.as_ptr(), completion_counts.as_ptr(), completion_fields.as_ptr(), dataflow::HOST,
+        ) };
+        if result.status != 0 { return Err(format_b_error(format_wrapper_error, result.status).into()); }
         result.coff.check()?;
-        result.archive.finish(exports, root)
+        Ok(result.archive)
     }
 }
 
 pub(crate) mod dll {
-    use super::{Resources, factory::{ResourceFactory, range_name}, object::{self, BindingBytes}};
+    use super::{Resources, format_b_error, factory::{ResourceFactory, range_name}, object::{self, BindingBytes}};
     use crate::{ExecutableProgram, ast::Target, codec::ArtifactBuffer, native::NativeCode,
         ir::{layout::{DllLayoutHost, LayoutInterface, Text, invalid_dll_identifier},
             properties::{Host as TypeHost, DATASET_PATH_TYPES}}};
@@ -736,20 +639,6 @@ pub(crate) mod dll {
         dataset_flags: *mut u8,
     }
 
-    #[repr(u32)]
-    #[allow(dead_code)]
-    enum InterfaceStatus { Complete, Resource, Identifier }
-
-    #[repr(C)]
-    struct InterfaceResult { uniforms: usize, invalid: Text, status: InterfaceStatus }
-
-    #[repr(u32)]
-    #[allow(dead_code)]
-    enum DllEntryStatus { Complete, NumberRange, StackRange }
-
-    #[repr(C)]
-    struct DllEntryResult { archive: object::EntryArchive, status: DllEntryStatus, coff: object::CoffError }
-
     #[repr(C)]
     struct CpuProduct { image: BindingBytes, functions: usize, complete: u32 }
     #[repr(C)]
@@ -766,15 +655,22 @@ pub(crate) mod dll {
         build_factory: unsafe extern "C" fn(*mut c_void, *const c_void) -> FactoryProduct,
         gpu: unsafe extern "C" fn(*mut c_void) -> GpuProduct,
         function_name: unsafe extern "C" fn(*const c_void, usize) -> Text,
-        export_name: unsafe extern "C" fn(*mut c_void, Text),
     }
 
     #[repr(C)]
-    struct Product { interface: InterfaceResult, entry: DllEntryResult, factory_entries: usize }
+    struct Product {
+        archive: object::EntryArchive,
+        invalid: Text,
+        factory_entries: usize,
+        status: u32,
+        coff: object::CoffError,
+    }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.dll_output::compile_product"]
         fn compile_product(input: InterfaceInput, target: Target, host: Host) -> Product;
+        #[link_name = "bootstrap.dll_output::format_dll_error"]
+        fn format_dll_error(status: u32, out: *mut u8, cap: usize) -> usize;
     }
 
     struct Outputs<'a> {
@@ -786,7 +682,6 @@ pub(crate) mod dll {
         resources: Option<ResourceFactory>,
         cpu: Vec<u8>,
         gpu: Vec<u8>,
-        exports: Vec<String>,
         error: Option<Box<dyn std::error::Error>>,
     }
 
@@ -845,12 +740,6 @@ pub(crate) mod dll {
             let outputs = unsafe { &*context.cast::<Self>() };
             outputs.functions[index].0.as_str().into()
         }
-
-
-        unsafe extern "C" fn export_name(context: *mut c_void, name: Text) {
-            let outputs = unsafe { &mut *context.cast::<Self>() };
-            outputs.exports.push(unsafe { name.as_str() }.to_owned());
-        }
     }
 
     /// 编译算法DLL的CPU代码节、GPU映像、执行框架静态库及C/Rust接口。
@@ -876,7 +765,7 @@ pub(crate) mod dll {
         let mut dataset_flags = vec![0; input.datasets];
         let ir: &crate::ir::Program = program;
         let mut outputs = Outputs { worker, program, prefix, retain_observations, functions: Vec::new(), resources: None,
-            cpu: Vec::new(), gpu: Vec::new(), exports: Vec::new(), error: None };
+            cpu: Vec::new(), gpu: Vec::new(), error: None };
         let product = unsafe { compile_product(input, program.target(), Host {
             interface: InterfaceHost { layout: DllLayoutHost::new(&mut header, &mut binding),
                 program: ptr::from_ref(&ir).cast(), values: LayoutInterface::for_program::<crate::ir::Program>(),
@@ -884,20 +773,16 @@ pub(crate) mod dll {
             context: ptr::from_mut(&mut outputs).cast(),
             resources: program.resources.as_deref().map_or(ptr::null(), |value| ptr::from_ref(value).cast()),
             cpu: Outputs::cpu, build_factory: Outputs::build_factory, gpu: Outputs::gpu,
-            function_name: Outputs::function_name, export_name: Outputs::export_name,
+            function_name: Outputs::function_name,
         }) };
-        match product.interface.status {
-            InterfaceStatus::Complete => {}
-            InterfaceStatus::Resource => return Err("DLL 数据接口目前支持纯值 dataset 与 uniform；view、纹理和加速结构需要原生 Rust 资源 API".into()),
-            InterfaceStatus::Identifier => return Err(invalid_dll_identifier(unsafe { product.interface.invalid.as_str() })),
+        if product.status == 2 {
+            return Err(invalid_dll_identifier(unsafe { product.invalid.as_str() }));
+        }
+        if product.status != 0 {
+            return Err(format_b_error(format_dll_error, product.status).into());
         }
         if let Some(error) = outputs.error { return Err(error); }
-        match product.entry.status {
-            DllEntryStatus::Complete => {}
-            DllEntryStatus::NumberRange => return Err("out of range integral type conversion attempted".into()),
-            DllEntryStatus::StackRange => return Err("算法 DLL 宿主入口超出 Windows x64 栈位移或代码范围".into()),
-        }
-        product.entry.coff.check()?;
+        product.coff.check()?;
         let mut built = object::build_emitted(
             program.name(),
             object::BuildIdentity::Library {
@@ -905,8 +790,7 @@ pub(crate) mod dll {
             },
             None, outputs.functions, product.factory_entries, &program.imports, prefix,
         )?;
-        let archive = product.entry.archive.finish(outputs.exports, true)?;
-        built.object.set_archive(archive);
+        built.object.attach_archive(product.archive, true)?;
         if let Some(factory) = outputs.resources {
             factory.emit(&mut built.object, built.factory_entries, built.factory_entry_count);
         }

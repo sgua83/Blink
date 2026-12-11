@@ -276,69 +276,90 @@ extern "C" void write_wrappers(address owner,CoffPlan plan) on cpu {
     unsafe_position<WrapperObject>(owner).entry=entry;
 }
 
-void export_literal<const N:u32>(address exports,cfn<void,address,BindingBytes> export_name,array<u8,N> name) on cpu
-    requires nonzero(export_name) {
-    export_name(exports,BindingBytes(address_of(name[0]),u64(N)));
+struct PackedExports {
+    address data;
+    u64 length;
+    u64 count;
+};
+
+void pack_u32_le(address dst, u32 v) on cpu {
+    unsafe_position<u8>(dst) = u8(v & 255);
+    unsafe_position<u8>(advance(dst, 1u64)) = u8((v >> 8) & 255);
+    unsafe_position<u8>(advance(dst, 2u64)) = u8((v >> 16) & 255);
+    unsafe_position<u8>(advance(dst, 3u64)) = u8((v >> 24) & 255);
 }
 
-void export_wrappers(WrapperInput input,address owner,address exports,cfn<void,address,BindingBytes> export_name) on cpu
-    requires nonzero(export_name) {
+void pack_export_item(inout PackedExports out, BindingBytes name, bool write) on cpu {
+    if (write) {
+        pack_u32_le(advance(out.data, out.length), u32(name.length));
+        if (name.length > 0u64) {
+            copy_bytes(advance(out.data, out.length + 4u64), name.bytes, name.length);
+        }
+    }
+    out.length += 4u64 + name.length;
+    out.count += 1u64;
+}
+
+void pack_literal<const N:u32>(inout PackedExports out, array<u8,N> name, bool write) on cpu {
+    pack_export_item(out, BindingBytes(address_of(name[0]), u64(N)), write);
+}
+
+void collect_wrapper_exports(WrapperInput input, address owner, inout PackedExports out, bool write) on cpu {
     if(input.root!=0){
-        export_literal(exports,export_name,"blink_destroy");
-        export_literal(exports,export_name,"blink_release");
-        export_literal(exports,export_name,"blink_upload");
-        export_literal(exports,export_name,"blink_download");
-        export_literal(exports,export_name,"blink_address");
-        export_literal(exports,export_name,"blink_storage_address");
-        export_literal(exports,export_name,"blink_allocate");
-        export_literal(exports,export_name,"blink_resize");
-        export_literal(exports,export_name,"blink_run");
-        export_literal(exports,export_name,"blink_complete_field");
-        export_literal(exports,export_name,"blink_error_message");
-        export_literal(exports,export_name,"blink_error_destroy");
-        export_literal(exports,export_name,"blink_error_join");
-        export_literal(exports,export_name,"blink_error_consume");
-        export_literal(exports,export_name,"blink_error_consumed");
-        export_literal(exports,export_name,"blink_task_start");
-        export_literal(exports,export_name,"blink_task_submit");
-        export_literal(exports,export_name,"blink_task_wait");
-        export_literal(exports,export_name,"blink_application_failed");
+        pack_literal(out,"blink_destroy",write);
+        pack_literal(out,"blink_release",write);
+        pack_literal(out,"blink_upload",write);
+        pack_literal(out,"blink_download",write);
+        pack_literal(out,"blink_address",write);
+        pack_literal(out,"blink_storage_address",write);
+        pack_literal(out,"blink_allocate",write);
+        pack_literal(out,"blink_resize",write);
+        pack_literal(out,"blink_run",write);
+        pack_literal(out,"blink_complete_field",write);
+        pack_literal(out,"blink_error_message",write);
+        pack_literal(out,"blink_error_destroy",write);
+        pack_literal(out,"blink_error_join",write);
+        pack_literal(out,"blink_error_consume",write);
+        pack_literal(out,"blink_error_consumed",write);
+        pack_literal(out,"blink_task_start",write);
+        pack_literal(out,"blink_task_submit",write);
+        pack_literal(out,"blink_task_wait",write);
+        pack_literal(out,"blink_application_failed",write);
     }
     let allocate=input.root==0 ? 0u64 : 1u64;
     let task=allocate+u64(input.types);
     let run=task+u64(input.tasks);
     u64 index=allocate;
     while(index<task){
-        export_name(exports,definition_at(owner,index).name);
+        pack_export_item(out,definition_at(owner,index).name,write);
         index+=1u64;
     }
     index=run;
     let end=run+input.programs+input.completions;
     while(index<end){
-        export_name(exports,definition_at(owner,index).name);
+        pack_export_item(out,definition_at(owner,index).name,write);
         index+=1u64;
     }
     if(input.root!=0){
-        export_name(exports,definition_at(owner,0u64).name);
-        export_literal(exports,export_name,"blink_application_error");
+        pack_export_item(out,definition_at(owner,0u64).name,write);
+        pack_literal(out,"blink_application_error",write);
     }
-    if(input.tasks!=0){export_name(exports,definition_at(owner,task).name);}
-    export_name(exports,input.factory);
+    if(input.tasks!=0){pack_export_item(out,definition_at(owner,task).name,write);}
+    pack_export_item(out,input.factory,write);
 }
 
-extern "C" CompletionLimit completion_limit(address rows,usize index) on cpu {
-    return unsafe_position<CompletionLimit>(advance(rows,index*size_of<CompletionLimit>()));
-}
-extern "C" CompletionInterval completion_interval(address rows,usize index) on cpu {
-    return unsafe_position<CompletionInterval>(advance(rows,index*size_of<CompletionInterval>()));
+PackedExports pack_wrapper_exports(WrapperInput input, address owner) on cpu {
+    PackedExports out = PackedExports(address(), 0u64, 0u64);
+    collect_wrapper_exports(input, owner, out, false);
+    if (out.length == 0u64) { return out; }
+    address buf = alloc_bytes(out.length);
+    out = PackedExports(buf, 0u64, 0u64);
+    collect_wrapper_exports(input, owner, out, true);
+    return out;
 }
 
-WrapperStatus generate_wrappers(WrapperInput input,address resources,address owner,Host ir,
-    cfn<ProgramCallInput,address,usize> program_at,cfn<codec.ir_dataflow::Span,address,usize> fields_at,
-    cfn<CompletionField,address,u32> field) on cpu
-    requires nonzero(ir.inspect)
-    requires nonzero(program_at) requires nonzero(fields_at)
-    requires nonzero(field) {
+WrapperStatus generate_wrappers(WrapperInput input, address programs, address completion_counts, address completion_fields, address owner, Host ir) on cpu
+    requires nonzero(ir.inspect) {
     if(input.root!=0){create_frame(owner);}
     allocation_wrappers(owner,input.types);
     if(input.tasks!=0){task_wrapper(owner);}
@@ -346,7 +367,7 @@ WrapperStatus generate_wrappers(WrapperInput input,address resources,address own
     array<u8,5> run_name="_run_";
     u64 index=0u64;
     while(index<input.programs){
-        let call=program_at(resources,index);
+        let call=unsafe_position<ProgramCallInput>(advance(programs,index*size_of<ProgramCallInput>()));
         let image=emit_program_call(call,ProgramCallHost(ir,owner,c_function(reserve_program)));
         if(image.status==ResourceCallStatus::NumberRange){return WrapperStatus::NumberRange;}
         if(image.status==ResourceCallStatus::StackRange){return WrapperStatus::ProgramStack;}
@@ -358,13 +379,15 @@ WrapperStatus generate_wrappers(WrapperInput input,address resources,address own
     }
 
     array<u8,10> complete_name="_complete_";
-    let completion=CompletionHost(owner,field,c_function(completion_limit),c_function(completion_interval),
-        c_function(reserve_completion),c_function(relocate_completion));
+    let completion=CompletionHost(owner,c_function(reserve_completion),c_function(relocate_completion));
+    u64 field_cursor=0u64;
     index=0u64;
     while(index<input.completions){
-        let fields=fields_at(resources,index);
-        if(fields.count>4294967295u64){return WrapperStatus::NumberRange;}
-        let image=emit_completion(fields.data,u32(fields.count),completion);
+        let group_count=unsafe_position<usize>(advance(completion_counts,index*size_of<usize>()));
+        if(group_count>4294967295u64){return WrapperStatus::NumberRange;}
+        let group_ptr=group_count==0u64 ? address() : advance(completion_fields,field_cursor*size_of<CompletionField>());
+        field_cursor+=group_count;
+        let image=emit_completion(group_ptr,u32(group_count),completion);
         if(image.status==ResourceCallStatus::NumberRange){return WrapperStatus::NumberRange;}
         if(image.status==ResourceCallStatus::StackRange){return WrapperStatus::CompletionStack;}
         publish_call(owner,FactoryName(BindingBytes(address_of(complete_name[0]),10u64),true,true,index),
@@ -374,12 +397,9 @@ WrapperStatus generate_wrappers(WrapperInput input,address resources,address own
     return WrapperStatus::Complete;
 }
 
-extern "C" WrapperResult encode_wrappers(WrapperInput input,address resources,Host ir,
-    cfn<ProgramCallInput,address,usize> program_at,cfn<codec.ir_dataflow::Span,address,usize> fields,
-    cfn<CompletionField,address,u32> field,address exports,cfn<void,address,BindingBytes> export_name) on cpu
-    requires nonzero(ir.inspect)
-    requires nonzero(field)
-    requires nonzero(program_at) requires nonzero(fields) requires nonzero(export_name) {
+extern "C" WrapperResult encode_wrappers(
+    WrapperInput input, address programs, address completion_counts, address completion_fields, Host ir
+) on cpu requires nonzero(ir.inspect) {
     let leaves=u64(input.root)+u64(input.types)+u64(input.tasks);
     let count=leaves+input.programs+input.completions;
     let sections=leaves+3u64*input.programs+4u64*input.completions;
@@ -398,15 +418,16 @@ extern "C" WrapperResult encode_wrappers(WrapperInput input,address resources,Ho
     unsafe_position<WrapperObject>(owner).text=store_literal(advance(names,6u64),".text");
     unsafe_position<WrapperObject>(owner).pdata=store_literal(advance(names,11u64),".pdata");
     unsafe_position<WrapperObject>(owner).xdata=store_literal(advance(names,17u64),".xdata");
-    let status=generate_wrappers(input,resources,owner,ir,program_at,fields,field);
+    let status=generate_wrappers(input,programs,completion_counts,completion_fields,owner,ir);
     u32 coff=0;
+    PackedExports packed=PackedExports(address(),0u64,0u64);
     if(status==WrapperStatus::Complete){
         let object=unsafe_position<WrapperObject>(owner);
         let rows=CoffSource(input.prefix,section_rows,object.section_count,object.section_count,
             object.defined,cfn<CoffSection,address>(),c_function(next_definition),cfn<BindingRelocation,address,u64>());
         coff=with_output(rows,CoffWork(owner,c_function(write_wrappers),address()));
         if(coff==0 && unsafe_position<WrapperObject>(owner).entry.error==0){
-            export_wrappers(input,owner,exports,export_name);
+            packed=pack_wrapper_exports(input,owner);
         }
     }
     let entry=unsafe_position<WrapperObject>(owner).entry;
@@ -416,5 +437,18 @@ extern "C" WrapperResult encode_wrappers(WrapperInput input,address resources,Ho
         index+=1u64;
     }
     free_bytes(owner);
-    return WrapperResult(entry,status,coff);
+    return WrapperResult(EntryArchive(entry,packed.data,packed.length,packed.count),u32(status),coff);
+}
+
+usize copy_err(address out, usize cap, address src, usize len) on cpu {
+    let n = len < cap ? len : cap;
+    if (n > 0u64) { copy_bytes(out, src, n); }
+    return n;
+}
+
+extern "C" usize format_wrapper_error(u32 status, address out, usize cap) on cpu {
+    if (status == 1) { array<u8, 47> msg = "out of range integral type conversion attempted"; return copy_err(out, cap, address_of(msg[0]), 47u64); }
+    if (status == 2) { array<u8, 61> msg = "应用程序包装超出 Windows x64 栈位移或代码范围"; return copy_err(out, cap, address_of(msg[0]), 61u64); }
+    if (status == 3) { array<u8, 61> msg = "应用完成包装超出 Windows x64 栈位移或代码范围"; return copy_err(out, cap, address_of(msg[0]), 61u64); }
+    return 0u64;
 }

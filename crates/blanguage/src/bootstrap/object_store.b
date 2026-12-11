@@ -240,6 +240,48 @@ extern "C" void object_store_set_archive(
     unsafe_position<ObjectStore>(obj).exports = exps;
 }
 
+u32 read_packed_u32(address base, u64 offset) on cpu {
+    u32 b0 = u32(unsafe_position<u8>(unsafe_address(address_bits(base) + offset)));
+    u32 b1 = u32(unsafe_position<u8>(unsafe_address(address_bits(base) + offset + 1u64)));
+    u32 b2 = u32(unsafe_position<u8>(unsafe_address(address_bits(base) + offset + 2u64)));
+    u32 b3 = u32(unsafe_position<u8>(unsafe_address(address_bits(base) + offset + 3u64)));
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+extern "C" void object_store_attach_entry_archive(
+    address obj, BindingBytes bytes, u32 runtime,
+    address packed_exports, u64 packed_length, u64 export_count
+) on cpu {
+    unsafe_position<ObjectStore>(obj).has_archive = 1;
+    unsafe_position<ObjectStore>(obj).archive_bytes = bytes;
+    Rows libs = unsafe_position<ObjectStore>(obj).libraries;
+    libs.count = 0u64;
+    if (runtime != 0) {
+        array<u8, 8> rt = "BRuntime";
+        append_bytes_row(obj, libs, BindingBytes(address_of(rt[0]), 8u64));
+    }
+    unsafe_position<ObjectStore>(obj).libraries = libs;
+    Rows exps = unsafe_position<ObjectStore>(obj).exports;
+    exps.count = 0u64;
+    u64 cursor = 0u64;
+    u64 i = 0u64;
+    while (i < export_count && cursor + 4u64 <= packed_length) {
+        u32 len = read_packed_u32(packed_exports, cursor);
+        cursor += 4u64;
+        if (cursor + u64(len) > packed_length) { break; }
+        address name_ptr = len > 0 ? unsafe_address(address_bits(packed_exports) + cursor) : address();
+        append_bytes_row(obj, exps, BindingBytes(name_ptr, u64(len)));
+        cursor += u64(len);
+        i += 1u64;
+    }
+    unsafe_position<ObjectStore>(obj).exports = exps;
+    free_bytes(packed_exports);
+}
+
+extern "C" void release_entry_archive_exports(address packed_exports) on cpu {
+    free_bytes(packed_exports);
+}
+
 extern "C" void object_store_set_resource(
     address obj, BindingBytes prefix, u32 types, u32 programs,
     BindingBytes abi, address codes, u64 code_count

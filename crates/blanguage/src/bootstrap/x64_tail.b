@@ -393,14 +393,25 @@ struct CompletionLayout {
     ResourceCallStatus status;
 };
 
-CompletionLayout completion_layout(address fields, u32 count, CompletionHost host) on cpu
-    requires nonzero(host.field) requires nonzero(host.limit) {
+CompletionField read_completion_field(address fields, u32 index) on cpu {
+    return unsafe_position<CompletionField>(unsafe_address(address_bits(fields) + u64(index) * size_of<CompletionField>()));
+}
+
+CompletionLimit read_completion_limit(address limits, usize index) on cpu {
+    return unsafe_position<CompletionLimit>(unsafe_address(address_bits(limits) + index * size_of<CompletionLimit>()));
+}
+
+CompletionInterval read_completion_interval(address intervals, usize index) on cpu {
+    return unsafe_position<CompletionInterval>(unsafe_address(address_bits(intervals) + index * size_of<CompletionInterval>()));
+}
+
+CompletionLayout completion_layout(address fields, u32 count) on cpu {
     u64 max_limits = 0u64;
     u64 incoming = 32u64;
     u64 capacity = 160u64 + u64(count) * 160u64;
     u64 interval_bytes = 0u64;
     for (index in 0..count) {
-        CompletionField field = host.field(fields, index);
+        CompletionField field = read_completion_field(fields, index);
         u64 limits = u64(field.limits.count);
         u64 intervals = u64(field.intervals.count);
         if (limits > 4294967295u64 || intervals > 4294967295u64 || interval_bytes > 4294967295u64) {
@@ -411,7 +422,7 @@ CompletionLayout completion_layout(address fields, u32 count, CompletionHost hos
         capacity += limits * 64u64;
         usize i = 0u64;
         while (i < field.limits.count) {
-            usize parameter = host.limit(field.limits.data, i).parameter;
+            usize parameter = read_completion_limit(field.limits.data, i).parameter;
             if (parameter > 4294967295u64) {
                 return CompletionLayout(0, 0u64, 0u64, ResourceCallStatus::NumberRange);
             }
@@ -436,13 +447,12 @@ u64 completion_value(u64 at, u64 slot, u64 bits) on cpu {
     return store_bits(cursor, resource_stack(slot), u8(0), 8);
 }
 
-u64 completion_limits(u64 at, u64 incoming, CompletionField field, CompletionHost host) on cpu
-    requires nonzero(host.limit) {
+u64 completion_limits(u64 at, u64 incoming, CompletionField field) on cpu {
     u64 cursor = register_instruction(at, u16(0x31), u8(0), false, u8(10), u8(10));
     MoveLocation output = MoveLocation(72u64, MOVE_MEMORY, u8(4), u8(10), u8(2));
     usize i = 0u64;
     while (i < field.limits.count) {
-        CompletionLimit limit = host.limit(field.limits.data, i);
+        CompletionLimit limit = read_completion_limit(field.limits.data, i);
         u64 input = incoming + 32u64 + u64(limit.parameter) * 8u64;
         cursor = load_bits(cursor, u8(0), resource_stack(input), false);
 
@@ -467,9 +477,8 @@ u64 completion_limits(u64 at, u64 incoming, CompletionField field, CompletionHos
 }
 
 extern "C" CompletionImage emit_completion(address fields, u32 count, CompletionHost host) on cpu
-    requires nonzero(host.field) requires nonzero(host.limit) requires nonzero(host.interval)
     requires nonzero(host.reserve) requires nonzero(host.relocate) {
-    CompletionLayout layout = completion_layout(fields, count, host);
+    CompletionLayout layout = completion_layout(fields, count);
     if (layout.status != ResourceCallStatus::Complete) {
         return CompletionImage(ResourceCallCode(0u64, 0, 0), 0u64, 0, layout.status);
     }
@@ -487,8 +496,8 @@ extern "C" CompletionImage emit_completion(address fields, u32 count, Completion
 
     u64 interval_offset = 0u64;
     for (index in 0..count) {
-        CompletionField field = host.field(fields, index);
-        cursor = completion_limits(cursor, incoming, field, host);
+        CompletionField field = read_completion_field(fields, index);
+        cursor = completion_limits(cursor, incoming, field);
         cursor = completion_value(cursor, 32u64, u64(field.intervals.count));
         cursor = resource_stack_address(cursor, u8(0), 72);
         cursor = store_bits(cursor, resource_stack(40u64), u8(0), 8);
@@ -509,7 +518,7 @@ extern "C" CompletionImage emit_completion(address fields, u32 count, Completion
         host.relocate(host.output, interval_field, call_field, u32(interval_offset));
         usize i = 0u64;
         while (i < field.intervals.count) {
-            CompletionInterval interval = host.interval(field.intervals.data, i);
+            CompletionInterval interval = read_completion_interval(field.intervals.data, i);
             u64 at = address_bits(storage.intervals) + interval_offset;
             write_word(at, u32(interval.lower));
             write_word(at + 4u64, u32(interval.lower >> 32));

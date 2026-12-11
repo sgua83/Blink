@@ -6,9 +6,6 @@ pub(crate) mod stack {
 }
 pub(crate) use coff::Reader as ObjectReader;
 pub(crate) use coff::ReadBuild as CoffBuildInputs;
-// This name is stored in compiled objects. The linker resolves it through the installed runtime package.
-#[cfg(feature = "compiler")]
-pub(crate) const RUNTIME_LINK_INPUT: &str = "BRuntime";
 use crate::file_bytes::FileBytes;
 use std::{collections::BTreeMap, ffi::c_void, ops::{Deref, Range}, path::Path, ptr::{self, NonNull}, slice, sync::Arc};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -100,19 +97,14 @@ unsafe extern "C" {
     #[link_name = "bootstrap.object_store::object_store_header"]
     fn object_store_header(obj: *mut c_void) -> ObjHeaderView;
     #[cfg(feature = "compiler")]
-    #[link_name = "bootstrap.object_store::object_store_set_archive"]
-    fn object_store_set_archive(
-        obj: *mut c_void, bytes: BindingBytes, copy_flag: u32,
-        libraries: *const BindingBytes, library_count: u64,
-        exports: *const BindingBytes, export_count: u64,
+    #[link_name = "bootstrap.object_store::object_store_attach_entry_archive"]
+    fn object_store_attach_entry_archive(
+        obj: *mut c_void, bytes: BindingBytes, runtime: u32,
+        packed_exports: *mut c_void, packed_length: u64, export_count: u64,
     );
-}
-
-#[cfg(feature = "compiler")]
-pub(crate) struct PreparedArchive {
-    pub(crate) bytes: ObjectBytes,
-    pub(crate) libraries: Vec<String>,
-    pub(crate) exports: Vec<String>,
+    #[cfg(feature = "compiler")]
+    #[link_name = "bootstrap.object_store::release_entry_archive_exports"]
+    fn release_entry_archive_exports(packed_exports: *mut c_void);
 }
 
 #[cfg(feature = "compiler")]
@@ -121,16 +113,18 @@ pub(crate) struct EntryArchive {
     bytes: *mut u8,
     length: usize,
     error: ArchiveError,
+    exports: *mut u8,
+    exports_length: u64,
+    export_count: u64,
 }
 
 #[cfg(feature = "compiler")]
-impl EntryArchive {
-    pub(crate) fn finish(self, exports: Vec<String>, runtime: bool) -> Result<PreparedArchive> {
-        // The B archive writer transfers the initialized process-heap buffer.
-        let bytes = unsafe { crate::file_bytes::FileBytes::from_heap(self.bytes, self.length) };
-        self.error.check()?;
-        let libraries = if runtime { vec![RUNTIME_LINK_INPUT.into()] } else { Vec::new() };
-        Ok(PreparedArchive { bytes: ObjectBytes::captured(bytes), libraries, exports })
+impl Drop for EntryArchive {
+    fn drop(&mut self) {
+        if !self.bytes.is_null() {
+            drop(unsafe { FileBytes::from_heap(self.bytes, self.length) });
+        }
+        unsafe { release_entry_archive_exports(self.exports.cast()); }
     }
 }
 
@@ -226,16 +220,18 @@ impl Object {
     }
 
     #[cfg(feature = "compiler")]
-    pub(crate) fn set_archive(&mut self, archive: PreparedArchive) {
-        let libs: Vec<BindingBytes> = archive.libraries.iter().map(|s| BindingBytes::from_str(s)).collect();
-        let exps: Vec<BindingBytes> = archive.exports.iter().map(|s| BindingBytes::from_str(s)).collect();
-        let bytes = BindingBytes::from_slice(&archive.bytes);
+    pub(crate) fn attach_archive(&mut self, mut archive: EntryArchive, runtime: bool) -> Result<()> {
+        let bytes = unsafe { FileBytes::from_heap(std::mem::replace(&mut archive.bytes, ptr::null_mut()), archive.length) };
+        archive.error.check()?;
+        let exports = std::mem::replace(&mut archive.exports, ptr::null_mut());
         unsafe {
-            object_store_set_archive(
-                self.handle.as_ptr(), bytes, 0, libs.as_ptr(), libs.len() as u64, exps.as_ptr(), exps.len() as u64,
+            object_store_attach_entry_archive(
+                self.handle.as_ptr(), BindingBytes::from_slice(&bytes), u32::from(runtime),
+                exports.cast(), archive.exports_length, archive.export_count,
             );
         }
-        self.backing = Some(archive.bytes);
+        self.backing = Some(ObjectBytes::captured(bytes));
+        Ok(())
     }
 
     #[cfg(feature = "compiler")]
@@ -277,7 +273,7 @@ impl Object {
 }
 
 #[cfg(feature = "compiler")]
-pub(crate) use emission::{BuildIdentity, BuiltObject, build_emitted};
+pub(crate) use emission::{BuildIdentity, build_emitted};
 
 #[cfg(feature = "compiler")]
 mod emission {
