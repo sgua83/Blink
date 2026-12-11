@@ -5,47 +5,46 @@ import codec.ir_dataflow;
 import bootstrap.call_arguments_types;
 
 enum ArgumentKind:u32 {BorrowedData=0;Acceleration=1;Texture=2;Value=3;Dataset=4;Data=5;Scoped=6;OwnedValue=7;OwnedReference=8;Tile=9;Atomic=10;Reference=11;};
-enum SourcePhase:u32 { Start=0; Dataset=1; Reference=2; Read=3; Value=4; };
-enum SourceNeed:u32 { Texture=0; Dataset=1; ApplicationReference=2; Scoped=3; Atomic=4; Mutable=5; Read=6; Value=7; Done=8; };
-enum SourceAction:u32 {
-    Acceleration(Optional<Text>)=0; Tile()=1; DatasetReference()=2; ReturnDataset()=3;
-    ReturnValue()=4; ReturnRead()=5; MissingDataset()=6; MissingValue()=7;
+enum SourcePhase:u32 { Start=0; Dataset=1; Reference=2; DatasetReference=3; Read=4; Value=5; };
+enum SourceNeed:u32 {
+    Texture=0; Dataset=1; ApplicationReference=2; Scoped=3; Atomic=4; Mutable=5; Read=6; Value=7;
+    Acceleration=8; Tile=9; DatasetReference=10; ReturnDataset=11; ReturnValue=12; ReturnRead=13;
+    MissingDataset=14; MissingValue=15; Done=16;
 };
+struct SourceStep { SourceNeed need; Optional<Text> name; };
 struct SourceFacts { u32 present; u32 continuing; };
-SourceNeed impl_lower_source(inout SourcePhase phase, Parameter parameter,SignatureNode source,SourceFacts facts,address context,
-    cfn<u32,address,SourceAction> apply) on cpu
-    requires nonzero(apply);
+SourceStep impl_lower_source(inout SourcePhase phase, Parameter parameter,SignatureNode source,SourceFacts facts) on cpu;
 struct ArgumentFacts { ArgumentKind kind; u32 owner; u32 scoped_dataset; u32 application_element; u64 sources; };
 struct HeldArgument { ArgumentFacts argument; u32 value_borrows; };
+struct BuildBefore { Parameter parameter; u32 declares_output; };
+struct HeldSlot { u32 present; ArgumentFacts argument; };
 enum BuildPhase:u32 { Start=0; Lowered=1; Output=2; Reference=3; };
-struct BuildCursor { u64 index; BuildPhase phase; u32 retains; Parameter parameter; HeldArgument argument; };
+struct BuildCursor { u64 index; BuildPhase phase; u32 retains; u32 declares_output; Parameter parameter; HeldArgument argument; };
 enum BuildNeed:u32 { CountMismatch=0; Lower=1; PrepareOutput=2; ReadReference=3; Empty=4; Ready=5; Retained=6; };
 enum BuildAction:u32 {
     Abandon=0; HoldDataReference=1; HoldReference=2; HoldAtomic=3; HoldValue=4; HoldOwnedValue=5; HoldOwnedReference=6;
     HoldOwnedBorrow=7; HoldData=8; Existing=9; ClearReference=10; Discard=11; Restore=12; After=13;
 };
 struct BuildHost {
-    cfn<Parameter,address,u64> before;
+    cfn<BuildBefore,address,u64> before;
     cfn<HeldArgument,address> append;
-    cfn<u32,address,u64> declares_output;
     cfn<void,address,BuildAction,u64> apply;
-    cfn<u64,address> held_count;
-    cfn<ArgumentFacts,address,u64> held;
+    cfn<HeldSlot,address,u64> held;
 };
 BuildNeed impl_build_arguments(inout BuildCursor cursor, u64 count, u64 parameters, u32 lowered,
     address context, BuildHost host) on cpu
-    requires nonzero(host.before) requires nonzero(host.append) requires nonzero(host.declares_output)
-    requires nonzero(host.apply) requires nonzero(host.held_count) requires nonzero(host.held);
+    requires nonzero(host.before) requires nonzero(host.append)
+    requires nonzero(host.apply) requires nonzero(host.held);
+struct CheckInput { ArgumentFacts argument; CallAccess access; };
 enum RetainAction:u32 { Scoped=0; TransferOwned=1; TransferData=2; Reference=3; };
 enum RetainEnvironment:u32 { End=0; Scoped=1; Read=2; };
 struct RetainHost {
-    cfn<ArgumentFacts,address,u64> inspect;
-    cfn<CallAccess,address,u64> access;
+    cfn<CheckInput,address,u64> inspect;
     cfn<void,address,RetainAction,u64> apply;
     cfn<RetainEnvironment,address> next;
 };
 u32 impl_retain_arguments(inout u32 collected, u64 count, address context, RetainHost host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.access) requires nonzero(host.apply) requires nonzero(host.next);
+    requires nonzero(host.inspect) requires nonzero(host.apply) requires nonzero(host.next);
 enum CheckPhase:u32 { Start=0; Arguments=1; Place=2; };
 enum CheckNeed:u32 { Done=0; Failed=1; Place=2; };
 enum CheckAction:u32 {
@@ -53,7 +52,6 @@ enum CheckAction:u32 {
     Tasks=6; TaskPosition=7; DataSources=8; ResourcePaths=9; FieldResource=10; ReferenceSource=11; PlaceIdentity=12;
     PlaceSource=13; HandleExclusion=14; HandleAvailable=15; Aliases=16;
 };
-struct CheckInput { ArgumentFacts argument; CallAccess access; };
 struct CheckCursor { u64 index; CheckPhase phase; CheckInput input; };
 struct CheckResult { u64 count; u32 ok; };
 struct CheckHost {
@@ -95,40 +93,37 @@ enum CCallNeed:u32 {
     Guards=6; Assign=7; Finish=8; Stop=9; Complete=10;
 };
 struct CCallRequest { CCallNeed need; u64 index; CallAccess access; u32 reading; };
+enum CCallAction:u32 {
+    Begin=0; Hold=1; Materialize=2; AppendValue=3; AppendReference=4;
+    TakeOutput=5; AllGuards=6; Forget=7; Initialize=8;
+};
 struct CCallHost {
-    cfn<void,address> begin;
     cfn<CCallParameter,address,u64> inspect;
-    cfn<CCallArgument,address> hold;
-    cfn<void,address> materialize;
-    cfn<u32,address,u64> append_value;
-    cfn<void,address,u64,u32> append_reference;
+    cfn<u32,address,CCallAction,u64,u32> action;
     NativeEmitter code;
     usize payload_offset;
-    cfn<usize,address> result_count;
-    cfn<u8,address,usize> result_scalar;
-    cfn<void,address,usize> result_register;
+    codec.ir_dataflow::Span result_scalars;
+    address result_regs;
     cfn<void,address,address> take_call;
     cfn<CCallCounts,address> returned;
-    cfn<void,address> take_output;
-    cfn<void,address> all_guards;
-    cfn<u32,address> forget;
-    cfn<void,address> initialize;
 };
 CCallRequest impl_invoke_c_call(inout CCallCursor cursor,CCallInput input,u32 declared,CCallHost host) on cpu
-    requires nonzero(host.begin) requires nonzero(host.inspect) requires nonzero(host.hold)
-    requires nonzero(host.materialize) requires nonzero(host.append_value) requires nonzero(host.append_reference)
-    requires nonzero(host.code.reg) requires nonzero(host.code.emit) requires nonzero(host.take_call)
-    requires nonzero(host.result_count) requires nonzero(host.result_scalar)
-    requires nonzero(host.result_register) requires nonzero(host.returned)
-    requires nonzero(host.take_output) requires nonzero(host.all_guards) requires nonzero(host.forget)
-    requires nonzero(host.initialize);
+    requires nonzero(host.inspect) requires nonzero(host.action)
+    requires nonzero(host.code.reg) requires nonzero(host.code.emit)
+    requires nonzero(host.take_call) requires nonzero(host.returned);
 enum NativeReferenceForm:u32 { Empty=0; Whole=1; Parts=2; Words=3; };
 NativeReferenceForm impl_plan_native_reference(u32 layout,u32 components) on cpu;
 enum ContiguousForm:u32 { Physical=0; Assumed=1; True=2; };
 ContiguousForm impl_plan_contiguous(u32 symbolic,u64 components) on cpu;
-struct ReferenceOffset { u32 word; u32 offset; };
-u32 impl_physical_contiguous(u32 first,u32 alignment,u64 count,address context,cfn<ReferenceOffset,address> next) on cpu
- requires nonzero(alignment) requires nonzero(next);
+struct PhysicalWords {
+    codec.ir_dataflow::Span words;
+    codec.ir_dataflow::Span slots;
+    usize storage_start;
+    u32 first;
+    u32 local;
+};
+u32 impl_physical_contiguous(PhysicalWords source,codec.ir_dataflow::Span offsets,u32 alignment) on cpu
+ requires nonzero(alignment);
 struct FunctionValueFacts {u32 cpu;u32 present;u32 signature;u32 nonzero;u32 contracts;};
 enum FunctionValueNeed:u32 {BadTarget=0;Lower=1;Empty=2;Kind=3;BadKind=4;Nonzero=5;Zero=6;Signature=7;Arguments=8;Contracts=9;ReadyPlain=10;ReadyContract=11;};
 struct FunctionValueStep {Phase cursor;FunctionValueNeed need;};

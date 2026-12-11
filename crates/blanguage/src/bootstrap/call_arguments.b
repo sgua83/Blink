@@ -1,31 +1,25 @@
 module bootstrap.call_arguments;
 
-extern "C" SourceNeed lower_source(inout SourcePhase phase, Parameter parameter,SignatureNode source,SourceFacts facts,address context,
-    cfn<u32,address,SourceAction> apply) on cpu
-    requires nonzero(apply) { return impl_lower_source(phase, parameter, source, facts, context, apply); }
+extern "C" SourceStep lower_source(inout SourcePhase phase, Parameter parameter,SignatureNode source,SourceFacts facts) on cpu { return impl_lower_source(phase, parameter, source, facts); }
 extern "C" BuildNeed build_arguments(inout BuildCursor cursor, u64 count, u64 parameters, u32 lowered,
     address context, BuildHost host) on cpu
-    requires nonzero(host.before) requires nonzero(host.append) requires nonzero(host.declares_output)
-    requires nonzero(host.apply) requires nonzero(host.held_count) requires nonzero(host.held) { return impl_build_arguments(cursor, count, parameters, lowered, context, host); }
+    requires nonzero(host.before) requires nonzero(host.append)
+    requires nonzero(host.apply) requires nonzero(host.held) { return impl_build_arguments(cursor, count, parameters, lowered, context, host); }
 extern "C" u32 retain_arguments(inout u32 collected, u64 count, address context, RetainHost host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.access) requires nonzero(host.apply) requires nonzero(host.next) { return impl_retain_arguments(collected, count, context, host); }
+    requires nonzero(host.inspect) requires nonzero(host.apply) requires nonzero(host.next) { return impl_retain_arguments(collected, count, context, host); }
 extern "C" CheckNeed check_arguments(inout CheckCursor cursor, u64 count, address context, CheckHost host) on cpu
     requires nonzero(host.inspect) requires nonzero(host.apply) { return impl_check_arguments(cursor, count, context, host); }
 extern "C" Optional<Text> read_input_root(SignatureNode source) on cpu { return impl_read_input_root(source); }
 extern "C" ReadInputStep read_input_step(Phase cursor,ReadInputFacts facts) on cpu { return impl_read_input_step(cursor, facts); }
 extern "C" CallReferencePlan plan_call_reference(ReferenceKind kind,ReferenceKind base,u32 atomic,CallAccess access) on cpu { return impl_plan_call_reference(kind, base, atomic, access); }
 extern "C" CCallRequest invoke_c_call(inout CCallCursor cursor,CCallInput input,u32 declared,CCallHost host) on cpu
-    requires nonzero(host.begin) requires nonzero(host.inspect) requires nonzero(host.hold)
-    requires nonzero(host.materialize) requires nonzero(host.append_value) requires nonzero(host.append_reference)
-    requires nonzero(host.code.reg) requires nonzero(host.code.emit) requires nonzero(host.take_call)
-    requires nonzero(host.result_count) requires nonzero(host.result_scalar)
-    requires nonzero(host.result_register) requires nonzero(host.returned)
-    requires nonzero(host.take_output) requires nonzero(host.all_guards) requires nonzero(host.forget)
-    requires nonzero(host.initialize) { return impl_invoke_c_call(cursor, input, declared, host); }
+    requires nonzero(host.inspect) requires nonzero(host.action)
+    requires nonzero(host.code.reg) requires nonzero(host.code.emit)
+    requires nonzero(host.take_call) requires nonzero(host.returned) { return impl_invoke_c_call(cursor, input, declared, host); }
 extern "C" NativeReferenceForm plan_native_reference(u32 layout,u32 components) on cpu { return impl_plan_native_reference(layout, components); }
 extern "C" ContiguousForm plan_contiguous(u32 symbolic,u64 components) on cpu { return impl_plan_contiguous(symbolic, components); }
-extern "C" u32 physical_contiguous(u32 first,u32 alignment,u64 count,address context,cfn<ReferenceOffset,address> next) on cpu
- requires nonzero(alignment) requires nonzero(next) { return impl_physical_contiguous(first, alignment, count, context, next); }
+extern "C" u32 physical_contiguous(PhysicalWords source,codec.ir_dataflow::Span offsets,u32 alignment) on cpu
+ requires nonzero(alignment) { return impl_physical_contiguous(source, offsets, alignment); }
 extern "C" FunctionValueStep function_value_step(Phase cursor,FunctionValueFacts facts) on cpu { return impl_function_value_step(cursor, facts); }
 extern "C" TakeAddressStep take_address_step(Phase cursor,TakeAddressFacts facts) on cpu { return impl_take_address_step(cursor, facts); }
 extern "C" u32 walk_address_sources(BorrowEdgeGroup sources, u32 unavailable, AddressSourceWalk walk,

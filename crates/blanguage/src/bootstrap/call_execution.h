@@ -31,20 +31,17 @@ enum InlineNeed:u32 {
     Prove=56; Assume=57; AssignedNames=58; ResultProperties=59; OutputInputs=60; Body=61; Update=62;
     AssignProof=63; FinishScoped=64; Complete=65; Next=66; Failed=67;
 };
-struct BindingItem {u32 present;address value;};
-struct EnvironmentHost {cfn<BindingItem,address> next;cfn<u32,address> borrows;cfn<u32,address> owns;cfn<u32,address> facts;};
-struct PositionHost {cfn<u32,address,address> next;};
+enum BindingState:u32 { End=0; Other=1; Plain=2; Resource=3; Facts=4; };
 extern "C" InvokeNeed advance_invoke(inout Phase cursor,InvokeFacts facts) on cpu;
-extern "C" CooperateNeed cooperate_declaration(u32 root,u64 arguments,address context,
-    cfn<CooperateDeclaration,address> resolve) on cpu requires nonzero(resolve);
+extern "C" CooperateNeed cooperate_declaration(u32 root,u64 arguments,CooperateDeclaration callee) on cpu;
 extern "C" CallBinding bind_invocation(u32 present,u32 explicit_source) on cpu;
 extern "C" ParameterError parameter_error(ParameterFacts facts) on cpu;
 extern "C" InlineNeed advance_inline(inout InlineCursor cursor, inout InlineFacts facts,
     address context, cfn<u32,address,InlineNeed,u64,u64,inout<InlineFacts>> apply) on cpu requires nonzero(apply);
-extern "C" u32 environment_plain(address iterator,u32 facts,EnvironmentHost host) on cpu requires nonzero(host.next) requires nonzero(host.borrows) requires nonzero(host.owns) requires nonzero(host.facts);
-extern "C" u32 keep_position(address iterator,address position,PositionHost host) on cpu requires nonzero(host.next);
+extern "C" u32 environment_plain(address iterator,u32 facts,cfn<BindingState,address> next) on cpu requires nonzero(next);
+extern "C" u32 keep_position(address iterator,address position,cfn<u32,address,address> next) on cpu requires nonzero(next);
 
-enum DomainParameterPhase:u32 { Start=0; Inspect=1; Texture=2; Dataset=3; Shape=4; Value=5; };
+enum DomainParameterPhase:u32 { Start=0; Inspect=1; Texture=2; Dataset=3; Shape=4; Value=5; BoundDataset=6; BoundRoot=7; };
 struct DomainParameterCursor { u64 index; DomainParameterPhase phase; u32 alias_conflict; };
 struct DomainParameterFacts {
     ArgumentKind argument; CallAccess access; CallAccess actual_access;
@@ -54,11 +51,10 @@ struct DomainParameterFacts {
 enum DomainParameterNeed:u32 {
     Parameter=0; Texture=1; DatasetType=2; ValueType=3; Shape=4; InvalidTexture=5; InvalidAcceleration=6;
     InvalidDataset=7; InvalidShape=8; InvalidAccess=9; InvalidValue=10; InvalidAlias=11; Complete=12;
+    BindRoot=13; BindDataset=14;
 };
-enum DomainBinding:u32 { Root=0; Dataset=1; };
 extern "C" DomainParameterNeed bind_domain_parameters(inout DomainParameterCursor cursor, u64 count,
-    inout DomainParameterFacts facts, address context, cfn<void,address,DomainBinding,inout<DomainParameterFacts>> bind)
-    on cpu requires nonzero(bind);
+    DomainParameterFacts facts) on cpu;
 
 enum DomainCallPhase:u32 { Start=0; Root=1; Specialize=2; Bind=3; };
 struct DomainCallCursor { u64 index; DomainCallPhase phase; };

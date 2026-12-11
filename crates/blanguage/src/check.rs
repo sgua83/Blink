@@ -191,13 +191,14 @@ pub(crate) mod external {
                 never_returns: u32::from(never),
                 contract: u32::from(definition.is_some()),
             };
+            let values = vec![0; result.as_ref().map_or(0, |ty| ty.components.len())];
             let mut call = CInvocation {
                 builder: self, parameters, definition, span, never, source: args.into_iter(),
                 result, target: Some(target), generated_origin,
                 argument: None, reference: None, arguments: Vec::new(),
                 written: VecDeque::new(), held: VecDeque::new(), capture_names: BTreeSet::new(),
                 output_inputs: BTreeMap::new(), memory: Vec::new(), memory_use: None,
-                values: Vec::new(), returned: None, output: None, guards: Vec::new(), error: None,
+                values, returned: None, output: None, guards: Vec::new(), error: None,
             };
             let mut cursor = CCallCursor { next: 0, written: 0, held: 0, phase: 0, access: Access::Value };
             let mut declared = 0;
@@ -298,25 +299,19 @@ pub(crate) mod external {
     enum CCallNeed { BadTarget, Invalid, Failed, Reference, Prove, Memory, Guards, Assign, Finish, Stop, Complete }
     #[repr(C)]
     struct CCallRequest { need: CCallNeed, index: u64, access: Access, reading: u32 }
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum CCallAction { Begin, Hold, Materialize, AppendValue, AppendReference, TakeOutput, AllGuards, Forget, Initialize }
     #[repr(C)]
     struct CCallHost {
-        begin: unsafe extern "C" fn(*mut c_void),
         inspect: unsafe extern "C" fn(*mut c_void, u64) -> CCallParameter,
-        hold: unsafe extern "C" fn(*mut c_void) -> CArgumentKind,
-        materialize: unsafe extern "C" fn(*mut c_void),
-        append_value: unsafe extern "C" fn(*mut c_void, u64) -> u32,
-        append_reference: unsafe extern "C" fn(*mut c_void, u64, u32),
+        action: unsafe extern "C" fn(*mut c_void, CCallAction, u64, u32) -> u32,
         code: NativeEmitter,
         payload_offset: usize,
-        result_count: unsafe extern "C" fn(*mut c_void) -> usize,
-        result_scalar: unsafe extern "C" fn(*mut c_void, usize) -> Scalar,
-        result_register: unsafe extern "C" fn(*mut c_void, Reg),
+        result_scalars: ir::dataflow::Span,
+        result_regs: *mut Reg,
         take_call: unsafe extern "C" fn(*mut c_void, *mut c_void),
         returned: unsafe extern "C" fn(*mut c_void) -> CCallCounts,
-        take_output: unsafe extern "C" fn(*mut c_void),
-        all_guards: unsafe extern "C" fn(*mut c_void),
-        forget: unsafe extern "C" fn(*mut c_void) -> u32,
-        initialize: unsafe extern "C" fn(*mut c_void),
     }
     unsafe extern "C" {
         #[link_name = "bootstrap.call_arguments::invoke_c_call"]
@@ -351,35 +346,21 @@ pub(crate) mod external {
 
     impl CInvocation<'_, '_, '_> {
         fn host(&mut self, output: *mut InstKind) -> CCallHost {
+            let result_scalars = self.result.as_ref().map_or(
+                ir::dataflow::Span::EMPTY,
+                |ty| ir::dataflow::Span::field(&ty.components, |component| &component.0),
+            );
+            let result_regs = self.values.as_mut_ptr();
             CCallHost {
-                begin: Self::begin, inspect: Self::inspect, hold: Self::hold, materialize: Self::materialize,
-                append_value: Self::append_value, append_reference: Self::append_reference,
-                code: NativeEmitter {
-                    context: ptr::from_mut(self).cast(),
-                    output,
-                    reg: Self::register,
-                    emit: Self::publish,
-                },
+                inspect: Self::inspect, action: Self::action,
+                code: NativeEmitter { context: ptr::from_mut(self).cast(), output, reg: Self::register, emit: Self::publish },
                 payload_offset: std::mem::align_of::<Call>(),
-                result_count: Self::result_count,
-                result_scalar: Self::result_scalar,
-                result_register: Self::result_register,
-                take_call: Self::take_call,
-                returned: Self::returned, take_output: Self::take_output,
-                all_guards: Self::all_guards, forget: Self::forget, initialize: Self::initialize,
+                result_scalars, result_regs,
+                take_call: Self::take_call, returned: Self::returned,
             }
         }
 
         unsafe fn state<'a>(context: *mut c_void) -> &'a mut Self { unsafe { &mut *context.cast::<Self>() } }
-
-        unsafe extern "C" fn begin(context: *mut c_void) {
-            let call = unsafe { Self::state(context) };
-            let (opaque, names) = call.definition.map_or_else(
-                || (Some(Access::InOut), BTreeSet::new()), |contract| contract.c_call_inputs(!call.never),
-            );
-            call.capture_names = names;
-            call.memory.push((view::Borrow::source(view::Source::External), opaque));
-        }
 
         unsafe extern "C" fn inspect(context: *mut c_void, index: u64) -> CCallParameter {
             let call = unsafe { Self::state(context) };
@@ -393,98 +374,99 @@ pub(crate) mod external {
             CCallParameter { kind, access, reference }
         }
 
-        unsafe extern "C" fn hold(context: *mut c_void) -> CArgumentKind {
+        unsafe extern "C" fn action(context: *mut c_void, action: CCallAction, index: u64, retained: u32) -> u32 {
             let call = unsafe { Self::state(context) };
-            let Argument::Scoped { value, owner } = call.argument.take().unwrap() else {
-                unsafe { std::hint::unreachable_unchecked() }
-            };
-            call.held.push_back(owner);
-            let argument = Argument::resource(value);
-            let kind = CArgumentKind::of(&argument);
-            call.argument = Some(argument);
-            kind
-        }
-
-        unsafe extern "C" fn materialize(context: *mut c_void) {
-            let call = unsafe { Self::state(context) };
-            let Argument::Value(value) = call.argument.take().unwrap() else { unsafe { std::hint::unreachable_unchecked() } };
-            call.argument = Some(Argument::Reference(call.builder.materialize_array(value, None)));
-        }
-
-        unsafe extern "C" fn append_value(context: *mut c_void, index: u64) -> u32 {
-            let call = unsafe { Self::state(context) };
-            let index = index as usize;
-            let (CallParameterKind::Value(ty), Argument::Value(value)) =
-                (&call.parameters[index].kind, call.argument.take().unwrap())
-            else { unsafe { std::hint::unreachable_unchecked() } };
-            if let Err(error) = call.builder.require_same(ty, &value.ty, call.span) {
-                call.error = Some(error);
-                return 0;
+            match action {
+                CCallAction::Begin => {
+                    let (opaque, names) = call.definition.map_or_else(
+                        || (Some(Access::InOut), BTreeSet::new()), |contract| contract.c_call_inputs(!call.never),
+                    );
+                    call.capture_names = names;
+                    call.memory.push((view::Borrow::source(view::Source::External), opaque));
+                }
+                CCallAction::Hold => {
+                    let Argument::Scoped { value, owner } = call.argument.take().unwrap() else {
+                        unsafe { std::hint::unreachable_unchecked() }
+                    };
+                    call.held.push_back(owner);
+                    let argument = Argument::resource(value);
+                    let kind = CArgumentKind::of(&argument);
+                    call.argument = Some(argument);
+                    return kind as u32;
+                }
+                CCallAction::Materialize => {
+                    let Argument::Value(value) = call.argument.take().unwrap() else { unsafe { std::hint::unreachable_unchecked() } };
+                    call.argument = Some(Argument::Reference(call.builder.materialize_array(value, None)));
+                }
+                CCallAction::AppendValue => {
+                    let index = index as usize;
+                    let (CallParameterKind::Value(ty), Argument::Value(value)) =
+                        (&call.parameters[index].kind, call.argument.take().unwrap())
+                    else { unsafe { std::hint::unreachable_unchecked() } };
+                    if let Err(error) = call.builder.require_same(ty, &value.ty, call.span) {
+                        call.error = Some(error);
+                        return 0;
+                    }
+                    call.memory[0].0.union(&call.builder.address_contents(&value.ty, &value.proof));
+                    let name = (!call.capture_names.is_empty()).then(|| call.definition.unwrap().parameter_name(index))
+                        .filter(|name| call.capture_names.contains(name));
+                    let values = if let Some(name) = name {
+                        let registers = value.regs.clone();
+                        call.output_inputs.insert(name, value);
+                        registers
+                    } else { value.regs };
+                    call.arguments.push(CallArgument::Value {
+                        #[cfg(feature = "compiler")]
+                        origin: None,
+                        dataset_borrow: None, ty: ty.clone(), values,
+                    });
+                    return 1;
+                }
+                CCallAction::AppendReference => {
+                    let index = index as usize;
+                    let CallParameterKind::Reference { ty, access } = &call.parameters[index].kind else {
+                        unsafe { std::hint::unreachable_unchecked() }
+                    };
+                    let (place, address) = call.reference.take().unwrap();
+                    if retained != 0 { call.written.push_back((index, place)); }
+                    call.arguments.push(CallArgument::Reference {
+                        #[cfg(feature = "compiler")]
+                        origin: None,
+                        ty: ty.clone(), access: *access, address,
+                    });
+                }
+                CCallAction::TakeOutput => call.output = call.written.pop_front(),
+                CCallAction::AllGuards => {
+                    let ty = call.output.as_ref().unwrap().1.ty();
+                    call.guards = vec![owned_presence::Presence::All; ty.components.len()];
+                }
+                CCallAction::Forget => {
+                    let place = &call.output.as_ref().unwrap().1;
+                    return match call.builder.forget_output_initialization(place, call.span) {
+                        Ok(()) => 1,
+                        Err(error) => { call.error = Some(error); 0 }
+                    };
+                }
+                CCallAction::Initialize => {
+                    let (_, place) = call.output.take().unwrap();
+                    call.builder.initialize_output(&place, &call.guards);
+                }
             }
-            call.memory[0].0.union(&call.builder.address_contents(&value.ty, &value.proof));
-            let name = (!call.capture_names.is_empty()).then(|| call.definition.unwrap().parameter_name(index))
-                .filter(|name| call.capture_names.contains(name));
-            let values = if let Some(name) = name {
-                let registers = value.regs.clone();
-                call.output_inputs.insert(name, value);
-                registers
-            } else {
-                value.regs
-            };
-            call.arguments.push(CallArgument::Value {
-                #[cfg(feature = "compiler")]
-                origin: None,
-                dataset_borrow: None,
-                ty: ty.clone(),
-                values,
-            });
-            1
-        }
-
-        unsafe extern "C" fn append_reference(context: *mut c_void, index: u64, retained: u32) {
-            let call = unsafe { Self::state(context) };
-            let index = index as usize;
-            let CallParameterKind::Reference { ty, access } = &call.parameters[index].kind else {
-                unsafe { std::hint::unreachable_unchecked() }
-            };
-            let (place, address) = call.reference.take().unwrap();
-            if retained != 0 { call.written.push_back((index, place)); }
-            call.arguments.push(CallArgument::Reference {
-                #[cfg(feature = "compiler")]
-                origin: None,
-                ty: ty.clone(),
-                access: *access,
-                address,
-            });
+            0
         }
 
         unsafe extern "C" fn register(context: *mut c_void, scalar: Scalar) -> Reg {
             unsafe { Self::state(context) }.builder.reg(scalar)
         }
 
-        unsafe extern "C" fn result_count(context: *mut c_void) -> usize {
-            unsafe { Self::state(context) }.result.as_ref().map_or(0, |ty| ty.components.len())
-        }
-
-        unsafe extern "C" fn result_scalar(context: *mut c_void, index: usize) -> Scalar {
-            unsafe { Self::state(context) }.result.as_ref().unwrap().components[index].0
-        }
-
-        unsafe extern "C" fn result_register(context: *mut c_void, register: Reg) {
-            unsafe { Self::state(context) }.values.push(register);
-        }
-
         unsafe extern "C" fn take_call(context: *mut c_void, output: *mut c_void) {
             let call = unsafe { Self::state(context) };
             unsafe { output.cast::<Call>().write(Call {
-                failure: None,
-                error: None,
+                failure: None, error: None,
                 target: call.target.take().unwrap(),
                 arguments: std::mem::take(&mut call.arguments),
-                memory: Vec::new(),
-                memory_use: call.memory_use.take(),
-                result: call.result.clone(),
-                values: call.values.clone(),
+                memory: Vec::new(), memory_use: call.memory_use.take(),
+                result: call.result.clone(), values: call.values.clone(),
             }) };
         }
 
@@ -512,32 +494,6 @@ pub(crate) mod external {
                 ty, regs: std::mem::take(&mut call.values), literal: false, uniform: false, constant: None,
             });
             CCallCounts { written: call.written.len() as u64, held: call.held.len() as u64 }
-        }
-
-        unsafe extern "C" fn take_output(context: *mut c_void) {
-            let call = unsafe { Self::state(context) };
-            call.output = call.written.pop_front();
-        }
-
-        unsafe extern "C" fn all_guards(context: *mut c_void) {
-            let call = unsafe { Self::state(context) };
-            let ty = call.output.as_ref().unwrap().1.ty();
-            call.guards = vec![owned_presence::Presence::All; ty.components.len()];
-        }
-
-        unsafe extern "C" fn forget(context: *mut c_void) -> u32 {
-            let call = unsafe { Self::state(context) };
-            let place = &call.output.as_ref().unwrap().1;
-            match call.builder.forget_output_initialization(place, call.span) {
-                Ok(()) => 1,
-                Err(error) => { call.error = Some(error); 0 }
-            }
-        }
-
-        unsafe extern "C" fn initialize(context: *mut c_void) {
-            let call = unsafe { Self::state(context) };
-            let (_, place) = call.output.take().unwrap();
-            call.builder.initialize_output(&place, &call.guards);
         }
     }
 
@@ -623,9 +579,6 @@ pub(crate) mod external {
         }
 
         pub(super) async fn reference_is_contiguous(&self, place: &Place, span: Span) -> Result<bool> {
-            unsafe extern "C" fn next<I: Iterator<Item = ReferenceOffset>>(context: *mut c_void) -> ReferenceOffset {
-                unsafe { &mut *context.cast::<I>() }.next().unwrap()
-            }
             let ty = place.ty();
             let symbolic = matches!(place, Place::Reference { address: ReferenceAddress::Components(_), scope: Some(_), .. });
             match unsafe { plan_contiguous(u32::from(symbolic), ty.components.len() as u64) } {
@@ -639,15 +592,18 @@ pub(crate) mod external {
                     let Some(source) = reference_word_source(place, &self.locals) else {
                         return self.body_fail(span, 7, 9, "");
                     };
-                    let mut words = source.iter();
-                    let first = words.next().unwrap();
-                    let count = (words.len() + 1).min(ty.components.len());
-                    let mut offsets = std::iter::once(first).chain(words).zip(&ty.components)
-                        .map(|(word, (_, offset))| ReferenceOffset { word, offset: *offset });
-                    fn check<I: Iterator<Item = ReferenceOffset>>(first: u32, alignment: u32, count: usize, offsets: &mut I) -> bool {
-                        unsafe { physical_contiguous(first, alignment, count as u64, ptr::from_mut(offsets).cast(), next::<I>) != 0 }
-                    }
-                    Ok(check(first, ty.align, count, &mut offsets))
+                    let words = match source {
+                        ReferenceWords::Physical(words, first) => PhysicalWords {
+                            words: ir::dataflow::Span::slice(words), slots: ir::dataflow::Span::EMPTY,
+                            storage_start: 0, first, local: 0,
+                        },
+                        ReferenceWords::Local(slots, storage, locals) => PhysicalWords {
+                            words: ir::dataflow::Span::field(&locals[&storage.end].components, |component| &component.1),
+                            slots: ir::dataflow::Span::slice(slots), storage_start: storage.start, first: 0, local: 1,
+                        },
+                    };
+                    let offsets = ir::dataflow::Span::field(&ty.components, |component| &component.1);
+                    Ok(unsafe { physical_contiguous(words, offsets, ty.align) != 0 })
                 }
             }
         }
@@ -692,7 +648,13 @@ pub(crate) mod external {
     #[repr(u32)]
     enum ContiguousForm { Physical, Assumed, True }
     #[repr(C)]
-    struct ReferenceOffset { word: u32, offset: u32 }
+    struct PhysicalWords {
+        words: ir::dataflow::Span,
+        slots: ir::dataflow::Span,
+        storage_start: usize,
+        first: u32,
+        local: u32,
+    }
     unsafe extern "C" {
         #[link_name = "bootstrap.call_arguments::plan_call_reference"]
         fn plan_call_reference(kind: ReferenceKind, base: ReferenceKind, atomic: u32, access: Access) -> CallReferencePlan;
@@ -701,8 +663,7 @@ pub(crate) mod external {
         #[link_name = "bootstrap.call_arguments::plan_contiguous"]
         fn plan_contiguous(symbolic: u32, components: u64) -> ContiguousForm;
         #[link_name = "bootstrap.call_arguments::physical_contiguous"]
-        fn physical_contiguous(first: u32, alignment: u32, count: u64, context: *mut c_void,
-            next: unsafe extern "C" fn(*mut c_void) -> ReferenceOffset) -> u32;
+        fn physical_contiguous(source: PhysicalWords, offsets: ir::dataflow::Span, alignment: u32) -> u32;
     }
 
     #[repr(C)]#[derive(Clone,Copy)]struct FunctionValueFacts{cpu:u32,present:u32,signature:u32,nonzero:u32,contracts:u32}
@@ -7413,30 +7374,21 @@ mod invocation {
      Prove, Assume, AssignedNames, ResultProperties, OutputInputs, Body, Update,
      AssignProof, FinishScoped, Complete, Next, Failed,
     }
-    #[repr(C)] struct BindingItem{present:u32,value:*const Value}
-    #[repr(C)] struct EnvironmentHost{next:unsafe extern "C" fn(*mut c_void)->BindingItem,borrows:unsafe extern "C" fn(*const Value)->u32,owns:unsafe extern "C" fn(*const Value)->u32,facts:unsafe extern "C" fn(*const Value)->u32}
-    #[repr(C)] struct PositionHost{next:unsafe extern "C" fn(*mut c_void,*const Position)->u32}
+    #[repr(u32)] enum BindingState { End, Other, Plain, Resource, Facts }
     unsafe extern "C"{
      #[link_name="bootstrap.call_execution::advance_invoke"]fn b_advance_invoke(cursor:*mut Phase,facts:InvokeFacts)->InvokeNeed;
      #[link_name="bootstrap.call_execution::cooperate_declaration"]
-     fn cooperate_declaration(root:u32, arguments:u64, context:*mut c_void,
-      resolve:unsafe extern "C" fn(*mut c_void)->CooperateDeclaration)->CooperateNeed;
+     fn cooperate_declaration(root:u32, arguments:u64, callee:CooperateDeclaration)->CooperateNeed;
      #[link_name="bootstrap.call_execution::bind_invocation"]
      fn bind_invocation(present:u32, explicit_source:u32)->CallBinding;
      #[link_name="bootstrap.call_execution::parameter_error"]fn b_parameter_error(facts:ParameterFacts)->ParameterError;
      #[link_name="bootstrap.call_execution::advance_inline"]
      fn b_advance_inline(cursor:&mut InlineCursor,facts:&mut InlineFacts,context:*mut c_void,
       apply:unsafe extern "C" fn(*mut c_void,InlineNeed,u64,u64,&mut InlineFacts)->u32)->InlineNeed;
-     #[link_name="bootstrap.call_execution::environment_plain"]fn b_environment_plain(iterator:*mut c_void,facts:u32,host:EnvironmentHost)->u32;
-     #[link_name="bootstrap.call_execution::keep_position"]fn b_keep_position(iterator:*mut c_void,position:*const Position,host:PositionHost)->u32;
-    }
-    unsafe extern "C" fn resolve_cooperation<F: FnMut() -> CooperateDeclaration>(context: *mut c_void) -> CooperateDeclaration {
-        let resolve = unsafe { &mut *context.cast::<F>() };
-        resolve()
-    }
-
-    fn cooperate_callee<F: FnMut() -> CooperateDeclaration>(root: bool, count: usize, mut resolve: F) -> CooperateNeed {
-        unsafe { cooperate_declaration(root.into(), count as u64, ptr::from_mut(&mut resolve).cast(), resolve_cooperation::<F>) }
+     #[link_name="bootstrap.call_execution::environment_plain"]
+     fn b_environment_plain(iterator:*mut c_void,facts:u32,next:unsafe extern "C" fn(*mut c_void)->BindingState)->u32;
+     #[link_name="bootstrap.call_execution::keep_position"]
+     fn b_keep_position(iterator:*mut c_void,position:*const Position,next:unsafe extern "C" fn(*mut c_void,*const Position)->u32)->u32;
     }
 
     unsafe extern "C" fn apply_inline<F>(context:*mut c_void,need:InlineNeed,index:u64,part:u64,facts:&mut InlineFacts)->u32
@@ -7461,22 +7413,25 @@ mod invocation {
     pub(super) fn parameter_error(param:&Param,ty:&Ty,function:FunctionKind,execution:Target)->ParameterError{
      unsafe{b_parameter_error(ParameterFacts{access:param.access,tile:u32::from(param.ty.tile),kind:kind(function),target:target(execution),owns:u32::from(ty.owns_resources()),views:u32::from(ty.contains_views())})}
     }
-    unsafe extern "C" fn next_binding(context:*mut c_void)->BindingItem{
+    unsafe extern "C" fn next_binding(context:*mut c_void)->BindingState{
      let iterator=unsafe{&mut *context.cast::<std::collections::btree_map::Values<'_,String,Binding>>()};
-     match iterator.next(){None=>BindingItem{present:0,value:std::ptr::null()},Some(Binding::Value(value))=>BindingItem{present:1,value},Some(_)=>BindingItem{present:1,value:std::ptr::null()}}
+     match iterator.next(){
+      None=>BindingState::End,
+      Some(Binding::Value(value)) if value.ty.contains_borrows() || value.ty.owns_resources()=>BindingState::Resource,
+      Some(Binding::Value(value)) if bounds::Proof::fact_components(&value.ty).next().is_some()=>BindingState::Facts,
+      Some(Binding::Value(_))=>BindingState::Plain,
+      Some(_)=>BindingState::Other,
+     }
     }
-    unsafe extern "C" fn value_borrows(value:*const Value)->u32{u32::from(unsafe{&*value}.ty.contains_borrows())}
-    unsafe extern "C" fn value_owns(value:*const Value)->u32{u32::from(unsafe{&*value}.ty.owns_resources())}
-    unsafe extern "C" fn value_facts(value:*const Value)->u32{u32::from(bounds::Proof::fact_components(&unsafe{&*value}.ty).next().is_some())}
     fn plain_environment(env:&BTreeMap<String,Binding>,facts:bool)->u32{
-     let mut iterator=env.values();unsafe{b_environment_plain(std::ptr::from_mut(&mut iterator).cast(),u32::from(facts),EnvironmentHost{next:next_binding,borrows:value_borrows,owns:value_owns,facts:value_facts})}
+     let mut iterator=env.values();unsafe{b_environment_plain(std::ptr::from_mut(&mut iterator).cast(),u32::from(facts),next_binding)}
     }
     unsafe extern "C" fn next_scope(context:*mut c_void,position:*const Position)->u32{
      let iterator=unsafe{&mut *context.cast::<std::collections::btree_set::Iter<'_,usize>>()};
      match iterator.next(){None=>0,Some(scope)=>if unsafe{&*position}.uses_scope(*scope){2}else{1}}
     }
     fn keep_position(position:&Position,scopes:&BTreeSet<usize>)->bool{
-     let mut iterator=scopes.iter();unsafe{b_keep_position(std::ptr::from_mut(&mut iterator).cast(),position,PositionHost{next:next_scope})!=0}
+     let mut iterator=scopes.iter();unsafe{b_keep_position(std::ptr::from_mut(&mut iterator).cast(),position,next_scope)!=0}
     }
     impl<'a> Builder<'a>{
      pub(super) async fn invoke_returned(&mut self,instance:crate::generics::Instance,args:Vec<Argument>,span:Span,generated_origin:Option<Arc<GeneratedOrigin>>,syntax:Option<&Expressions>)->Result<Option<Returned>>{
@@ -7505,14 +7460,12 @@ mod invocation {
         pub(super) async fn cooperate(&mut self, name: &str, explicit: Option<&crate::syntax::List<wire::ArgumentNode>>,
             args: &Expressions, span: Span) -> Result<Option<Value>> {
             let world = self.world;
-            let mut key = None;
-            let need = cooperate_callee(self.is_cooperative_root(), args.len(), || {
-                key = world.resolve(name, self.scope.module(), self.scope.imports(), true).unique();
-                key.as_ref().map_or(CooperateDeclaration { present: 0, kind: 0, parameters: 0 }, |key| {
-                    let callee = &world.functions[key];
-                    CooperateDeclaration { present: 1, kind: kind(callee.function.kind()), parameters: callee.function.params().len() as u64 }
-                })
+            let key = world.resolve(name, self.scope.module(), self.scope.imports(), true).unique();
+            let callee = key.as_ref().map_or(CooperateDeclaration { present: 0, kind: 0, parameters: 0 }, |key| {
+                let callee = &world.functions[key];
+                CooperateDeclaration { present: 1, kind: kind(callee.function.kind()), parameters: callee.function.params().len() as u64 }
             });
+            let need = unsafe { cooperate_declaration(self.is_cooperative_root().into(), args.len() as u64, callee) };
             match need {
                 CooperateNeed::InvalidRoot => return self.body_fail(span, 1, 13, ""),
                 CooperateNeed::Unknown => return self.body_fail(span, 1, 14, name),
@@ -7737,7 +7690,7 @@ mod invocation {
     #[allow(dead_code)]
     #[derive(Clone, Copy)]
     #[repr(u32)]
-    enum DomainParameterPhase { Start, Inspect, Texture, Dataset, Shape, Value }
+    enum DomainParameterPhase { Start, Inspect, Texture, Dataset, Shape, Value, BoundDataset, BoundRoot }
 
     #[repr(C)]
     struct DomainParameterCursor {
@@ -7746,6 +7699,7 @@ mod invocation {
         alias_conflict: u32,
     }
 
+    #[derive(Clone, Copy)]
     #[repr(C)]
     struct DomainParameterFacts {
         argument: u32,
@@ -7766,31 +7720,12 @@ mod invocation {
     enum DomainParameterNeed {
         Parameter, Texture, DatasetType, ValueType, Shape, InvalidTexture, InvalidAcceleration,
         InvalidDataset, InvalidShape, InvalidAccess, InvalidValue, InvalidAlias, Complete,
+        BindRoot, BindDataset,
     }
-
-    #[allow(dead_code)]
-    #[repr(u32)]
-    enum DomainBinding { Root, Dataset }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.call_execution::bind_domain_parameters"]
-        fn bind_domain_parameters(
-            cursor: &mut DomainParameterCursor, count: u64, facts: &mut DomainParameterFacts, context: *mut c_void,
-            bind: unsafe extern "C" fn(*mut c_void, DomainBinding, &mut DomainParameterFacts),
-        ) -> DomainParameterNeed;
-    }
-
-    unsafe extern "C" fn bind_domain_parameter<F>(context: *mut c_void, kind: DomainBinding, facts: &mut DomainParameterFacts)
-    where F: FnMut(DomainBinding, &mut DomainParameterFacts) {
-        let bind = unsafe { &mut *context.cast::<F>() };
-        bind(kind, facts);
-    }
-
-    fn advance_domain_binding<F>(
-        cursor: &mut DomainParameterCursor, count: u64, facts: &mut DomainParameterFacts, mut bind: F,
-    ) -> DomainParameterNeed
-    where F: FnMut(DomainBinding, &mut DomainParameterFacts) {
-        unsafe { bind_domain_parameters(cursor, count, facts, std::ptr::from_mut(&mut bind).cast(), bind_domain_parameter::<F>) }
+        fn bind_domain_parameters(cursor: &mut DomainParameterCursor, count: u64, facts: DomainParameterFacts) -> DomainParameterNeed;
     }
 
     pub(super) async fn domain_parameters(
@@ -7812,22 +7747,18 @@ mod invocation {
         let mut used = BTreeMap::new();
 
         loop {
-            let need = advance_domain_binding(&mut cursor, count, &mut facts, |kind, facts| {
-                let p = parameter.take().unwrap();
-                let root = root.take().unwrap();
-                let result = match kind {
-                    DomainBinding::Root => root,
-                    DomainBinding::Dataset => {
-                        let Root::Data(index, _) = root else { unsafe { std::hint::unreachable_unchecked() } };
-                        let previous = used.insert(index, p.access);
-                        facts.present = u32::from(previous.is_some());
-                        facts.previous = previous.unwrap_or(Access::Value);
-                        Root::Data(index, p.access)
-                    }
-                };
-                child.insert(p.name, result);
-            });
-            match need {
+            match unsafe { bind_domain_parameters(&mut cursor, count, facts) } {
+                DomainParameterNeed::BindRoot => {
+                    child.insert(parameter.take().unwrap().name, root.take().unwrap());
+                }
+                DomainParameterNeed::BindDataset => {
+                    let p = parameter.take().unwrap();
+                    let Root::Data(index, _) = root.take().unwrap() else { unsafe { std::hint::unreachable_unchecked() } };
+                    let previous = used.insert(index, p.access);
+                    facts.present = u32::from(previous.is_some());
+                    facts.previous = previous.unwrap_or(Access::Value);
+                    child.insert(p.name, Root::Data(index, p.access));
+                }
                 DomainParameterNeed::Parameter => {
                     let ((pending, source), value) = parameters.next().unwrap();
                     let p = unsafe { world.call(pending).await }?;
@@ -8298,52 +8229,22 @@ mod call_arguments {
 
     #[allow(dead_code)]
     #[repr(u32)]
-    enum SourcePhase { Start, Dataset, Reference, Read, Value }
+    enum SourcePhase { Start, Dataset, Reference, DatasetReference, Read, Value }
     #[allow(dead_code)]
     #[repr(u32)]
-    enum SourceNeed { Texture, Dataset, ApplicationReference, Scoped, Atomic, Mutable, Read, Value, Done }
-    #[allow(dead_code)]
-    #[repr(C, u32)]
-    enum SourceAction { Acceleration(Optional<Text>), Tile, DatasetReference, ReturnDataset, ReturnValue, ReturnRead, MissingDataset, MissingValue }
+    enum SourceNeed {
+        Texture, Dataset, ApplicationReference, Scoped, Atomic, Mutable, Read, Value,
+        Acceleration, Tile, DatasetReference, ReturnDataset, ReturnValue, ReturnRead, MissingDataset, MissingValue, Done,
+    }
+    #[repr(C)]
+    struct SourceStep { need: SourceNeed, name: Optional<Text> }
     #[derive(Clone, Copy, Default)]
     #[repr(C)]
     struct SourceFacts { present: u32, continuing: u32 }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.call_arguments::lower_source"]
-        fn lower_source(phase: &mut SourcePhase, parameter: Parameter, source: SignatureNode, facts: SourceFacts, context: *mut c_void,
-            apply: unsafe extern "C" fn(*mut c_void, SourceAction) -> u32) -> SourceNeed;
-    }
-    struct SourceArgument<'a, 'w> {
-        builder: &'a mut Builder<'w>,
-        arg: &'a Expr,
-        read: &'a mut Option<Argument>,
-        returned: &'a mut Option<Returned>,
-        result: &'a mut Result<Option<Argument>>,
-    }
-    unsafe extern "C" fn source_action(context: *mut c_void, action: SourceAction) -> u32 {
-        let SourceArgument { builder, arg, read, returned, result } = unsafe { &mut *context.cast::<SourceArgument<'_, '_>>() };
-        **result = match action {
-            SourceAction::Acceleration(name) => {
-                let binding = (name.present != 0).then(|| arg.source_view().text(name.value))
-                    .and_then(|name| builder.env.get(name));
-                match binding {
-                    Some(Binding::Acceleration(index)) => Ok(Some(Argument::Acceleration(*index))),
-                    _ => builder.body_fail(arg.span(), 10, 17, ""),
-                }
-            }
-            SourceAction::Tile => builder.tile_view(arg).map(|value| Some(Argument::Tile(value))),
-            SourceAction::DatasetReference => builder.dataset_reference(arg).map(|value| value.map(Argument::Dataset)),
-            SourceAction::ReturnDataset => {
-                let Some(Returned::Dataset(data)) = returned.take() else { unsafe { std::hint::unreachable_unchecked() } };
-                Ok(Some(Argument::ApplicationData(data)))
-            }
-            SourceAction::ReturnValue => Ok(returned.take().map(Argument::resource)),
-            SourceAction::ReturnRead => Ok(read.take()),
-            SourceAction::MissingDataset => builder.body_fail(arg.span(), 10, 18, ""),
-            SourceAction::MissingValue => builder.body_fail(arg.span(), 10, 19, ""),
-        };
-        u32::from(!matches!(result, Ok(None)))
+        fn lower_source(phase: &mut SourcePhase, parameter: Parameter, source: SignatureNode, facts: SourceFacts) -> SourceStep;
     }
 
     pub(super) async fn source(builder: &mut Builder<'_>, parameters: CallParameters<'_>, index: usize,
@@ -8353,14 +8254,32 @@ mod call_arguments {
         let mut facts = SourceFacts::default();
         let mut read = None;
         let mut returned = None;
-        let mut result = Ok(None);
+        let mut result = None;
         loop {
-            let need = {
-                let mut context = SourceArgument { builder, arg, read: &mut read, returned: &mut returned, result: &mut result };
-                unsafe { lower_source(&mut phase, parameter, arg.signature_node(), facts, (&mut context as *mut SourceArgument<'_, '_>).cast(), source_action) }
-            };
-            match need {
-                SourceNeed::Done => return result,
+            let step = unsafe { lower_source(&mut phase, parameter, arg.signature_node(), facts) };
+            match step.need {
+                SourceNeed::Done => return Ok(result),
+                SourceNeed::Acceleration => {
+                    let binding = (step.name.present != 0).then(|| arg.source_view().text(step.name.value))
+                        .and_then(|name| builder.env.get(name));
+                    return match binding {
+                        Some(Binding::Acceleration(index)) => Ok(Some(Argument::Acceleration(*index))),
+                        _ => builder.body_fail(arg.span(), 10, 17, ""),
+                    };
+                }
+                SourceNeed::Tile => return builder.tile_view(arg).map(|value| Some(Argument::Tile(value))),
+                SourceNeed::DatasetReference => {
+                    result = builder.dataset_reference(arg)?.map(Argument::Dataset);
+                    facts.present = u32::from(result.is_some());
+                }
+                SourceNeed::ReturnDataset => {
+                    let Some(Returned::Dataset(data)) = returned.take() else { unsafe { std::hint::unreachable_unchecked() } };
+                    return Ok(Some(Argument::ApplicationData(data)));
+                }
+                SourceNeed::ReturnValue => return Ok(returned.take().map(Argument::resource)),
+                SourceNeed::ReturnRead => return Ok(read.take()),
+                SourceNeed::MissingDataset => return builder.body_fail(arg.span(), 10, 18, ""),
+                SourceNeed::MissingValue => return builder.body_fail(arg.span(), 10, 19, ""),
                 SourceNeed::Texture => return unsafe { world.call(builder.texture_argument(arg)).await }.map(|v| v.map(Argument::Texture)),
                 SourceNeed::Atomic => return unsafe { world.call(builder.atomic_place(arg)).await }.map(|v| v.map(Argument::Atomic)),
                 SourceNeed::Mutable => return unsafe { world.call(builder.mutable_argument(arg, parameter.access)).await },
@@ -8371,13 +8290,12 @@ mod call_arguments {
                         continuing: u32::from(builder.flow.continues()) };
                 }
                 SourceNeed::ApplicationReference => {
-                    let data = unsafe { world.call(builder.application_reference(arg)).await }?;
-                    facts.present = u32::from(data.is_some());
-                    result = Ok(data.map(Argument::BorrowedData));
+                    result = unsafe { world.call(builder.application_reference(arg)).await }?.map(Argument::BorrowedData);
+                    facts.present = u32::from(result.is_some());
                 }
                 SourceNeed::Read | SourceNeed::Value => {
                     let expected = unsafe { world.call(parameters.expected(world, &builder.scope, index, parameter)).await }?;
-                    let present = if matches!(need, SourceNeed::Read) {
+                    let present = if matches!(step.need, SourceNeed::Read) {
                         read = unsafe { world.call(builder.read_argument(arg, expected.as_deref())).await }?;
                         read.is_some()
                     } else {
@@ -8393,11 +8311,15 @@ mod call_arguments {
     #[derive(Clone, Copy)]
     #[repr(C)]
     struct HeldArgument { argument: ArgumentFacts, value_borrows: u32 }
+    #[repr(C)]
+    struct BuildBefore { parameter: Parameter, declares_output: u32 }
+    #[repr(C)]
+    struct HeldSlot { present: u32, argument: ArgumentFacts }
     #[allow(dead_code)]
     #[repr(u32)]
     enum BuildPhase { Start, Lowered, Output, Reference }
     #[repr(C)]
-    struct BuildCursor { index: u64, phase: BuildPhase, retains: u32, parameter: Parameter, argument: HeldArgument }
+    struct BuildCursor { index: u64, phase: BuildPhase, retains: u32, declares_output: u32, parameter: Parameter, argument: HeldArgument }
     #[allow(dead_code)]
     #[repr(u32)]
     enum BuildNeed { CountMismatch, Lower, PrepareOutput, ReadReference, Empty, Ready, Retained }
@@ -8409,12 +8331,10 @@ mod call_arguments {
     }
     #[repr(C)]
     struct BuildHost {
-        before: unsafe extern "C" fn(*mut c_void, u64) -> Parameter,
+        before: unsafe extern "C" fn(*mut c_void, u64) -> BuildBefore,
         append: unsafe extern "C" fn(*mut c_void) -> HeldArgument,
-        declares_output: unsafe extern "C" fn(*mut c_void, u64) -> u32,
         apply: unsafe extern "C" fn(*mut c_void, BuildAction, u64),
-        held_count: unsafe extern "C" fn(*mut c_void) -> u64,
-        held: unsafe extern "C" fn(*mut c_void, u64) -> ArgumentFacts,
+        held: unsafe extern "C" fn(*mut c_void, u64) -> HeldSlot,
     }
     unsafe extern "C" {
         #[link_name = "bootstrap.call_arguments::build_arguments"]
@@ -8436,17 +8356,15 @@ mod call_arguments {
         span: Span,
     }
     impl<F: Fn(usize) -> Span> BuildArguments<'_, '_, '_, F> {
-        const HOST: BuildHost = BuildHost {
-            before: Self::before, append: Self::append, declares_output: Self::declares_output,
-            apply: Self::apply, held_count: Self::held_count, held: Self::held,
-        };
-        unsafe extern "C" fn before(context: *mut c_void, index: u64) -> Parameter {
+        const HOST: BuildHost = BuildHost { before: Self::before, append: Self::append, apply: Self::apply, held: Self::held };
+        unsafe extern "C" fn before(context: *mut c_void, index: u64) -> BuildBefore {
             let host = unsafe { &mut *context.cast::<Self>() };
             let index = index as usize;
             let parameter = Parameter::read(host.parameters, index);
             host.arguments.argument_span = (host.argument_span)(index);
             host.builder.view_uses.before(host.arguments.argument_span);
-            parameter
+            let declares_output = u32::from(host.parameters.declares_output(index));
+            BuildBefore { parameter, declares_output }
         }
         unsafe extern "C" fn append(context: *mut c_void) -> HeldArgument {
             let host = unsafe { &mut *context.cast::<Self>() };
@@ -8458,17 +8376,12 @@ mod call_arguments {
             host.arguments.values.push(argument);
             facts
         }
-        unsafe extern "C" fn declares_output(context: *mut c_void, index: u64) -> u32 {
+        unsafe extern "C" fn held(context: *mut c_void, slot: u64) -> HeldSlot {
             let host = unsafe { &*context.cast::<Self>() };
-            u32::from(host.parameters.declares_output(index as usize))
-        }
-        unsafe extern "C" fn held_count(context: *mut c_void) -> u64 {
-            let host = unsafe { &*context.cast::<Self>() };
-            host.arguments.held.len() as u64
-        }
-        unsafe extern "C" fn held(context: *mut c_void, slot: u64) -> ArgumentFacts {
-            let host = unsafe { &*context.cast::<Self>() };
-            ArgumentFacts::of(&host.arguments.values[host.arguments.held[slot as usize].0])
+            match host.arguments.held.get(slot as usize) {
+                Some(&(index, _)) => HeldSlot { present: 1, argument: ArgumentFacts::of(&host.arguments.values[index]) },
+                None => HeldSlot { present: 0, argument: ArgumentFacts::EMPTY },
+            }
         }
         unsafe extern "C" fn apply(context: *mut c_void, action: BuildAction, index: u64) {
             let host = unsafe { &mut *context.cast::<Self>() };
@@ -8551,7 +8464,7 @@ mod call_arguments {
     ) -> Result<Option<Vec<Argument>>> {
         let world = builder.world;
         let mut cursor = BuildCursor {
-            index: 0, phase: BuildPhase::Start, retains: 0,
+            index: 0, phase: BuildPhase::Start, retains: 0, declares_output: 0,
             parameter: Parameter::ORDINARY,
             argument: HeldArgument { argument: ArgumentFacts::EMPTY, value_borrows: 0 },
         };
@@ -8598,8 +8511,7 @@ mod call_arguments {
     enum RetainEnvironment { End, Scoped, Read }
     #[repr(C)]
     struct RetainHost {
-        inspect: unsafe extern "C" fn(*mut c_void, u64) -> ArgumentFacts,
-        access: unsafe extern "C" fn(*mut c_void, u64) -> Access,
+        inspect: unsafe extern "C" fn(*mut c_void, u64) -> CheckInput,
         apply: unsafe extern "C" fn(*mut c_void, RetainAction, u64),
         next: unsafe extern "C" fn(*mut c_void) -> RetainEnvironment,
     }
@@ -8617,14 +8529,11 @@ mod call_arguments {
         borrow: view::Borrow,
     }
     impl Retained<'_, '_> {
-        const HOST: RetainHost = RetainHost { inspect: Self::inspect, access: Self::access, apply: Self::apply, next: Self::next };
-        unsafe extern "C" fn inspect(context: *mut c_void, index: u64) -> ArgumentFacts {
+        const HOST: RetainHost = RetainHost { inspect: Self::inspect, apply: Self::apply, next: Self::next };
+        unsafe extern "C" fn inspect(context: *mut c_void, index: u64) -> CheckInput {
             let host = unsafe { &*context.cast::<Self>() };
-            ArgumentFacts::of(&host.arguments[index as usize])
-        }
-        unsafe extern "C" fn access(context: *mut c_void, index: u64) -> Access {
-            let host = unsafe { &*context.cast::<Self>() };
-            host.parameters.access(index as usize)
+            let index = index as usize;
+            CheckInput { argument: ArgumentFacts::of(&host.arguments[index]), access: host.parameters.access(index) }
         }
         unsafe extern "C" fn apply(context: *mut c_void, action: RetainAction, index: u64) {
             let host = unsafe { &mut *context.cast::<Self>() };

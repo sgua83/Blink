@@ -5,54 +5,53 @@ bool retained_consumer(CallAccess access,ArgumentKind kind,u32 scoped_dataset) o
  return writes(access)&&(kind==ArgumentKind::OwnedReference||kind==ArgumentKind::BorrowedData
   ||kind==ArgumentKind::Data||scoped_dataset!=0);
 }
-SourceNeed impl_lower_source(inout SourcePhase phase, Parameter parameter,SignatureNode source,SourceFacts facts,address context,
-    cfn<u32,address,SourceAction> apply) on cpu
-    requires nonzero(apply) {
+SourceStep source_step(SourceNeed need) on cpu {
+    return SourceStep(need, Optional<Text>(0, Text(0, bootstrap.ast_storage::Span(0u64, 0u64))));
+}
+SourceStep impl_lower_source(inout SourcePhase phase, Parameter parameter,SignatureNode source,SourceFacts facts) on cpu {
     if (phase == SourcePhase::Dataset) {
         if (facts.continuing != 0) {
-            apply(context, facts.present != 0 ? SourceAction::ReturnDataset() : SourceAction::MissingDataset());
+            return source_step(facts.present != 0 ? SourceNeed::ReturnDataset : SourceNeed::MissingDataset);
         }
-        return SourceNeed::Done;
+        return source_step(SourceNeed::Done);
     }
     if (phase == SourcePhase::Reference) {
-        if (facts.present != 0 || apply(context, SourceAction::DatasetReference()) != 0) {
-            return SourceNeed::Done;
-        }
-        return SourceNeed::Scoped;
+        if (facts.present != 0) { return source_step(SourceNeed::Done); }
+        phase = SourcePhase::DatasetReference;
+        return source_step(SourceNeed::DatasetReference);
+    }
+    if (phase == SourcePhase::DatasetReference) {
+        return source_step(facts.present != 0 ? SourceNeed::Done : SourceNeed::Scoped);
     }
     if (phase == SourcePhase::Read || phase == SourcePhase::Value) {
         if (facts.continuing != 0) {
-            if (facts.present == 0) { apply(context, SourceAction::MissingValue()); }
-            else { apply(context, phase == SourcePhase::Value ? SourceAction::ReturnValue() : SourceAction::ReturnRead()); }
+            if (facts.present == 0) { return source_step(SourceNeed::MissingValue); }
+            return source_step(phase == SourcePhase::Value ? SourceNeed::ReturnValue : SourceNeed::ReturnRead);
         }
-        return SourceNeed::Done;
+        return source_step(SourceNeed::Done);
     }
 
     if (parameter.form == DeclaredArgumentForm::Acceleration) {
-        apply(context, SourceAction::Acceleration(source_argument_name(source,false)));
-        return SourceNeed::Done;
+        return SourceStep(SourceNeed::Acceleration, source_argument_name(source,false));
     }
-    if (parameter.form == DeclaredArgumentForm::Texture) { return SourceNeed::Texture; }
+    if (parameter.form == DeclaredArgumentForm::Texture) { return source_step(SourceNeed::Texture); }
     if (parameter.form == DeclaredArgumentForm::Dataset) {
         if (parameter.access == CallAccess::Value) {
             phase = SourcePhase::Dataset;
-            return SourceNeed::Dataset;
+            return source_step(SourceNeed::Dataset);
         }
         phase = SourcePhase::Reference;
-        return SourceNeed::ApplicationReference;
+        return source_step(SourceNeed::ApplicationReference);
     }
-    if (parameter.form == DeclaredArgumentForm::Tile) {
-        apply(context, SourceAction::Tile());
-        return SourceNeed::Done;
-    }
-    if (parameter.access == CallAccess::Atomic) { return SourceNeed::Atomic; }
-    if (writes(parameter.access)) { return SourceNeed::Mutable; }
+    if (parameter.form == DeclaredArgumentForm::Tile) { return source_step(SourceNeed::Tile); }
+    if (parameter.access == CallAccess::Atomic) { return source_step(SourceNeed::Atomic); }
+    if (writes(parameter.access)) { return source_step(SourceNeed::Mutable); }
     if (parameter.access == CallAccess::Read) {
         phase = SourcePhase::Read;
-        return SourceNeed::Read;
+        return source_step(SourceNeed::Read);
     }
     phase = SourcePhase::Value;
-    return SourceNeed::Value;
+    return source_step(SourceNeed::Value);
 }
 bool scoped_argument(ArgumentFacts argument) on cpu {
     return argument.kind == ArgumentKind::Scoped || (argument.kind == ArgumentKind::OwnedReference && argument.owner != 0);
@@ -81,8 +80,8 @@ void hold_argument(BuildCursor cursor, address context, BuildHost host) on cpu r
 }
 BuildNeed impl_build_arguments(inout BuildCursor cursor, u64 count, u64 parameters, u32 lowered,
     address context, BuildHost host) on cpu
-    requires nonzero(host.before) requires nonzero(host.append) requires nonzero(host.declares_output)
-    requires nonzero(host.apply) requires nonzero(host.held_count) requires nonzero(host.held) {
+    requires nonzero(host.before) requires nonzero(host.append)
+    requires nonzero(host.apply) requires nonzero(host.held) {
     if (cursor.phase == BuildPhase::Start && count != parameters) { return BuildNeed::CountMismatch; }
     if (cursor.phase == BuildPhase::Lowered) {
         if (lowered == 0) {
@@ -95,7 +94,7 @@ BuildNeed impl_build_arguments(inout BuildCursor cursor, u64 count, u64 paramete
         if (retained_consumer(formal.access, argument.kind, argument.scoped_dataset)) { cursor.retains = 1; }
         if (formal.form == DeclaredArgumentForm::Dataset && argument.kind == ArgumentKind::BorrowedData) {
             if (formal.access == CallAccess::Write ||
-                (formal.access == CallAccess::InOut && host.declares_output(context, cursor.index) != 0)) {
+                (formal.access == CallAccess::InOut && cursor.declares_output != 0)) {
                 cursor.phase = BuildPhase::Output;
                 return BuildNeed::PrepareOutput;
             }
@@ -113,17 +112,19 @@ BuildNeed impl_build_arguments(inout BuildCursor cursor, u64 count, u64 paramete
         cursor.index += 1u64;
     }
     if (cursor.index < count) {
-        cursor.parameter = host.before(context, cursor.index);
+        BuildBefore next = host.before(context, cursor.index);
+        cursor.parameter = next.parameter;
+        cursor.declares_output = next.declares_output;
         cursor.phase = BuildPhase::Lowered;
         return BuildNeed::Lower;
     }
 
-    u64 length = host.held_count(context);
     u64 slot = 0u64;
-    while (slot < length) {
-        ArgumentFacts argument = host.held(context, slot);
-        if (!scoped_argument(argument)) {
-            BuildAction action = argument.kind == ArgumentKind::OwnedReference ?
+    while (true) {
+        HeldSlot entry = host.held(context, slot);
+        if (entry.present == 0) { break; }
+        if (!scoped_argument(entry.argument)) {
+            BuildAction action = entry.argument.kind == ArgumentKind::OwnedReference ?
                 BuildAction::Discard : BuildAction::Restore;
             host.apply(context, action, slot);
         }
@@ -133,15 +134,15 @@ BuildNeed impl_build_arguments(inout BuildCursor cursor, u64 count, u64 paramete
     return cursor.retains != 0 ? BuildNeed::Retained : BuildNeed::Ready;
 }
 u32 impl_retain_arguments(inout u32 collected, u64 count, address context, RetainHost host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.access) requires nonzero(host.apply) requires nonzero(host.next) {
+    requires nonzero(host.inspect) requires nonzero(host.apply) requires nonzero(host.next) {
     if (collected == 0) {
         u64 index = 0u64;
         while (index < count) {
-            ArgumentFacts argument = host.inspect(context, index);
-            if (scoped_argument(argument)) { host.apply(context, RetainAction::Scoped, index); }
-            if (writes(host.access(context, index))) {
-                if (argument.kind == ArgumentKind::OwnedReference) { host.apply(context, RetainAction::TransferOwned, index); }
-                else if (argument.kind == ArgumentKind::BorrowedData) { host.apply(context, RetainAction::TransferData, index); }
+            CheckInput item = host.inspect(context, index);
+            if (scoped_argument(item.argument)) { host.apply(context, RetainAction::Scoped, index); }
+            if (writes(item.access)) {
+                if (item.argument.kind == ArgumentKind::OwnedReference) { host.apply(context, RetainAction::TransferOwned, index); }
+                else if (item.argument.kind == ArgumentKind::BorrowedData) { host.apply(context, RetainAction::TransferData, index); }
             }
             index += 1u64;
         }
@@ -152,7 +153,7 @@ u32 impl_retain_arguments(inout u32 collected, u64 count, address context, Retai
     if (next == RetainEnvironment::Read) { return 1; }
     u64 index = 0u64;
     while (index < count) {
-        if (host.inspect(context, index).kind == ArgumentKind::Reference) { host.apply(context, RetainAction::Reference, index); }
+        if (host.inspect(context, index).argument.kind == ArgumentKind::Reference) { host.apply(context, RetainAction::Reference, index); }
         index += 1u64;
     }
     return 0;
@@ -319,23 +320,26 @@ CallReferencePlan impl_plan_call_reference(ReferenceKind kind,ReferenceKind base
 CCallRequest c_request(CCallNeed need) on cpu {
     return CCallRequest(need,0u64,CallAccess::Value,0);
 }
+CCallArgument c_argument(u32 raw) on cpu {
+    if (raw == 1) { return CCallArgument::Value; }
+    if (raw == 2) { return CCallArgument::Reference; }
+    if (raw == 3) { return CCallArgument::Scoped; }
+    if (raw == 4) { return CCallArgument::Atomic; }
+    return CCallArgument::Other;
+}
 CCallRequest impl_invoke_c_call(inout CCallCursor cursor,CCallInput input,u32 declared,CCallHost host) on cpu
-    requires nonzero(host.begin) requires nonzero(host.inspect) requires nonzero(host.hold)
-    requires nonzero(host.materialize) requires nonzero(host.append_value) requires nonzero(host.append_reference)
-    requires nonzero(host.code.reg) requires nonzero(host.code.emit) requires nonzero(host.take_call)
-    requires nonzero(host.result_count) requires nonzero(host.result_scalar)
-    requires nonzero(host.result_register) requires nonzero(host.returned)
-    requires nonzero(host.take_output) requires nonzero(host.all_guards) requires nonzero(host.forget)
-    requires nonzero(host.initialize) {
+    requires nonzero(host.inspect) requires nonzero(host.action)
+    requires nonzero(host.code.reg) requires nonzero(host.code.emit)
+    requires nonzero(host.take_call) requires nonzero(host.returned) {
     address context = host.code.context;
     if(cursor.phase==0) {
         if(input.cpu==0) { return c_request(CCallNeed::BadTarget); }
-        host.begin(context);
+        host.action(context,CCallAction::Begin,0u64,0);
         cursor.phase=1;
     }
     if(cursor.phase==2) {
         u32 retained=writes(cursor.access)&&cursor.access!=CallAccess::Atomic ? 1 : 0;
-        host.append_reference(context,cursor.next,retained);
+        host.action(context,CCallAction::AppendReference,cursor.next,retained);
         cursor.next+=1u64;
         cursor.phase=1;
     }
@@ -343,13 +347,13 @@ CCallRequest impl_invoke_c_call(inout CCallCursor cursor,CCallInput input,u32 de
         while(cursor.next<input.count) {
             let parameter=host.inspect(context,cursor.next);
             CCallArgument kind=parameter.kind;
-            if(kind==CCallArgument::Scoped) { kind=host.hold(context); }
+            if(kind==CCallArgument::Scoped) { kind=c_argument(host.action(context,CCallAction::Hold,0u64,0)); }
             if(parameter.reference!=0&&parameter.access==CallAccess::Read&&kind==CCallArgument::Value) {
-                host.materialize(context);
+                host.action(context,CCallAction::Materialize,0u64,0);
                 kind=CCallArgument::Reference;
             }
             if(parameter.reference==0&&kind==CCallArgument::Value) {
-                if(host.append_value(context,cursor.next)==0) { return c_request(CCallNeed::Failed); }
+                if(host.action(context,CCallAction::AppendValue,cursor.next,0)==0) { return c_request(CCallNeed::Failed); }
                 cursor.next+=1u64;
                 continue;
             }
@@ -365,11 +369,11 @@ CCallRequest impl_invoke_c_call(inout CCallCursor cursor,CCallInput input,u32 de
         if(input.contract!=0) { return c_request(CCallNeed::Prove); }
     }
     if(cursor.phase==3) {
-        usize count = host.result_count(context);
         usize at = 0u64;
-        while (at < count) {
-            usize register = host.code.reg(context, host.result_scalar(context, at));
-            host.result_register(context, register);
+        while (at < host.result_scalars.count) {
+            u8 scalar = unsafe_position<u8>(unsafe_address(address_bits(host.result_scalars.data) + at * host.result_scalars.stride));
+            usize register = host.code.reg(context, scalar);
+            unsafe_position<usize>(unsafe_address(address_bits(host.result_regs) + at * size_of<usize>())) = register;
             at += 1u64;
         }
         cursor.phase=4;
@@ -385,22 +389,22 @@ CCallRequest impl_invoke_c_call(inout CCallCursor cursor,CCallInput input,u32 de
         cursor.phase=5;
     }
     if(cursor.phase==6) {
-        if(declared!=0&&host.forget(context)==0) { return c_request(CCallNeed::Failed); }
+        if(declared!=0&&host.action(context,CCallAction::Forget,0u64,0)==0) { return c_request(CCallNeed::Failed); }
         cursor.phase=7;
         return c_request(CCallNeed::Assign);
     }
     if(cursor.phase==7) {
-        host.initialize(context);
+        host.action(context,CCallAction::Initialize,0u64,0);
         cursor.written-=1u64;
         cursor.phase=5;
     }
     if(cursor.written!=0u64) {
-        host.take_output(context);
+        host.action(context,CCallAction::TakeOutput,0u64,0);
         if(input.contract!=0) {
             cursor.phase=6;
             return c_request(CCallNeed::Guards);
         }
-        host.all_guards(context);
+        host.action(context,CCallAction::AllGuards,0u64,0);
         cursor.phase=7;
         return c_request(CCallNeed::Assign);
     }
@@ -419,10 +423,27 @@ ContiguousForm impl_plan_contiguous(u32 symbolic,u64 components) on cpu {
     if(symbolic==0) { return ContiguousForm::Physical; }
     return components==1u64 ? ContiguousForm::True : ContiguousForm::Assumed;
 }
-u32 impl_physical_contiguous(u32 first,u32 alignment,u64 count,address context,cfn<ReferenceOffset,address> next) on cpu
- requires nonzero(alignment) requires nonzero(next) {
+u32 physical_word_at(PhysicalWords source, usize index) on cpu {
+    if (source.local != 0) {
+        usize slot = unsafe_position<usize>(unsafe_address(address_bits(source.slots.data) + index * source.slots.stride));
+        return unsafe_position<u32>(unsafe_address(address_bits(source.words.data) + (slot - source.storage_start) * source.words.stride));
+    }
+    return source.first + unsafe_position<u32>(unsafe_address(address_bits(source.words.data) + index * source.words.stride));
+}
+u32 impl_physical_contiguous(PhysicalWords source,codec.ir_dataflow::Span offsets,u32 alignment) on cpu
+ requires nonzero(alignment) {
+ usize available = source.local != 0 ? source.slots.count : source.words.count;
+ usize count = min(available, offsets.count);
+ if(count==0u64){return 1;}
+ u32 first = physical_word_at(source, 0u64);
  if(first%alignment!=0){return 0;}
- u64 i=0u64;while(i<count){ReferenceOffset part=next(context);if(part.word<first||part.word-first!=part.offset){return 0;}i+=1u64;}
+ usize i=0u64;
+ while(i<count){
+  u32 word = physical_word_at(source, i);
+  u32 offset = unsafe_position<u32>(unsafe_address(address_bits(offsets.data) + i * offsets.stride));
+  if(word<first||word-first!=offset){return 0;}
+  i+=1u64;
+ }
  return 1;
 }
 FunctionValueStep impl_function_value_step(Phase cursor,FunctionValueFacts facts) on cpu {

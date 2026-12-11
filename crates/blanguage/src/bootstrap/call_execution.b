@@ -17,10 +17,8 @@ extern "C" InvokeNeed advance_invoke(inout Phase cursor,InvokeFacts facts) on cp
  if((facts.callee_target==CallTarget::Cpu&&facts.target==CallTarget::Cpu)||(facts.entry!=0&&facts.callee_target!=CallTarget::Gpu)){return InvokeNeed::Native;}
  return InvokeNeed::Inline;
 }
-extern "C" CooperateNeed cooperate_declaration(u32 root,u64 arguments,address context,
-    cfn<CooperateDeclaration,address> resolve) on cpu requires nonzero(resolve) {
+extern "C" CooperateNeed cooperate_declaration(u32 root,u64 arguments,CooperateDeclaration callee) on cpu {
     if(root==0){return CooperateNeed::InvalidRoot;}
-    let callee=resolve(context);
     if(callee.present==0){return CooperateNeed::Unknown;}
     if(callee.kind!=CallKind::Cooperative){return CooperateNeed::InvalidKind;}
     return arguments==callee.parameters ? CooperateNeed::Call : CooperateNeed::CountMismatch;
@@ -37,17 +35,16 @@ extern "C" ParameterError parameter_error(ParameterFacts facts) on cpu {
  if(facts.access==CallAccess::Atomic&&facts.tile==0&&facts.views!=0){return ParameterError::Atomic;}
  return ParameterError::None;
 }
-extern "C" u32 environment_plain(address iterator,u32 facts,EnvironmentHost host) on cpu requires nonzero(host.next) requires nonzero(host.borrows) requires nonzero(host.owns) requires nonzero(host.facts) {
+extern "C" u32 environment_plain(address iterator,u32 facts,cfn<BindingState,address> next) on cpu requires nonzero(next) {
  while(true){
-  BindingItem item=host.next(iterator);
-  if(item.present==0){return 1;}
-  if(address_bits(item.value)==0u64){return 0;}
-  if(host.borrows(item.value)!=0||host.owns(item.value)!=0){return 0;}
-  if(facts!=0&&host.facts(item.value)!=0){return 0;}
+  BindingState state=next(iterator);
+  if(state==BindingState::End){return 1;}
+  if(state==BindingState::Other||state==BindingState::Resource){return 0;}
+  if(facts!=0&&state==BindingState::Facts){return 0;}
  }
 }
-extern "C" u32 keep_position(address iterator,address position,PositionHost host) on cpu requires nonzero(host.next) {
- while(true){u32 item=host.next(iterator,position);if(item==0){return 1;}if(item==2){return 0;}}
+extern "C" u32 keep_position(address iterator,address position,cfn<u32,address,address> next) on cpu requires nonzero(next) {
+ while(true){u32 item=next(iterator,position);if(item==0){return 1;}if(item==2){return 0;}}
 }
 bool plain_result(InlineFacts facts) on cpu {return facts.result_borrows==0&&facts.result_owns==0;}
 bool dataset_access(CallAccess wanted,CallAccess actual) on cpu {
@@ -214,56 +211,60 @@ extern "C" InlineNeed advance_inline(inout InlineCursor cursor, inout InlineFact
 bool domain_reads(CallAccess access) on cpu {return access==CallAccess::Read||access==CallAccess::InOut||access==CallAccess::Atomic;}
 bool write_access(CallAccess access) on cpu {return access==CallAccess::Write||access==CallAccess::InOut||access==CallAccess::Atomic;}
 extern "C" DomainParameterNeed bind_domain_parameters(inout DomainParameterCursor cursor, u64 count,
-    inout DomainParameterFacts facts, address context, cfn<void,address,DomainBinding,inout<DomainParameterFacts>> bind)
-    on cpu requires nonzero(bind) {
-    if (cursor.phase == DomainParameterPhase::Inspect) {
-        if (facts.argument == ArgumentKind::Texture) {
-            if (facts.access != CallAccess::Read) { return DomainParameterNeed::InvalidTexture; }
-            cursor.phase = DomainParameterPhase::Texture;
-            return DomainParameterNeed::Texture;
-        }
-        if (facts.argument == ArgumentKind::Dataset) {
-            cursor.phase = DomainParameterPhase::Dataset;
-            return DomainParameterNeed::DatasetType;
-        }
-        if (facts.argument != ArgumentKind::Acceleration) {
-            cursor.phase = DomainParameterPhase::Value;
-            return DomainParameterNeed::ValueType;
-        }
-        if (facts.acceleration == 0 || facts.dataset != 0 || facts.access != CallAccess::Read) {
-            return DomainParameterNeed::InvalidAcceleration;
-        }
-    }
-    if (cursor.phase == DomainParameterPhase::Texture && facts.present == 0) { return DomainParameterNeed::InvalidTexture; }
-    if (cursor.phase == DomainParameterPhase::Value && (facts.dataset != 0 || facts.same == 0)) {
-        return DomainParameterNeed::InvalidValue;
-    }
-    if (cursor.phase == DomainParameterPhase::Dataset) {
-        if (facts.dataset == 0 || facts.same == 0) { return DomainParameterNeed::InvalidDataset; }
-        if (facts.counted != 0) {
-            cursor.phase = DomainParameterPhase::Shape;
-            return DomainParameterNeed::Shape;
-        }
-    }
-    if (cursor.phase == DomainParameterPhase::Shape &&
-        (facts.expected_count.present != facts.actual_count.present ||
-         (facts.expected_count.present != 0 && facts.expected_count.value != facts.actual_count.value))) {
-        return DomainParameterNeed::InvalidShape;
-    }
-    if (cursor.phase == DomainParameterPhase::Dataset || cursor.phase == DomainParameterPhase::Shape) {
-        if ((domain_reads(facts.access) && !domain_reads(facts.actual_access)) ||
-            (write_access(facts.access) && !write_access(facts.actual_access))) {
-            return DomainParameterNeed::InvalidAccess;
-        }
-        bind(context, DomainBinding::Dataset, facts);
+    DomainParameterFacts facts) on cpu {
+    if (cursor.phase == DomainParameterPhase::BoundDataset) {
         if (facts.present != 0 && (write_access(facts.previous) || write_access(facts.access)) &&
             !(facts.previous == CallAccess::Atomic && facts.access == CallAccess::Atomic)) {
             cursor.alias_conflict = 1;
         }
         cursor.index += 1u64;
-    } else if (cursor.phase != DomainParameterPhase::Start) {
-        bind(context, DomainBinding::Root, facts);
+    } else if (cursor.phase == DomainParameterPhase::BoundRoot) {
         cursor.index += 1u64;
+    } else if (cursor.phase != DomainParameterPhase::Start) {
+        if (cursor.phase == DomainParameterPhase::Inspect) {
+            if (facts.argument == ArgumentKind::Texture) {
+                if (facts.access != CallAccess::Read) { return DomainParameterNeed::InvalidTexture; }
+                cursor.phase = DomainParameterPhase::Texture;
+                return DomainParameterNeed::Texture;
+            }
+            if (facts.argument == ArgumentKind::Dataset) {
+                cursor.phase = DomainParameterPhase::Dataset;
+                return DomainParameterNeed::DatasetType;
+            }
+            if (facts.argument != ArgumentKind::Acceleration) {
+                cursor.phase = DomainParameterPhase::Value;
+                return DomainParameterNeed::ValueType;
+            }
+            if (facts.acceleration == 0 || facts.dataset != 0 || facts.access != CallAccess::Read) {
+                return DomainParameterNeed::InvalidAcceleration;
+            }
+        }
+        if (cursor.phase == DomainParameterPhase::Texture && facts.present == 0) { return DomainParameterNeed::InvalidTexture; }
+        if (cursor.phase == DomainParameterPhase::Value && (facts.dataset != 0 || facts.same == 0)) {
+            return DomainParameterNeed::InvalidValue;
+        }
+        if (cursor.phase == DomainParameterPhase::Dataset) {
+            if (facts.dataset == 0 || facts.same == 0) { return DomainParameterNeed::InvalidDataset; }
+            if (facts.counted != 0) {
+                cursor.phase = DomainParameterPhase::Shape;
+                return DomainParameterNeed::Shape;
+            }
+        }
+        if (cursor.phase == DomainParameterPhase::Shape &&
+            (facts.expected_count.present != facts.actual_count.present ||
+             (facts.expected_count.present != 0 && facts.expected_count.value != facts.actual_count.value))) {
+            return DomainParameterNeed::InvalidShape;
+        }
+        if (cursor.phase == DomainParameterPhase::Dataset || cursor.phase == DomainParameterPhase::Shape) {
+            if ((domain_reads(facts.access) && !domain_reads(facts.actual_access)) ||
+                (write_access(facts.access) && !write_access(facts.actual_access))) {
+                return DomainParameterNeed::InvalidAccess;
+            }
+            cursor.phase = DomainParameterPhase::BoundDataset;
+            return DomainParameterNeed::BindDataset;
+        }
+        cursor.phase = DomainParameterPhase::BoundRoot;
+        return DomainParameterNeed::BindRoot;
     }
     if (cursor.index < count) {
         cursor.phase = DomainParameterPhase::Inspect;
