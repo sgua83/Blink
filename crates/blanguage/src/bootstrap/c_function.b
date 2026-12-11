@@ -173,37 +173,40 @@ void rename_argument(address value,u64 index,u64 end,cfn<void,address,Text,u64> 
     }
     rename(value,Text(unsafe_address(storage+begin),28u64-begin),end);
 }
-void reference_name(address value,address context,u64 parameters,
- cfn<Text,address,u64> parameter,cfn<Text,address> read_name,cfn<void,address,Text,u64> rename) on cpu
- requires nonzero(parameter) requires nonzero(read_name) requires nonzero(rename) {
+void reference_name(address value,address parameters,u64 parameter_count,
+ cfn<Text,address> read_name,cfn<void,address,Text,u64> rename) on cpu
+ requires nonzero(read_name) requires nonzero(rename) {
  Text name=read_name(value);u64 base=0u64;
  while(base<name.length){if(unsafe_position<u8>(unsafe_address(address_bits(name.bytes)+base))==u8(46)){break;}base+=1u64;}
  Text root=Text(name.bytes,base);u64 index=0u64;
- while(index<parameters){if(reference_same_text(root,parameter(context,index))){u64 end=base;if(base<name.length&&base+1u64==name.length){end=name.length;}rename_argument(value,index,end,rename);return;}index+=1u64;}
+ while(index<parameter_count){
+  Text param=unsafe_position<Text>(unsafe_address(address_bits(parameters)+index*size_of<Text>()));
+  if(reference_same_text(root,param)){u64 end=base;if(base<name.length&&base+1u64==name.length){end=name.length;}rename_argument(value,index,end,rename);return;}
+  index+=1u64;
+ }
 }
-void reference_condition(address value,address context,u64 parameters,
- cfn<Text,address,u64> parameter,cfn<Text,address> read_name,cfn<void,address,Text,u64> rename,
+void reference_condition(address value,address parameters,u64 parameter_count,
+ cfn<Text,address> read_name,cfn<void,address,Text,u64> rename,
  cfn<ReferenceCondition,address> condition) on cpu
- requires nonzero(parameter) requires nonzero(read_name) requires nonzero(rename) requires nonzero(condition) {
+ requires nonzero(read_name) requires nonzero(rename) requires nonzero(condition) {
  ReferenceCondition node=condition(value);
- if(node.kind==0){reference_name(node.name,context,parameters,parameter,read_name,rename);}
- else if(node.kind==3 || node.kind==4){reference_condition(node.left,context,parameters,parameter,read_name,rename,condition);}
- else if(node.kind==5){reference_condition(node.left,context,parameters,parameter,read_name,rename,condition);reference_condition(node.right,context,parameters,parameter,read_name,rename,condition);}
+ if(node.kind==0){reference_name(node.name,parameters,parameter_count,read_name,rename);}
+ else if(node.kind==3 || node.kind==4){reference_condition(node.left,parameters,parameter_count,read_name,rename,condition);}
+ else if(node.kind==5){reference_condition(node.left,parameters,parameter_count,read_name,rename,condition);reference_condition(node.right,parameters,parameter_count,read_name,rename,condition);}
 }
-extern "C" void reference_contracts(address context,u64 parameters,
+extern "C" void reference_contracts(address context,address parameters,u64 parameter_count,
  cfn<ReferenceContract,address> next,
  cfn<void,address> append,
- cfn<Text,address,u64> parameter,
  cfn<Text,address> name,
  cfn<void,address,Text,u64> rename,
  cfn<ReferenceCondition,address> condition) on cpu
- requires nonzero(next) requires nonzero(append) requires nonzero(parameter)
+ requires nonzero(next) requires nonzero(append)
  requires nonzero(name) requires nonzero(rename) requires nonzero(condition) {
  ReferenceContract value=next(context);
  while(value.present!=0){
-  if(value.predicate==1&&value.kind==0){reference_name(value.name,context,parameters,parameter,name,rename);append(context);}
+  if(value.predicate==1&&value.kind==0){reference_name(value.name,parameters,parameter_count,name,rename);append(context);}
   else if(value.predicate==2&&value.kind==1){append(context);}
-  else if(value.predicate==3){reference_name(value.name,context,parameters,parameter,name,rename);reference_condition(value.condition,context,parameters,parameter,name,rename,condition);append(context);}
+  else if(value.predicate==3){reference_name(value.name,parameters,parameter_count,name,rename);reference_condition(value.condition,parameters,parameter_count,name,rename,condition);append(context);}
   value=next(context);
  }
 }

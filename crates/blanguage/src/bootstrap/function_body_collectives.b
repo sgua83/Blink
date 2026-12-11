@@ -215,10 +215,15 @@ extern "C" NumericStep impl_advance_numeric(ValueKind kind, CollectiveOperator o
         if (apply(context,step,facts) == 0) { return step; }
     }
 }
-extern "C" void impl_collective_write_fields(address type,address context,u32 base,u64 count,cfn<CollectiveComponent,address,u64> component,cfn<void,address,u32,u32> write) on cpu requires nonzero(component) requires nonzero(write) {
- u64 i=0u64;while(i<count){CollectiveComponent field=component(type,i);u32 start=base+field.offset;write(context,start,start+field.size);i+=1u64;}
+extern "C" void impl_collective_write_fields(address components,u64 count,u32 base,address context,cfn<void,address,u32,u32> write) on cpu requires nonzero(write) {
+ u64 i=0u64;
+ while(i<count){
+  CollectiveComponent field=unsafe_position<CollectiveComponent>(unsafe_address(address_bits(components)+i*size_of<CollectiveComponent>()));
+  u32 start=base+field.offset;
+  write(context,start,start+field.size);
+  i+=1u64;
+ }
 }
-extern "C" void impl_collective_write_count(address context,u32 word,cfn<void,address,u32,u32> write) on cpu requires nonzero(write) {write(context,word,word+4);}
 extern "C" CollectiveReads impl_collective_reads(u64 source,u32 second_present,u64 second,u32 third_present,u64 third) on cpu {
  CollectiveReads result=CollectiveReads(source,0u64,0u64,1u64);
  if(second_present!=0&&second!=source){if(second<source){result.first=second;result.second=source;}else{result.second=second;}result.count=2u64;}

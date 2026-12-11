@@ -679,8 +679,7 @@ pub(crate) mod external {
         #[repr(C)]struct NamedFacts{present:u32,c_abi:u32}
         #[repr(u32)]enum NamedNeed{Resolve,Unknown,CAbi,InvalidAbi,Arguments,Instance,Bind,Complete}
         #[repr(C)]struct NamedStep{cursor:NamedCursor,need:NamedNeed}
-        #[repr(C)]#[derive(Clone,Copy)]struct Text{bytes:*const u8,length:u64}
-        impl Text{fn of(value:&str)->Self{Self{bytes:value.as_ptr(),length:value.len()as u64}}}
+        use crate::names::Bytes as Text;
         #[repr(C)]struct ReferenceContract{present:u32,kind:u32,predicate:u32,name:*mut c_void,condition:*mut c_void}
         #[repr(C)]struct ReferenceCondition{kind:u32,name:*mut c_void,left:*mut c_void,right:*mut c_void}
         #[repr(C)]#[derive(Clone,Copy)]struct AddressCursor{phase:u32}
@@ -702,17 +701,16 @@ pub(crate) mod external {
          fn callback_syntax(store:crate::syntax::wire::StorageView,args:crate::syntax::wire::Slice)->CallbackSyntax;
          #[link_name="bootstrap.c_function::named_reference_step"]fn named_reference_step(cursor:NamedCursor,facts:NamedFacts)->NamedStep;
          #[link_name="bootstrap.c_function::reference_contracts"]fn project_contracts(
-          context:*mut c_void,parameters:u64,
+          context:*mut c_void,parameters:*const Text,parameter_count:u64,
           next:unsafe extern "C" fn(*mut c_void)->ReferenceContract,
           append:unsafe extern "C" fn(*mut c_void),
-          parameter:unsafe extern "C" fn(*mut c_void,u64)->Text,
           name:unsafe extern "C" fn(*mut c_void)->Text,
           rename:unsafe extern "C" fn(*mut c_void,Text,u64),
           condition:unsafe extern "C" fn(*mut c_void)->ReferenceCondition,
          );
          #[link_name="bootstrap.c_function::address_value_step"]fn address_value_step(cursor:AddressCursor,facts:AddressFacts)->AddressStep;
         }
-        struct Contracts<I>{parameters:crate::syntax::List<crate::syntax::wire::ParamNode>,source:I,current:Option<FunctionContract>,output:Vec<ContractPredicate>}
+        struct Contracts<I>{source:I,current:Option<FunctionContract>,output:Vec<ContractPredicate>}
         unsafe extern "C" fn next_contract<I:Iterator<Item=FunctionContract>>(context:*mut c_void)->ReferenceContract{
          let state=unsafe{&mut *context.cast::<Contracts<I>>()};state.current=state.source.next();
          let mut view=ReferenceContract{present:0,kind:0,predicate:0,name:ptr::null_mut(),condition:ptr::null_mut()};
@@ -724,11 +722,9 @@ pub(crate) mod external {
          }}view
         }
         unsafe extern "C" fn append_contract<I>(context:*mut c_void){let state=unsafe{&mut *context.cast::<Contracts<I>>()};state.output.push(state.current.take().unwrap().predicate);}
-        unsafe extern "C" fn parameter<I>(context:*mut c_void,index:u64)->Text{let state=unsafe{&*context.cast::<Contracts<I>>()};Text::of(state.parameters.at(index as usize).name())}
-        unsafe extern "C" fn name(value:*mut c_void)->Text{Text::of(unsafe{&*value.cast::<String>()})}
+        unsafe extern "C" fn name(value:*mut c_void)->Text{Text::new(unsafe{&*value.cast::<String>()})}
         unsafe extern "C" fn rename(value: *mut c_void, prefix: Text, end: u64) {
-            let prefix = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(prefix.bytes, prefix.length as usize)) };
-            unsafe { &mut *value.cast::<String>() }.replace_range(..end as usize, prefix);
+            unsafe { &mut *value.cast::<String>() }.replace_range(..end as usize, unsafe { prefix.text() });
         }
         unsafe extern "C" fn condition(value:*mut c_void)->ReferenceCondition{
          let mut view=ReferenceCondition{kind:2,name:ptr::null_mut(),left:ptr::null_mut(),right:ptr::null_mut()};match unsafe{&mut *value.cast::<OutputCondition>()}{
@@ -740,8 +736,9 @@ pub(crate) mod external {
          }view
         }
         fn reference_contracts<I:Iterator<Item=FunctionContract>>(source:I,parameters:crate::syntax::List<crate::syntax::wire::ParamNode>)->Vec<ContractPredicate>{
-         let count=parameters.len()as u64;let mut state=Contracts{parameters,source,current:None,output:Vec::new()};
-         unsafe{project_contracts(ptr::from_mut(&mut state).cast(),count,next_contract::<I>,append_contract::<I>,parameter::<I>,name,rename,condition)};state.output
+         let params:Vec<_>=(0..parameters.len()).map(|i|Text::new(parameters.at(i).name())).collect();
+         let mut state=Contracts{source,current:None,output:Vec::new()};
+         unsafe{project_contracts(ptr::from_mut(&mut state).cast(),params.as_ptr(),params.len()as u64,next_contract::<I>,append_contract::<I>,name,rename,condition)};state.output
         }
 
         pub(in crate::check) async fn signature(world: &World, caller: &LexicalScope, args: &Expressions, span: Span) -> Result<(crate::generics::Instance, Ty)> {
@@ -2323,7 +2320,7 @@ mod tile {
     #[derive(Clone,Copy,Default)]#[repr(C)]struct TileInputFacts {name_exists:u32,access:u32,views:u32,nonempty:u32,source_known:u32,source_size:u32,domain_known:u32,domain_size:u32,found:u32}
     #[allow(dead_code)]#[repr(u32)]enum TileInputNeed {Name,Width,Field,Capacity,ElementDomain,Find,Push,Bind,Complete,BadSyntax,Duplicate,BadType,BadCapacity}
     #[repr(C)]struct TileInputStep {cursor:TileCursor,need:TileInputNeed,name:Text,field:u64,width:u64}
-    #[repr(C)]struct TileCandidate {binding:u64,word:u32,input:u32}
+    #[repr(C)]struct TileCandidate {binding:u64,word:u32,eligible:u32}
     #[derive(Clone,Copy,Default)]#[repr(C)]struct TileRange {present:u32,fixed:u32,width:u32}
     #[derive(Clone,Copy)]#[repr(C)]struct TileWidthFacts {first:TileRange,constant:u32,scalar:u32,width:u32}
     #[allow(dead_code)]#[repr(u32)]enum TileWidthNeed {Read,Complete,ConstantError,WidthError}
@@ -2343,7 +2340,7 @@ mod tile {
     #[repr(C)]struct TilePlaceStep {cursor:SourceValueCursor,need:TilePlaceNeed}
     unsafe extern "C" {
      #[link_name="bootstrap.function_body::tile_input_step"]fn tile_input_step(cursor:TileCursor,source:StorageView,body:Slice,facts:TileInputFacts)->TileInputStep;
-     #[link_name="bootstrap.function_body::tile_find_input"]fn tile_find_input(count:u64,binding:u64,word:u32,context:Address,candidate:unsafe extern "C" fn(Address,u64)->TileCandidate,same:unsafe extern "C" fn(Address,u64)->u32)->u64;
+     #[link_name="bootstrap.function_body_tiles::impl_tile_find_input"]fn tile_find_input(candidates:*const TileCandidate,count:u64,binding:u64,word:u32)->u64;
      #[link_name="bootstrap.function_body::tile_width_step"]fn tile_width_step(cursor:SourceValueCursor,facts:TileWidthFacts)->TileWidthStep;
      #[link_name="bootstrap.function_body::tile_publish_step"]fn tile_publish_step(cursor:SourceValueCursor,facts:TilePublishFacts)->TilePublishStep;
      #[link_name="bootstrap.function_body::tile_collective_step"]fn tile_collective_step(operation:CollectiveOperator,cursor:SourceValueCursor,facts:TileCollectiveFacts)->TileCollectiveStep;
@@ -2364,12 +2361,6 @@ mod tile {
     fn width_range(width:Option<TileWidth>)->TileRange {
      match width {Some(TileWidth::Fixed(width))=>TileRange{present:1,fixed:1,width},Some(TileWidth::Parameter)=>TileRange{present:1,..Default::default()},None=>TileRange::default()}
     }
-    struct TileSearch<'a> {tiles:&'a [CheckedTile],ty:&'a Ty}
-    unsafe extern "C" fn tile_candidate(context:Address,index:u64)->TileCandidate {
-     let context=unsafe{&*context.cast::<TileSearch<'_>>()};
-     match &context.tiles[index as usize].source {TileOrigin::Input{binding,word,..}=>TileCandidate{binding:*binding as u64,word:*word,input:1},_=>TileCandidate{binding:0,word:0,input:0}}
-    }
-    unsafe extern "C" fn tile_same_type(context:Address,index:u64)->u32 {let context=unsafe{&*context.cast::<TileSearch<'_>>()};u32::from(context.tiles[index as usize].ty()==context.ty)}
     #[repr(C)]
     struct TileInstruction {
         emitter: NativeEmitter,
@@ -2459,7 +2450,7 @@ mod tile {
         TileInputNeed::Field=>{let expr=source.node::<ExprNode>(syntax.as_ref().unwrap().field);let value=self.dataset_field(&expr)?;facts.access=self.view_access[&value.0] as u32;facts.views=u32::from(value.2.contains_views());facts.nonempty=u32::from(!value.2.components.is_empty());field=Some(value);},
         TileInputNeed::Capacity=>{let size=self.program.buffers[field.as_ref().unwrap().0].count;let domain=self.program.buffers[self.domain].count;facts.source_known=u32::from(size.is_some());facts.source_size=size.unwrap_or(0);facts.domain_known=u32::from(domain.is_some());facts.domain_size=domain.unwrap_or(0);},
         TileInputNeed::ElementDomain=>{self.element_domains.insert(field.as_ref().unwrap().0);},
-        TileInputNeed::Find=>{let (binding,word,ty)=field.as_ref().unwrap();let mut context=TileSearch{tiles:&self.tiles,ty};tile=unsafe{tile_find_input(self.tiles.len() as u64,*binding as u64,*word,(&mut context as *mut TileSearch<'_>).cast(),tile_candidate,tile_same_type)} as usize;facts.found=u32::from(tile!=self.tiles.len());},
+        TileInputNeed::Find=>{let (binding,word,ty)=field.as_ref().unwrap();let candidates:Vec<_>=self.tiles.iter().map(|t|match &t.source{TileOrigin::Input{binding,word,ty:item}=>TileCandidate{binding:*binding as u64,word:*word,eligible:u32::from(item==ty)},_=>TileCandidate{binding:0,word:0,eligible:0}}).collect();tile=unsafe{tile_find_input(candidates.as_ptr(),candidates.len() as u64,*binding as u64,*word)} as usize;facts.found=u32::from(tile!=self.tiles.len());},
         TileInputNeed::Push=>{let (binding,word,ty)=field.take().unwrap();self.tiles.push(CheckedTile{source:TileOrigin::Input{binding,word,ty},width:TileWidth::Fixed(width),access:Access::Value});},
         TileInputNeed::Bind=>{self.bind_tile(source.text(syntax.as_ref().unwrap().name),tile);},
         TileInputNeed::Complete=>return Ok(cursor.index as usize),
@@ -3220,12 +3211,9 @@ mod collective {
         #[link_name = "bootstrap.function_body::advance_numeric"]
         fn advance_numeric(kind: ValueKind, operation: CollectiveOperator, cursor: &mut SourceValueCursor, facts: &mut NumericFacts, context: *mut std::ffi::c_void,
             apply: unsafe extern "C" fn(*mut std::ffi::c_void, NumericStep, &mut NumericFacts) -> u32) -> NumericStep;
-        #[link_name="bootstrap.function_body::collective_write_fields"]
-        fn collective_write_fields(ty:*const std::ffi::c_void,context:*mut std::ffi::c_void,base:u32,count:u64,
-            component:unsafe extern "C" fn(*const std::ffi::c_void,u64)->CollectiveComponent,
+        #[link_name="bootstrap.function_body_collectives::impl_collective_write_fields"]
+        fn collective_write_fields(components:*const CollectiveComponent,count:u64,base:u32,context:*mut std::ffi::c_void,
             write:unsafe extern "C" fn(*mut std::ffi::c_void,u32,u32));
-        #[link_name="bootstrap.function_body::collective_write_count"]
-        fn collective_write_count(context:*mut std::ffi::c_void,word:u32,write:unsafe extern "C" fn(*mut std::ffi::c_void,u32,u32));
         #[link_name="bootstrap.function_body::collective_reads"]
         fn collective_reads(source:u64,second_present:u32,second:u64,third_present:u32,third:u64)->CollectiveReads;
     }
@@ -3320,14 +3308,19 @@ mod collective {
         program:&'a Program,facts:&'a mut prefix::Facts,binding:usize,
         regions:&'a mut BTreeMap<usize,BTreeSet<(u32,u32)>>,proof:Option<&'a bounds::Proof>,
     }
-    unsafe extern "C" fn collective_component(ty:*const std::ffi::c_void,index:u64)->CollectiveComponent {
-        let ty=unsafe{&*ty.cast::<Ty>()};let (scalar,offset)=ty.components[index as usize];
-        CollectiveComponent{offset,size:scalar.size()}
-    }
     unsafe extern "C" fn collective_written(context:*mut std::ffi::c_void,start:u32,end:u32) {
         let context=unsafe{&mut *context.cast::<CollectiveWrite<'_>>()};
         context.regions.entry(context.binding).or_default().insert((start,end));
         context.facts.written(context.program,context.binding,start,end,context.proof);
+    }
+    const COUNT_FIELD: [CollectiveComponent; 1] = [CollectiveComponent { offset: 0, size: 4 }];
+    fn ty_components(ty: &Ty) -> Vec<CollectiveComponent> {
+        ty.components.iter().map(|&(s, o)| CollectiveComponent { offset: o, size: s.size() }).collect()
+    }
+    fn write_collective(program:&Program,facts:&mut prefix::Facts,regions:&mut BTreeMap<usize,BTreeSet<(u32,u32)>>,
+        binding:usize,base:u32,components:&[CollectiveComponent],proof:Option<&bounds::Proof>) {
+        let mut context=CollectiveWrite{program,facts,binding,regions,proof};
+        unsafe{collective_write_fields(components.as_ptr(),components.len() as u64,base,std::ptr::from_mut(&mut context).cast(),collective_written)};
     }
 
     pub(super) fn compile(
@@ -3386,13 +3379,12 @@ mod collective {
                     control.target_known=u32::from(target_size.is_some());control.target_size=target_size.unwrap_or(0);
                 },
                 NumericNeed::Fields=>{
-                    let ty=&source.as_ref().unwrap().4;let (binding,base,_,_)=target.as_ref().unwrap();
-                    let mut context=CollectiveWrite{program,facts,binding:*binding,regions:&mut write_regions,proof:None};
-                    unsafe{collective_write_fields((ty as *const Ty).cast(),(&mut context as *mut CollectiveWrite<'_>).cast(),*base,ty.components.len() as u64,collective_component,collective_written)};
+                    let (binding,base,_,_)=target.as_ref().unwrap();
+                    write_collective(program,facts,&mut write_regions,*binding,*base,&ty_components(&source.as_ref().unwrap().4),None);
                 },
                 NumericNeed::CountWrite=>{
-                    let (binding,word,_)=count.unwrap();let mut context=CollectiveWrite{program,facts,binding,regions:&mut write_regions,proof:None};
-                    unsafe{collective_write_count((&mut context as *mut CollectiveWrite<'_>).cast(),word,collective_written)};
+                    let (binding,word,_)=count.unwrap();
+                    write_collective(program,facts,&mut write_regions,binding,word,&COUNT_FIELD,None);
                 },
                 NumericNeed::GrantInput=>{
                     let relation=PrefixRelation{domain_region:None,domain:target.as_ref().unwrap().0,count:source.as_ref().unwrap().3.unwrap()};
@@ -3538,13 +3530,12 @@ mod collective {
                 },
                 RecordNeed::Guarantees=>element_guarantees=output.as_ref().unwrap().element_guarantees(target.unwrap(),&program.buffers[target.unwrap()].ty),
                 RecordNeed::Fields=>{
-                    let binding=target.unwrap();let ty=&program.buffers[binding].ty;
-                    let mut context=CollectiveWrite{program,facts,binding,regions:&mut write_regions,proof:output.as_ref()};
-                    unsafe{collective_write_fields((ty as *const Ty).cast(),(&mut context as *mut CollectiveWrite<'_>).cast(),0,ty.components.len() as u64,collective_component,collective_written)};
+                    let binding=target.unwrap();
+                    write_collective(program,facts,&mut write_regions,binding,0,&ty_components(&program.buffers[binding].ty),output.as_ref());
                 },
                 RecordNeed::CountWrite=>{
-                    let count=count.unwrap();let mut context=CollectiveWrite{program,facts,binding:count.binding,regions:&mut write_regions,proof:None};
-                    unsafe{collective_write_count((&mut context as *mut CollectiveWrite<'_>).cast(),count.word,collective_written)};
+                    let count=count.unwrap();
+                    write_collective(program,facts,&mut write_regions,count.binding,count.word,&COUNT_FIELD,None);
                 },
                 RecordNeed::GrantInput=>{
                     let relation=PrefixRelation{domain_region:None,domain:target.unwrap(),count:prefix.unwrap()};facts.grant(relation);prefix_guarantees.push(relation);
@@ -3757,12 +3748,12 @@ mod collective {
                     control.target_known=u32::from(target_size.is_some());control.target_size=target_size.unwrap_or(0);
                 },
                 CustomNeed::Fields=>{
-                    let (binding,base,_,ty)=target.as_ref().unwrap();let mut context=CollectiveWrite{program,facts,binding:*binding,regions:&mut write_regions,proof:None};
-                    unsafe{collective_write_fields((ty as *const Ty).cast(),(&mut context as *mut CollectiveWrite<'_>).cast(),*base,ty.components.len() as u64,collective_component,collective_written)};
+                    let (binding,base,_,ty)=target.as_ref().unwrap();
+                    write_collective(program,facts,&mut write_regions,*binding,*base,&ty_components(ty),None);
                 },
                 CustomNeed::CountWrite=>{
-                    let count=count.unwrap();let mut context=CollectiveWrite{program,facts,binding:count.binding,regions:&mut write_regions,proof:None};
-                    unsafe{collective_write_count((&mut context as *mut CollectiveWrite<'_>).cast(),count.word,collective_written)};
+                    let count=count.unwrap();
+                    write_collective(program,facts,&mut write_regions,count.binding,count.word,&COUNT_FIELD,None);
                 },
                 CustomNeed::GrantInput=>{
                     let relation=PrefixRelation{domain_region:None,domain:target.as_ref().unwrap().0,count:source.as_ref().unwrap().3.unwrap()};facts.grant(relation);prefix_guarantees.push(relation);
@@ -8353,16 +8344,6 @@ mod call_arguments {
      
     mod aliases {
         use super::*;
-        type Address=*const c_void;
-        #[repr(C)]
-        struct ArgumentInfo {
-            access: Access,
-            declared_dataset: u32,
-            stage_dataset: u32,
-            reference: u32,
-            owned_value: u32,
-        }
-
         #[derive(Default)]
         #[repr(C)]
         struct FieldSpan {
@@ -8388,14 +8369,6 @@ mod call_arguments {
             }
         }
 
-        #[derive(Default)]
-        #[repr(C)]
-        struct StageInfo {
-            present: u32,
-            binding: u64,
-            fields: FieldSpan,
-        }
-
         #[repr(C)]
         struct FieldWord {
             offset: u32,
@@ -8409,103 +8382,88 @@ mod call_arguments {
          }
         }
         #[repr(C)]
-        struct RegionInfo {
-            present: u32,
-            sources: IdentitySpan,
-            fields: FieldSpan,
+        struct AliasArgument {
+            access: Access, declared_dataset: u32, stage_dataset: u32, reference: u32,
+            owned_value: u32, stage_present: u32, region_present: u32, reserved: u32,
+            stage_binding: u64, place: *const Place,
+            stage_fields: FieldSpan, region_sources: IdentitySpan, region_fields: FieldSpan,
         }
-        type HandleQuery=unsafe extern "C" fn(IdentitySpan,IdentitySpan)->u32;
-        #[repr(C)]
-        struct AliasHost{
-         argument:unsafe extern "C" fn(Address,u64)->ArgumentInfo,
-         stage:unsafe extern "C" fn(Address,u64)->StageInfo,
-         component:unsafe extern "C" fn(*const Ty,u64)->FieldWord,
-         place_overlap:unsafe extern "C" fn(Address,u64,u64)->u32,
-         region:unsafe extern "C" fn(Address,u64)->RegionInfo,
-         with_handles:unsafe extern "C" fn(Address,u64,u64,HandleQuery)->u32,
-        }
-        unsafe extern "C"{
-         #[link_name="bootstrap.call_aliases::first_conflict"]
-         fn first_conflict(context:Address,count:u64,host:AliasHost)->u64;
-        }
-        struct Context<'a,'b,P>{
-         builder:&'a Builder<'b>,
-         arguments:&'a[Argument],
-         parameter:P,
-        }
-        pub(super) fn conflict<P:Fn(usize)->(Access,bool)>(builder:&Builder<'_>,parameter:P,arguments:&[Argument])->Option<usize>{
-         let context=Context{builder,arguments,parameter};
-         let index=unsafe{first_conflict((&context as *const Context<'_,'_,P>).cast(),arguments.len()as u64,AliasHost{
-          argument:argument::<P>,stage:stage_info::<P>,component,place_overlap:place_overlap::<P>,
-          region:region_info::<P>,with_handles:with_handles::<P>,
-         })}as usize;
-         (index<arguments.len()).then_some(index)
-        }
-        unsafe fn context<'a,'b,P>(value:Address)->&'a Context<'a,'b,P>{unsafe{&*value.cast::<Context<'a,'b,P>>()}}
-        unsafe extern "C" fn argument<P:Fn(usize)->(Access,bool)>(value:Address,index:u64)->ArgumentInfo{
-         let cx=unsafe{context::<P>(value)};let argument=&cx.arguments[index as usize];let(access,dataset)=(cx.parameter)(index as usize);
-         ArgumentInfo{access,declared_dataset:u32::from(dataset),stage_dataset:u32::from(matches!(argument,Argument::Dataset(_))),
-          reference:u32::from(matches!(argument,Argument::Reference(_)|Argument::Atomic(_)|Argument::OwnedReference{..})),
-          owned_value:u32::from(matches!(argument,Argument::OwnedValue(_)))}
-        }
-        unsafe extern "C" fn stage_info<P>(value: Address, index: u64) -> StageInfo {
-            let context = unsafe { context::<P>(value) };
-            let (binding, fields) = match &context.arguments[index as usize] {
-                Argument::Dataset(view) => {
-                    let (offset, ty) = context.builder.dataset_layout(view);
-                    (view.binding, FieldSpan::from_layout(offset, ty))
+        impl AliasArgument {
+            fn of(builder: &Builder<'_>, argument: &Argument, access: Access, declared_dataset: bool) -> Self {
+                let mut row = Self {
+                    access, declared_dataset: u32::from(declared_dataset),
+                    stage_dataset: u32::from(matches!(argument, Argument::Dataset(_))),
+                    reference: u32::from(matches!(argument, Argument::Reference(_) | Argument::Atomic(_) | Argument::OwnedReference { .. })),
+                    owned_value: u32::from(matches!(argument, Argument::OwnedValue(_))),
+                    stage_present: 0, region_present: 0, reserved: 0,
+                    stage_binding: 0, place: std::ptr::null(),
+                    stage_fields: FieldSpan::default(), region_sources: IdentitySpan::borrowed(&[]), region_fields: FieldSpan::default(),
+                };
+                match argument {
+                    Argument::Dataset(view) => {
+                        let (offset, ty) = builder.dataset_layout(view);
+                        row.stage_present = 1; row.stage_binding = view.binding as u64;
+                        row.stage_fields = FieldSpan::from_layout(offset, ty);
+                    }
+                    Argument::BorrowedData(data) => {
+                        let (offset, ty) = data.element_layout();
+                        row.region_present = 1; row.region_sources = IdentitySpan::borrowed(&data.sources);
+                        row.region_fields = FieldSpan::from_layout(offset, ty);
+                    }
+                    Argument::Reference(OwnedBinding { place, .. })
+                    | Argument::Atomic(place)
+                    | Argument::OwnedReference { place, .. } => {
+                        row.place = place;
+                        match place.storage() {
+                            Place::Element { binding, ty, words, .. } => {
+                                row.stage_present = 1; row.stage_binding = *binding as u64;
+                                row.stage_fields = FieldSpan::stored(words, Some(ty));
+                            }
+                            Place::ApplicationElement { sources, words, .. } => {
+                                row.region_present = 1; row.region_sources = IdentitySpan::borrowed(sources);
+                                row.region_fields = FieldSpan::stored(words, None);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Argument::OwnedValue(value) => row.place = value.place.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                    Argument::Scoped { owner, .. } => {
+                        row.place = match builder.env.get(owner) {
+                            Some(Binding::OwnedValue(value)) => value.place.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                            Some(Binding::Owned(value)) => &value.place,
+                            _ => std::ptr::null(),
+                        };
+                    }
+                    _ => {}
                 }
-                Argument::Reference(OwnedBinding { place, .. })
-                | Argument::Atomic(place)
-                | Argument::OwnedReference { place, .. } => {
-                    let Place::Element { binding, ty, words, .. } = place.storage() else {
-                        return StageInfo::default();
-                    };
-                    (*binding, FieldSpan::stored(words, Some(ty)))
-                }
-                _ => return StageInfo::default(),
-            };
-            StageInfo { present: 1, binding: binding as u64, fields }
+                row
+            }
         }
-
+        unsafe extern "C" {
+            #[link_name = "bootstrap.call_aliases::identities_overlap"]
+            fn identities_overlap(a: IdentitySpan, b: IdentitySpan) -> u32;
+            #[link_name = "bootstrap.call_aliases::first_conflict"]
+            fn first_conflict(
+                entries: *const AliasArgument, count: u64, arguments: *const Argument,
+                component: unsafe extern "C" fn(*const Ty, u64) -> FieldWord,
+                place_overlap: unsafe extern "C" fn(*const Place, *const Place) -> u32,
+                handles_overlap: unsafe extern "C" fn(*const Argument, u64, u64) -> u32,
+            ) -> u64;
+        }
+        pub(super) fn conflict<P: Fn(usize) -> (Access, bool)>(builder: &Builder<'_>, parameter: P, arguments: &[Argument]) -> Option<usize> {
+            let rows: Vec<_> = arguments.iter().enumerate().map(|(i, arg)| {
+                let (access, dataset) = parameter(i);
+                AliasArgument::of(builder, arg, access, dataset)
+            }).collect();
+            let index = unsafe { first_conflict(rows.as_ptr(), rows.len() as u64, arguments.as_ptr(), component, place_overlap, handles_overlap) } as usize;
+            (index < arguments.len()).then_some(index)
+        }
         unsafe extern "C" fn component(layout: *const Ty, index: u64) -> FieldWord {
             let (scalar, offset) = unsafe { &*layout }.components[index as usize];
             FieldWord { offset, bytes: scalar.size() }
         }
-
-        fn place<'a>(builder:&'a Builder<'_>,argument:&'a Argument)->Option<&'a Place>{
-         match argument{
-          Argument::Reference(owner)=>Some(&owner.place),Argument::Atomic(place)=>Some(place),
-          Argument::OwnedReference{place,..}=>Some(place),Argument::OwnedValue(value)=>value.place.as_ref(),
-          Argument::Scoped{owner,..}=>match builder.env.get(owner){
-           Some(Binding::OwnedValue(value))=>value.place.as_ref(),Some(Binding::Owned(value))=>Some(&value.place),_=>None,
-          },
-          _=>None,
-         }
-        }
-        unsafe extern "C" fn place_overlap<P>(value:Address,first:u64,second:u64)->u32{
-         let cx=unsafe{context::<P>(value)};
-         u32::from(place(cx.builder,&cx.arguments[first as usize]).zip(place(cx.builder,&cx.arguments[second as usize]))
-          .is_some_and(|(a,b)|a.overlaps(b)))
-        }
-        unsafe extern "C" fn region_info<P>(value: Address, index: u64) -> RegionInfo {
-            let context = unsafe { context::<P>(value) };
-            let (sources, fields) = match &context.arguments[index as usize] {
-                Argument::BorrowedData(data) => {
-                    let (offset, ty) = data.element_layout();
-                    (data.sources.as_slice(), FieldSpan::from_layout(offset, ty))
-                }
-                Argument::Reference(OwnedBinding { place, .. })
-                | Argument::Atomic(place)
-                | Argument::OwnedReference { place, .. } => {
-                    let Place::ApplicationElement { sources, words, .. } = place.storage() else {
-                        return RegionInfo { present: 0, sources: IdentitySpan::borrowed(&[]), fields: FieldSpan::default() };
-                    };
-                    (sources.as_slice(), FieldSpan::stored(words, None))
-                }
-                _ => return RegionInfo { present: 0, sources: IdentitySpan::borrowed(&[]), fields: FieldSpan::default() },
-            };
-            RegionInfo { present: 1, sources: IdentitySpan::borrowed(sources), fields }
+        unsafe extern "C" fn place_overlap(a: *const Place, b: *const Place) -> u32 {
+            u32::from(unsafe { (&*a).overlaps(&*b) })
         }
         // These are the original semantic owner-query products, not a second argument
         // or resource state. B only borrows their identities during the final comparison.
@@ -8541,10 +8499,10 @@ mod call_arguments {
           _=>Vec::new(),
          }
         }
-        unsafe extern "C" fn with_handles<P>(value:Address,a:u64,b:u64,query:HandleQuery)->u32{
-         let cx=unsafe{context::<P>(value)};
-         let first=handles(&cx.arguments[a as usize]);let second=handles(&cx.arguments[b as usize]);
-         unsafe{query(IdentitySpan::borrowed(&first),IdentitySpan::borrowed(&second))}
+        unsafe extern "C" fn handles_overlap(arguments: *const Argument, a: u64, b: u64) -> u32 {
+            let first = handles(unsafe { &*arguments.add(a as usize) });
+            let second = handles(unsafe { &*arguments.add(b as usize) });
+            unsafe { identities_overlap(IdentitySpan::borrowed(&first), IdentitySpan::borrowed(&second)) }
         }
     }
 }
@@ -8630,8 +8588,12 @@ mod function_inputs {
     #[derive(Default)]
     struct CompletionFacts { nested: u32, parent: u64, component: u64, input: u64 }
     #[allow(dead_code)]
+    #[derive(Clone, Copy)]
     #[repr(u32)]
     enum CompletionSource { Input, Returned }
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct CompletionPlan { source: CompletionSource, reserved: u32, input: u64, component: u64 }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.function_inputs::prepare_program_input"]
@@ -8651,8 +8613,7 @@ mod function_inputs {
         fn prepare_ordinary(previous: u32, mode: Mode, access: Access, facts: OrdinaryFacts, context: *mut c_void,
             apply: unsafe extern "C" fn(*mut c_void, OrdinaryAction, u64, ReferenceForm)) -> OrdinaryNeed;
         #[link_name = "bootstrap.function_inputs::prepare_completions"]
-        fn prepare_completions(first: u64, rows: *const c_void, count: usize, context: *mut c_void,
-            publish: unsafe extern "C" fn(*mut c_void, usize, CompletionSource, u64, u64) -> u32) -> u32;
+        fn prepare_completions(first: u64, rows: *const CompletionFacts, count: usize, output: *mut CompletionPlan);
         #[link_name = "bootstrap.function_inputs::prepare_return"]
         fn prepare_return(application: u32, c_abi: u32, result: u32) -> bool;
     }
@@ -9253,36 +9214,6 @@ mod function_inputs {
         }
     }
 
-    struct CompletionRows<'a, 'w> {
-        builder: &'a mut Builder<'w>,
-        parameters: &'a mut Vec<CallParameter>,
-        inputs: &'a mut Vec<Reg>,
-        span: Span,
-        results: Vec<Option<Ty>>,
-        error: Option<Diagnostic>,
-    }
-    impl CompletionRows<'_, '_> {
-        unsafe extern "C" fn publish(context: *mut c_void, index: usize, source: CompletionSource, input: u64, component: u64) -> u32 {
-            let rows = unsafe { &mut *context.cast::<Self>() };
-            let b = &mut *rows.builder;
-            let result = rows.results[index].take().unwrap();
-            let source = match source {
-                CompletionSource::Input => TaskCompletionSource::Input(rows.inputs[input as usize]),
-                CompletionSource::Returned => TaskCompletionSource::Returned(rows.inputs[input as usize], component as usize),
-            };
-            let address = [b.reg(Scalar::U32), b.reg(Scalar::U32)];
-            match b.task_completion_layout(&result, rows.span) {
-                Ok(layout) => {
-                    b.task_completions.entry(source).or_default().push((result, address));
-                    rows.parameters.push(CallParameter::reference(layout, Access::InOut));
-                    rows.inputs.extend(address);
-                    1
-                }
-                Err(error) => { rows.error = Some(error); 0 }
-            }
-        }
-    }
-
     fn completion_inputs(
         b: &mut Builder<'_>, span: Span, parameters: &mut Vec<CallParameter>, inputs: &mut Vec<Reg>,
     ) -> Result<()> {
@@ -9291,20 +9222,24 @@ mod function_inputs {
             CallParameterKind::Value(ty) => (ty.components.len(), Some(ty)),
             CallParameterKind::Reference { .. } => (2, None),
         }), 0);
-        let (facts, results): (Vec<_>, Vec<_>) = completions.into_iter().map(|value| {
-            let facts = match value.parent() {
-                Some((parent, component)) => CompletionFacts {
-                    nested: 1, parent: parent as u64, component: component as u64, input: 0,
-                },
-                None => CompletionFacts { input: value.input() as u64, ..CompletionFacts::default() },
+        let facts: Vec<_> = completions.iter().map(|value| match value.parent() {
+            Some((parent, component)) => CompletionFacts { nested: 1, parent: parent as u64, component: component as u64, input: 0 },
+            None => CompletionFacts { input: value.input() as u64, ..CompletionFacts::default() },
+        }).collect();
+        let mut plans = vec![CompletionPlan { source: CompletionSource::Input, reserved: 0, input: 0, component: 0 }; facts.len()];
+        unsafe { prepare_completions(first, facts.as_ptr(), facts.len(), plans.as_mut_ptr()); }
+        for (plan, completion) in plans.into_iter().zip(completions) {
+            let source = match plan.source {
+                CompletionSource::Input => TaskCompletionSource::Input(inputs[plan.input as usize]),
+                CompletionSource::Returned => TaskCompletionSource::Returned(inputs[plan.input as usize], plan.component as usize),
             };
-            (facts, Some(value.result))
-        }).unzip();
-        let mut rows = CompletionRows { builder: b, parameters, inputs, span, results, error: None };
-        unsafe {
-            prepare_completions(first, facts.as_ptr().cast(), facts.len(), ptr::from_mut(&mut rows).cast(), CompletionRows::publish);
+            let address = [b.reg(Scalar::U32), b.reg(Scalar::U32)];
+            let layout = b.task_completion_layout(&completion.result, span)?;
+            b.task_completions.entry(source).or_default().push((completion.result, address));
+            parameters.push(CallParameter::reference(layout, Access::InOut));
+            inputs.extend(address);
         }
-        rows.error.map_or(Ok(()), Err)
+        Ok(())
     }
 
     pub(super) fn return_inputs(
@@ -10109,9 +10044,7 @@ mod constant {
         }
     }
 
-    #[derive(Clone,Copy)]
-    #[repr(C)]
-    struct Name {data:*const u8,count:usize}
+    type Name = Bytes;
     #[derive(Clone,Copy)]
     #[repr(C)]
     struct Origin {present:u32,source:*const c_void,generated:*const c_void}
@@ -10163,7 +10096,7 @@ mod constant {
             definition.function.span())).await }?;
         let wrappers = u32::from(result.dataset) | (u32::from(result.view) << 1) | (u32::from(result.tile) << 2);
         let initializer = unsafe {
-            module_initializer(definition.function.signature_node(), Name::of(&result.name), wrappers)
+            module_initializer(definition.function.signature_node(), Bytes::new(&result.name), wrappers)
         };
         if initializer.present == 0 {
             return Err(body_error(&definition.source, definition.function.span(), 2, 3, "", ""));
@@ -10254,35 +10187,29 @@ mod constant {
      third:*const crate::ast::Expr,ty:*const TypeName,types:*const GenericArgument,type_count:usize,
      args:*const crate::ast::Expr,arg_count:usize,bits:u64,
     }
-    impl Name {
-     fn of(value:&str)->Self{Self{data:value.as_ptr(),count:value.len()}}
-     unsafe fn text<'a>(self)->&'a str{
-      unsafe{std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.data,self.count))}
-     }
-    }
     // This is one synchronous field projection of the actual SDK expression. The
     // owning schema and all child storage outlive this reader; nothing is retained.
     fn expression_view(expression:&crate::ast::Expr)->ExpressionView {
      use crate::ast::ExprKind as K;
-     let mut view=ExpressionView{kind:ExpressionKind::Number,text:Name::of(""),
+     let mut view=ExpressionView{kind:ExpressionKind::Number,text:Bytes::new(""),
       first:ptr::null(),second:ptr::null(),third:ptr::null(),ty:ptr::null(),
       types:[].as_ptr(),type_count:0,args:[].as_ptr(),arg_count:0,bits:0};
      match &expression.kind{
-      K::Number(text)=>{view.kind=ExpressionKind::Number;view.text=Name::of(text);}
+      K::Number(text)=>{view.kind=ExpressionKind::Number;view.text=Bytes::new(text);}
       K::StaticU32(value)=>{view.kind=ExpressionKind::StaticU32;view.bits=(*value).into();}
       K::Bool(value)=>{view.kind=ExpressionKind::Bool;view.bits=u64::from(*value);}
-      K::Name(name)=>{view.kind=ExpressionKind::Name;view.text=Name::of(name);}
-      K::Member(base,name)=>{view.kind=ExpressionKind::Member;view.first=&**base;view.text=Name::of(name);}
+      K::Name(name)=>{view.kind=ExpressionKind::Name;view.text=Bytes::new(name);}
+      K::Member(base,name)=>{view.kind=ExpressionKind::Member;view.first=&**base;view.text=Bytes::new(name);}
       K::Index(base,index)=>{view.kind=ExpressionKind::Index;view.first=&**base;view.second=&**index;}
-      K::Call(name,args)=>{view.kind=ExpressionKind::Call;view.text=Name::of(name);view.args=args.as_ptr();view.arg_count=args.len();}
+      K::Call(name,args)=>{view.kind=ExpressionKind::Call;view.text=Bytes::new(name);view.args=args.as_ptr();view.arg_count=args.len();}
       K::Invoke(callee,args)=>{view.kind=ExpressionKind::Invoke;view.first=&**callee;view.args=args.as_ptr();view.arg_count=args.len();}
       K::Construct(ty,args)=>{view.kind=ExpressionKind::Construct;view.ty=ty;view.args=args.as_ptr();view.arg_count=args.len();}
-      K::Specialize(name,types,args)=>{view.kind=ExpressionKind::Specialize;view.text=Name::of(name);view.types=types.as_ptr();view.type_count=types.len();view.args=args.as_ptr();view.arg_count=args.len();}
-      K::FunctionRef(name,types)=>{view.kind=ExpressionKind::FunctionRef;view.text=Name::of(name);view.types=types.as_ptr();view.type_count=types.len();}
-      K::Cooperate(name,types,args)=>{view.kind=ExpressionKind::Cooperate;view.text=Name::of(name);view.args=args.as_ptr();view.arg_count=args.len();if let Some(types)=types{view.types=types.as_ptr();view.type_count=types.len();}}
+      K::Specialize(name,types,args)=>{view.kind=ExpressionKind::Specialize;view.text=Bytes::new(name);view.types=types.as_ptr();view.type_count=types.len();view.args=args.as_ptr();view.arg_count=args.len();}
+      K::FunctionRef(name,types)=>{view.kind=ExpressionKind::FunctionRef;view.text=Bytes::new(name);view.types=types.as_ptr();view.type_count=types.len();}
+      K::Cooperate(name,types,args)=>{view.kind=ExpressionKind::Cooperate;view.text=Bytes::new(name);view.args=args.as_ptr();view.arg_count=args.len();if let Some(types)=types{view.types=types.as_ptr();view.type_count=types.len();}}
       K::Target(_,expression)=>{view.kind=ExpressionKind::Target;view.first=&**expression;}
-      K::Unary(op,value)=>{view.kind=ExpressionKind::Unary;view.text=Name::of(op);view.first=&**value;}
-      K::Binary(op,left,right)=>{view.kind=ExpressionKind::Binary;view.text=Name::of(op);view.first=&**left;view.second=&**right;}
+      K::Unary(op,value)=>{view.kind=ExpressionKind::Unary;view.text=Bytes::new(op);view.first=&**value;}
+      K::Binary(op,left,right)=>{view.kind=ExpressionKind::Binary;view.text=Bytes::new(op);view.first=&**left;view.second=&**right;}
       K::Select(condition,yes,no)=>{view.kind=ExpressionKind::Select;view.first=&**condition;view.second=&**yes;view.third=&**no;}
      }
      view
@@ -10292,6 +10219,7 @@ mod constant {
     }
     #[repr(u32)]
     enum SyntaxNeed {Number,StaticU32,Bool,Name,First,Second,Member,Index=8,InvalidIndex,Negative,Unary,Binary,ShortCircuit,Select,Type,Construct,Call,FunctionRef,Cooperate,Target,Invoke,Empty}
+    #[derive(Default)]
     #[repr(C)]
     struct SyntaxCursor {phase:u32}
     #[repr(u32)]
@@ -10299,19 +10227,15 @@ mod constant {
     #[repr(C)]
     pub(super) struct ValueCursor {phase:u32,flags:u32}
     unsafe extern "C" {
-     #[link_name="bootstrap.constant_evaluation::syntax_start"]
-     fn b_syntax_start()->SyntaxCursor;
      #[link_name="bootstrap.constant_evaluation::syntax_step"]
      fn b_syntax_step(cursor:*mut SyntaxCursor,expression:ExpressionView,present:u32,first_type:*const Ty,
       inspect:unsafe extern "C" fn(*const crate::ast::Expr)->ExpressionView,types:ir::properties::NumericHost)->SyntaxNeed;
-     #[link_name="bootstrap.constant_evaluation::value_start"]
-     fn b_value_start(flags:u32)->ValueCursor;
      #[link_name="bootstrap.constant_evaluation::value_step"]
      fn b_value_step(cursor:*mut ValueCursor,facts:u32,code:crate::ir::dataflow::Span,ir:crate::ir::dataflow::Host)->ValueNeed;
     }
     impl ValueCursor {
      pub(super) fn start(annotation:bool,sources:bool,name:bool)->Self{
-      unsafe{b_value_start(u32::from(annotation)|(u32::from(sources)<<1)|(u32::from(name)<<2))}
+      Self{phase:0,flags:u32::from(annotation)|(u32::from(sources)<<1)|(u32::from(name)<<2)}
      }
      pub(super) fn step(&mut self,facts:u32,code:&[Inst])->ValueNeed{
       unsafe{b_value_step(self,facts,crate::ir::dataflow::Span::slice(code),crate::ir::dataflow::HOST)}
@@ -10321,7 +10245,7 @@ mod constant {
     impl Builder<'_> {
      pub(super) async fn reference_syntax(&mut self,expression:&crate::ast::Expr,expected:Option<&Ty>)->Result<Option<Value>> {
       let view=expression_view(expression);let span=expression.span;
-      let mut cursor=unsafe{b_syntax_start()};let mut facts=0;
+      let mut cursor=SyntaxCursor::default();let mut facts=0;
       let mut first:Option<Value>=None;let mut second:Option<Value>=None;let mut ty:Option<Ty>=None;
       loop {
        let first_type=first.as_ref().map_or(ptr::null(),|value| &raw const value.ty);
@@ -10408,6 +10332,7 @@ mod constant {
     }
     #[repr(u32)]
     enum PlaceNeed {Name,External,Parent,Member,BaseValue=5,Materialize=8,ArrayIndex=10,ReadPlace,ViewAt,Empty,Invalid}
+    #[derive(Default)]
     #[repr(C)]
     struct PlaceCursor {phase:u32}
     #[repr(u32)]
@@ -10417,8 +10342,6 @@ mod constant {
     unsafe extern "C" {
      #[link_name="bootstrap.constant_evaluation::is_place"]
      fn b_is_place(expression:*const crate::ast::Expr,context:*const Builder<'_>,host:PlaceHost)->u32;
-     #[link_name="bootstrap.constant_evaluation::place_start"]
-     fn b_place_start()->PlaceCursor;
      #[link_name="bootstrap.constant_evaluation::place_step"]
      fn b_place_step(cursor:*mut PlaceCursor,expression:ExpressionView,base_type:*const Ty,
       context:*const Builder<'_>,host:PlaceHost,types:ir::properties::NumericHost)->PlaceNeed;
@@ -10438,7 +10361,7 @@ mod constant {
      }
      async fn reference_place_body(&mut self,expression:&crate::ast::Expr)->Result<Option<Place>>{
       let span=expression.span;self.view_uses.before(span);
-      let view=expression_view(expression);let mut cursor=unsafe{b_place_start()};
+      let view=expression_view(expression);let mut cursor=PlaceCursor::default();
       let mut place:Option<Place>=None;let mut value:Option<Value>=None;
       let host=PlaceHost{inspect:inspect_expression,binding:place_binding};
       loop {
@@ -10624,21 +10547,19 @@ mod constant {
     }
     #[repr(u32)]
     enum CallNeed {VariantLookup,Owns,Variant,ResourceError,ResultType,ExpectedResult,InvalidResultTypes,MissingResultContext,FunctionFrom,PositionFrom,ReadPosition,Empty,InvalidConst,ExplicitType=14,CheckType,Arguments=18,Instance,Invoke,Ambiguous,InvalidArgumentCount,LayoutType,LayoutSize,LayoutAlign,InvalidLayoutArguments,UnknownGeneric,CFunction,Println,Subgroup,SubgroupValue,ReadView,UnsafeRead,InvalidReadArguments,FinalType,Construct,IndexContext,OrdinalContext,Builtin,CheckOwns}
+    #[derive(Default)]
     #[repr(C)]
     struct CallCursor {phase:u32,type_known:u32,type_visible:u32,variant:usize}
     #[repr(u32)]
     enum CReferenceNeed {Count,Name,FunctionRef,Invalid}
     unsafe extern "C"{
-     #[link_name="bootstrap.constant_evaluation::call_start"]
-     fn b_call_start()->CallCursor;
      #[link_name="bootstrap.constant_evaluation::call_step"]
      fn b_call_step(cursor:*mut CallCursor,input:CallInput,facts:CallFacts,context:*mut c_void,
       type_argument:unsafe extern "C" fn(*const GenericArgument,usize)->u32,
       declared_type:unsafe extern "C" fn(*const c_void,Name)->u32,
       function:unsafe extern "C" fn(*mut c_void,Name)->CallResolution)->CallNeed;
      #[link_name="bootstrap.constant_evaluation::c_reference"]
-     fn b_c_reference(args:crate::ir::dataflow::Span,
-      inspect:unsafe extern "C" fn(*const crate::ast::Expr)->ExpressionView)->CReferenceNeed;
+     fn b_c_reference(count:usize,first_kind:ExpressionKind)->CReferenceNeed;
     }
     unsafe extern "C" fn generic_type_argument(arguments:*const GenericArgument,index:usize)->u32{
      u32::from(matches!(unsafe{&*arguments.add(index)},GenericArgument::Type(_)))
@@ -10648,10 +10569,10 @@ mod constant {
     }
     impl Builder<'_>{
      pub(super) async fn reference_call(&mut self,name:&str,explicit:Option<&[GenericArgument]>,args:&[crate::ast::Expr],expected:Option<&Ty>,span:Span)->Result<Option<Value>>{
-      let input=CallInput{name:Name::of(name),explicit:u32::from(explicit.is_some()),
+      let input=CallInput{name:Bytes::new(name),explicit:u32::from(explicit.is_some()),
        types:explicit.map_or([].as_ptr(),|types|types.as_ptr()),type_count:explicit.map_or(0,|types|types.len()),
        arg_count:args.len(),expected_result:u32::from(expected.is_some_and(|ty|ty.result))};
-      let mut cursor=unsafe{b_call_start()};
+      let mut cursor=CallCursor::default();
       let mut facts=CallFacts{present:0,owns:0};
       let mut ty:Option<Ty>=None;let mut variant=0;
       let mut resolved=None;
@@ -10728,12 +10649,12 @@ mod constant {
         CallNeed::InvalidLayoutArguments=>return self.body_fail(span,1,0,name),
         CallNeed::UnknownGeneric=>return self.body_fail(span,2,17,name),
         CallNeed::CFunction=>return unsafe{self.world.call(self.c_function_from(span,async |builder|{
-         let need=unsafe{b_c_reference(crate::ir::dataflow::Span::slice(args),inspect_expression)};
-         match need{
+         let first=args.first().map(expression_view);
+         match unsafe{b_c_reference(args.len(),first.map_or(ExpressionKind::Number,|v|v.kind))}{
           CReferenceNeed::Count=>builder.body_fail(span,2,18,""),
           CReferenceNeed::Invalid=>builder.body_fail(args[0].span,2,19,""),
           need @ (CReferenceNeed::Name|CReferenceNeed::FunctionRef)=>{
-           let view=expression_view(&args[0]);
+           let view=first.unwrap();
            let types=matches!(need,CReferenceNeed::FunctionRef).then(||unsafe{std::slice::from_raw_parts(view.types,view.type_count)});
            unsafe{builder.world.call(callback::signature_named(builder.world,&builder.scope,view.text.text(),span,args[0].span,
             async ||Ok(types.map(std::borrow::Cow::Borrowed)))).await}
@@ -11543,7 +11464,7 @@ mod owned_records {
          #[link_name="bootstrap.ownership_projection::owned_type"]
          fn b_type(source:SyntaxSource,env:Address,extraction:bool,host:Host)->OwnedType;
          #[link_name="bootstrap.ownership_projection::initial_loop_projection"]
-         fn b_loop_projection(source: SyntaxSource, context: *mut c_void, shape: bool, host: Host) -> InitialPlace;
+         fn b_loop_projection(source: SyntaxSource, env: Address, path: *mut c_void, shape: bool, host: Host) -> LoopProjectionResult;
          #[link_name="bootstrap.ownership_projection::place_root"]
          fn b_place_root(source: SyntaxSource) -> RawPlaceRoot;
          #[link_name="bootstrap.ownership_projection::field_layout"]
@@ -11622,56 +11543,34 @@ mod owned_records {
         #[allow(dead_code)] // Produced by bootstrap.ownership_projection.
         enum InitialPlace { Ready, Root, Child, RootShape }
 
-        struct LoopProjection<'a> {
-            bindings: &'a BTreeMap<String, Binding>,
-            root: Option<&'a Binding>,
-            selected: Option<LoopTarget<'a>>,
-        }
-
-        unsafe extern "C" fn loop_root(context: Address, name: Bytes) -> Address {
-            let probe = unsafe { &mut *context.cast_mut().cast::<LoopProjection<'_>>() };
-            probe.root = probe.bindings.get(unsafe { name.text() });
-            match probe.root {
-                Some(Binding::OwnedValue(owner)) => {
-                    probe.selected = Some(LoopTarget::Aggregate(owner));
-                    address(&owner.value.ty)
-                }
-                _ => ptr::null(),
-            }
-        }
-
-        unsafe extern "C" fn loop_index(context: Address, name: Bytes) -> KnownIndex {
-            let probe = unsafe { &*context.cast::<LoopProjection<'_>>() };
-            unsafe { known_index(address(probe.bindings), name) }
-        }
-
-        unsafe extern "C" fn loop_payload(context: *mut c_void, index: u64) {
-            let probe = unsafe { &mut *context.cast::<LoopProjection<'_>>() };
-            let owner = match probe.selected.take() {
-                Some(LoopTarget::Aggregate(owner)) => Some(owner),
-                Some(LoopTarget::Projected(Returned::OwnedValue(owner))) => Some(owner.as_ref()),
-                _ => None,
-            };
-            // A known prefix may still select an ordinary field or precede a dynamic index.
-            probe.selected = owner.and_then(|owner| owner.payloads.get(index as usize))
-                .and_then(Option::as_deref).map(LoopTarget::Projected);
-        }
-
-        const LOOP_HOST: Host = Host { root: loop_root, index: loop_index, push: loop_payload, ..HOST };
+        #[repr(C)]
+        struct LoopProjectionResult { place: InitialPlace, has_root: u32, root: crate::syntax::wire::Text }
 
         pub(in crate::check) fn initial_loop_write(builder: &Builder<'_>, expr: &Expr, shape: bool) -> InitialWrite {
-            let mut probe = LoopProjection { bindings: &builder.env, root: None, selected: None };
-            let selection = unsafe { b_loop_projection(source(expr), ptr::from_mut(&mut probe).cast(), shape, LOOP_HOST) };
-            match selection {
+            let mut path = Vec::<usize>::new();
+            let result = unsafe { b_loop_projection(source(expr), address(&builder.env), ptr::from_mut(&mut path).cast(), shape, HOST) };
+            let root = (result.has_root != 0).then(|| builder.env.get(expr.source_view().text(result.root))).flatten();
+            match result.place {
                 InitialPlace::Ready => InitialWrite::Ready,
-                InitialPlace::Child => owned_values::initial_write(builder, probe.selected.unwrap(), shape),
+                InitialPlace::Child => {
+                    let Some(Binding::OwnedValue(owner)) = root else { unreachable!() };
+                    let target = path.into_iter().fold(LoopTarget::Aggregate(owner), |selected, index| {
+                        let owner = match selected {
+                            LoopTarget::Aggregate(owner) => owner,
+                            LoopTarget::Projected(Returned::OwnedValue(owner)) => owner.as_ref(),
+                            _ => unreachable!(),
+                        };
+                        LoopTarget::Projected(owner.payloads[index].as_deref().unwrap())
+                    });
+                    owned_values::initial_write(builder, target, shape)
+                }
                 InitialPlace::Root | InitialPlace::RootShape => {
-                    let root = match probe.root {
+                    let root = match root {
                         Some(Binding::OwnedValue(owner)) => LoopTarget::Aggregate(owner),
                         Some(Binding::ApplicationData(data)) => LoopTarget::Dataset(data),
                         _ => return InitialWrite::Ready,
                     };
-                    if matches!(selection, InitialPlace::Root) {
+                    if matches!(result.place, InitialPlace::Root) {
                         owned_values::initial_write(builder, root, shape)
                     } else if owned_values::initial_root_incomplete(root) {
                         InitialWrite::IncompleteShape

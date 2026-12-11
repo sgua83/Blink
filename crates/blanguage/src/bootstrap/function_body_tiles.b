@@ -37,8 +37,14 @@ extern "C" TileInputStep impl_tile_input_step(TileCursor cursor,StorageView sour
  if(c.phase==6){if(facts.found==0){result.cursor.phase=7;result.need=TileInputNeed::Push;return result;}c.phase=7;}
  result.cursor.phase=8;result.need=TileInputNeed::Bind;return result;
 }
-extern "C" u64 impl_tile_find_input(u64 count,u64 binding,u32 word,address context,cfn<TileCandidate,address,u64> candidate,cfn<u32,address,u64> same_type) on cpu requires nonzero(candidate) requires nonzero(same_type) {
- u64 i=0u64;while(i<count){TileCandidate item=candidate(context,i);if(item.input!=0&&item.binding==binding&&item.word==word&&same_type(context,i)!=0){return i;}i+=1u64;}return count;
+extern "C" u64 impl_tile_find_input(address candidates,u64 count,u64 binding,u32 word) on cpu {
+ u64 i=0u64;
+ while(i<count){
+  TileCandidate item=unsafe_position<TileCandidate>(unsafe_address(address_bits(candidates)+i*size_of<TileCandidate>()));
+  if(item.eligible!=0&&item.binding==binding&&item.word==word){return i;}
+  i+=1u64;
+ }
+ return count;
 }
 extern "C" TileWidthStep impl_tile_width_step(LocalCursor cursor,TileWidthFacts facts) on cpu {
  if(cursor.phase==0){if(facts.constant==0){return TileWidthStep(cursor,TileWidthNeed::ConstantError);}if(facts.scalar==0){return TileWidthStep(cursor,TileWidthNeed::WidthError);}return TileWidthStep(LocalCursor(1),TileWidthNeed::Read);}

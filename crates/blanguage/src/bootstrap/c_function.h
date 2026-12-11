@@ -44,14 +44,13 @@ struct NamedStep {NamedCursor cursor;NamedNeed need;};
 extern "C" NamedStep named_reference_step(NamedCursor cursor,NamedFacts facts) on cpu;
 struct ReferenceContract {u32 present;u32 kind;u32 predicate;address name;address condition;};
 struct ReferenceCondition {u32 kind;address name;address left;address right;};
-extern "C" void reference_contracts(address context,u64 parameters,
+extern "C" void reference_contracts(address context,address parameters,u64 parameter_count,
  cfn<ReferenceContract,address> next,
  cfn<void,address> append,
- cfn<Text,address,u64> parameter,
  cfn<Text,address> name,
  cfn<void,address,Text,u64> rename,
  cfn<ReferenceCondition,address> condition) on cpu
- requires nonzero(next) requires nonzero(append) requires nonzero(parameter)
+ requires nonzero(next) requires nonzero(append)
  requires nonzero(name) requires nonzero(rename) requires nonzero(condition);
 struct AddressCursor {u32 phase;};
 struct AddressFacts {u32 cpu;u32 application;u32 external;u32 declaration;};

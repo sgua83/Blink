@@ -125,9 +125,8 @@ extern "C" OrdinaryNeed prepare_ordinary(u32 previous,Mode mode,CallAccess acces
 
 struct CompletionFacts { u32 nested; u64 parent; u64 component; u64 input; };
 enum CompletionSource:u32 { Input=0; Returned=1; };
-extern "C" u32 prepare_completions(u64 first,address rows,usize count,address context,
-    cfn<u32,address,usize,CompletionSource,u64,u64> publish) on cpu
-    requires nonzero(publish);
+struct CompletionPlan { CompletionSource source; u32 reserved; u64 input; u64 component; };
+extern "C" void prepare_completions(u64 first,address rows,usize count,address output) on cpu;
 extern "C" bool prepare_return(u32 application,u32 c_abi,u32 has_result) on cpu;
 
 struct ApplicationParameterPlan { CallAccess access; u32 owned; u32 output; };

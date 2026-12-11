@@ -51,15 +51,12 @@ extern "C" CollectivePrefixInput collective_prefix_input(SignatureNode source) o
 extern "C" u32 collective_read_access(u32 access,u64 components,address context,cfn<u32,address,u64> initialized) on cpu requires nonzero(initialized) { return impl_collective_read_access(access, components, context, initialized); }
 extern "C" NumericStep advance_numeric(ValueKind kind, CollectiveOperator operation, inout LocalCursor cursor, inout NumericFacts facts,
     address context, cfn<u32,address,NumericStep,inout<NumericFacts>> apply) on cpu requires nonzero(apply) { return impl_advance_numeric(kind, operation, cursor, facts, context, apply); }
-extern "C" void collective_write_fields(address type,address context,u32 base,u64 count,cfn<CollectiveComponent,address,u64> component,cfn<void,address,u32,u32> write) on cpu requires nonzero(component) requires nonzero(write) { impl_collective_write_fields(type, context, base, count, component, write); }
-extern "C" void collective_write_count(address context,u32 word,cfn<void,address,u32,u32> write) on cpu requires nonzero(write) { impl_collective_write_count(context, word, write); }
 extern "C" CollectiveReads collective_reads(u64 source,u32 second_present,u64 second,u32 third_present,u64 third) on cpu { return impl_collective_reads(source, second_present, second, third_present, third); }
 extern "C" RecordStep advance_record(RecordKind kind, StorageView source, Slice arguments, inout RecordCursor cursor, inout RecordFacts facts,
     address context, cfn<u32,address,RecordStep,inout<RecordFacts>> apply) on cpu requires nonzero(apply) { return impl_advance_record(kind, source, arguments, cursor, facts, context, apply); }
 extern "C" CustomStep advance_custom_collection(ValueKind kind, u32 map, inout LocalCursor cursor, inout CustomFacts facts,
     address context, cfn<u32,address,CustomStep,inout<CustomFacts>> apply) on cpu requires nonzero(apply) { return impl_advance_custom_collection(kind, map, cursor, facts, context, apply); }
 extern "C" TileInputStep tile_input_step(TileCursor cursor,StorageView source,Slice body,TileInputFacts facts) on cpu { return impl_tile_input_step(cursor, source, body, facts); }
-extern "C" u64 tile_find_input(u64 count,u64 binding,u32 word,address context,cfn<TileCandidate,address,u64> candidate,cfn<u32,address,u64> same_type) on cpu requires nonzero(candidate) requires nonzero(same_type) { return impl_tile_find_input(count, binding, word, context, candidate, same_type); }
 extern "C" TileWidthStep tile_width_step(LocalCursor cursor,TileWidthFacts facts) on cpu { return impl_tile_width_step(cursor, facts); }
 extern "C" TilePublishStep tile_publish_step(LocalCursor cursor,TilePublishFacts facts) on cpu { return impl_tile_publish_step(cursor, facts); }
 extern "C" TileCollectiveStep tile_collective_step(CollectiveOperator operation,LocalCursor cursor,TileCollectiveFacts facts) on cpu { return impl_tile_collective_step(operation, cursor, facts); }

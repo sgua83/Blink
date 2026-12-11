@@ -20,6 +20,7 @@ struct KnownIndex {u32 present;u32 value;};
 struct Projection {address ty;Text root;u32 offset;};
 struct OwnedType { address ty; bool requires_extraction; };
 enum InitialPlace:u32 { Ready=0; Root=1; Child=2; RootShape=3; };
+struct LoopProjectionResult { InitialPlace place; u32 has_root; Text root; };
 struct Host {
     cfn<address,address,Bytes> root;
     cfn<KnownIndex,address,Bytes> index;
@@ -35,7 +36,7 @@ extern "C" Projection owned(Source source,address env,address path,Host host) on
 extern "C" OwnedType owned_type(Source source,address env,bool extraction,Host host) on cpu
     requires nonzero(host.owns) requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty)
     requires nonzero(host.field) requires nonzero(host.element) requires nonzero(host.push);
-extern "C" InitialPlace initial_loop_projection(Source source,address context,bool shape,Host host) on cpu
+extern "C" LoopProjectionResult initial_loop_projection(Source source,address env,address path,bool shape,Host host) on cpu
     requires nonzero(host.owns) requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty)
     requires nonzero(host.field) requires nonzero(host.element) requires nonzero(host.push);
 extern "C" PlaceRoot place_root(Source source) on cpu;

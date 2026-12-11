@@ -26,19 +26,33 @@ void record_status_read(address reads, usize reg) on cpu {
     unsafe_position<u8>(byte) = unsafe_position<u8>(byte) | u8(1u64 << (reg % 8u64));
 }
 
-void collect_status_reads(Span code, usize slot, address reads, Host ir) on cpu
+void push_failure_span(inout Rows stack, Span span) on cpu {
+    if (span.count == 0u64) { return; }
+    if (!reserve_one(stack, size_of<Span>())) { abort_memory(); }
+    unsafe_position<Span>(unsafe_address(address_bits(stack.data) + stack.count * size_of<Span>())) = span;
+    stack.count += 1u64;
+}
+
+void collect_status_reads(Span root, usize slot, address reads, Host ir) on cpu
     requires nonzero(ir.inspect)
 {
-    usize index = 0u64;
-    while (index < code.count) {
-        View inst = ir.inspect(node_at(code, index, N_INSTRUCTION));
-        if (inst.tag == OP_LOAD_LOCAL && inst.b == slot) { record_status_read(reads, inst.a); }
-        if (effect_blocks(inst.tag)) {
-            collect_status_reads(inst.first, slot, reads, ir);
-            collect_status_reads(inst.second, slot, reads, ir);
+    Rows stack = empty_rows();
+    push_failure_span(stack, root);
+    while (stack.count > 0u64) {
+        stack.count -= 1u64;
+        Span code = unsafe_position<Span>(unsafe_address(address_bits(stack.data) + stack.count * size_of<Span>()));
+        usize index = 0u64;
+        while (index < code.count) {
+            View inst = ir.inspect(node_at(code, index, N_INSTRUCTION));
+            if (inst.tag == OP_LOAD_LOCAL && inst.b == slot) { record_status_read(reads, inst.a); }
+            if (effect_blocks(inst.tag)) {
+                push_failure_span(stack, inst.second);
+                push_failure_span(stack, inst.first);
+            }
+            index += 1u64;
         }
-        index += 1u64;
     }
+    if (address_bits(stack.data) != 0u64) { free_bytes(stack.data); }
 }
 
 bool consumed_status(View inst, address reads, LowerHost host) on cpu
@@ -56,31 +70,38 @@ bool consumed_status(View inst, address reads, LowerHost host) on cpu
     return argument.tag == 0 && status_read(reads, word_at(argument.first, 0u64));
 }
 
-void replace_status_reads(Span code, address reads, address scratch, LowerHost host) on cpu
+void replace_status_reads(Span root, address reads, address scratch, LowerHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.replace)
 {
-    usize index = 0u64;
-    while (index < code.count) {
-        Node node = node_at(code, index, N_INSTRUCTION);
-        View inst = host.ir.inspect(node);
-        if (inst.tag == OP_LOAD_LOCAL && status_read(reads, inst.a)) {
-            write_constant(scratch, inst.a, NATIVE_U64, 0u64);
-            host.replace(node.data, scratch);
-        } else if (inst.tag == OP_INVOKE && consumed_status(inst, reads, host)) {
-            write_constant(scratch, word_at(inst.first, 0u64), NATIVE_BOOL, 0u64);
-            host.replace(node.data, scratch);
-        } else if (effect_blocks(inst.tag)) {
-            replace_status_reads(inst.first, reads, scratch, host);
-            replace_status_reads(inst.second, reads, scratch, host);
+    Rows stack = empty_rows();
+    push_failure_span(stack, root);
+    while (stack.count > 0u64) {
+        stack.count -= 1u64;
+        Span code = unsafe_position<Span>(unsafe_address(address_bits(stack.data) + stack.count * size_of<Span>()));
+        usize index = 0u64;
+        while (index < code.count) {
+            Node node = node_at(code, index, N_INSTRUCTION);
+            View inst = host.ir.inspect(node);
+            if (inst.tag == OP_LOAD_LOCAL && status_read(reads, inst.a)) {
+                write_constant(scratch, inst.a, NATIVE_U64, 0u64);
+                host.replace(node.data, scratch);
+            } else if (inst.tag == OP_INVOKE && consumed_status(inst, reads, host)) {
+                write_constant(scratch, word_at(inst.first, 0u64), NATIVE_BOOL, 0u64);
+                host.replace(node.data, scratch);
+            } else if (effect_blocks(inst.tag)) {
+                push_failure_span(stack, inst.second);
+                push_failure_span(stack, inst.first);
+            }
+            index += 1u64;
         }
-        index += 1u64;
     }
+    if (address_bits(stack.data) != 0u64) { free_bytes(stack.data); }
 }
 
 void fold_empty_status(FailureBlock block, LowerNode node, LowerHost host) on cpu
-    requires nonzero(host.registers) requires nonzero(host.ir.inspect) requires nonzero(host.replace)
+    requires nonzero(host.ir.inspect) requires nonzero(host.replace)
 {
-    usize registers = host.registers(block.owner);
+    usize registers = node.register_count;
     u64 bytes = registers == 0u64 ? 1u64 : (registers + 7u64) / 8u64;
     address reads = alloc_zeroed(bytes);
     collect_status_reads(node.body, node.slot, reads, host.ir);
@@ -91,22 +112,29 @@ void fold_empty_status(FailureBlock block, LowerNode node, LowerHost host) on cp
 extern "C" void cleanup_success_facts(Span code, usize slot, address facts, CleanupFactsHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.error) requires nonzero(host.zero)
 {
-    usize index = 0u64;
-    while (index < code.count) {
-        View inst = host.ir.inspect(node_at(code, index, N_INSTRUCTION));
-        if (inst.tag == OP_LOAD_LOCAL && inst.b == slot) {
-            host.zero(facts, inst.a);
-        } else if (inst.tag == OP_INVOKE) {
-            CleanupError error = host.error(inst.left.data);
-            if (error.present != 0 && error.slot == slot) { host.zero(facts, error.reg); }
-        } else if (inst.tag == OP_SCOPE || inst.tag == OP_CLEANUP) {
-            cleanup_success_facts(inst.first, slot, facts, host);
-        } else if (inst.tag == OP_BRANCH || inst.tag == OP_LOOP_VALUE) {
-            cleanup_success_facts(inst.first, slot, facts, host);
-            cleanup_success_facts(inst.second, slot, facts, host);
+    Rows stack = empty_rows();
+    push_failure_span(stack, code);
+    while (stack.count > 0u64) {
+        stack.count -= 1u64;
+        Span block = unsafe_position<Span>(unsafe_address(address_bits(stack.data) + stack.count * size_of<Span>()));
+        usize index = 0u64;
+        while (index < block.count) {
+            View inst = host.ir.inspect(node_at(block, index, N_INSTRUCTION));
+            if (inst.tag == OP_LOAD_LOCAL && inst.b == slot) {
+                host.zero(facts, inst.a);
+            } else if (inst.tag == OP_INVOKE) {
+                CleanupError error = host.error(inst.left.data);
+                if (error.present != 0 && error.slot == slot) { host.zero(facts, error.reg); }
+            } else if (inst.tag == OP_SCOPE || inst.tag == OP_CLEANUP) {
+                push_failure_span(stack, inst.first);
+            } else if (inst.tag == OP_BRANCH || inst.tag == OP_LOOP_VALUE) {
+                push_failure_span(stack, inst.second);
+                push_failure_span(stack, inst.first);
+            }
+            index += 1u64;
         }
-        index += 1u64;
     }
+    if (address_bits(stack.data) != 0u64) { free_bytes(stack.data); }
 }
 
 enum FailureStep:u32 { Next = 0; FirstChild = 1; LastChild = 2; Scope = 3; };
@@ -196,7 +224,7 @@ FailureAction lower_failure_site(address frame, FailureBlock block, LowerNode no
     requires nonzero(host.reg) requires nonzero(host.capture) requires nonzero(host.set_error)
     requires nonzero(host.original)
     requires nonzero(host.emit) requires nonzero(host.take)
-    requires nonzero(host.registers) requires nonzero(host.replace)
+    requires nonzero(host.replace)
     requires nonzero(host.join)
     requires nonzero(host.ir.inspect) requires nonzero(host.contains)
 {
@@ -260,7 +288,7 @@ extern "C" FailureAction run_failure_walk(inout address cursor, address input, L
     requires nonzero(lower.reg) requires nonzero(lower.capture) requires nonzero(lower.set_error)
     requires nonzero(lower.original)
     requires nonzero(lower.emit) requires nonzero(lower.take)
-    requires nonzero(lower.registers) requires nonzero(lower.replace)
+    requires nonzero(lower.replace)
     requires nonzero(lower.join)
     requires nonzero(lower.ir.inspect) requires nonzero(lower.contains)
 {

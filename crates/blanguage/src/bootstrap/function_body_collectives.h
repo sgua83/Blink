@@ -36,8 +36,7 @@ struct CollectiveComponent {u32 offset;u32 size;};
 struct CollectiveReads {u64 first;u64 second;u64 third;u64 count;};
 extern "C" NumericStep impl_advance_numeric(ValueKind kind, CollectiveOperator operation, inout LocalCursor cursor, inout NumericFacts facts,
     address context, cfn<u32,address,NumericStep,inout<NumericFacts>> apply) on cpu requires nonzero(apply);
-extern "C" void impl_collective_write_fields(address type,address context,u32 base,u64 count,cfn<CollectiveComponent,address,u64> component,cfn<void,address,u32,u32> write) on cpu requires nonzero(component) requires nonzero(write);
-extern "C" void impl_collective_write_count(address context,u32 word,cfn<void,address,u32,u32> write) on cpu requires nonzero(write);
+extern "C" void impl_collective_write_fields(address components,u64 count,u32 base,address context,cfn<void,address,u32,u32> write) on cpu requires nonzero(write);
 extern "C" CollectiveReads impl_collective_reads(u64 source,u32 second_present,u64 second,u32 third_present,u64 third) on cpu;
 enum RecordKind:u32 {Compact=0;Sort=1;};
 enum RecordNeed:u32 {Source=0;Predicate=1;Target=2;Count=3;Views=4;FlagInitialized=5;Types=6;CountShape=7;PredicateShape=8;Capacity=9;Key=10;RootRead=11;SourceFacts=12;Elements=13;JoinElements=14;Guarantees=15;Fields=16;CountWrite=17;GrantInput=18;GrantOutput=19;Reads=20;Publish=21;Error=22;KeyComponents=23;SameLength=24;};

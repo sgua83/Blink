@@ -8,7 +8,7 @@ struct LowerNode {
     u32 present; address source; address operation;
     address first; address second; Span body; usize slot;
     u32 error_present; usize error_value; address error_slot;
-    u32 continuation; address payload;
+    u32 continuation; address payload; usize register_count;
 };
 
 struct LowerHost {
@@ -24,7 +24,6 @@ struct LowerHost {
     cfn<void,address,address> take;
     usize blocks_bytes;
     DependencyText runtime;
-    cfn<usize,address> ensures memory(read) registers;
     cfn<void,address,address> replace;
     cfn<void,address,address,usize,usize,usize> join;
 };
@@ -54,7 +53,7 @@ extern "C" FailureAction run_failure_walk(inout address cursor, address input, L
     requires nonzero(lower.reg) requires nonzero(lower.capture) requires nonzero(lower.set_error)
     requires nonzero(lower.original)
     requires nonzero(lower.emit) requires nonzero(lower.take)
-    requires nonzero(lower.registers) requires nonzero(lower.replace)
+    requires nonzero(lower.replace)
     requires nonzero(lower.join)
     requires nonzero(lower.ir.inspect) requires nonzero(lower.contains);
 

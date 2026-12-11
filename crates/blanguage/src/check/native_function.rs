@@ -3762,7 +3762,7 @@ mod failure_ir {
         present: u32, source: *mut Inst, operation: *const InstKind,
         first: *mut Vec<Inst>, second: *mut Vec<Inst>, body: Span, slot: usize,
         error_present: u32, error_value: usize, error_slot: *mut Option<Reg>,
-        continuation: u32, payload: *mut c_void,
+        continuation: u32, payload: *mut c_void, register_count: usize,
     }
     #[derive(Clone, Copy)]
     #[repr(C)]
@@ -3779,7 +3779,6 @@ mod failure_ir {
         take: unsafe extern "C" fn(*mut c_void, *mut c_void),
         blocks_bytes: usize,
         runtime: Bytes,
-        registers: unsafe extern "C-unwind" fn(*const c_void) -> usize,
         replace: unsafe extern "C-unwind" fn(*mut Inst, *mut InstKind),
         join: unsafe extern "C-unwind" fn(*mut c_void, *mut Vec<Inst>, Reg, Reg, Reg),
     }
@@ -3874,7 +3873,7 @@ mod failure_ir {
             known, ir: dataflow::HOST, contains: contains_effect,
             next, reg, capture, set_error, original, emit,
             take: dataflow::take_block, blocks_bytes: size_of::<Vec<Inst>>(),
-            runtime: Bytes::new(crate::application::RUNTIME_LIBRARY), registers, replace: replace_read, join,
+            runtime: Bytes::new(crate::application::RUNTIME_LIBRARY), replace: replace_read, join,
         };
         let state_ptr: *mut c_void = ptr::from_mut(&mut state).cast();
         let mut walk = Walk { current: ptr::null_mut() };
@@ -3901,7 +3900,7 @@ mod failure_ir {
         let mut node=LowerNode {
             present: 0, source: ptr::null_mut(), operation: ptr::null(), first: ptr::null_mut(), second: ptr::null_mut(),
             body: Span::EMPTY, slot: 0, error_present: 0, error_value: 0,
-            error_slot: ptr::null_mut(), continuation: 0, payload: ptr::null_mut(),
+            error_slot: ptr::null_mut(), continuation: 0, payload: ptr::null_mut(), register_count: 0,
         };
         if let Some(instruction)=owner.current.as_mut() {
             node.present=1; node.source=ptr::from_mut(instruction); node.operation=&raw const instruction.kind;
@@ -3909,6 +3908,7 @@ mod failure_ir {
                 InstKind::Cleanup { slot, body, failure } => {
                     node.slot=*slot; node.body=Span::mutable(body); node.first=ptr::from_mut(body);
                     node.continuation=if failure.is_some() {2} else {0}; node.payload=ptr::from_mut(failure).cast();
+                    node.register_count=unsafe { (&*owner.state).registers.len() };
                 }
                 InstKind::Call(call) => {
                     node.error_present=u32::from(call.error.is_some()); node.error_value=call.error.unwrap_or(0);
@@ -3962,10 +3962,6 @@ mod failure_ir {
         let argument=|value|CallArgument::Value { origin: None, dataset_borrow: None, ty: ty.clone(), values: vec![value] };
         let call=application::runtime_call("error_join",vec![argument(previous),argument(error)],Some(ty),vec![dst],None,None);
         let instruction=generated(context,call.kind);unsafe { (&mut *output).push(instruction); }
-    }
-    unsafe extern "C-unwind" fn registers(context: *const c_void) -> usize {
-        let block = unsafe { &*context.cast::<Block<'_, '_, '_>>() };
-        unsafe { (&*block.state).registers.len() }
     }
     unsafe extern "C-unwind" fn replace_read(source: *mut Inst, kind: *mut InstKind) {
         unsafe { (*source).kind = kind.read() };

@@ -482,20 +482,18 @@ extern "C" OrdinaryNeed prepare_ordinary(u32 previous,Mode mode,CallAccess acces
     return OrdinaryNeed::Done;
 }
 
-extern "C" u32 prepare_completions(u64 first,address rows,usize count,address context,
-    cfn<u32,address,usize,CompletionSource,u64,u64> publish) on cpu
-    requires nonzero(publish) {
+extern "C" void prepare_completions(u64 first,address rows,usize count,address output) on cpu {
     usize index=0u64;
     while(index<count) {
         let row=unsafe_position<CompletionFacts>(unsafe_address(address_bits(rows)+index*size_of<CompletionFacts>()));
+        address slot=unsafe_address(address_bits(output)+index*size_of<CompletionPlan>());
         if(row.nested!=0) {
-            if(publish(context,index,CompletionSource::Returned,first+2u64*row.parent,row.component)==0) { return 0; }
-        } else if(publish(context,index,CompletionSource::Input,row.input,0u64)==0) {
-            return 0;
+            unsafe_position<CompletionPlan>(slot)=CompletionPlan(CompletionSource::Returned,0,first+2u64*row.parent,row.component);
+        } else {
+            unsafe_position<CompletionPlan>(slot)=CompletionPlan(CompletionSource::Input,0,row.input,0u64);
         }
         index+=1u64;
     }
-    return 1;
 }
 extern "C" bool prepare_return(u32 application,u32 c_abi,u32 has_result) on cpu {
     return application!=0&&c_abi==0&&has_result!=0;
