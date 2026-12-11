@@ -215,11 +215,8 @@ extern "C" ExpressionFields scan_expression(address output, ExpressionTag kind) 
     let scratch = address_of(unsafe_position<WireScan>(slot.scan).scratch[0]);
     return ExpressionFields(skip, skip, skip, skip, skip, skip, skip, scratch, scratch, scratch);
 }
-extern "C" ConditionFields scan_condition(address output, ConditionTag kind) on cpu {
-    let slot = unsafe_position<WireSlot>(output);
-    let skip = address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
-    let scratch = address_of(unsafe_position<WireScan>(slot.scan).scratch[0]);
-    return ConditionFields(skip, skip, skip, scratch, skip);
+extern "C" address scan_alloc_constant() on cpu {
+    return unsafe_address(0u64);
 }
 extern "C" PredicateFields scan_predicate(address output, PredicateTag kind) on cpu {
     let slot = unsafe_position<WireSlot>(output);
@@ -253,8 +250,9 @@ ReadHost wire_scan_host(address scan_ptr) on cpu {
         c_function(scan_optional_value),
         c_function(scan_shape),
         c_function(scan_expression),
-        c_function(scan_condition),
-        c_function(scan_predicate));
+        c_function(scan_alloc_constant),
+        c_function(scan_predicate),
+        0);
 }
 u32 wire_scan_ty(Bytes input, inout u64 position) on cpu {
     WireScan scan = wire_scan_empty();

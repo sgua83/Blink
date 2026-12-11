@@ -299,16 +299,15 @@ pub enum ContractPredicate {
 }
 // A source interface expression has no calls, storage access or effects. Names
 // denote immutable input values; `returned` denotes this call's actual result.
+#[repr(transparent)]
 #[derive(Debug)]
-pub enum OutputCondition {
-    Name(String),
-    Number(String),
-    Bool(bool),
-    Member(Box<Self>, String),
-    Unary(String, Box<Self>),
-    Binary(String, Box<Self>, Box<Self>),
-    StaticU32(u32),
-    Constant(OutputConstant),
+pub struct OutputCondition(std::ptr::NonNull<std::ffi::c_void>);
+unsafe impl Send for OutputCondition {}
+unsafe impl Sync for OutputCondition {}
+impl Drop for OutputCondition {
+    fn drop(&mut self) {
+        unsafe { crate::codec::types::drop_condition_raw(self.0.as_ptr()); }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct OutputConstant {
@@ -350,6 +349,15 @@ impl PartialOrd for OutputCondition {
 }
 impl OutputCondition {
     pub fn from_expr(value: &Expr) -> Option<Self> { crate::codec::types::expression_condition(value) }
+    pub(crate) fn bool(value: bool) -> Self { crate::codec::types::bool_condition(value) }
+    #[cfg(feature = "compiler")]
+    pub(crate) fn constant(value: OutputConstant) -> Self { crate::codec::types::constant_condition(value) }
+    pub(crate) fn as_ptr(&self) -> *mut std::ffi::c_void { self.0.as_ptr() }
+    #[cfg(feature = "compiler")]
+    pub(crate) fn into_raw(self) -> *mut std::ffi::c_void { std::mem::ManuallyDrop::new(self).0.as_ptr() }
+    pub(crate) unsafe fn from_raw(ptr: *mut std::ffi::c_void) -> Self { Self(unsafe { std::ptr::NonNull::new_unchecked(ptr) }) }
+    #[cfg(feature = "compiler")]
+    pub(crate) unsafe fn borrow_raw(slot: &*mut std::ffi::c_void) -> &Self { unsafe { &*std::ptr::from_ref(slot).cast::<Self>() } }
 }
 
 #[derive(Clone, Debug)]

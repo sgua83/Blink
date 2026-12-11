@@ -1,6 +1,7 @@
 module bootstrap.contract_condition;
 import bootstrap.numeric_literal;
 import codec.value_format;
+import codec.condition_tree;
 import codec.value_wire;
 
 struct Result { address value; u32 ok; };
@@ -16,18 +17,14 @@ struct UnaryRule { u32 operation; u32 ok; };
 // native values; original borrows the input for this synchronous traversal.
 struct Term { address value; address original; address ty; u32 literal; u32 ok; };
 struct Host {
-    cfn<Condition,address> node;
     cfn<Constant,address> constant;
     cfn<TypeInfo,address> type_info;
-    cfn<address,address> copy_node;
+    cfn<address,address> clone_constant;
     cfn<address,address> copy_type;
-    cfn<void,address> drop_node;
+    cfn<void,address> drop_constant;
     cfn<void,address> drop_type;
     cfn<address,u8,u64> scalar_type;
     cfn<address,address,address,u64,address> make_constant;
-    cfn<address,address,Bytes> make_member;
-    cfn<address,Bytes,address> make_unary;
-    cfn<address,Bytes,address,address> make_binary;
     cfn<u32,address,Bytes> parameter;
     cfn<Lookup,address,Bytes> lookup;
     cfn<Variant,address,Bytes> variant;
@@ -48,31 +45,27 @@ extern "C" address condition_task_begin(ConditionMode mode, address root, u32 is
 extern "C" ConditionStep condition_task_advance(address task, address received_node, TypeSlot received_type,
     address out_type, address context, Host host) on cpu
     requires nonzero(host.binary_type)
+    requires nonzero(host.clone_constant)
     requires nonzero(host.constant)
-    requires nonzero(host.copy_node)
+    requires nonzero(host.drop_constant)
     requires nonzero(host.copy_type)
     requires nonzero(host.drop_indices)
-    requires nonzero(host.drop_node)
     requires nonzero(host.drop_type)
     requires nonzero(host.fail)
     requires nonzero(host.lookup)
-    requires nonzero(host.make_binary)
     requires nonzero(host.make_constant)
-    requires nonzero(host.make_member)
-    requires nonzero(host.make_unary)
     requires nonzero(host.member)
-    requires nonzero(host.node)
     requires nonzero(host.parameter)
     requires nonzero(host.same_type)
     requires nonzero(host.scalar_type)
     requires nonzero(host.type_info)
     requires nonzero(host.unary_type)
     requires nonzero(host.variant);
-extern "C" void condition_task_drop(address task, cfn<void,address> drop_node, cfn<void,address> drop_type) on cpu
-    requires nonzero(drop_node) requires nonzero(drop_type);
+extern "C" void condition_task_drop(address task, cfn<void,address> drop_constant, cfn<void,address> drop_type) on cpu
+    requires nonzero(drop_constant) requires nonzero(drop_type);
 
-extern "C" void input_names(address condition, address context, cfn<Condition,address> inspect,
-    cfn<void,address,Bytes> emit) on cpu requires nonzero(inspect) requires nonzero(emit);
+extern "C" void input_names(address condition, address context,
+    cfn<void,address,Bytes> emit) on cpu requires nonzero(emit);
 
 struct PathStart { Bytes name; address base; address length; u32 kind; };
 enum PathMode:u32 { Declaration=0; Type=1; Value=2; };
@@ -82,10 +75,10 @@ struct PathValueRoot { address value; Bytes key; PathValueKind kind; };
 extern "C" PathValueRoot path_value_root(PathStart path, address returned, u32 is_public, address context,
     cfn<address,address,Bytes,u32> input, cfn<u32,address,Bytes> parameter, cfn<Lookup,address,Bytes> lookup) on cpu
     requires nonzero(input) requires nonzero(parameter) requires nonzero(lookup);
-extern "C" PathStart path_start(address value, cfn<Condition,address> inspect) on cpu requires nonzero(inspect);
-extern "C" u32 path_fields(address value, address stop, PathMode mode, address context, cfn<Condition,address> inspect,
+extern "C" PathStart path_start(address value) on cpu;
+extern "C" u32 path_fields(address value, address stop, PathMode mode, address context,
     cfn<u32,address> layout, cfn<u32,address,PathField,Bytes> field) on cpu
-    requires nonzero(inspect) requires nonzero(layout) requires nonzero(field);
+    requires nonzero(layout) requires nonzero(field);
 extern "C" u32 output_root(Bytes value, Bytes name) on cpu;
 
 enum LowerPhase:u32 { Enter=0; Resume=1; Unary=2; Left=3; Right=4; };
@@ -95,9 +88,9 @@ enum LowerOperation:u32 { Number=0; Boolean=1; U32=2; Constant=3; Negative=4; Sa
 enum LowerNeed:u32 { End=0; Path=1; Logical=2; };
 struct LowerRequest { LowerNeed need; address value; Bytes operation; };
 extern "C" LowerRequest lower_advance(address stack, address context, address root, u32 value, u64 stride,
-    cfn<Condition,address> inspect, cfn<void,address> drop_left,
+    cfn<void,address> drop_left,
     cfn<u32,address,address,LowerOperation,Condition> emit) on cpu
-    requires nonzero(inspect) requires nonzero(drop_left)
+    requires nonzero(drop_left)
     requires nonzero(emit) requires nonzero(stride);
 extern "C" void lower_drop(address stack, u64 stride, cfn<void,address> drop_left) on cpu
     requires nonzero(drop_left);

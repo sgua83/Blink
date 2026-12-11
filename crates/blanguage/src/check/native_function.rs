@@ -62,7 +62,7 @@ impl CleanupSignature {
         let parameters: Arc<[Param]> = Arc::from([Param { name: "value".into(), ty: ty.syntax(), access: Access::Value, span }]);
         let contracts = [FunctionContract {
             kind: ContractKind::Requires,
-            predicate: ContractPredicate::Cleanup { value: "value".into(), condition: OutputCondition::Bool(true) },
+            predicate: ContractPredicate::Cleanup { value: "value".into(), condition: OutputCondition::bool(true) },
             span,
         }];
         let lexical = LexicalScope::Values {

@@ -1,6 +1,7 @@
 module codec.value_format;
 import codec.builtin_type;
 import codec.value_wire;
+import codec.condition_tree;
 // Borrowed typed projections and construction slots for the shared value format.
 // Callers retain original inputs, containers and the sole Reader position.
 
@@ -45,8 +46,6 @@ struct Predicate {
 
 struct Interval { address lower; address upper; };
 
-struct Condition { u32 kind; u32 literal; Bytes name; address a; address b; address constant; };
-
 struct Constant { address ty; Span bits; };
 
 struct Host {
@@ -63,14 +62,13 @@ struct Host {
  cfn<Expression,address> ensures memory(read) expression;
  cfn<Predicate,address> ensures memory(read) predicate;
  cfn<Interval,address> ensures memory(read) interval;
- cfn<Condition,address> ensures memory(read) condition;
  cfn<Constant,address> ensures memory(read) constant;
 };
 
 // The same borrowed source fields also produce UTF-8 textual identities.
-extern "C" void write_source_type_name(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.condition) requires nonzero(host.constant);
-extern "C" void write_expression_name(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.condition) requires nonzero(host.constant);
-extern "C" void write_contract_names(Span values,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.condition) requires nonzero(host.constant);
+extern "C" void write_source_type_name(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.constant);
+extern "C" void write_expression_name(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.constant);
+extern "C" void write_contract_names(Span values,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.constant);
 
 struct SourceMath { u32 present; u32 arity; u32 extremum; u8 operation; };
 extern "C" SourceMath source_math(Bytes name) on cpu;
@@ -100,7 +98,7 @@ struct SourceSyntaxHost {
 };
 extern "C" void type_syntax(address source,address output,Host host,SourceSyntaxHost construct) on cpu requires nonzero(host.ty) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(construct.name) requires nonzero(construct.type_argument) requires nonzero(construct.name_argument) requires nonzero(construct.contracts) requires nonzero(construct.dataset) requires nonzero(construct.view) requires nonzero(construct.value_argument);
 extern "C" void function_syntax(address source,address output,Host host,SourceSyntaxHost construct) on cpu requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(construct.name) requires nonzero(construct.name_argument) requires nonzero(construct.contracts);
-extern "C" void write_function_name(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.condition) requires nonzero(host.constant);
+extern "C" void write_function_name(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.constant);
 
 
 struct ViewWalkFailure { address ty; u32 tag; };
@@ -124,8 +122,6 @@ enum ShapeTag:u32 { Literal=0; Constant=1; Expression=2; };
 
 enum ExpressionTag:u32 { Number=0; StaticU32=1; Bool=2; Name=3; Member=4; Index=5; Call=6; Invoke=7; Construct=8; Specialize=9; FunctionRef=10; Cooperate=11; Target=12; Unary=13; Binary=14; Select=15; };
 
-enum ConditionTag:u32 { Name=0; Number=1; Bool=2; Member=3; Unary=4; Binary=5; StaticU32=6; Constant=7; };
-
 enum PredicateTag:u32 { Prefix=0; Nonzero=1; Nonempty=2; Contiguous=3; Memory=4; Index=5; Range=6; SameLength=7; Initialized=8; Cleanup=9; };
 
 struct TypeFields {
@@ -141,8 +137,6 @@ struct FunctionFields { address result;address parameters;address contracts; };
 struct ConstantFields { address ty;address bits; };
 
 struct ExpressionFields { address text;address a;address b;address c;address arguments;address types;address ty;address target;address literal;address span; };
-
-struct ConditionFields { address text;address a;address b;address literal;address constant; };
 
 struct PredicateFields { address first;address second;address third;address condition;address intervals;address access; };
 
@@ -165,8 +159,9 @@ struct ReadHost {
  cfn<address,address,OptionalKind> optional_value;
  cfn<address,address,ShapeTag> shape;
  cfn<ExpressionFields,address,ExpressionTag> expression;
- cfn<ConditionFields,address,ConditionTag> condition;
+ cfn<address> alloc_constant;
  cfn<PredicateFields,address,PredicateTag> predicate;
+ u32 build_conditions;
 };
 
 struct ContractBufferFields {address name;address access;address ty;address stride;address count;};
@@ -257,15 +252,15 @@ struct ContractTripleWriter {cfn<void,address,address> first;cfn<void,address,ad
 
 struct ContractTripleReader {cfn<ReadStatus,address,address> first;cfn<ReadStatus,address,address> second;cfn<ReadStatus,address,address> third;};
 
-extern "C" void write_type(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant);
+extern "C" void write_type(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant);
 
-extern "C" ReadStatus read_type(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate);
-
-
+extern "C" ReadStatus read_type(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate);
 
 
 
-extern "C" ReadStatus read_predicate(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate);
+
+
+extern "C" ReadStatus read_predicate(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate);
 
 
 
@@ -440,13 +435,13 @@ extern "C" ReadStatus contract_read_contract_kind(Bytes input,inout u64 position
 
 extern "C" ReadStatus contract_read_scalar(Bytes input,inout u64 position,address context,address output,ContractScalarVariants host) on cpu requires nonzero(host.f32) requires nonzero(host.u32) requires nonzero(host.i32) requires nonzero(host.bool) requires nonzero(host.u64) requires nonzero(host.i64) requires nonzero(host.f64) requires nonzero(host.u8) requires nonzero(host.i8) requires nonzero(host.u16) requires nonzero(host.i16);
 
-extern "C" void contract_write_ast_type(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant);
+extern "C" void contract_write_ast_type(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant);
 
-extern "C" void contract_write_ast_predicate(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant);
+extern "C" void contract_write_ast_predicate(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant);
 
-extern "C" void contract_write_ast_condition(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant);
+extern "C" void contract_write_ast_condition(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant);
 
-extern "C" ReadStatus contract_read_ast_condition(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate);
+extern "C" ReadStatus contract_read_ast_condition(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate);
 
 extern "C" void contract_write_triple(address output,ContractTripleFields fields,ContractTripleWriter host) on cpu requires nonzero(host.first) requires nonzero(host.second) requires nonzero(host.third);
 
@@ -477,3 +472,5 @@ extern "C" void contract_write_address_layout(address output, ContractAddressLay
 
 extern "C" ReadStatus contract_read_address_layout(address context, ContractAddressLayoutFields fields, ContractAddressLayoutReader host) on cpu
     requires nonzero(host.size) requires nonzero(host.align) requires nonzero(host.parts);
+
+extern "C" address condition_from_expression(address source, cfn<Expression,address> inspect) on cpu requires nonzero(inspect);

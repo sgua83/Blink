@@ -1,4 +1,7 @@
 module bootstrap.c_function;
+import blink.windows.native_rows;
+import codec.condition_tree;
+import codec.value_wire;
 
 bool word<const N:u32 in {4,5,6}>(Text text,read array<u8,N> name) on cpu {
     if(text.length!=u64(N)){return false;}
@@ -185,28 +188,69 @@ void reference_name(address value,address parameters,u64 parameter_count,
   index+=1u64;
  }
 }
-void reference_condition(address value,address parameters,u64 parameter_count,
- cfn<Text,address> read_name,cfn<void,address,Text,u64> rename,
- cfn<ReferenceCondition,address> condition) on cpu
- requires nonzero(read_name) requires nonzero(rename) requires nonzero(condition) {
- ReferenceCondition node=condition(value);
- if(node.kind==0){reference_name(node.name,parameters,parameter_count,read_name,rename);}
- else if(node.kind==3 || node.kind==4){reference_condition(node.left,parameters,parameter_count,read_name,rename,condition);}
- else if(node.kind==5){reference_condition(node.left,parameters,parameter_count,read_name,rename,condition);reference_condition(node.right,parameters,parameter_count,read_name,rename,condition);}
+void rename_condition_name(address node, Bytes name, address parameters, u64 parameter_count) on cpu {
+ u64 base = 0u64;
+ while (base < name.count) {
+  if (unsafe_position<u8>(unsafe_address(address_bits(name.data) + base)) == u8(46)) { break; }
+  base += 1u64;
+ }
+ Text root = Text(name.data, base);
+ u64 index = 0u64;
+ while (index < parameter_count) {
+  Text param = unsafe_position<Text>(unsafe_address(address_bits(parameters) + index * size_of<Text>()));
+  if (reference_same_text(root, param)) {
+   u64 end = base;
+   if (base < name.count && base + 1u64 == name.count) { end = name.count; }
+   array<u8,28> bytes;
+   u64 storage = address_bits(address_of(bytes[0]));
+   u64 begin = 28u64;
+   u64 remaining = index;
+   while (begin == 28u64 || remaining != 0u64) {
+    begin -= 1u64;
+    unsafe_position<u8>(unsafe_address(storage + begin)) = u8(48u64 + remaining % 10u64);
+    remaining /= 10u64;
+   }
+   array<u8,8> prefix = "argument";
+   begin -= 8u64;
+   for (i in 0..8) {
+    unsafe_position<u8>(unsafe_address(storage + begin + u64(i))) = prefix[i];
+   }
+   rename_condition_prefix(node, Bytes(unsafe_address(storage + begin), 28u64 - begin), end);
+   return;
+  }
+  index += 1u64;
+ }
+}
+void push_cond_node(inout Rows stack, address node) on cpu {
+ if (!reserve_one(stack, size_of<address>())) { abort_memory(); }
+ unsafe_position<address>(unsafe_address(address_bits(stack.data) + stack.count * size_of<address>())) = node;
+ stack.count += 1u64;
+}
+void reference_condition(address root, address parameters, u64 parameter_count) on cpu {
+ Rows stack = empty_rows();
+ push_cond_node(stack, root);
+ while (stack.count > 0u64) {
+  stack.count -= 1u64;
+  address cur = unsafe_position<address>(unsafe_address(address_bits(stack.data) + stack.count * size_of<address>()));
+  Condition node = inspect_condition(cur);
+  if (node.kind == 0) { rename_condition_name(cur, node.name, parameters, parameter_count); }
+  else if (node.kind == 3 || node.kind == 4) { push_cond_node(stack, node.a); }
+  else if (node.kind == 5) { push_cond_node(stack, node.b); push_cond_node(stack, node.a); }
+ }
+ free_bytes(stack.data);
 }
 extern "C" void reference_contracts(address context,address parameters,u64 parameter_count,
  cfn<ReferenceContract,address> next,
  cfn<void,address> append,
  cfn<Text,address> name,
- cfn<void,address,Text,u64> rename,
- cfn<ReferenceCondition,address> condition) on cpu
+ cfn<void,address,Text,u64> rename) on cpu
  requires nonzero(next) requires nonzero(append)
- requires nonzero(name) requires nonzero(rename) requires nonzero(condition) {
+ requires nonzero(name) requires nonzero(rename) {
  ReferenceContract value=next(context);
  while(value.present!=0){
   if(value.predicate==1&&value.kind==0){reference_name(value.name,parameters,parameter_count,name,rename);append(context);}
   else if(value.predicate==2&&value.kind==1){append(context);}
-  else if(value.predicate==3){reference_name(value.name,parameters,parameter_count,name,rename);reference_condition(value.condition,parameters,parameter_count,name,rename,condition);append(context);}
+  else if(value.predicate==3){reference_name(value.name,parameters,parameter_count,name,rename);reference_condition(value.condition,parameters,parameter_count);append(context);}
   value=next(context);
  }
 }

@@ -1,4 +1,5 @@
 module codec.value_format;
+import blink.windows.native_rows;
 
 struct ReadAccess { AccessTag value;ReadStatus status; };
 struct ReadTarget { TargetTag value;ReadStatus status; };
@@ -12,12 +13,12 @@ void text(Bytes value,address output,cfn<void,address,address,u64> append) on cp
  wide(value.count,output,append);append(output,value.data,value.count);
 }
 
-void type_option(address value,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant) {
+void type_option(address value,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant) {
  bool present=address_bits(value)!=0u64;byte(present?u8(1):u8(0),output,host.append);
  if(present){write_type(value,output,host);}
 }
 
-void arguments(Span values,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant) {
+void arguments(Span values,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant) {
  wide(values.count,output,host.append);u64 index=0u64;
  while(index<values.count){
   Argument value=host.argument(item(values,index));
@@ -27,12 +28,12 @@ void arguments(Span values,address output,Host host) on cpu requires nonzero(hos
  }
 }
 
-void predicates(Span values,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant) {
+void predicates(Span values,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant) {
  wide(values.count,output,host.append);u64 index=0u64;
  while(index<values.count){predicate(item(values,index),output,host);index+=1u64;}
 }
 
-void type_name(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant) {
+void type_name(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant) {
  TypeName value=host.type_name(source);text(value.name,output,host.append);byte(u8(value.canonical),output,host.append);
  arguments(value.arguments,output,host);byte(u8(value.dataset),output,host.append);
  byte(u8(value.view),output,host.append);byte(u8(value.tile),output,host.append);
@@ -42,19 +43,19 @@ void type_name(address source,address output,Host host) on cpu requires nonzero(
  if(value.contracts_present!=0){predicates(value.contracts,output,host);}
 }
 
-void shape(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant) {
+void shape(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant) {
  Shape value=host.shape(source);
  if(value.kind==0){word(0,output,host.append);word(value.literal,output,host.append);}
  else if(value.kind==1){word(1,output,host.append);text(value.name,output,host.append);}
  else{word(2,output,host.append);expression(value.expression,output,host);}
 }
 
-void expressions(Span values,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant) {
+void expressions(Span values,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant) {
  wide(values.count,output,host.append);u64 index=0u64;
  while(index<values.count){expression(item(values,index),output,host);index+=1u64;}
 }
 
-void expression(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant) {
+void expression(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant) {
  Expression value=host.expression(source);
  // Description kinds are actual syntax variants; the wire tags and payload
  // order below belong to this encoder, not the Rust field projection.
@@ -79,13 +80,13 @@ void expression(address source,address output,Host host) on cpu requires nonzero
  wide(value.start,output,host.append);wide(value.end,output,host.append);
 }
 
-void constant(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant) {
+void constant(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant) {
  Constant value=host.constant(source);write_type(value.ty,output,host);wide(value.bits.count,output,host.append);u64 index=0u64;
  while(index<value.bits.count){wide(unsafe_position<u64>(item(value.bits,index)),output,host.append);index+=1u64;}
 }
 
-void condition(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant) {
- Condition value=host.condition(source);
+void condition(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant) {
+ Condition value=inspect_condition(source);
  if(value.kind==0){word(0,output,host.append);text(value.name,output,host.append);}
  else if(value.kind==1){word(1,output,host.append);text(value.name,output,host.append);}
  else if(value.kind==2){word(2,output,host.append);byte(u8(value.literal),output,host.append);}
@@ -96,7 +97,7 @@ void condition(address source,address output,Host host) on cpu requires nonzero(
  else{word(7,output,host.append);constant(value.constant,output,host);}
 }
 
-void predicate(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant) {
+void predicate(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant) {
  Predicate value=host.predicate(source);
  if(value.kind==0){word(0,output,host.append);text(value.first,output,host.append);text(value.second,output,host.append);text(value.third,output,host.append);}
  else if(value.kind==1){word(1,output,host.append);text(value.first,output,host.append);}
@@ -112,7 +113,7 @@ void predicate(address source,address output,Host host) on cpu requires nonzero(
  else{word(7,output,host.append);text(value.first,output,host.append);condition(value.condition,output,host);}
 }
 
-extern "C" void write_type(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant) {
+extern "C" void write_type(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant) {
  Type value=host.ty(source);text(value.name,output,host.append);wide(value.arguments.count,output,host.append);u64 index=0u64;
  while(index<value.arguments.count){write_type(item(value.arguments,index),output,host);index+=1u64;}
  wide(value.values.count,output,host.append);index=0u64;
@@ -163,14 +164,14 @@ void name_boolean(u32 value, address output, Host host) on cpu requires nonzero(
     else { name_token("false", output, host); }
 }
 
-void name_shape(address source, address output, Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.condition) requires nonzero(host.constant) {
+void name_shape(address source, address output, Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.constant) {
     Shape value = host.shape(source);
     if (value.kind == 0) { name_decimal(value.literal, output, host); }
     else if (value.kind == 1) { name_bytes(value.name, output, host); }
     else { write_expression_name(value.expression, output, host); }
 }
 
-void name_arguments(Span values, address output, Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.condition) requires nonzero(host.constant) {
+void name_arguments(Span values, address output, Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.constant) {
     u64 index = 0u64;
     while (index < values.count) {
         if (index != 0u64) { byte(u8(44), output, host.append); }
@@ -181,7 +182,7 @@ void name_arguments(Span values, address output, Host host) on cpu requires nonz
     }
 }
 
-void name_expressions(Span values, address output, Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.condition) requires nonzero(host.constant) {
+void name_expressions(Span values, address output, Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.constant) {
     u64 index = 0u64;
     while (index < values.count) {
         if (index != 0u64) { byte(u8(44), output, host.append); }
@@ -199,8 +200,8 @@ void name_hexadecimal(u64 value, address output, Host host) on cpu requires nonz
     host.append(output, address_of(digits[0]), 16u64);
 }
 
-void name_condition(address source, address output, Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.condition) requires nonzero(host.constant) {
-    Condition value = host.condition(source);
+void name_condition(address source, address output, Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.constant) {
+    Condition value = inspect_condition(source);
     if (value.kind == 0 || value.kind == 1) { name_bytes(value.name, output, host); }
     else if (value.kind == 2) { name_boolean(value.literal, output, host); }
     else if (value.kind == 6) { name_decimal(value.literal, output, host); }
@@ -228,7 +229,7 @@ void name_condition(address source, address output, Host host) on cpu requires n
     }
 }
 
-extern "C" void write_contract_names(Span values, address output, Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.condition) requires nonzero(host.constant) {
+extern "C" void write_contract_names(Span values, address output, Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.constant) {
     u64 index = 0u64;
     while (index < values.count) {
         Predicate value = host.predicate(item(values, index));
@@ -256,7 +257,7 @@ extern "C" void write_contract_names(Span values, address output, Host host) on 
     }
 }
 
-extern "C" void write_source_type_name(address source, address output, Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.condition) requires nonzero(host.constant) {
+extern "C" void write_source_type_name(address source, address output, Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.constant) {
     TypeName value = host.type_name(source);
     if (value.tile != 0) { name_token("tile<", output, host); }
     if (value.view != 0) { name_token("view<", output, host); }
@@ -278,7 +279,7 @@ extern "C" void write_source_type_name(address source, address output, Host host
     write_contract_names(value.contracts, output, host);
 }
 
-extern "C" void write_expression_name(address source, address output, Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.condition) requires nonzero(host.constant) {
+extern "C" void write_expression_name(address source, address output, Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.constant) {
     Expression value = host.expression(source);
     if (value.kind == 0 || value.kind == 3) { name_bytes(value.name, output, host); }
     else if (value.kind == 1) { name_decimal(value.literal, output, host); }
@@ -560,7 +561,7 @@ extern "C" void type_syntax(address source,address output,Host host,SourceSyntax
     index=0u64;
     while (index<value.values.count) { construct.value_argument(output,unsafe_position<u32>(item(value.values,index)));index+=1u64; }
 }
-extern "C" void write_function_name(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.condition) requires nonzero(host.constant) {
+extern "C" void write_function_name(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.constant) {
     Function value=host.function(source);
     name_token("cfn",output,host);byte(u8(60),output,host.append);
     write_source_type_name(value.result,output,host);
@@ -724,7 +725,7 @@ ReadStatus read_target_field(Bytes input,inout u64 position,address output) on c
 }
 
 
-ReadStatus read_rows(Bytes input,inout u64 position,address output,ReadHost host,RowKind kind) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_rows(Bytes input,inout u64 position,address output,ReadHost host,RowKind kind) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
     ReadValue count=fixed_value(input,position,8);
     if(count.status!=ReadStatus::Success){return count.status;}
     u64 index=0u64;
@@ -743,7 +744,7 @@ ReadStatus read_rows(Bytes input,inout u64 position,address output,ReadHost host
     return ReadStatus::Success;
 }
 
-ReadStatus read_optional(Bytes input,inout u64 position,address output,ReadHost host,OptionalKind kind) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_optional(Bytes input,inout u64 position,address output,ReadHost host,OptionalKind kind) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
     ReadValue present=read_boolean(input,position);
     if(present.status!=ReadStatus::Success || present.value==0u64){return present.status;}
     address slot=host.optional_value(output,kind);
@@ -757,21 +758,21 @@ ReadStatus read_optional(Bytes input,inout u64 position,address output,ReadHost 
     return read_access_field(input,position,slot);
 }
 
-ReadStatus read_u32_values(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_u32_values(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  ReadValue count=fixed_value(input,position,8);if(count.status!=ReadStatus::Success){return count.status;}
  u64 index=0u64;
  while(index<count.value){ReadValue value=fixed_value(input,position,4);if(value.status!=ReadStatus::Success){return value.status;}host.push_u32(output,u32(value.value));index+=1u64;}
  return ReadStatus::Success;
 }
 
-ReadStatus read_u64_values(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_u64_values(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  ReadValue count=fixed_value(input,position,8);if(count.status!=ReadStatus::Success){return count.status;}
  u64 index=0u64;
  while(index<count.value){ReadValue value=fixed_value(input,position,8);if(value.status!=ReadStatus::Success){return value.status;}host.push_u64(output,value.value);index+=1u64;}
  return ReadStatus::Success;
 }
 
-ReadStatus read_components(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_components(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  ReadValue count=fixed_value(input,position,8);if(count.status!=ReadStatus::Success){return count.status;}
  u64 index=0u64;
  while(index<count.value){
@@ -782,23 +783,23 @@ ReadStatus read_components(Bytes input,inout u64 position,address output,ReadHos
  return ReadStatus::Success;
 }
 
-ReadStatus read_named_type(Bytes input,inout u64 position,address name,address word,address ty,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_named_type(Bytes input,inout u64 position,address name,address word,address ty,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  ReadStatus read_step_1=read_text_field(input,position,name,host.context,host.text);if(read_step_1!=ReadStatus::Success){return read_step_1;}
  ReadStatus read_step_2=read_word_field(input,position,word);if(read_step_2!=ReadStatus::Success){return read_step_2;}
  return read_type(input,position,ty,host);
 }
 
-ReadStatus read_parameter(Bytes input,inout u64 position,address access,address ty,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_parameter(Bytes input,inout u64 position,address access,address ty,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  ReadStatus status=read_access_field(input,position,access);if(status!=ReadStatus::Success){return status;}
  return read_type_name(input,position,ty,host);
 }
 
-ReadStatus read_interval(Bytes input,inout u64 position,address lower,address upper,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_interval(Bytes input,inout u64 position,address lower,address upper,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  ReadStatus read_step_3=read_condition(input,position,lower,host);if(read_step_3!=ReadStatus::Success){return read_step_3;}
  return read_condition(input,position,upper,host);
 }
 
-extern "C" ReadStatus read_type(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+extern "C" ReadStatus read_type(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  TypeFields fields=host.type_fields(output);
  ReadStatus read_step_4=read_text_field(input,position,fields.name,host.context,host.text);if(read_step_4!=ReadStatus::Success){return read_step_4;}
  ReadStatus read_step_5=read_rows(input,position,fields.arguments,host,RowKind::Type);if(read_step_5!=ReadStatus::Success){return read_step_5;}
@@ -817,7 +818,7 @@ extern "C" ReadStatus read_type(Bytes input,inout u64 position,address output,Re
  return read_optional(input,position,fields.function,host,OptionalKind::Function);
 }
 
-ReadStatus read_type_name(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_type_name(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  NameFields fields=host.name_fields(output);
  ReadStatus read_step_18=read_text_field(input,position,fields.name,host.context,host.text);if(read_step_18!=ReadStatus::Success){return read_step_18;}
  ReadStatus read_step_19=read_bool_field(input,position,fields.canonical);if(read_step_19!=ReadStatus::Success){return read_step_19;}
@@ -829,20 +830,20 @@ ReadStatus read_type_name(Bytes input,inout u64 position,address output,ReadHost
  return read_optional(input,position,fields.contracts,host,OptionalKind::Predicates);
 }
 
-ReadStatus read_function(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_function(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  FunctionFields fields=host.function_fields(output);
  ReadStatus read_step_25=read_type_name(input,position,fields.result,host);if(read_step_25!=ReadStatus::Success){return read_step_25;}
  ReadStatus read_step_26=read_rows(input,position,fields.parameters,host,RowKind::Parameter);if(read_step_26!=ReadStatus::Success){return read_step_26;}
  return read_predicates(input,position,fields.contracts,host);
 }
 
-ReadStatus read_constant(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_constant(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  ConstantFields fields=host.constant_fields(output);
  ReadStatus read_step_27=read_type(input,position,fields.ty,host);if(read_step_27!=ReadStatus::Success){return read_step_27;}
  return read_u64_values(input,position,fields.bits,host);
 }
 
-ReadStatus read_arguments(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_arguments(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  ReadValue count=fixed_value(input,position,8);if(count.status!=ReadStatus::Success){return count.status;}
  u64 index=0u64;
  while(index<count.value){
@@ -858,11 +859,11 @@ ReadStatus read_arguments(Bytes input,inout u64 position,address output,ReadHost
  return ReadStatus::Success;
 }
 
-ReadStatus read_predicates(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_predicates(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  return read_rows(input,position,output,host,RowKind::Predicate);
 }
 
-ReadStatus read_shape(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_shape(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}
  if(tag.value==0u64){return read_word_field(input,position,host.shape(output,ShapeTag::Literal));}
  if(tag.value==1u64){return read_text_field(input,position,host.shape(output,ShapeTag::Constant),host.context,host.text);}
@@ -870,7 +871,7 @@ ReadStatus read_shape(Bytes input,inout u64 position,address output,ReadHost hos
  return ReadStatus::Shape;
 }
 
-ReadStatus read_expression(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_expression(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}
  ExpressionTag kind;
  if(tag.value==0u64){kind=ExpressionTag::Number;}
@@ -897,18 +898,93 @@ ReadStatus read_expression(Bytes input,inout u64 position,address output,ReadHos
  unsafe_position<ReadSpan>(fields.span)=ReadSpan(start.value,end.value);return ReadStatus::Success;
 }
 
-ReadStatus read_condition(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
- ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}
- ConditionTag kind;
- if(tag.value==0u64){kind=ConditionTag::Name;}else if(tag.value==1u64){kind=ConditionTag::Number;}
- else if(tag.value==2u64){kind=ConditionTag::Bool;}else if(tag.value==3u64){kind=ConditionTag::Member;}
- else if(tag.value==4u64){kind=ConditionTag::Unary;}else if(tag.value==5u64){kind=ConditionTag::Binary;}
- else if(tag.value==6u64){kind=ConditionTag::StaticU32;}else if(tag.value==7u64){kind=ConditionTag::Constant;}
- else{return ReadStatus::Condition;}
- return read_condition_payload(kind,host.condition(output,kind),input,position,host);
+ReadStatus read_condition_child(Bytes input,inout u64 position,address parent,u32 slot,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
+ address child = unsafe_address(0u64);
+ ReadStatus st = read_condition(input, position, address_of(child), host);
+ if (address_bits(child) != 0u64) { set_condition_child(parent, slot, child); }
+ return st;
+}
+ReadStatus read_condition(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
+ ReadValue tag = fixed_value(input, position, 4);
+ if (tag.status != ReadStatus::Success) { return tag.status; }
+ if (tag.value > 7u64) { return ReadStatus::Condition; }
+ if (host.build_conditions == 0) {
+  if (tag.value == 0u64 || tag.value == 1u64) { return read_text_field(input, position, output, host.context, host.text); }
+  if (tag.value == 2u64) { return read_boolean(input, position).status; }
+  if (tag.value == 6u64) { return fixed_value(input, position, 4).status; }
+  if (tag.value == 3u64) {
+   ReadStatus s = read_condition(input, position, output, host);
+   if (s != ReadStatus::Success) { return s; }
+   return read_text_field(input, position, output, host.context, host.text);
+  }
+  if (tag.value == 4u64) {
+   ReadStatus s = read_text_field(input, position, output, host.context, host.text);
+   if (s != ReadStatus::Success) { return s; }
+   return read_condition(input, position, output, host);
+  }
+  if (tag.value == 5u64) {
+   ReadStatus s1 = read_text_field(input, position, output, host.context, host.text);
+   if (s1 != ReadStatus::Success) { return s1; }
+   ReadStatus s2 = read_condition(input, position, output, host);
+   if (s2 != ReadStatus::Success) { return s2; }
+   return read_condition(input, position, output, host);
+  }
+  return read_constant(input, position, output, host);
+ }
+ if (tag.value == 0u64 || tag.value == 1u64) {
+  ReadBytes raw = counted_bytes(input, position);
+  if (raw.status != ReadStatus::Success) { return raw.status; }
+  if (!valid_utf8(raw.value)) { return ReadStatus::Condition; }
+  replace_plain_condition_slot(output, make_text_condition(u32(tag.value), raw.value));
+  return ReadStatus::Success;
+ }
+ if (tag.value == 2u64) {
+  ReadValue v = read_boolean(input, position);
+  if (v.status != ReadStatus::Success) { return v.status; }
+  replace_plain_condition_slot(output, make_bool_condition(u32(v.value)));
+  return ReadStatus::Success;
+ }
+ if (tag.value == 6u64) {
+  ReadValue v = fixed_value(input, position, 4);
+  if (v.status != ReadStatus::Success) { return v.status; }
+  replace_plain_condition_slot(output, make_static_u32_condition(u32(v.value)));
+  return ReadStatus::Success;
+ }
+ if (tag.value == 3u64) {
+  address node = make_member_condition(unsafe_address(0u64), Bytes(unsafe_address(1u64), 0u64));
+  replace_plain_condition_slot(output, node);
+  ReadStatus s = read_condition_child(input, position, node, 1, host);
+  if (s != ReadStatus::Success) { return s; }
+  ReadBytes raw = counted_bytes(input, position);
+  if (raw.status != ReadStatus::Success) { return raw.status; }
+  if (!valid_utf8(raw.value)) { return ReadStatus::Condition; }
+  set_condition_text(node, raw.value);
+  return ReadStatus::Success;
+ }
+ if (tag.value == 4u64) {
+  ReadBytes raw = counted_bytes(input, position);
+  if (raw.status != ReadStatus::Success) { return raw.status; }
+  if (!valid_utf8(raw.value)) { return ReadStatus::Condition; }
+  address node = make_unary_condition(raw.value, unsafe_address(0u64));
+  replace_plain_condition_slot(output, node);
+  return read_condition_child(input, position, node, 1, host);
+ }
+ if (tag.value == 5u64) {
+  ReadBytes raw = counted_bytes(input, position);
+  if (raw.status != ReadStatus::Success) { return raw.status; }
+  if (!valid_utf8(raw.value)) { return ReadStatus::Condition; }
+  address node = make_binary_condition(raw.value, unsafe_address(0u64), unsafe_address(0u64));
+  replace_plain_condition_slot(output, node);
+  ReadStatus s1 = read_condition_child(input, position, node, 1, host);
+  if (s1 != ReadStatus::Success) { return s1; }
+  return read_condition_child(input, position, node, 2, host);
+ }
+ address constant_ptr = host.alloc_constant();
+ replace_plain_condition_slot(output, make_constant_condition(constant_ptr));
+ return read_constant(input, position, constant_ptr, host);
 }
 
-extern "C" ReadStatus read_predicate(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+extern "C" ReadStatus read_predicate(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}
  PredicateTag kind;
  if(tag.value==0u64){kind=PredicateTag::Prefix;}else if(tag.value==1u64){kind=PredicateTag::Nonzero;}
@@ -920,7 +996,7 @@ extern "C" ReadStatus read_predicate(Bytes input,inout u64 position,address outp
  return read_predicate_payload(kind,host.predicate(output,kind),input,position,host);
 }
 
-ReadStatus read_expression_payload(ExpressionTag kind,ExpressionFields fields,Bytes input,inout u64 position,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_expression_payload(ExpressionTag kind,ExpressionFields fields,Bytes input,inout u64 position,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  if(kind==ExpressionTag::Number||kind==ExpressionTag::Name){return read_text_field(input,position,fields.text,host.context,host.text);}
  if(kind==ExpressionTag::StaticU32){return read_word_field(input,position,fields.literal);}
  if(kind==ExpressionTag::Bool){return read_bool_field(input,position,fields.literal);}
@@ -940,17 +1016,7 @@ ReadStatus read_expression_payload(ExpressionTag kind,ExpressionFields fields,By
  return read_expression(input,position,fields.c,host);
 }
 
-ReadStatus read_condition_payload(ConditionTag kind,ConditionFields fields,Bytes input,inout u64 position,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
- if(kind==ConditionTag::Name||kind==ConditionTag::Number){return read_text_field(input,position,fields.text,host.context,host.text);}
- if(kind==ConditionTag::Bool){return read_bool_field(input,position,fields.literal);}
- if(kind==ConditionTag::StaticU32){return read_word_field(input,position,fields.literal);}
- if(kind==ConditionTag::Member){ReadStatus read_step_45=read_condition(input,position,fields.a,host);if(read_step_45!=ReadStatus::Success){return read_step_45;}return read_text_field(input,position,fields.text,host.context,host.text);}
- if(kind==ConditionTag::Unary){ReadStatus read_step_46=read_text_field(input,position,fields.text,host.context,host.text);if(read_step_46!=ReadStatus::Success){return read_step_46;}return read_condition(input,position,fields.a,host);}
- if(kind==ConditionTag::Binary){ReadStatus read_step_47=read_text_field(input,position,fields.text,host.context,host.text);if(read_step_47!=ReadStatus::Success){return read_step_47;}ReadStatus read_step_48=read_condition(input,position,fields.a,host);if(read_step_48!=ReadStatus::Success){return read_step_48;}return read_condition(input,position,fields.b,host);}
- return read_constant(input,position,fields.constant,host);
-}
-
-ReadStatus read_predicate_payload(PredicateTag kind,PredicateFields fields,Bytes input,inout u64 position,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) {
+ReadStatus read_predicate_payload(PredicateTag kind,PredicateFields fields,Bytes input,inout u64 position,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate) {
  if(kind==PredicateTag::Memory){return read_optional(input,position,fields.access,host,OptionalKind::Access);}
  ReadStatus read_step_49=read_text_field(input,position,fields.first,host.context,host.text);if(read_step_49!=ReadStatus::Success){return read_step_49;}
  if(kind==PredicateTag::Prefix){ReadStatus read_step_50=read_text_field(input,position,fields.second,host.context,host.text);if(read_step_50!=ReadStatus::Success){return read_step_50;}return read_text_field(input,position,fields.third,host.context,host.text);}
@@ -1157,13 +1223,13 @@ extern "C" ReadStatus contract_read_contract_kind(Bytes input,inout u64 position
 
 extern "C" ReadStatus contract_read_scalar(Bytes input,inout u64 position,address context,address output,ContractScalarVariants host) on cpu requires nonzero(host.f32) requires nonzero(host.u32) requires nonzero(host.i32) requires nonzero(host.bool) requires nonzero(host.u64) requires nonzero(host.i64) requires nonzero(host.f64) requires nonzero(host.u8) requires nonzero(host.i8) requires nonzero(host.u16) requires nonzero(host.i16){ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}if(tag.value==0u64){return host.f32(context,output);}if(tag.value==1u64){return host.u32(context,output);}if(tag.value==2u64){return host.i32(context,output);}if(tag.value==3u64){return host.bool(context,output);}if(tag.value==4u64){return host.u64(context,output);}if(tag.value==5u64){return host.i64(context,output);}if(tag.value==6u64){return host.f64(context,output);}if(tag.value==7u64){return host.u8(context,output);}if(tag.value==8u64){return host.i8(context,output);}if(tag.value==9u64){return host.u16(context,output);}if(tag.value==10u64){return host.i16(context,output);}return ReadStatus::Scalar;}
 
-extern "C" void contract_write_ast_type(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant){write_type(source,output,host);}
+extern "C" void contract_write_ast_type(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant){write_type(source,output,host);}
 
-extern "C" void contract_write_ast_predicate(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant){predicate(source,output,host);}
+extern "C" void contract_write_ast_predicate(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant){predicate(source,output,host);}
 
-extern "C" void contract_write_ast_condition(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant){condition(source,output,host);}
+extern "C" void contract_write_ast_condition(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.constant){condition(source,output,host);}
 
-extern "C" ReadStatus contract_read_ast_condition(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate){return read_condition(input,position,output,host);}
+extern "C" ReadStatus contract_read_ast_condition(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.alloc_constant) requires nonzero(host.predicate){return read_condition(input,position,output,host);}
 
 extern "C" void contract_write_triple(address output,ContractTripleFields fields,ContractTripleWriter host) on cpu requires nonzero(host.first) requires nonzero(host.second) requires nonzero(host.third) {
  host.first(fields.first,output);host.second(fields.second,output);host.third(fields.third,output);
@@ -1189,4 +1255,49 @@ extern "C" ReadStatus contract_read_address_layout(address context, ContractAddr
     ReadStatus align = host.align(context, fields.align);
     if(align != ReadStatus::Success) { return align; }
     return host.parts(context, fields.parts);
+}
+
+struct ExprCondItem { address expr; address parent; u32 slot; };
+void push_expr_cond(inout Rows stack, address expr, address parent, u32 slot) on cpu {
+ if (!reserve_one(stack, size_of<ExprCondItem>())) { abort_memory(); }
+ unsafe_position<ExprCondItem>(unsafe_address(address_bits(stack.data) + stack.count * size_of<ExprCondItem>())) = ExprCondItem(expr, parent, slot);
+ stack.count += 1u64;
+}
+extern "C" address condition_from_expression(address source, cfn<Expression,address> inspect) on cpu requires nonzero(inspect) {
+ Rows stack = empty_rows();
+ address root = unsafe_address(0u64);
+ push_expr_cond(stack, source, unsafe_address(0u64), 0);
+ bool ok = true;
+ while (stack.count > 0u64) {
+  stack.count -= 1u64;
+  ExprCondItem cur = unsafe_position<ExprCondItem>(unsafe_address(address_bits(stack.data) + stack.count * size_of<ExprCondItem>()));
+  Expression node = inspect(cur.expr);
+  address built = unsafe_address(0u64);
+  if (node.kind == 0) { built = make_text_condition(1, node.name); }
+  else if (node.kind == 1) { built = make_static_u32_condition(node.literal); }
+  else if (node.kind == 2) { built = make_bool_condition(node.literal); }
+  else if (node.kind == 3) { built = make_text_condition(0, node.name); }
+  else if (node.kind == 4) {
+   built = make_member_condition(unsafe_address(0u64), node.name);
+   push_expr_cond(stack, node.a, built, 1);
+  } else if (node.kind == 13) {
+   built = make_unary_condition(node.name, unsafe_address(0u64));
+   push_expr_cond(stack, node.a, built, 1);
+  } else if (node.kind == 14) {
+   built = make_binary_condition(node.name, unsafe_address(0u64), unsafe_address(0u64));
+   push_expr_cond(stack, node.b, built, 2);
+   push_expr_cond(stack, node.a, built, 1);
+  } else {
+   ok = false;
+   break;
+  }
+  if (cur.slot == 0) { root = built; }
+  else { set_condition_child(cur.parent, cur.slot, built); }
+ }
+ free_bytes(stack.data);
+ if (!ok) {
+  drop_plain_condition_tree(root);
+  return unsafe_address(0u64);
+ }
+ return root;
 }

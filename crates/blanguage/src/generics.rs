@@ -84,7 +84,6 @@ pub(crate) mod source_bind {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct SourceContractHost {
-        condition: unsafe extern "C" fn(*mut c_void, crate::codec::ConditionTag) -> crate::codec::ConditionFields,
         predicate: unsafe extern "C" fn(*mut c_void, crate::codec::PredicateTag) -> crate::codec::PredicateFields,
         text: unsafe extern "C" fn(*mut c_void, *const u8, u64),
         interval: unsafe extern "C" fn(*mut c_void) -> crate::codec::IntervalSlots,
@@ -101,7 +100,6 @@ pub(crate) mod source_bind {
     }
 
     const SOURCE_CONTRACT_HOST: SourceContractHost = SourceContractHost {
-        condition: crate::codec::condition_fields,
         predicate: crate::codec::predicate_fields,
         text: contract_text,
         interval: crate::codec::append_interval,

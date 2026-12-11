@@ -333,8 +333,8 @@ record!(ast::Span { start, end });
 
 pub(crate) use types::reading::ReadStatus;
 #[cfg(feature = "compiler")]
-pub(crate) use types::reading::{ConditionFields, ConditionTag, IntervalSlots, PredicateFields, PredicateTag,
-    append_interval, condition_fields, predicate_fields};
+pub(crate) use types::reading::{IntervalSlots, PredicateFields, PredicateTag,
+    append_interval, predicate_fields};
 
 pub(crate) mod contracts;
 

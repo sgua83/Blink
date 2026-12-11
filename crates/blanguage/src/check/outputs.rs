@@ -767,7 +767,7 @@ pub(super) async fn contract_predicates(
         }
         if let ContractPredicate::Range { intervals, .. } = &mut predicate {
             *intervals = unsafe { builder.world.call(range_constants(builder.world,instance.into(),&LexicalScope::Function(instance.clone()),None,intervals,contract.span)).await }?
-                .into_iter().map(|(lower, upper)| (OutputCondition::Constant(lower), OutputCondition::Constant(upper))).collect();
+                .into_iter().map(|(lower, upper)| (OutputCondition::constant(lower), OutputCondition::constant(upper))).collect();
         }
         predicates.insert((contract.kind, predicate));
     }

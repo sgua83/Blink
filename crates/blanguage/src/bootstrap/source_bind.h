@@ -21,7 +21,6 @@ struct BoundTypeLayout {
     usize argument_payload; usize shape_payload;
 };
 struct SourceContractHost {
-    cfn<ConditionFields,address,ConditionTag> condition;
     cfn<PredicateFields,address,PredicateTag> predicate;
     cfn<void,address,address,u64> text;
     cfn<Interval,address> interval;
@@ -43,7 +42,7 @@ extern "C" void write_bound_shape(address result,BoundTypeLayout layout,u32 wrap
 extern "C" BindingCursor type_start(StorageView storage,u64 offset) on cpu;
 extern "C" BindingCursor arguments_start(Slice arguments) on cpu;
 extern "C" BindingRequest bind_source(address context,BindingSlot slot,StorageView storage,BindingView bindings,u32 resolved,BindingHost host) on cpu
-    requires nonzero(host.contracts.condition) requires nonzero(host.contracts.predicate) requires nonzero(host.contracts.text)
+    requires nonzero(host.contracts.predicate) requires nonzero(host.contracts.text)
     requires nonzero(host.contracts.interval) requires nonzero(host.contracts.access)
     requires nonzero(host.append_literal) requires nonzero(host.push_contract)
     requires nonzero(host.construct_fields) requires nonzero(host.clone_actual) requires nonzero(host.put_count)
@@ -53,7 +52,7 @@ extern "C" BindingRequest bind_source(address context,BindingSlot slot,StorageVi
 // output name only in initialized/cleanup conditions, as in the source contract.
 
 extern "C" void predicate(SignatureNode source,BindingView bindings,Optional<u64> parameters,address target,SourceContractHost host) on cpu
-    requires nonzero(host.condition) requires nonzero(host.predicate) requires nonzero(host.text)
+    requires nonzero(host.predicate) requires nonzero(host.text)
     requires nonzero(host.interval) requires nonzero(host.access);
 
 extern "C" bool runtime_contract(SignatureNode source, BindingView bindings) on cpu;

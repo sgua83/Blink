@@ -1,4 +1,4 @@
-s	s	value_format	codec/value_format.b	value_wire	
+s	s	value_format	codec/value_format.b	value_wire;native_rows;condition_tree	
 s	l	coff_read	blink/windows/coff.b		
 s	s	layout	codec/layout.b	native_rows	
 s	s	builtin_type	codec/builtin_type.b		
@@ -14,7 +14,7 @@ s	s	ir_control_inspection	codec/ir_control_inspection.b	ir_inspection;ir_origin_
 s	s	ir_origin_inspection	codec/ir_origin_inspection.b	ir_inspection;ir_origin_store;ir_fold_inspection;ir_control_inspection	
 s	s	shared_type_layout	codec/type_layout.b	native_rows;native_error;names	
 s	s	shared_ir_dataflow	codec/ir_dataflow.b		
-s	s	condition_tree	codec/condition_tree.b		
+s	s	condition_tree	codec/condition_tree.b	native_rows	
 s	s	scalar_ranges	codec/scalar_ranges.b	native_rows	
 s	s	scan_roles	spirv/scan_roles.b		
 s	l	native_rows	blink/windows/native_rows.b		
@@ -236,12 +236,12 @@ c	s	stage_fusion_state	bootstrap/stage_fusion_state.b	ir_dataflow;ir_rewrite;sha
 c	s	stage_fusion_tables	bootstrap/stage_fusion_tables.b	stage_fusion_state;ir_dataflow;ir_rewrite;shared_ir_dataflow;names;ir_origin_store	
 c	s	stage_fusion_value	bootstrap/stage_fusion_value.b	stage_fusion_state;stage_fusion_tables;ir_reduction;ir_dataflow;ir_rewrite;shared_ir_dataflow;ir_origin_store	
 c	s	stage_fusion	bootstrap/stage_fusion.b	ir_dataflow;native_rows	
-c	s	source_bind	bootstrap/source_bind.b	static_uses	
+c	s	source_bind	bootstrap/source_bind.b	static_uses;condition_tree;native_rows	
 c	s	generic_bindings	bootstrap/generic_bindings.b	native_rows	
 c	s	declarations	bootstrap/declarations.b	build_digest	
 c	s	capture_inputs	bootstrap/capture_inputs.b	native_rows;declarations;ordered_tree;module_load	
 c	s	type_reference	bootstrap/type_reference.b	native_rows;signatures;source_bind;clause_storage	
-c	s	c_function	bootstrap/c_function.b	value_format	
+c	s	c_function	bootstrap/c_function.b	value_format;condition_tree;native_rows	
 c	s	type_value	bootstrap/type_value.b	native_rows;active_types;ordered_tree;instance_domain;shared_type_layout;clause_storage	
 c	s	generic_match	bootstrap/generic_match.b	native_rows	
 c	s	generic_specialize	bootstrap/generic_specialize.b	generic_match	
@@ -277,7 +277,7 @@ c	s	operator_types_builtins	bootstrap/operator_types_builtins.b	operator_types_c
 c	s	operator_types_values	bootstrap/operator_types_values.b	operator_types_core;ir_dataflow;shared_ir_dataflow;scalar_fold;scalar_values;builtin_type;shared_type_layout	
 c	s	operator_types	bootstrap/operator_types.b	ir_dataflow;shared_ir_dataflow;operator_types_core;operator_types_builtins	
 c	s	operator_diagnostics	bootstrap/operator_diagnostics.b	native_rows;names	
-c	s	contract_condition	bootstrap/contract_condition.b	native_rows;scalar_values	
+c	s	contract_condition	bootstrap/contract_condition.b	native_rows;scalar_values;condition_tree	
 c	s	output_diagnostics	bootstrap/output_diagnostics.b	native_rows;names	
 c	s	ownership_position	bootstrap/ownership_position.b	native_rows;fact_key	
 c	s	ownership_output	bootstrap/ownership_output.b	native_rows;ownership_position	

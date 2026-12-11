@@ -71,7 +71,6 @@ pub(crate) struct Host {
     expression:unsafe extern "C" fn(Address)->Expression,
     predicate:unsafe extern "C" fn(Address)->Predicate,
     interval:unsafe extern "C" fn(Address)->Interval,
-    condition:unsafe extern "C" fn(Address)->Condition,
     constant:unsafe extern "C" fn(Address)->Constant,
 }
 unsafe extern "C" {
@@ -199,32 +198,19 @@ unsafe extern "C" fn predicate(source:Address)->Predicate {
         K::Index { value,resource }=>Predicate { kind:5,first:Bytes::of(value),second:Bytes::of(resource),..Predicate::default() },
         K::Range { value,intervals }=>Predicate { kind:6,first:Bytes::of(value),intervals:Span::of(intervals),..Predicate::default() },
         K::SameLength { left,right }=>Predicate { kind:7,first:Bytes::of(left),second:Bytes::of(right),..Predicate::default() },
-        K::Initialized { value,condition }=>Predicate { kind:8,first:Bytes::of(value),condition:address(condition),..Predicate::default() },
-        K::Cleanup { value,condition }=>Predicate { kind:9,first:Bytes::of(value),condition:address(condition),..Predicate::default() },
+        K::Initialized { value,condition }=>Predicate { kind:8,first:Bytes::of(value),condition:condition.as_ptr(),..Predicate::default() },
+        K::Cleanup { value,condition }=>Predicate { kind:9,first:Bytes::of(value),condition:condition.as_ptr(),..Predicate::default() },
     }
 }
 unsafe extern "C" fn interval(source:Address)->Interval {
     let (lower,upper)=unsafe { &*source.cast::<(ast::OutputCondition,ast::OutputCondition)>() };
-    Interval { lower:address(lower),upper:address(upper) }
-}
-pub(crate) unsafe extern "C" fn condition(source:Address)->Condition {
-    use ast::OutputCondition as K;
-    match unsafe { &*source.cast::<K>() } {
-        K::Name(name)=>Condition { kind:0,name:Bytes::of(name),..Condition::default() },
-        K::Number(name)=>Condition { kind:1,name:Bytes::of(name),..Condition::default() },
-        K::Bool(value)=>Condition { kind:2,literal:u32::from(*value),..Condition::default() },
-        K::Member(a,name)=>Condition { kind:3,a:address(a.as_ref()),name:Bytes::of(name),..Condition::default() },
-        K::Unary(name,a)=>Condition { kind:4,name:Bytes::of(name),a:address(a.as_ref()),..Condition::default() },
-        K::Binary(name,a,b)=>Condition { kind:5,name:Bytes::of(name),a:address(a.as_ref()),b:address(b.as_ref()),..Condition::default() },
-        K::StaticU32(value)=>Condition { kind:6,literal:*value,..Condition::default() },
-        K::Constant(value)=>Condition { kind:7,constant:address(value),..Condition::default() },
-    }
+    Interval { lower:lower.as_ptr(),upper:upper.as_ptr() }
 }
 unsafe extern "C" fn constant(source:Address)->Constant {
     let value=unsafe { &*source.cast::<ast::OutputConstant>() };
     Constant { ty:address(&value.ty),bits:Span::of(&value.bits) }
 }
-pub(crate) const HOST:Host=Host { append,ty,component,field,variant,function,parameter,type_name,argument,shape,expression,predicate,interval,condition,constant };
+pub(crate) const HOST:Host=Host { append,ty,component,field,variant,function,parameter,type_name,argument,shape,expression,predicate,interval,constant };
 
 #[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -489,54 +475,51 @@ unsafe extern "C" fn visit_view_field<'a,F:FnMut(u32,&'a ir::Ty)>(context: *mut 
 
 // The reader owns only synchronous construction frames and the original Result.
 
-#[repr(C)]
-struct ConditionConstruction {
-    fields: unsafe extern "C" fn(*mut c_void, reading::ConditionTag) -> reading::ConditionFields,
-    text: unsafe extern "C" fn(*mut c_void, Bytes),
-    constant: unsafe extern "C" fn(*mut c_void, Address),
+pub(crate) unsafe extern "C" fn clone_output_constant(value: Address) -> *mut c_void {
+    Box::into_raw(Box::new(unsafe { &*value.cast::<ast::OutputConstant>() }.clone())).cast()
 }
-
-unsafe extern "C" fn condition_text(output: *mut c_void, value: Bytes) {
-    let value = unsafe { std::slice::from_raw_parts(value.data, value.count) };
-    unsafe { *output.cast::<String>() = std::str::from_utf8_unchecked(value).to_owned() };
-}
-unsafe extern "C" fn condition_constant(output: *mut c_void, value: Address) {
-    unsafe { *output.cast::<ast::OutputConstant>() = (*value.cast::<ast::OutputConstant>()).clone() };
+pub(crate) unsafe extern "C" fn drop_output_constant(value: *mut c_void) {
+    drop(unsafe { Box::from_raw(value.cast::<ast::OutputConstant>()) });
 }
 unsafe extern "C" fn condition_constant_order(left: Address, right: Address) -> i32 {
     unsafe { (*left.cast::<ast::OutputConstant>()).cmp(&*right.cast::<ast::OutputConstant>()) as i32 }
 }
-const CONDITION_CONSTRUCTION: ConditionConstruction = ConditionConstruction {
-    fields: reading::condition_fields,
-    text: condition_text,
-    constant: condition_constant,
-};
 
 unsafe extern "C" {
-    #[link_name = "codec.condition_tree::copy_ast_condition"]
-    fn copy_ast_condition(source: Address, output: *mut c_void,
-        inspect: unsafe extern "C" fn(Address) -> Condition, host: ConditionConstruction);
-    #[link_name = "codec.condition_tree::condition_from_expression"]
-    fn condition_from_expression(source: Address, output: *mut c_void,
-        inspect: unsafe extern "C" fn(Address) -> Expression, host: ConditionConstruction) -> bool;
-    #[link_name = "codec.condition_tree::compare_ast_conditions"]
-    fn compare_ast_conditions(left: Address, right: Address, inspect: unsafe extern "C" fn(Address) -> Condition,
-        constant: unsafe extern "C" fn(Address, Address) -> i32) -> i32;
+    #[link_name = "codec.condition_tree::make_bool_condition"]
+    fn make_bool_condition(value: u32) -> *mut c_void;
+    #[cfg(feature = "compiler")]
+    #[link_name = "codec.condition_tree::make_constant_condition"]
+    fn make_constant_condition(constant: *mut c_void) -> *mut c_void;
+    #[link_name = "codec.condition_tree::drop_condition_tree"]
+    fn drop_condition_tree(root: *mut c_void, drop_constant: unsafe extern "C" fn(*mut c_void));
+    #[link_name = "codec.condition_tree::clone_condition_tree"]
+    fn clone_condition_tree(root: Address, clone_constant: unsafe extern "C" fn(Address) -> *mut c_void) -> *mut c_void;
+    #[link_name = "codec.condition_tree::compare_condition_trees"]
+    fn compare_condition_trees(left: Address, right: Address, constant: unsafe extern "C" fn(Address, Address) -> i32) -> i32;
+    #[link_name = "codec.value_format::condition_from_expression"]
+    fn condition_from_expression(source: Address, inspect: unsafe extern "C" fn(Address) -> Expression) -> *mut c_void;
 }
 
+pub(crate) fn bool_condition(value: bool) -> ast::OutputCondition {
+    unsafe { ast::OutputCondition::from_raw(make_bool_condition(u32::from(value))) }
+}
+#[cfg(feature = "compiler")]
+pub(crate) fn constant_condition(value: ast::OutputConstant) -> ast::OutputCondition {
+    unsafe { ast::OutputCondition::from_raw(make_constant_condition(Box::into_raw(Box::new(value)).cast())) }
+}
+pub(crate) unsafe fn drop_condition_raw(root: *mut c_void) {
+    unsafe { drop_condition_tree(root, drop_output_constant) };
+}
 pub(crate) fn clone_condition(source: &ast::OutputCondition) -> ast::OutputCondition {
-    let mut output = ast::OutputCondition::Bool(false);
-    unsafe { copy_ast_condition(address(source), std::ptr::from_mut(&mut output).cast(), condition, CONDITION_CONSTRUCTION) };
-    output
+    unsafe { ast::OutputCondition::from_raw(clone_condition_tree(source.as_ptr(), clone_output_constant)) }
 }
-
 pub(crate) fn expression_condition(source: &ast::Expr) -> Option<ast::OutputCondition> {
-    let mut output = ast::OutputCondition::Bool(false);
-    unsafe { condition_from_expression(address(source), std::ptr::from_mut(&mut output).cast(), expression, CONDITION_CONSTRUCTION) }.then_some(output)
+    let raw = unsafe { condition_from_expression(address(source), expression) };
+    (!raw.is_null()).then(|| unsafe { ast::OutputCondition::from_raw(raw) })
 }
-
 pub(crate) fn compare_conditions(left: &ast::OutputCondition, right: &ast::OutputCondition) -> std::cmp::Ordering {
-    unsafe { compare_ast_conditions(address(left), address(right), condition, condition_constant_order) }.cmp(&0)
+    unsafe { compare_condition_trees(left.as_ptr(), right.as_ptr(), condition_constant_order) }.cmp(&0)
 }
 
 pub(crate) mod reading {
@@ -702,18 +685,6 @@ pub(crate) mod reading {
     }
     #[repr(u32)]
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum ConditionTag {
-        Name = 0,
-        Number = 1,
-        Bool = 2,
-        Member = 3,
-        Unary = 4,
-        Binary = 5,
-        StaticU32 = 6,
-        Constant = 7,
-    }
-    #[repr(u32)]
-    #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum PredicateTag {
         Prefix = 0,
         Nonzero = 1,
@@ -776,15 +747,6 @@ pub(crate) mod reading {
     });
     #[repr(C)]
     #[derive(Default)]
-    pub(crate) struct ConditionFields {
-        text: Slot,
-        a: Slot,
-        b: Slot,
-        literal: Slot,
-        constant: Slot
-    }
-    #[repr(C)]
-    #[derive(Default)]
     pub(crate) struct PredicateFields {
         first: Slot,
         second: Slot,
@@ -809,8 +771,9 @@ pub(crate) mod reading {
         optional_value: unsafe extern "C" fn(Slot, OptionalKind) -> Slot,
         shape: unsafe extern "C" fn(Slot, ShapeTag) -> Slot,
         expression: unsafe extern "C" fn(Slot, ExpressionTag) -> ExpressionFields,
-        condition: unsafe extern "C" fn(Slot, ConditionTag) -> ConditionFields,
+        alloc_constant: unsafe extern "C" fn() -> Slot,
         predicate: unsafe extern "C" fn(Slot, PredicateTag) -> PredicateFields,
+        build_conditions: u32,
     }
 
     unsafe extern "C" {
@@ -901,7 +864,7 @@ pub(crate) mod reading {
         context: Slot,
         output: &mut ast::OutputCondition,
     ) -> ReadStatus {
-        let mut value = empty_condition();
+        let mut value = ast::OutputCondition::bool(false);
         let status = unsafe { parse(context, slot(&mut value), read_condition) };
         if status == ReadStatus::Success { *output = value; }
         status
@@ -940,9 +903,6 @@ pub(crate) mod reading {
             kind: ast::ExprKind::StaticU32(0),
             span: ast::Span::default(),
         }
-    }
-    fn empty_condition() -> ast::OutputCondition {
-        ast::OutputCondition::Bool(false)
     }
     fn empty_predicate() -> ast::ContractPredicate {
         ast::ContractPredicate::Nonzero(String::new())
@@ -1017,31 +977,8 @@ pub(crate) mod reading {
     }
 
 
-    pub(crate) unsafe extern "C" fn condition_fields(output: Slot, kind: ConditionTag) -> ConditionFields {
-        use ast::OutputCondition as Node;
-        let value = unsafe { &mut *output.cast::<Node>() };
-        *value = match kind {
-            ConditionTag::Name => Node::Name(String::new()),
-            ConditionTag::Number => Node::Number(String::new()),
-            ConditionTag::Bool => Node::Bool(false),
-            ConditionTag::Member => Node::Member(Box::new(empty_condition()), String::new()),
-            ConditionTag::Unary => Node::Unary(String::new(), Box::new(empty_condition())),
-            ConditionTag::Binary => Node::Binary(String::new(), Box::new(empty_condition()), Box::new(empty_condition())),
-            ConditionTag::StaticU32 => Node::StaticU32(0),
-            ConditionTag::Constant => Node::Constant(ast::OutputConstant::new(empty_type(), Vec::new())),
-        };
-        match value {
-            Node::Name(text) | Node::Number(text) => ConditionFields { text: slot(text), ..ConditionFields::default() },
-            Node::Bool(literal) => ConditionFields { literal: slot(literal), ..ConditionFields::default() },
-            Node::StaticU32(literal) => ConditionFields { literal: slot(literal), ..ConditionFields::default() },
-            Node::Member(child, text) | Node::Unary(text, child) => ConditionFields {
-                text: slot(text), a: slot(child.as_mut()), ..ConditionFields::default()
-            },
-            Node::Binary(text, left, right) => ConditionFields {
-                text: slot(text), a: slot(left.as_mut()), b: slot(right.as_mut()), ..ConditionFields::default()
-            },
-            Node::Constant(constant) => ConditionFields { constant: slot(constant), ..ConditionFields::default() },
-        }
+    unsafe extern "C" fn alloc_constant() -> Slot {
+        Box::into_raw(Box::new(ast::OutputConstant::new(empty_type(), Vec::new()))).cast()
     }
 
     pub(crate) unsafe extern "C" fn predicate_fields(output: Slot, kind: PredicateTag) -> PredicateFields {
@@ -1056,8 +993,8 @@ pub(crate) mod reading {
             PredicateTag::Index => Predicate::Index { value: String::new(), resource: String::new() },
             PredicateTag::Range => Predicate::Range { value: String::new(), intervals: Vec::new() },
             PredicateTag::SameLength => Predicate::SameLength { left: String::new(), right: String::new() },
-            PredicateTag::Initialized => Predicate::Initialized { value: String::new(), condition: empty_condition() },
-            PredicateTag::Cleanup => Predicate::Cleanup { value: String::new(), condition: empty_condition() },
+            PredicateTag::Initialized => Predicate::Initialized { value: String::new(), condition: ast::OutputCondition::bool(false) },
+            PredicateTag::Cleanup => Predicate::Cleanup { value: String::new(), condition: ast::OutputCondition::bool(false) },
         };
         match value {
             Predicate::Prefix { data, count, field } => PredicateFields {
@@ -1168,7 +1105,7 @@ pub(crate) mod reading {
     }
 
     pub(crate) unsafe extern "C" fn append_interval(output: Slot) -> IntervalSlots {
-        let (lower, upper) = unsafe { append(output, (empty_condition(), empty_condition())) };
+        let (lower, upper) = unsafe { append(output, (ast::OutputCondition::bool(false), ast::OutputCondition::bool(false))) };
         IntervalSlots { lower: slot(lower), upper: slot(upper) }
     }
 
@@ -1251,8 +1188,9 @@ pub(crate) mod reading {
             optional_value,
             shape: shape_fields,
             expression: expression_fields,
-            condition: condition_fields,
+            alloc_constant,
             predicate: predicate_fields,
+            build_conditions: 1,
         }
     }
 }
@@ -1292,14 +1230,14 @@ impl crate::codec::contracts::Native for ast::ContractPredicate {
 
 impl crate::codec::contracts::Native for ast::OutputCondition {
     fn empty() -> Self {
-        ast::OutputCondition::Bool(false)
+        ast::OutputCondition::bool(false)
     }
     unsafe fn write(&self, output: *mut c_void) {
         unsafe extern "C" {
             #[link_name = "codec.value_format::contract_write_ast_condition"]
             fn write(source: Address, output: *mut c_void, host: Host);
         }
-        unsafe { write(address(self), output, HOST) }
+        unsafe { write(self.as_ptr(), output, HOST) }
     }
     unsafe fn read(context: *mut c_void, output: &mut Self) -> crate::codec::ReadStatus {
         unsafe { reading::native_condition(context, output) }

@@ -681,7 +681,6 @@ pub(crate) mod external {
         #[repr(C)]struct NamedStep{cursor:NamedCursor,need:NamedNeed}
         use crate::names::Bytes as Text;
         #[repr(C)]struct ReferenceContract{present:u32,kind:u32,predicate:u32,name:*mut c_void,condition:*mut c_void}
-        #[repr(C)]struct ReferenceCondition{kind:u32,name:*mut c_void,left:*mut c_void,right:*mut c_void}
         #[repr(C)]#[derive(Clone,Copy)]struct AddressCursor{phase:u32}
         #[repr(C)]struct AddressFacts{cpu:u32,application:u32,external:u32,declaration:u32}
         #[repr(u32)]enum AddressNeed{BadTarget,Application,Signature,ExternalKind,ExternalTarget,NativeTarget,Emit=7,Declaration,Reference,Complete}
@@ -706,7 +705,6 @@ pub(crate) mod external {
           append:unsafe extern "C" fn(*mut c_void),
           name:unsafe extern "C" fn(*mut c_void)->Text,
           rename:unsafe extern "C" fn(*mut c_void,Text,u64),
-          condition:unsafe extern "C" fn(*mut c_void)->ReferenceCondition,
          );
          #[link_name="bootstrap.c_function::address_value_step"]fn address_value_step(cursor:AddressCursor,facts:AddressFacts)->AddressStep;
         }
@@ -717,7 +715,7 @@ pub(crate) mod external {
          if let Some(contract)=&mut state.current{view.present=1;view.kind=contract.kind as u32;match &mut contract.predicate{
           ContractPredicate::Nonzero(name)=>{view.predicate=1;view.name=ptr::from_mut(name).cast();},
           ContractPredicate::Memory(_)=>view.predicate=2,
-          ContractPredicate::Initialized{value,condition}=>{view.predicate=3;view.name=ptr::from_mut(value).cast();view.condition=ptr::from_mut(condition).cast();},
+          ContractPredicate::Initialized{value,condition}=>{view.predicate=3;view.name=ptr::from_mut(value).cast();view.condition=condition.as_ptr();},
           _=>{},
          }}view
         }
@@ -726,19 +724,10 @@ pub(crate) mod external {
         unsafe extern "C" fn rename(value: *mut c_void, prefix: Text, end: u64) {
             unsafe { &mut *value.cast::<String>() }.replace_range(..end as usize, unsafe { prefix.text() });
         }
-        unsafe extern "C" fn condition(value:*mut c_void)->ReferenceCondition{
-         let mut view=ReferenceCondition{kind:2,name:ptr::null_mut(),left:ptr::null_mut(),right:ptr::null_mut()};match unsafe{&mut *value.cast::<OutputCondition>()}{
-          OutputCondition::Name(name)=>{view.kind=0;view.name=ptr::from_mut(name).cast();},
-          OutputCondition::Member(base,_)=>{view.kind=3;view.left=ptr::from_mut(base.as_mut()).cast();},
-          OutputCondition::Unary(_,base)=>{view.kind=4;view.left=ptr::from_mut(base.as_mut()).cast();},
-          OutputCondition::Binary(_,left,right)=>{view.kind=5;view.left=ptr::from_mut(&mut **left).cast();view.right=ptr::from_mut(&mut **right).cast();},
-          _=>{},
-         }view
-        }
         fn reference_contracts<I:Iterator<Item=FunctionContract>>(source:I,parameters:crate::syntax::List<crate::syntax::wire::ParamNode>)->Vec<ContractPredicate>{
          let params:Vec<_>=(0..parameters.len()).map(|i|Text::new(parameters.at(i).name())).collect();
          let mut state=Contracts{source,current:None,output:Vec::new()};
-         unsafe{project_contracts(ptr::from_mut(&mut state).cast(),params.as_ptr(),params.len()as u64,next_contract::<I>,append_contract::<I>,name,rename,condition)};state.output
+         unsafe{project_contracts(ptr::from_mut(&mut state).cast(),params.as_ptr(),params.len()as u64,next_contract::<I>,append_contract::<I>,name,rename)};state.output
         }
 
         pub(in crate::check) async fn signature(world: &World, caller: &LexicalScope, args: &Expressions, span: Span) -> Result<(crate::generics::Instance, Ty)> {

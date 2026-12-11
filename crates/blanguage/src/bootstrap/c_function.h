@@ -43,15 +43,13 @@ enum NamedNeed:u32 {Resolve=0;Unknown=1;CAbi=2;InvalidAbi=3;Arguments=4;Instance
 struct NamedStep {NamedCursor cursor;NamedNeed need;};
 extern "C" NamedStep named_reference_step(NamedCursor cursor,NamedFacts facts) on cpu;
 struct ReferenceContract {u32 present;u32 kind;u32 predicate;address name;address condition;};
-struct ReferenceCondition {u32 kind;address name;address left;address right;};
 extern "C" void reference_contracts(address context,address parameters,u64 parameter_count,
  cfn<ReferenceContract,address> next,
  cfn<void,address> append,
  cfn<Text,address> name,
- cfn<void,address,Text,u64> rename,
- cfn<ReferenceCondition,address> condition) on cpu
+ cfn<void,address,Text,u64> rename) on cpu
  requires nonzero(next) requires nonzero(append)
- requires nonzero(name) requires nonzero(rename) requires nonzero(condition);
+ requires nonzero(name) requires nonzero(rename);
 struct AddressCursor {u32 phase;};
 struct AddressFacts {u32 cpu;u32 application;u32 external;u32 declaration;};
 enum AddressNeed:u32 {BadTarget=0;Application=1;Signature=2;ExternalKind=3;ExternalTarget=4;NativeTarget=5;Emit=7;Declaration=8;Reference=9;Complete=10;};

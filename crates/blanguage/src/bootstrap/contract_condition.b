@@ -45,10 +45,10 @@ Term failed() on cpu { return Term(nil(), nil(), nil(), 0, 0); }
 TypeResult failed_type() on cpu { return TypeResult(nil(), 0, 0); }
 
 void drop_term(Term term, Host host) on cpu
-    requires nonzero(host.drop_node)
+    requires nonzero(host.drop_constant)
     requires nonzero(host.drop_type)
 {
-    host.drop_node(term.value);
+    drop_condition_tree(term.value, host.drop_constant);
     if (!empty(term.ty)) { host.drop_type(term.ty); }
 }
 
@@ -110,16 +110,15 @@ Term number_term(address context, address original, Bytes text, bool negative, H
 
 Term cast_term(Term term, u32 scalar, Host host) on cpu
     requires nonzero(host.constant)
-    requires nonzero(host.copy_node)
+    requires nonzero(host.clone_constant)
     requires nonzero(host.copy_type)
-    requires nonzero(host.drop_node)
+    requires nonzero(host.drop_constant)
     requires nonzero(host.drop_type)
     requires nonzero(host.make_constant)
-    requires nonzero(host.node)
     requires nonzero(host.scalar_type)
     requires nonzero(host.type_info)
 {
-    Condition source_node = host.node(term.value);
+    Condition source_node = inspect_condition(term.value);
     if (source_node.kind != 7) { return term; }
     Constant value = host.constant(source_node.constant);
     TypeInfo source = host.type_info(value.ty);
@@ -144,9 +143,9 @@ Term cast_term(Term term, u32 scalar, Host host) on cpu
     address payload = empty(bits) ? address_of(empty_word) : bits;
     address result = present
         ? host.make_constant(host.copy_type(ty), payload, value.count, source_node.constant)
-        : host.copy_node(term.original);
+        : clone_condition_tree(term.original, host.clone_constant);
     if (!empty(bits)) { free_bytes(bits); }
-    host.drop_node(term.value);
+    drop_condition_tree(term.value, host.drop_constant);
     if (!empty(term.ty)) { host.drop_type(term.ty); }
     return Term(result, term.original, ty, term.literal, 1);
 }
@@ -183,41 +182,39 @@ BinaryOperation binary_operation(u32 op) on cpu {
 Result bind_member(address context, address base, Bytes field, Host host) on cpu
     requires nonzero(host.constant)
     requires nonzero(host.drop_indices)
-    requires nonzero(host.drop_node)
+    requires nonzero(host.drop_constant)
     requires nonzero(host.fail)
     requires nonzero(host.make_constant)
-    requires nonzero(host.make_member)
     requires nonzero(host.member)
-    requires nonzero(host.node)
     requires nonzero(host.scalar_type)
     requires nonzero(host.type_info)
     requires nonzero(host.variant)
 {
-    Condition bound = host.node(base);
-    if (bound.kind != 7) { return Result(host.make_member(base, field), 1); }
+    Condition bound = inspect_condition(base);
+    if (bound.kind != 7) { return Result(make_member_condition(base, field), 1); }
     Constant constant = host.constant(bound.constant);
     TypeInfo info = host.type_info(constant.ty);
     if (info.is_variant != 0) {
         Variant variant = host.variant(constant.ty, field);
         if (variant.found == 0) {
-            host.drop_node(base);
+            drop_condition_tree(base, host.drop_constant);
             host.fail(context, 3, field);
             return Result(nil(), 0);
         }
         u64 word = bit_at(constant.bits, 0u64) == u64(variant.discriminant) ? 1u64 : 0u64;
         address selected = host.make_constant(host.scalar_type(u8(3), 1u64), address_of(word), 1u64, bound.constant);
-        host.drop_node(base);
+        drop_condition_tree(base, host.drop_constant);
         return Result(selected, 1);
     }
     if (info.is_array != 0 && length_name(field)) {
         u64 word = info.length;
         address selected = host.make_constant(host.scalar_type(u8(1), 1u64), address_of(word), 1u64, bound.constant);
-        host.drop_node(base);
+        drop_condition_tree(base, host.drop_constant);
         return Result(selected, 1);
     }
     Member member = host.member(context, constant.ty, field);
     if (member.ok == 0) {
-        host.drop_node(base);
+        drop_condition_tree(base, host.drop_constant);
         return Result(nil(), 0);
     }
     address bits = alloc_words(member.count);
@@ -230,25 +227,23 @@ Result bind_member(address context, address base, Bytes field, Host host) on cpu
     u64 empty_word = 0u64;
     address selected = host.make_constant(member.ty, empty(bits) ? address_of(empty_word) : bits, member.count, bound.constant);
     if (!empty(bits)) { free_bytes(bits); }
-    host.drop_node(base);
+    drop_condition_tree(base, host.drop_constant);
     return Result(selected, 1);
 }
 
 Term unary_identity(address context, address value, Condition node, Term operand_input, Host host) on cpu
     requires nonzero(host.constant)
     requires nonzero(host.copy_type)
-    requires nonzero(host.drop_node)
+    requires nonzero(host.drop_constant)
     requires nonzero(host.drop_type)
     requires nonzero(host.make_constant)
-    requires nonzero(host.make_unary)
-    requires nonzero(host.node)
     requires nonzero(host.scalar_type)
     requires nonzero(host.type_info)
     requires nonzero(host.unary_type)
 {
     Term operand = operand_input;
     if (operand.literal != 0) {
-        Condition folded = host.node(operand.value);
+        Condition folded = inspect_condition(operand.value);
         if (folded.kind == 7) {
             address typed = operand.ty;
             UnaryRule rule = host.unary_type(context, node.name, typed);
@@ -272,21 +267,19 @@ Term unary_identity(address context, address value, Condition node, Term operand
     }
     if (!empty(operand.ty)) { host.drop_type(operand.ty); }
     address ty = text_is(node.name, 33, 0, 1u64) ? host.scalar_type(u8(3), 1u64) : nil();
-    return Term(host.make_unary(node.name, operand.value), value, ty, 0, 1);
+    return Term(make_unary_condition(node.name, operand.value), value, ty, 0, 1);
 }
 
 Term binary_identity(address context, address value, Condition node, Term left_input, Term right_input,
     address a, address b, Host host) on cpu
     requires nonzero(host.binary_type)
     requires nonzero(host.constant)
-    requires nonzero(host.copy_node)
+    requires nonzero(host.clone_constant)
     requires nonzero(host.copy_type)
-    requires nonzero(host.drop_node)
+    requires nonzero(host.drop_constant)
     requires nonzero(host.drop_type)
     requires nonzero(host.fail)
-    requires nonzero(host.make_binary)
     requires nonzero(host.make_constant)
-    requires nonzero(host.node)
     requires nonzero(host.scalar_type)
     requires nonzero(host.type_info)
 {
@@ -309,8 +302,8 @@ Term binary_identity(address context, address value, Condition node, Term left_i
             if (rule.cast_left != 0) { left = cast_term(left, rule.scalar, host); }
             if (rule.cast_right != 0) { right = cast_term(right, rule.scalar, host); }
             if (literal != 0) {
-                Condition a_value = host.node(left.value);
-                Condition b_value = host.node(right.value);
+                Condition a_value = inspect_condition(left.value);
+                Condition b_value = inspect_condition(right.value);
                 if (a_value.kind == 7 && b_value.kind == 7) {
                     TypeInfo info = host.type_info(ty);
                     Constant a_const = host.constant(a_value.constant);
@@ -361,7 +354,7 @@ Term binary_identity(address context, address value, Condition node, Term left_i
     }
     if (!empty(left.ty)) { host.drop_type(left.ty); }
     if (!empty(right.ty)) { host.drop_type(right.ty); }
-    return Term(host.make_binary(node.name, left.value, right.value), value, ty, literal, 1);
+    return Term(make_binary_condition(node.name, left.value, right.value), value, ty, literal, 1);
 }
 
 TypeResult binary_condition(address context, Condition node, TypeResult a, TypeResult b, Host host) on cpu
@@ -412,10 +405,10 @@ void drop_type_slot(TypeSlot slot, cfn<void,address> drop_type) on cpu
     if (slot.owned != 0 && !empty(slot.value.ty)) { drop_type(slot.value.ty); }
 }
 
-void drop_owned_term(Term term, cfn<void,address> drop_node, cfn<void,address> drop_type) on cpu
-    requires nonzero(drop_node) requires nonzero(drop_type)
+void drop_owned_term(Term term, cfn<void,address> drop_constant, cfn<void,address> drop_type) on cpu
+    requires nonzero(drop_constant) requires nonzero(drop_type)
 {
-    if (!empty(term.value)) { drop_node(term.value); }
+    if (!empty(term.value)) { drop_condition_tree(term.value, drop_constant); }
     if (!empty(term.ty)) { drop_type(term.ty); }
 }
 
@@ -444,21 +437,21 @@ extern "C" address condition_task_begin(ConditionMode mode, address root, u32 is
     return ptr;
 }
 
-extern "C" void condition_task_drop(address task, cfn<void,address> drop_node, cfn<void,address> drop_type) on cpu
-    requires nonzero(drop_node) requires nonzero(drop_type)
+extern "C" void condition_task_drop(address task, cfn<void,address> drop_constant, cfn<void,address> drop_type) on cpu
+    requires nonzero(drop_constant) requires nonzero(drop_type)
 {
     if (empty(task)) { return; }
     ConditionTaskState state = unsafe_position<ConditionTaskState>(task);
-    if (!empty(state.pending_node)) { drop_node(state.pending_node); }
-    drop_owned_term(state.pending_term, drop_node, drop_type);
+    if (!empty(state.pending_node)) { drop_condition_tree(state.pending_node, drop_constant); }
+    drop_owned_term(state.pending_term, drop_constant, drop_type);
     drop_type_slot(state.pending_type, drop_type);
     u64 i = 0u64;
     while (i < state.frames.count) {
         let slot = working_slot(state.frames.data, i * size_of<TaskFrame>());
         TaskFrame f = unsafe_position<TaskFrame>(slot);
-        if (!empty(f.bound_left)) { drop_node(f.bound_left); }
-        drop_owned_term(f.left_term, drop_node, drop_type);
-        drop_owned_term(f.right_term, drop_node, drop_type);
+        if (!empty(f.bound_left)) { drop_condition_tree(f.bound_left, drop_constant); }
+        drop_owned_term(f.left_term, drop_constant, drop_type);
+        drop_owned_term(f.right_term, drop_constant, drop_type);
         drop_type_slot(f.left_type, drop_type);
         drop_type_slot(f.right_type, drop_type);
         i += 1u64;
@@ -471,19 +464,15 @@ extern "C" ConditionStep condition_task_advance(address task, address received_n
     address out_type, address context, Host host) on cpu
     requires nonzero(host.binary_type)
     requires nonzero(host.constant)
-    requires nonzero(host.copy_node)
+    requires nonzero(host.clone_constant)
     requires nonzero(host.copy_type)
     requires nonzero(host.drop_indices)
-    requires nonzero(host.drop_node)
+    requires nonzero(host.drop_constant)
     requires nonzero(host.drop_type)
     requires nonzero(host.fail)
     requires nonzero(host.lookup)
-    requires nonzero(host.make_binary)
     requires nonzero(host.make_constant)
-    requires nonzero(host.make_member)
-    requires nonzero(host.make_unary)
     requires nonzero(host.member)
-    requires nonzero(host.node)
     requires nonzero(host.parameter)
     requires nonzero(host.same_type)
     requires nonzero(host.scalar_type)
@@ -493,7 +482,7 @@ extern "C" ConditionStep condition_task_advance(address task, address received_n
 {
     ConditionTaskState state = unsafe_position<ConditionTaskState>(task);
     if (!empty(received_node)) {
-        if (!empty(state.pending_node)) { host.drop_node(state.pending_node); }
+        if (!empty(state.pending_node)) { drop_condition_tree(state.pending_node, host.drop_constant); }
         state.pending_node = received_node;
     }
     if (!empty(received_type.value.ty)) {
@@ -504,7 +493,7 @@ extern "C" ConditionStep condition_task_advance(address task, address received_n
         u64 top = state.frames.count - 1u64;
         address top_slot = working_slot(state.frames.data, top * size_of<TaskFrame>());
         TaskFrame f = unsafe_position<TaskFrame>(top_slot);
-        Condition node = host.node(f.source);
+        Condition node = inspect_condition(f.source);
         if (f.kind == FrameKind::Bind) {
             if (f.stage == 0) {
                 if (node.kind == 0 && !returned_name(node.name) && host.parameter(context, node.name) == 0) {
@@ -535,7 +524,7 @@ extern "C" ConditionStep condition_task_advance(address task, address received_n
                     push_task_frame(state.frames, FrameKind::Bind, node.a);
                     continue;
                 }
-                state.pending_node = host.copy_node(f.source);
+                state.pending_node = clone_condition_tree(f.source, host.clone_constant);
                 state.frames.count = top;
                 continue;
             }
@@ -550,7 +539,7 @@ extern "C" ConditionStep condition_task_advance(address task, address received_n
                     continue;
                 }
                 if (node.kind == 4) {
-                    state.pending_node = host.make_unary(node.name, child);
+                    state.pending_node = make_unary_condition(node.name, child);
                     state.frames.count = top;
                     continue;
                 }
@@ -566,7 +555,7 @@ extern "C" ConditionStep condition_task_advance(address task, address received_n
                 address left = f.bound_left;
                 f.bound_left = nil();
                 unsafe_position<TaskFrame>(top_slot) = f;
-                state.pending_node = host.make_binary(node.name, left, right);
+                state.pending_node = make_binary_condition(node.name, left, right);
                 state.frames.count = top;
                 continue;
             }
@@ -599,7 +588,7 @@ extern "C" ConditionStep condition_task_advance(address task, address received_n
                     continue;
                 }
                 if (node.kind == 4) {
-                    Condition operand = host.node(node.a);
+                    Condition operand = inspect_condition(node.a);
                     if (text_is(node.name, 45, 0, 1u64) && operand.kind == 1) {
                         TypeResult tr = number_type(context, operand.name, true, host);
                         if (tr.ok == 0) { return task_done(task, state, nil()); }
@@ -668,17 +657,17 @@ extern "C" ConditionStep condition_task_advance(address task, address received_n
                 continue;
             }
             if (node.kind == 7) {
-                state.pending_term = Term(host.copy_node(f.source), f.source, host.copy_type(host.constant(node.constant).ty), 0, 1);
+                state.pending_term = Term(clone_condition_tree(f.source, host.clone_constant), f.source, host.copy_type(host.constant(node.constant).ty), 0, 1);
                 state.frames.count = top;
                 continue;
             }
             if (node.kind == 0 || node.kind == 3) {
-                state.pending_term = Term(host.copy_node(f.source), f.source, nil(), 0, 1);
+                state.pending_term = Term(clone_condition_tree(f.source, host.clone_constant), f.source, nil(), 0, 1);
                 state.frames.count = top;
                 continue;
             }
             if (node.kind == 4) {
-                Condition operand = host.node(node.a);
+                Condition operand = inspect_condition(node.a);
                 if (text_is(node.name, 45, 0, 1u64) && operand.kind == 1) {
                     Term t = number_term(context, f.source, operand.name, true, host);
                     if (t.ok == 0) { return task_done(task, state, nil()); }
@@ -805,15 +794,15 @@ void push_address(inout Rows stack, address value) on cpu {
     stack.count += 1u64;
 }
 
-extern "C" void input_names(address condition, address context, cfn<Condition,address> inspect,
-    cfn<void,address,Bytes> emit) on cpu requires nonzero(inspect) requires nonzero(emit)
+extern "C" void input_names(address condition, address context,
+    cfn<void,address,Bytes> emit) on cpu requires nonzero(emit)
 {
     Rows stack = empty_rows();
     push_address(stack, condition);
     while (stack.count > 0u64) {
         stack.count -= 1u64;
         address current = unsafe_position<address>(working_slot(stack.data, stack.count * size_of<address>()));
-        Condition value = inspect(current);
+        Condition value = inspect_condition(current);
         if (value.kind == 0) {
             if (!returned_name(value.name)) { emit(context, value.name); }
         } else if (value.kind == 3 || value.kind == 4) {
@@ -826,12 +815,12 @@ extern "C" void input_names(address condition, address context, cfn<Condition,ad
     free_bytes(stack.data);
 }
 
-extern "C" PathStart path_start(address value, cfn<Condition,address> inspect) on cpu requires nonzero(inspect) {
+extern "C" PathStart path_start(address value) on cpu {
     address current = value;
-    Condition child = inspect(current);
+    Condition child = inspect_condition(current);
     address length = nil();
     while (child.kind == 3) {
-        Condition base = inspect(child.a);
+        Condition base = inspect_condition(child.a);
         if (base.kind == 0 && length_name(child.name)) { length = current; }
         current = child.a;
         child = base;
@@ -862,22 +851,22 @@ extern "C" PathValueRoot path_value_root(PathStart path, address returned, u32 i
     return PathValueRoot(nil(), found.key, PathValueKind::Constant);
 }
 
-extern "C" u32 path_fields(address value, address stop, PathMode mode, address context, cfn<Condition,address> inspect,
+extern "C" u32 path_fields(address value, address stop, PathMode mode, address context,
     cfn<u32,address> layout, cfn<u32,address,PathField,Bytes> field) on cpu
-    requires nonzero(inspect) requires nonzero(layout) requires nonzero(field)
+    requires nonzero(layout) requires nonzero(field)
 {
     Rows chain = empty_rows();
     address current = value;
     while (address_bits(current) != address_bits(stop)) {
         push_address(chain, current);
-        current = inspect(current).a;
+        current = inspect_condition(current).a;
     }
     u32 ok = 1;
     u64 remaining = chain.count;
     while (remaining > 0u64) {
         remaining -= 1u64;
         address item = unsafe_position<address>(working_slot(chain.data, remaining * size_of<address>()));
-        Condition member = inspect(item);
+        Condition member = inspect_condition(item);
         bool terminal = remaining == 0u64;
         PathField action = PathField::Member;
         if (mode != PathMode::Declaration) {
@@ -938,9 +927,9 @@ extern "C" void lower_drop(address stack, u64 stride, cfn<void,address> drop_lef
 }
 
 extern "C" LowerRequest lower_advance(address stack, address context, address root, u32 value, u64 stride,
-    cfn<Condition,address> inspect, cfn<void,address> drop_left,
+    cfn<void,address> drop_left,
     cfn<u32,address,address,LowerOperation,Condition> emit) on cpu
-    requires nonzero(inspect) requires nonzero(drop_left)
+    requires nonzero(drop_left)
     requires nonzero(emit) requires nonzero(stride)
 {
     LowerRequest end = LowerRequest(LowerNeed::End, nil(), Bytes(nil(), 0u64));
@@ -950,14 +939,14 @@ extern "C" LowerRequest lower_advance(address stack, address context, address ro
         let frames = unsafe_position<LowerStack>(stack);
         let slot = working_slot(frames.frames, (frames.count - 1u64) * stride);
         LowerFrame frame = unsafe_position<LowerFrame>(slot);
-        Condition node = inspect(frame.value);
+        Condition node = inspect_condition(frame.value);
         if (frame.phase == LowerPhase::Enter) {
             if (node.kind == 0 || node.kind == 3) {
                 unsafe_position<LowerFrame>(slot) = LowerFrame(frame.value, LowerPhase::Resume);
                 return LowerRequest(LowerNeed::Path, frame.value, Bytes(nil(), 0u64));
             }
             if (node.kind == 4) {
-                Condition child = inspect(node.a);
+                Condition child = inspect_condition(node.a);
                 if (text_is(node.name, 45, 0, 1u64) && child.kind == 1) {
                     result = emit(context, slot, LowerOperation::Negative, child);
                 } else {
