@@ -13,12 +13,7 @@ pub(super) enum Record {
     Relation = 3,
     Fact = 4,
     BitsPair = 5,
-    Alias = 6,
-    Stride = 7,
-    Indexed = 8,
-    Storage = 9,
     Reference = 10,
-    Target = 11,
     Parameter = 12,
     #[cfg(feature = "compiler")]
     ParameterInput = 13,
@@ -27,11 +22,6 @@ pub(super) enum Record {
     #[cfg(feature = "compiler")]
     ArgumentOrigin = 15,
     Argument = 16,
-    MemoryAccess = 17,
-    Texture = 18,
-    BinaryOperator = 21,
-    DivisionResult = 22,
-    Divisor = 23,
     Local = 26,
     ValueCode = 27,
     Function = 28,
@@ -186,25 +176,12 @@ enum ValueKind {
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 enum Shape {
-    Prefix = 0,
     Selection = 1,
     Region = 2,
     Relation = 3,
     ElementRange = 4,
     ElementIndex = 5,
     BitsPair = 6,
-    LocalStorage = 7,
-    DataAlias = 8,
-    ConstantStride = 9,
-    RegisterStride = 10,
-    DataSource = 11,
-    ViewSource = 12,
-    PointerSource = 13,
-    TileSource = 14,
-    Reference = 15,
-    External = 16,
-    Defined = 17,
-    Indirect = 18,
     ValueParameter = 19,
     ReferenceParameter = 20,
     SourceParameter = 21,
@@ -214,31 +191,9 @@ enum Shape {
     ParameterArgument = 25,
     ValueArgument = 26,
     ReferenceArgument = 27,
-    MemoryAccess = 28,
-    Texture = 29,
-    BinaryFAdd = 43,
-    BinaryFSub = 44,
-    BinaryFMul = 45,
-    BinaryFDiv = 46,
-    BinaryIAdd = 47,
-    BinaryISub = 48,
-    BinaryIMul = 49,
-    BinaryAnd = 50,
-    BinaryOr = 51,
-    BinaryXor = 52,
-    BinaryShiftLeft = 53,
-    BinaryShiftRightLogical = 54,
-    BinaryShiftRightArithmetic = 55,
-    BinaryCompare = 56,
-    DivisionQuotient = 57,
-    DivisionRemainder = 58,
-    DivisionBoth = 59,
-    ConstantDivisor = 60,
-    RegisterDivisor = 61,
     Local = 112,
     ValueCode = 113,
     Function = 114,
-    Reduction = 115,
     ReductionSpec = 116,
     CustomReduction = 117,
     Map = 118,
@@ -250,14 +205,12 @@ enum Shape {
     ScanExclusive = 124,
     Compact = 125,
     StableSort = 126,
-    SortKey = 127,
     Tile = 128,
     TileInput = 129,
     TilePublished = 130,
     Stage = 131,
     ReductionKernel = 132,
     TextureBinding = 133,
-    SameLength = 134,
     Program = 135,
     Resources = 136,
     ResourceProgram = 137,
@@ -336,23 +289,8 @@ impl ReportRecord for ElementFact {
 impl ReportRecord for (u64, u64) {
     const KIND: Record = Record::BitsPair;
 }
-impl ReportRecord for MemoryAlias {
-    const KIND: Record = Record::Alias;
-}
-impl ReportRecord for ElementStride {
-    const KIND: Record = Record::Stride;
-}
-impl ReportRecord for IndexedSource {
-    const KIND: Record = Record::Indexed;
-}
-impl ReportRecord for CallStorage {
-    const KIND: Record = Record::Storage;
-}
 impl ReportRecord for CallReference {
     const KIND: Record = Record::Reference;
-}
-impl ReportRecord for CallTarget {
-    const KIND: Record = Record::Target;
 }
 impl ReportRecord for CallParameter {
     const KIND: Record = Record::Parameter;
@@ -371,21 +309,6 @@ impl ReportRecord for ArgumentOrigin {
 }
 impl ReportRecord for CallArgument {
     const KIND: Record = Record::Argument;
-}
-impl ReportRecord for MemoryAccess {
-    const KIND: Record = Record::MemoryAccess;
-}
-impl ReportRecord for TextureSource {
-    const KIND: Record = Record::Texture;
-}
-impl ReportRecord for BinaryOp {
-    const KIND: Record = Record::BinaryOperator;
-}
-impl ReportRecord for IntegerDivisionResult {
-    const KIND: Record = Record::DivisionResult;
-}
-impl ReportRecord for IntegerDivisor {
-    const KIND: Record = Record::Divisor;
 }
 impl ReportRecord for Local<'_> {
     const KIND: Record = Record::Local;
@@ -598,6 +521,7 @@ impl Value {
         Self::word(ValueKind::Boolean, u64::from(value))
     }
 
+    #[cfg(feature = "compiler")]
     fn hex(value: u64) -> Self {
         Self::word(ValueKind::Hex, value)
     }
@@ -890,18 +814,11 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
         Record::GenerationAnchor => {
             describe_generation_anchor(unsafe { value.get::<GenerationAnchor>() })
         }
-        Record::Prefix => describe_prefix(unsafe { value.get::<PrefixCount>() }),
         Record::Selection => describe_selection(unsafe { value.get::<super::Selection>() }),
         Record::Region => describe_region(unsafe { value.get::<(u32, u32)>() }),
         Record::Relation => describe_relation(unsafe { value.get::<PrefixRelation>() }),
         Record::Fact => describe_fact(unsafe { value.get::<ElementFact>() }),
         Record::BitsPair => describe_bits_pair(unsafe { value.get::<(u64, u64)>() }),
-        Record::Alias => describe_alias(unsafe { value.get::<MemoryAlias>() }),
-        Record::Stride => describe_stride(unsafe { value.get::<ElementStride>() }),
-        Record::Indexed => describe_indexed(unsafe { value.get::<IndexedSource>() }),
-        Record::Storage => describe_storage(unsafe { value.get::<CallStorage>() }),
-        Record::Reference => describe_reference(unsafe { value.get::<CallReference>() }),
-        Record::Target => describe_target(unsafe { value.get::<CallTarget>() }),
         Record::Parameter => describe_parameter(unsafe { value.get::<CallParameter>() }),
         #[cfg(feature = "compiler")]
         Record::ParameterInput => {
@@ -916,23 +833,14 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
             describe_argument_origin(unsafe { value.get::<ArgumentOrigin>() })
         }
         Record::Argument => describe_argument(unsafe { value.get::<CallArgument>() }),
-        Record::MemoryAccess => describe_memory_access(unsafe { value.get::<MemoryAccess>() }),
-        Record::Texture => describe_texture(unsafe { value.get::<TextureSource>() }),
-        Record::BinaryOperator => describe_binary_operator(unsafe { value.get::<BinaryOp>() }),
-        Record::DivisionResult => {
-            describe_division_result(unsafe { value.get::<IntegerDivisionResult>() })
-        }
-        Record::Divisor => describe_divisor(unsafe { value.get::<IntegerDivisor>() }),
         Record::Local => describe_local(unsafe { value.get::<Local<'_>>() }),
         Record::ValueCode => describe_value_code(unsafe { value.get::<ValueCode>() }),
         Record::Function => describe_function(unsafe { value.get::<FunctionBody>() }),
-        Record::Reduction => describe_reduction(unsafe { value.get::<Reduction>() }),
         Record::ReductionSpec => describe_reduction_spec(unsafe { value.get::<ReductionSpec>() }),
         Record::CustomReduction => {
             describe_custom_reduction(unsafe { value.get::<CustomReduction>() })
         }
         Record::Operation => describe_operation(unsafe { value.get::<Operation>() }),
-        Record::SortKey => describe_sort_key(unsafe { value.get::<(u32, Scalar, SortOrder)>() }),
         Record::Tile => describe_tile(unsafe { value.get::<Tile>() }),
         Record::TileBinding => describe_tile_binding(unsafe { value.get::<TileSource>() }),
         Record::Stage => describe_stage(unsafe { value.get::<Stage>() }),
@@ -944,8 +852,6 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
         Record::TextureBinding => {
             describe_texture_binding(unsafe { value.get::<TextureBinding>() })
         }
-        #[cfg(feature = "compiler")]
-        Record::SameLength => describe_same_length(unsafe { value.get::<(usize, usize)>() }),
         #[cfg(feature = "compiler")]
         Record::Program => describe_program(unsafe { value.get::<Program>() }),
         #[cfg(feature = "compiler")]
@@ -962,6 +868,9 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
         }
         #[cfg(feature = "compiler")]
         Record::Module => describe_module(unsafe { value.get::<crate::module::Module>() }),
+        Record::Prefix | Record::Reference | Record::Reduction | Record::SortKey => unreachable!(),
+        #[cfg(feature = "compiler")]
+        Record::SameLength => unreachable!(),
     }
 }
 
@@ -1071,11 +980,6 @@ fn parameter_fields(value: &CallParameter, origin: Value, registers: Value) -> R
     }
 }
 
-fn describe_prefix(value: &PrefixCount) -> Row {
-    let v = value;
-    Row::new(Shape::Prefix, [number!(v.binding), number!(v.word)])
-}
-
 fn describe_selection(value: &super::Selection) -> Row {
     let v = value;
     Row::new(Shape::Selection, [number!(v.binding), number!(v.word)])
@@ -1125,89 +1029,6 @@ fn describe_fact(value: &ElementFact) -> Row {
 
 fn describe_bits_pair(value: &(u64, u64)) -> Row {
     Row::new(Shape::BitsPair, [number!(value.0), number!(value.1)])
-}
-
-fn describe_alias(value: &MemoryAlias) -> Row {
-    match value {
-        MemoryAlias::Local { base, len } => {
-            Row::new(Shape::LocalStorage, [number!(*base), number!(*len)])
-        }
-        MemoryAlias::Data(binding) => Row::new(Shape::DataAlias, [number!(*binding)]),
-    }
-}
-
-fn describe_stride(value: &ElementStride) -> Row {
-    match value {
-        ElementStride::Constant(bytes) => Row::new(Shape::ConstantStride, [number!(*bytes)]),
-        ElementStride::Value(words) => Row::new(Shape::RegisterStride, [Value::registers(words)]),
-    }
-}
-
-fn describe_indexed(value: &IndexedSource) -> Row {
-    match value {
-        IndexedSource::Data { binding, index } => {
-            Row::new(Shape::DataSource, [number!(*binding), number!(*index)])
-        }
-        IndexedSource::View {
-            address,
-            index,
-            stride,
-        } => Row::new(
-            Shape::ViewSource,
-            [Value::registers(address), number!(*index), Value::node(stride)],
-        ),
-        IndexedSource::Pointer {
-            address,
-            index,
-            stride,
-            aliases,
-        } => Row::new(
-            Shape::PointerSource,
-            [
-                Value::registers(address),
-                number!(*index),
-                number!(*stride),
-                Value::records(aliases),
-            ],
-        ),
-        IndexedSource::Tile { tile, index } => {
-            Row::new(Shape::TileSource, [number!(*tile), number!(*index)])
-        }
-    }
-}
-
-fn describe_storage(value: &CallStorage) -> Row {
-    match value {
-        CallStorage::Local { base, len } => {
-            Row::new(Shape::LocalStorage, [number!(*base), number!(*len)])
-        }
-        CallStorage::Indexed(source) => describe_indexed(source),
-    }
-}
-
-fn describe_reference(value: &CallReference) -> Row {
-    let v = value;
-    Row::new(
-        Shape::Reference,
-        [
-            Value::node(&v.storage),
-            v.offset
-                .as_ref()
-                .map_or(Value::NULL, |number| number!(*number)),
-            number!(v.word),
-        ],
-    )
-}
-
-fn describe_target(value: &CallTarget) -> Row {
-    match value {
-        CallTarget::External(v) => Row::new(
-            Shape::External,
-            [Value::text(&v.library), Value::text(&v.symbol)],
-        ),
-        CallTarget::Defined(v) => Row::new(Shape::Defined, [Value::text(v)]),
-        CallTarget::Indirect(v) => Row::new(Shape::Indirect, [number!(*v)]),
-    }
 }
 
 fn describe_parameter(value: &CallParameter) -> Row {
@@ -1299,77 +1120,6 @@ fn describe_argument(value: &CallArgument) -> Row {
     }
 }
 
-fn describe_memory_access(value: &MemoryAccess) -> Row {
-    let v = value;
-    Row::new(
-        Shape::MemoryAccess,
-        [Value::node(&v.alias), label!(Label::Access, v.access)],
-    )
-}
-
-fn describe_texture(value: &TextureSource) -> Row {
-    let v = value;
-    Row::new(
-        Shape::Texture,
-        [
-            number!(v.binding),
-            v.element
-                .as_ref()
-                .map_or(Value::NULL, |number| number!(*number)),
-            v.parameter
-                .as_ref()
-                .map_or(Value::NULL, |number| number!(*number)),
-        ],
-    )
-}
-
-fn describe_binary_operator(value: &BinaryOp) -> Row {
-    match value {
-        BinaryOp::FAdd => Row::new(Shape::BinaryFAdd, []),
-        BinaryOp::FSub => Row::new(Shape::BinaryFSub, []),
-        BinaryOp::FMul => Row::new(Shape::BinaryFMul, []),
-        BinaryOp::FDiv => Row::new(Shape::BinaryFDiv, []),
-        BinaryOp::IAdd => Row::new(Shape::BinaryIAdd, []),
-        BinaryOp::ISub => Row::new(Shape::BinaryISub, []),
-        BinaryOp::IMul => Row::new(Shape::BinaryIMul, []),
-        BinaryOp::And => Row::new(Shape::BinaryAnd, []),
-        BinaryOp::Or => Row::new(Shape::BinaryOr, []),
-        BinaryOp::Xor => Row::new(Shape::BinaryXor, []),
-        BinaryOp::ShiftLeft => Row::new(Shape::BinaryShiftLeft, []),
-        BinaryOp::ShiftRightLogical => Row::new(Shape::BinaryShiftRightLogical, []),
-        BinaryOp::ShiftRightArithmetic => Row::new(Shape::BinaryShiftRightArithmetic, []),
-        BinaryOp::Compare(predicate) => Row::new(
-            Shape::BinaryCompare,
-            [label!(Label::Comparison, *predicate)],
-        ),
-    }
-}
-
-fn describe_division_result(value: &IntegerDivisionResult) -> Row {
-    match value {
-        IntegerDivisionResult::Quotient(dst) => Row::new(Shape::DivisionQuotient, [number!(*dst)]),
-        IntegerDivisionResult::Remainder(dst) => {
-            Row::new(Shape::DivisionRemainder, [number!(*dst)])
-        }
-        IntegerDivisionResult::Both {
-            quotient,
-            remainder,
-        } => Row::new(
-            Shape::DivisionBoth,
-            [number!(*quotient), number!(*remainder)],
-        ),
-    }
-}
-
-fn describe_divisor(value: &IntegerDivisor) -> Row {
-    match value {
-        IntegerDivisor::Constant(bits) => {
-            Row::new(Shape::ConstantDivisor, [Value::hex(bits.get())])
-        }
-        IntegerDivisor::Value(reg) => Row::new(Shape::RegisterDivisor, [number!(*reg)]),
-    }
-}
-
 #[repr(C)]
 struct InstructionDetails { source: Value, generated: Value, detail: Value }
 
@@ -1427,19 +1177,6 @@ fn describe_function(value: &FunctionBody) -> Row {
                 .as_ref()
                 .map_or(Value::NULL, |item| Value::raw(item)),
             Value::node(&v.body),
-        ],
-    )
-}
-
-fn describe_reduction(value: &Reduction) -> Row {
-    let v = value;
-    Row::new(
-        Shape::Reduction,
-        [
-            number!(v.source),
-            number!(v.source_word),
-            number!(v.target),
-            number!(v.target_word),
         ],
     )
 }
@@ -1532,18 +1269,6 @@ fn describe_operation(value: &Operation) -> Row {
     }
 }
 
-fn describe_sort_key(value: &(u32, Scalar, SortOrder)) -> Row {
-    let v = value;
-    Row::new(
-        Shape::SortKey,
-        [
-            number!(v.0),
-            label!(Label::Scalar, v.1),
-            label!(Label::SortOrder, v.2),
-        ],
-    )
-}
-
 fn describe_tile(value: &Tile) -> Row {
     let v = value;
     Row::new(
@@ -1627,11 +1352,6 @@ fn describe_texture_binding(value: &TextureBinding) -> Row {
                 .map_or(Value::NULL, |format| Value::text(format.name())),
         ],
     )
-}
-
-#[cfg(feature = "compiler")]
-fn describe_same_length(value: &(usize, usize)) -> Row {
-    Row::new(Shape::SameLength, [number!(value.0), number!(value.1)])
 }
 
 #[cfg(feature = "compiler")]

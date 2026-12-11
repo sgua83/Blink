@@ -269,6 +269,8 @@ IrValue record(Node node,u32 role) on cpu {return IrValue(node.data,0u64,0u64,Va
 IrValue raw_type(Node node) on cpu {
     return node.data==address() ? nil() : IrValue(node.data,0u64,0u64,ValueKind::Raw,0);
 }
+IrValue hex_value(u64 n) on cpu {return IrValue(address(),n,0u64,ValueKind::Hex,0);}
+IrValue text_span(Span s) on cpu {return IrValue(s.data,s.count,0u64,ValueKind::Text,0);}
 IrValue span_value(Span span,ValueKind kind,u32 role) on cpu {
     return IrValue(span.data,span.count,span.stride,kind,role);
 }
@@ -357,6 +359,91 @@ IrFields atomic_row(View v) on cpu {
     return row(shape,array<IrValue,1>(number(v.a)));
 }
 
+struct NativePrefix { usize binding; u32 word; };
+struct NativeReduction { usize source; u32 source_word; usize target; u32 target_word; };
+const u32 N_BINARY_OP=33;
+const u32 N_SORT_KEY=42;
+
+IrFields indexed_row(View v) on cpu {
+    if(v.tag==0){return row(11,array<IrValue,2>(number(v.a),number(v.b)));}
+    if(v.tag==1){return row(12,array<IrValue,3>(registers(v.first),number(v.a),record(v.left,7)));}
+    if(v.tag==2){return row(13,array<IrValue,4>(registers(v.first),number(v.a),number(v.b),record_list(v.second,6)));}
+    return row(14,array<IrValue,2>(number(v.a),number(v.b)));
+}
+
+IrFields project_record(IrValue value,IrHost host) on cpu
+    requires nonzero(host.project) requires nonzero(host.ir.inspect) {
+    let role=value.role;
+    if(role==0){
+        let p=unsafe_position<NativePrefix>(value.data);
+        return row(0,array<IrValue,2>(number(p.binding),number(u64(p.word))));
+    }
+    if(role==6){
+        let v=codec.ir_dataflow::inspect_c_node(Node(value.data,N_MEMORY_ALIAS));
+        if(v.tag==0){return row(7,array<IrValue,2>(number(v.a),number(v.b)));}
+        return row(8,array<IrValue,1>(number(v.a)));
+    }
+    if(role==7){
+        let v=host.ir.inspect(Node(value.data,N_STRIDE));
+        if(v.tag==0){return row(9,array<IrValue,1>(number(v.a)));}
+        return row(10,array<IrValue,1>(registers(v.first)));
+    }
+    if(role==8){return indexed_row(host.ir.inspect(Node(value.data,N_INDEXED)));}
+    if(role==9){
+        let v=host.ir.inspect(Node(value.data,N_STORAGE));
+        if(v.tag==0){return row(7,array<IrValue,2>(number(v.a),number(v.b)));}
+        return indexed_row(host.ir.inspect(v.left));
+    }
+    if(role==10){
+        let v=host.ir.inspect(Node(value.data,N_REFERENCE));
+        return row(15,array<IrValue,3>(record(v.left,9),optional_register(v.first),number(v.a)));
+    }
+    if(role==11){
+        let v=host.ir.inspect(Node(value.data,N_TARGET));
+        if(v.tag==0){return row(16,array<IrValue,2>(text_span(v.first),text_span(v.second)));}
+        if(v.tag==1){return row(17,array<IrValue,1>(text_span(v.first)));}
+        return row(18,array<IrValue,1>(number(v.a)));
+    }
+    if(role==17){
+        let v=codec.ir_dataflow::inspect_c_node(Node(value.data,N_MEMORY_EFFECT));
+        return row(28,array<IrValue,2>(record(v.left,6),enumeration(1,v.a)));
+    }
+    if(role==18){
+        let v=host.ir.inspect(Node(value.data,N_TEXTURE));
+        return row(29,array<IrValue,3>(number(v.a),optional_register(v.second),optional_register(v.first)));
+    }
+    if(role==21){
+        let code=codec.ir_dataflow::inspect_c_node(Node(value.data,N_BINARY_OP)).tag;
+        if(code<7){return empty_row(43+code);}
+        if(code<13){return row(56,array<IrValue,1>(enumeration(3,u64(code-7))));}
+        return empty_row(37+code);
+    }
+    if(role==22){
+        let v=codec.ir_dataflow::inspect_c_node(Node(value.data,N_DIVISION));
+        if(v.tag==0){return row(57,array<IrValue,1>(number(v.a)));}
+        if(v.tag==1){return row(58,array<IrValue,1>(number(v.a)));}
+        return row(59,array<IrValue,2>(number(v.a),number(v.b)));
+    }
+    if(role==23){
+        let v=codec.ir_dataflow::inspect_c_node(Node(value.data,N_DIVISOR));
+        if(v.tag==0){return row(60,array<IrValue,1>(hex_value(v.a)));}
+        return row(61,array<IrValue,1>(number(v.a)));
+    }
+    if(role==29){
+        let red=unsafe_position<NativeReduction>(value.data);
+        return row(115,array<IrValue,4>(number(red.source),number(u64(red.source_word)),number(red.target),number(u64(red.target_word))));
+    }
+    if(role==33){
+        let v=host.ir.inspect(Node(value.data,N_SORT_KEY));
+        return row(127,array<IrValue,3>(number(v.a),enumeration(0,u64(v.tag)),enumeration(9,v.d)));
+    }
+    if(role==39){
+        let v=host.ir.inspect(Node(value.data,N_LENGTH_RELATION));
+        return row(134,array<IrValue,2>(number(v.a),number(v.b)));
+    }
+    return host.project(value);
+}
+
 void write_instruction(address instruction,IrSink sink,IrHost host) on cpu
     requires nonzero(sink.append)
     requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
@@ -389,7 +476,7 @@ void write_borrowed_list(IrValue value,IrSink sink,IrHost host) on cpu
                 let tag=value.detail==1u64 ? u32(unsafe_position<u8>(item)) : unsafe_position<u32>(item);
                 write_label(sink,start+tag);
             }
-            else{write_fields(host.project(IrValue(item,0u64,0u64,ValueKind::Record,value.role)),sink,host);}
+            else{write_fields(project_record(IrValue(item,0u64,0u64,ValueKind::Record,value.role),host),sink,host);}
         }
         index+=1u64;
     }
@@ -450,7 +537,7 @@ void write_value(IrValue value,IrSink sink,IrHost host) on cpu requires nonzero(
                                    : row(42,array<IrValue,1>(registers(result)));
         write_fields(shape,sink,host);return;
     }
-    write_fields(host.project(value),sink,host);
+    write_fields(project_record(value,host),sink,host);
 }
 
 bool equal(IrText first,IrText second) on cpu {
@@ -475,7 +562,7 @@ extern "C" u32 write_named_report(IrValue functions,IrText name,IrSink sink,IrHo
     u64 index=0u64;
     while(index<functions.word){
         let item=at(functions.data,index*functions.detail);
-        let fields=host.project(IrValue(item,0u64,0u64,ValueKind::Record,functions.role));
+        let fields=project_record(IrValue(item,0u64,0u64,ValueKind::Record,functions.role),host);
         let actual=fields.values[0];
         if(equal(IrText(actual.data,actual.word),name)){
             write_fields(fields,sink,host);
