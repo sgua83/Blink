@@ -26,11 +26,6 @@ struct ResourceHost {
     cfn<void,address,ResourceName,BindingBytes,u64,u64,u16> relocation;
 };
 struct ResourceRow { ResourceModule module; u64 present; };
-struct ResourceFeed {
-    address context;
-    u64 count;
-    cfn<ResourceRow,address,u64> ensures memory(read) row;
-};
 struct ResourceRoot {
     address locals;
     u64 local_count;
@@ -76,6 +71,6 @@ struct GeneratedResourceObject {
 
 extern "C" GeneratedResourceObject generate_object(address modules,u64 module_count,ResourceRoot root) on cpu;
 extern "C" void release_generated_object(address storage) on cpu;
-extern "C" ResourceCoff encode_object(ResourceFeed feed) on cpu requires nonzero(feed.row);
+extern "C" ResourceCoff encode_object(address modules,u64 module_count) on cpu;
 extern "C" void release_object(address data) on cpu;
 extern "C" u64 module_prefix(address name,u64 length,address output) on cpu;

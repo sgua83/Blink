@@ -1,24 +1,27 @@
 module bootstrap.msvc_link;
 import blink.windows.path_core;
 import bootstrap.bindings;
+import bootstrap.coff_write;
+import bootstrap.combine;
 import bootstrap.host_sdk;
 import bootstrap.host_file;
 import bootstrap.metadata;
+import bootstrap.native_import;
 import bootstrap.native_select;
 import bootstrap.native_resources;
+import bootstrap.object_store;
+import bootstrap.pe;
 import blink.windows.directory;
+import blink.windows.environment;
 import blink.windows.error;
+import blink.windows.file_native;
 import blink.windows.memory;
+import blink.windows.native_rows;
+import blink.windows.system;
 
-extern "C" address malloc(u64 bytes) on cpu from "ucrtbase.dll";
-extern "C" void free(address allocation) on cpu from "ucrtbase.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
-extern "C" i32 MultiByteToWideChar(u32 page,u32 flags,address bytes,i32 length,address output,i32 size)
-    on cpu from "KERNEL32.dll";
-extern "C" u32 GetEnvironmentVariableW(address name,address buffer,u32 capacity) on cpu from "KERNEL32.dll";
-extern "C" u32 GetTempPathW(u32 capacity,address output) on cpu from "KERNEL32.dll";
-extern "C" i32 WideCharToMultiByte(u32 page,u32 flags,address text,i32 units,address output,i32 length,
-    address default_char,address used_default) on cpu from "KERNEL32.dll";
+enum LinkInputKind:u32 { Archive=0; Code=1; Imports=2; Resources=3; };
+struct LinkArchive { HostFilePart bytes; usize libraries; usize exports; };
+struct LinkBindings { MetadataBytes header; MetadataBytes rust; MetadataBytes prefix; };
 
 const u32 ERROR_NOT_ENOUGH_MEMORY=8;
 const u32 UTF8=65001;
@@ -30,8 +33,8 @@ address advance(address source,usize offset) on cpu {
 
 address allocate(usize bytes) on cpu {
     if(bytes==0u64){return address();}
-    let result=malloc(bytes);
-    if(address_bits(result)==0u64){abort();}
+    let result=alloc_bytes(u64(bytes));
+    if(address_bits(result)==0u64){abort_memory();}
     return result;
 }
 
@@ -52,17 +55,9 @@ struct MsvcTools {
     u32 status;
 };
 
-const handle INVALID_SEARCH = unsafe_handle(0xffffffffffffffffu64);
 const u32 ERROR_FILE_NOT_FOUND = 2;
 const u32 ERROR_NO_MORE_FILES = 18;
 const u32 FILE_ATTRIBUTE_DIRECTORY = 0x10;
-
-extern "C" handle FindFirstFileExW(address pattern, i32 information, write FindData data,
-    i32 search, address filter, u32 flags) on cpu
-    ensures initialized(data, returned != INVALID_SEARCH) from "KERNEL32.dll";
-
-extern "C" i32 RegGetValueW(handle key, address subkey, address value, u32 flags,
-    address type_output, address data, inout u32 size) on cpu from "ADVAPI32.dll";
 const handle HKEY_LOCAL_MACHINE = unsafe_handle(0xffffffff80000002u64);
 const u32 READ_64BIT_STRING = 0x10010002;
 
@@ -190,9 +185,9 @@ SdkVersionResult find_sdk_version(address pattern, usize units, address selected
     FindData data;
     // FindExInfoBasic omits the unused alternate filename.
     handle search = FindFirstFileExW(path.name, i32(1), data, i32(0), address(), 0);
-    u32 open_status = search == INVALID_SEARCH ? GetLastError() : 0;
+    u32 open_status = search == INVALID_HANDLE_VALUE ? GetLastError() : 0;
     release_native_path(path);
-    if (search == INVALID_SEARCH) {
+    if (search == INVALID_HANDLE_VALUE) {
         if (open_status == ERROR_FILE_NOT_FOUND) { return SdkVersionResult(0, 0); }
         return SdkVersionResult(0, open_status);
     }
@@ -664,11 +659,11 @@ PackedArguments pack_arguments(LinkPaths paths,MsvcGroup inputs,MsvcGroup librar
             MsvcWide(implib.data,implib.length),paths.search_paths,MsvcGroup(library_ranges,libraries.count),
             MsvcGroup(export_ranges,exports.count),paths.stack_reserve);
         result=UnitSpan(packed,write_msvc_arguments(input,packed));
-        free(implib.data);
+        free_bytes(implib.data);
     }
-    free(data);
-    free(export_ranges);
-    free(library_ranges);
+    free_bytes(data);
+    free_bytes(export_ranges);
+    free_bytes(library_ranges);
     return PackedArguments(result,status);
 }
 
@@ -679,20 +674,40 @@ ArchiveRow archive_at(address rows,usize index) on cpu {
     return unsafe_position<ArchiveRow>(advance(rows,index*size_of<ArchiveRow>()));
 }
 
-LinkSources link_sources(usize objects,LinkHost host) on cpu
-    requires nonzero(host.archive) requires nonzero(host.name) {
+SelectObject select_object_at(SelectView view,usize index) on cpu {
+    return unsafe_position<SelectObject>(advance(view.objects,index*size_of<SelectObject>()));
+}
+
+address source_handle_at(address handles,u64 source) on cpu {
+    return unsafe_position<address>(advance(handles,usize(source)*size_of<address>()));
+}
+
+SelectExport select_export_at(SelectView view,u64 slot) on cpu {
+    return unsafe_position<SelectExport>(advance(view.exports,usize(slot)*size_of<SelectExport>()));
+}
+
+LinkSources link_sources(SelectView view,address handles) on cpu {
+    usize objects=usize(view.object_count);
     address rows=allocate(objects*size_of<ArchiveRow>());
     usize archives=0u64;
     usize libraries=0u64;
     usize exports=0u64;
     usize index=0u64;
     while(index<objects){
-        LinkArchive archive=host.archive(host.context,index);
-        if(archive.bytes.data!=address()){
-            unsafe_position<ArchiveRow>(advance(rows,archives*size_of<ArchiveRow>()))=ArchiveRow(archive,index);
-            archives+=1u64;
-            libraries+=archive.libraries;
-            exports+=archive.exports;
+        let selected=select_object_at(view,index);
+        if(selected.keep_archive!=0u64){
+            let st=unsafe_position<ObjectStore>(source_handle_at(handles,selected.source));
+            if(st.has_archive!=0){
+                let archive=LinkArchive(
+                    HostFilePart(st.archive_bytes.bytes,usize(st.archive_bytes.length)),
+                    usize(st.libraries.count),
+                    usize(selected.export_count)
+                );
+                unsafe_position<ArchiveRow>(advance(rows,archives*size_of<ArchiveRow>()))=ArchiveRow(archive,index);
+                archives+=1u64;
+                libraries+=archive.libraries;
+                exports+=archive.exports;
+            }
         }
         index+=1u64;
     }
@@ -703,16 +718,18 @@ LinkSources link_sources(usize objects,LinkHost host) on cpu
     index=0u64;
     while(index<archives){
         let row=archive_at(rows,index);
+        let selected=select_object_at(view,row.object);
+        let st=unsafe_position<ObjectStore>(source_handle_at(handles,selected.source));
         usize slot=0u64;
         while(slot<row.archive.libraries){
-            let name=host.name(host.context,row.object,false,slot);
+            let name=unsafe_position<BindingBytes>(advance(st.libraries.data,slot*size_of<BindingBytes>()));
             unsafe_position<MsvcName>(advance(library_names,library*size_of<MsvcName>()))=MsvcName(name,0u64);
             library+=1u64;
             slot+=1u64;
         }
         slot=0u64;
         while(slot<row.archive.exports){
-            let name=host.name(host.context,row.object,true,slot);
+            let name=select_export_at(view,selected.export_start+u64(slot)).name;
             unsafe_position<MsvcName>(advance(export_names,exported*size_of<MsvcName>()))=MsvcName(name,0u64);
             exported+=1u64;
             slot+=1u64;
@@ -724,8 +741,15 @@ LinkSources link_sources(usize objects,LinkHost host) on cpu
 
 LinkResult link_result(LinkOutputFailure output) on cpu {
     let empty=HostBytes(address(),0u64,HostReadError(0,0));
-    return LinkResult(HostWriteResult(HostWriteKind::Written,0),HostProcessOutput(empty,empty,0,0),
-        HostWide(address(),0,0,i32(0)),0,MsvcFailure::None,0,MsvcDiscovery::Found,output,ResourceIssue(0u64,BindingBytes(address(),0u64)),0);
+    return LinkResult(
+        HostWriteResult(HostWriteKind::Written,0),
+        HostProcessOutput(empty,empty,0,0),
+        HostWide(address(),0,0,i32(0)),
+        CombineIssue(0u64,CombineName(address(),0u64)),
+        0u64,0,0,0,MsvcFailure::None,0,MsvcDiscovery::Found,output,
+        ResourceIssue(0u64,BindingBytes(address(),0u64)),
+        LinkArchiveStatus(0,0,0)
+    );
 }
 
 bool process_output_ready(HostProcessOutput output) on cpu {
@@ -747,12 +771,12 @@ HostWide decode_diagnostics(HostProcessOutput process) on cpu {
         data=joined;
     }
     let decoded=decode_host_text(data,i32(bytes),HostText::LinkOutput);
-    free(joined);
+    free_bytes(joined);
     return decoded;
 }
 
 struct StagedInputs { address paths; usize count; address filename; UnitSpan directory; UnitSpan identity; };
-struct StagedResult { HostWriteResult written; bool complete; };
+struct StagedResult { HostWriteResult written; LinkArchiveStatus archive; bool complete; };
 
 HostWriteResult stage_input(inout StagedInputs staged,HostFilePart input,LinkInputKind kind,usize item) on cpu {
     let path=join_tool_path(staged.directory,input_name(staged.filename,staged.identity,kind,item));
@@ -767,57 +791,92 @@ HostWriteResult stage_input(inout StagedInputs staged,HostFilePart input,LinkInp
     return written;
 }
 
-StagedResult stage_inputs(inout StagedInputs staged,MsvcGroup archives,usize objects,HostFilePart resources,LinkHost host) on cpu
-    requires nonzero(host.input) {
+StagedResult stage_inputs(inout StagedInputs staged,MsvcGroup archives,read SelectView view,
+    BindingBytes runtime_library,HostFilePart resources) on cpu {
+    let ok_write=HostWriteResult(HostWriteKind::Written,0);
+    let ok_archive=LinkArchiveStatus(0,0,0);
     usize index=0u64;
     while(index<archives.count){
         let archive=archive_at(archives.spans,index);
         let written=stage_input(staged,archive.archive.bytes,LinkInputKind::Archive,index);
-        if(written.kind!=HostWriteKind::Written){return StagedResult(written,false);}
+        if(written.kind!=HostWriteKind::Written){return StagedResult(written,ok_archive,false);}
         index+=1u64;
     }
+    address imports=address();
+    usize objects=usize(view.object_count);
     index=0u64;
     while(index<objects){
-        let input=host.input(host.context,LinkInputKind::Code,index);
-        if(input.failed!=0){return StagedResult(HostWriteResult(HostWriteKind::Written,0),false);}
-        let written=stage_input(staged,input.bytes,LinkInputKind::Code,index);
-        if(written.kind!=HostWriteKind::Written){return StagedResult(written,false);}
+        let encoded=encode_selected_coff(view,u64(index),address_of(imports));
+        if(encoded.error!=0){
+            if(encoded.bytes.data!=address()){release_host_bytes(encoded.bytes.data);}
+            release_imports(imports);
+            return StagedResult(ok_write,LinkArchiveStatus(0,0,encoded.error),false);
+        }
+        let written=stage_input(staged,HostFilePart(encoded.bytes.data,usize(encoded.bytes.length)),
+            LinkInputKind::Code,index);
+        if(encoded.bytes.data!=address()){release_host_bytes(encoded.bytes.data);}
+        if(written.kind!=HostWriteKind::Written){
+            release_imports(imports);
+            return StagedResult(written,ok_archive,false);
+        }
         index+=1u64;
     }
-    let imports=host.input(host.context,LinkInputKind::Imports,0u64);
-    if(imports.failed!=0){return StagedResult(HostWriteResult(HostWriteKind::Written,0),false);}
-    if(imports.bytes.data!=address()){
-        let written=stage_input(staged,imports.bytes,LinkInputKind::Imports,0u64);
-        if(written.kind!=HostWriteKind::Written){return StagedResult(written,false);}
+    if(imports!=address()){
+        let native=write_native_archive(imports,runtime_library);
+        release_imports(imports);
+        if(native.coff!=0 || native.imports!=0 || native.archive!=0){
+            if(native.bytes.data!=address()){release_host_bytes(native.bytes.data);}
+            return StagedResult(ok_write,LinkArchiveStatus(native.archive,native.imports,native.coff),false);
+        }
+        if(native.bytes.data!=address()){
+            let written=stage_input(staged,HostFilePart(native.bytes.data,usize(native.bytes.length)),
+                LinkInputKind::Imports,0u64);
+            release_host_bytes(native.bytes.data);
+            if(written.kind!=HostWriteKind::Written){return StagedResult(written,ok_archive,false);}
+        }
     }
     if(resources.data!=address()){
         let written=stage_input(staged,resources,LinkInputKind::Resources,0u64);
-        return StagedResult(written,written.kind==HostWriteKind::Written);
+        return StagedResult(written,ok_archive,written.kind==HostWriteKind::Written);
     }
-    return StagedResult(HostWriteResult(HostWriteKind::Written,0),true);
+    return StagedResult(ok_write,ok_archive,true);
 }
 
-LinkResult link_selected(LinkSources sources,LinkPaths paths,usize objects,HostFilePart resources,LinkHost host) on cpu
-    requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk) {
+LinkResult link_selected(LinkSources sources,LinkPaths paths,LinkRequest request,read SelectView view,
+    HostFilePart resources) on cpu {
     LinkResult result=link_result(LinkOutputFailure::Native);
     let nodes=allocate(max(sources.libraries.count,sources.exports.count)*size_of<BindingNode>());
     let sdk_prefix=SDK_RUNTIME_PREFIX;
     let names=select_msvc_names(sources.libraries.spans,sources.libraries.count,sources.exports.spans,
         sources.exports.count,address_of(sdk_prefix[0]),u64(SDK_RUNTIME_PREFIX_BYTES),nodes);
-    free(nodes);
+    free_bytes(nodes);
     UnitSpan sdk=empty_span();
+    BSdkInput owned_sdk=BSdkInput(empty_span(),unsafe_handle(0u64));
+    bool has_owned_sdk=false;
     if(names.needs_sdk!=0u64){
-        sdk=host.sdk(host.context);
-        if(address_bits(sdk.data)==0u64){return result;}
+        if(request.sdk.data!=address()){
+            sdk=request.sdk;
+        } else {
+            let opened=open_installed_blink_sdk();
+            if(opened.missing_root!=0){return link_result(LinkOutputFailure::MissingSdkRoot);}
+            if(opened.status!=0){
+                result.discovery=MsvcDiscovery::System;
+                result.status=opened.status;
+                return result;
+            }
+            owned_sdk=opened.sdk;
+            has_owned_sdk=true;
+            sdk=owned_sdk.root;
+        }
     }
-    let count=sources.archives.count+objects+2u64;
+    let count=sources.archives.count+usize(view.object_count)+2u64;
     let input_paths=allocate(count*size_of<UnitSpan>());
     let filename=allocate((paths.identity.length+42u64)*2u64);
     StagedInputs staged=StagedInputs(input_paths,0u64,filename,paths.directory,paths.identity);
-    let prepared=stage_inputs(staged,sources.archives,objects,resources,host);
+    let prepared=stage_inputs(staged,sources.archives,view,request.runtime_library,resources);
     result.written=prepared.written;
-    free(filename);
-    host.consumed(host.context);
+    result.archive=prepared.archive;
+    free_bytes(filename);
     bool linked=false;
     let inputs=MsvcGroup(input_paths,staged.count);
     if(prepared.complete){
@@ -828,7 +887,7 @@ LinkResult link_selected(LinkSources sources,LinkPaths paths,usize objects,HostF
         if(result.failure==MsvcFailure::None){
             result.process=run_host_process(paths.executable.data,paths.executable.length,
                 packed.units.data,packed.units.length);
-            free(packed.units.data);
+            free_bytes(packed.units.data);
             if(process_output_ready(result.process)){
                 linked=result.process.exit_code==0;
                 if(!linked){
@@ -849,7 +908,8 @@ LinkResult link_selected(LinkSources sources,LinkPaths paths,usize objects,HostF
         if(linked && result.cleanup==0){result.cleanup=removed;}
         at+=1u64;
     }
-    free(input_paths);
+    free_bytes(input_paths);
+    if(has_owned_sdk){release_installed_blink_sdk(owned_sdk);}
     if(linked && result.cleanup==0){result.output=LinkOutputFailure::None;}
     return result;
 }
@@ -874,9 +934,7 @@ NativePath msvc_program_files() on cpu {
     }
 }
 
-LinkResult link_with_resources(LinkRequest request,LinkHost host,bool dll,HostFilePart resources) on cpu
-    requires nonzero(host.archive) requires nonzero(host.name)
-    requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk) {
+LinkResult link_with_resources(LinkRequest request,read SelectProduct product,bool dll,HostFilePart resources) on cpu {
     LinkResult result=link_result(LinkOutputFailure::Native);
     let program_files=msvc_program_files();
     if(program_files.status==203){return link_result(LinkOutputFailure::MissingProgramFiles);}
@@ -899,14 +957,14 @@ LinkResult link_with_resources(LinkRequest request,LinkHost host,bool dll,HostFi
                 result.discovery=MsvcDiscovery::System;
                 result.status=identity.status;
             } else {
-                LinkSources sources=link_sources(request.objects,host);
+                LinkSources sources=link_sources(product.view,request.handles);
                 let paths=LinkPaths(UnitSpan(address_of(directory[0]),u64(units)),tools.paths[0],request.path,
                     MsvcGroup(address_of(tools.paths[1]),3u64),UnitSpan(address_of(identity.units[0]),32u64),
-                    dll ? 0u64 : request.plan.stack_reserve,u32(dll));
-                result=link_selected(sources,paths,request.objects,resources,host);
-                free(sources.archives.spans);
-                free(sources.libraries.spans);
-                free(sources.exports.spans);
+                    dll ? 0u64 : product.result.plan.stack_reserve,u32(dll));
+                result=link_selected(sources,paths,request,product.view,resources);
+                free_bytes(sources.archives.spans);
+                free_bytes(sources.libraries.spans);
+                free_bytes(sources.exports.spans);
             }
         }
     } else {
@@ -920,17 +978,33 @@ LinkResult link_with_resources(LinkRequest request,LinkHost host,bool dll,HostFi
     return result;
 }
 
-LinkResult link_msvc(LinkRequest request,LinkHost host,bool dll) on cpu
-    requires nonzero(host.archive) requires nonzero(host.name) requires nonzero(host.resource)
-    requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk) {
-    let object=encode_object(ResourceFeed(host.context,request.objects,host.resource));
+LinkResult link_msvc(LinkRequest request,read SelectProduct product,bool dll) on cpu {
+    usize objects=usize(product.view.object_count);
+    address modules=address();
+    u64 module_count=0u64;
+    usize index=0u64;
+    while(index<objects){
+        let row=select_object_at(product.view,index);
+        if(row.keep_archive!=0u64){
+            let st=unsafe_position<ObjectStore>(source_handle_at(request.handles,row.source));
+            if(st.has_archive!=0 && st.has_resource!=0){
+                if(module_count==0u64){modules=allocate(objects*size_of<ResourceModule>());}
+                unsafe_position<ResourceModule>(advance(modules,usize(module_count)*size_of<ResourceModule>()))=
+                    ResourceModule(st.res_prefix,st.res_abi,u64(st.res_types),u64(st.res_programs));
+                module_count+=1u64;
+            }
+        }
+        index+=1u64;
+    }
+    let object=encode_object(modules,module_count);
+    free_bytes(modules);
     if(object.issue.error!=0u64 || object.coff!=0){
         LinkResult result=link_result(LinkOutputFailure::Native);
         result.resources=object.issue;
-        result.coff=object.coff;
+        result.archive.coff=object.coff;
         return result;
     }
-    let result=link_with_resources(request,host,dll,HostFilePart(object.bytes.bytes,object.bytes.length));
+    let result=link_with_resources(request,product,dll,HostFilePart(object.bytes.bytes,object.bytes.length));
     release_object(object.bytes.bytes);
     return result;
 }
@@ -972,9 +1046,20 @@ HostWriteResult write_link_bindings(UnitSpan path, LinkBindings bindings, Metada
     return written;
 }
 
-LinkResult link_dll(LinkRequest request,LinkHost host) on cpu
-    requires nonzero(host.archive) requires nonzero(host.name) requires nonzero(host.resource)
-    requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk) {
+LinkBindings entry_bindings(SelectView view,address handles) on cpu {
+    let empty=MetadataBytes(address(),0u64);
+    if(view.object_count==0u64){return LinkBindings(empty,empty,empty);}
+    let row=select_object_at(view,0u64);
+    let st=unsafe_position<ObjectStore>(source_handle_at(handles,row.source));
+    if(st.kind!=1){return LinkBindings(empty,empty,empty);}
+    return LinkBindings(
+        MetadataBytes(st.header.bytes,usize(st.header.length)),
+        MetadataBytes(st.binding.bytes,usize(st.binding.length)),
+        MetadataBytes(st.prefix.bytes,usize(st.prefix.length))
+    );
+}
+
+LinkResult link_dll(LinkRequest request,read SelectProduct product) on cpu {
     UnitSpan stem=file_stem(request.path);
     if(stem.length==0u64){return link_result(LinkOutputFailure::LibraryName);}
     i32 size=WideCharToMultiByte(UTF8,REJECT_INVALID_UTF16,stem.data,i32(stem.length),
@@ -991,34 +1076,51 @@ LinkResult link_dll(LinkRequest request,LinkHost host) on cpu
         bytes,size,address(),address());
     LinkResult result=link_result(LinkOutputFailure::LibraryName);
     if(written!=i32(0)){
-        result=link_msvc(request,host,true);
+        result=link_msvc(request,product,true);
         if(result.output==LinkOutputFailure::None){
-            result.written=write_link_bindings(request.path,request.bindings,MetadataBytes(bytes,usize(written)));
+            result.written=write_link_bindings(request.path,
+                entry_bindings(product.view,request.handles),MetadataBytes(bytes,usize(written)));
         }
     }
     HeapFree(heap,0,bytes);
     return result;
 }
 
-extern "C" LinkResult deliver_link_output(LinkRequest request,LinkHost host) on cpu
-    requires nonzero(host.archive) requires nonzero(host.name) requires nonzero(host.resource)
-    requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk)
-    requires nonzero(host.pe) {
+LinkResult link_pe(LinkRequest request,read SelectProduct product) on cpu {
+    let projection=project_selection(product);
+    if(projection.storage==address() && product.view.object_count!=0u64){
+        LinkResult result=link_result(LinkOutputFailure::Native);
+        result.combine=CombineIssue(7u64,CombineName(address(),0u64));
+        return result;
+    }
+    let pe=link_objects(projection.source,product.result.plan.stack_reserve);
+    release(projection.storage);
+    if(pe.issue.error!=0u64 || pe.written.error!=0u64 || pe.written.status!=0){
+        if(pe.written.bytes.data!=address()){release_host_bytes(pe.written.bytes.data);}
+        LinkResult result=link_result(LinkOutputFailure::Native);
+        result.combine=pe.issue;
+        result.pe_error=pe.written.error;
+        result.reloc_status=pe.written.status;
+        result.reloc_kind=pe.written.kind;
+        return result;
+    }
+    LinkResult result=link_result(LinkOutputFailure::None);
+    result.written=write_host_output(request.path.data,request.path.length,
+        pe.written.bytes.data,usize(pe.written.bytes.length));
+    if(pe.written.bytes.data!=address()){release_host_bytes(pe.written.bytes.data);}
+    return result;
+}
+
+extern "C" LinkResult deliver_link_output(LinkRequest request,read SelectProduct product) on cpu {
     u32 directory=create_output_directories(request.parent.data,request.parent.length);
     if(directory!=0){
         LinkResult result=link_result(LinkOutputFailure::None);
         result.written=HostWriteResult(HostWriteKind::OpenError,directory);
         return result;
     }
-    if(request.plan.product==EntryProduct::Pe){
-        HostFilePart image=host.pe(host.context,request.plan.stack_reserve);
-        if(image.data==address()){return link_result(LinkOutputFailure::Native);}
-        LinkResult result=link_result(LinkOutputFailure::None);
-        result.written=write_host_output(request.path.data,request.path.length,image.data,image.bytes);
-        return result;
-    }
-    if(request.plan.product==EntryProduct::HostApplication){return link_msvc(request,host,false);}
-    if(request.plan.product==EntryProduct::Dll){return link_dll(request,host);}
-    return link_result(request.plan.product==EntryProduct::DllWithoutArchive
+    if(product.result.plan.product==EntryProduct::Pe){return link_pe(request,product);}
+    if(product.result.plan.product==EntryProduct::HostApplication){return link_msvc(request,product,false);}
+    if(product.result.plan.product==EntryProduct::Dll){return link_dll(request,product);}
+    return link_result(product.result.plan.product==EntryProduct::DllWithoutArchive
         ? LinkOutputFailure::MissingArchive : LinkOutputFailure::NoProduct);
 }

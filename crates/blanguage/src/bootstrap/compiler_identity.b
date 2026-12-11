@@ -27,9 +27,6 @@ const u32 FILE_NOT_FOUND=2;
 const u32 NO_MORE_FILES=18;
 const u32 DIRECTORY_ENTRY=16;
 
-extern "C" i32 WideCharToMultiByte(u32 page,u32 flags,address input,i32 units,address target,i32 capacity,
-    address default_char,address used_default) on cpu from "KERNEL32.dll";
-
 IdentityFailure valid_identity() on cpu { return IdentityFailure(0,0); }
 
 UnitSpan identity_path(NativePath path) on cpu { return UnitSpan(path.name,u64(path.units)); }

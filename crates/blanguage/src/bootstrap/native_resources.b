@@ -1,15 +1,12 @@
 module bootstrap.native_resources;
+import blink.windows.memory;
+import blink.windows.native_rows;
 import bootstrap.bindings;
 import bootstrap.coff;
 import bootstrap.coff_format;
 import bootstrap.coff_write;
 
 const u64 COFF_MAX = 4294967295u64;
-extern "C" address malloc(u64 bytes) on cpu from "ucrtbase.dll";
-extern "C" void free(address data) on cpu from "ucrtbase.dll";
-extern "C" address calloc(u64 count,u64 bytes) on cpu from "ucrtbase.dll";
-extern "C" void RtlMoveMemory(address to,address from,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
 
 ResourceModule module_at(ResourceInput input, u64 index) on cpu {
     return unsafe_position<ResourceModule>(unsafe_address(address_bits(input.modules) + index * size_of<ResourceModule>()));
@@ -68,8 +65,8 @@ void sort(ResourceInput input, address order) on cpu {
     }
 }
 ResourceStatus module_identities(ResourceInput input) on cpu {
-    address order = malloc(input.module_count * 8u64);
-    if (address_bits(order) == 0u64) { abort(); }
+    address order = alloc_bytes(input.module_count * 8u64);
+    if (address_bits(order) == 0u64) { abort_memory(); }
     sort(input, order);
     BindingBytes abi = input.has_root_abi != 0u64 ? input.root_abi : module_at(input, 0u64).abi;
     BindingBytes previous = BindingBytes(address(), 0u64);
@@ -89,7 +86,7 @@ ResourceStatus module_identities(ResourceInput input) on cpu {
         previous = row.prefix;
         position += 1u64;
     }
-    free(order);
+    free_bytes(order);
     return result;
 }
 
@@ -219,32 +216,14 @@ extern "C" u64 module_prefix(address name,u64 length,address output) on cpu {
     return bytes;
 }
 
-struct ResourceModules { address rows; u64 count; };
-
 address advance(address data,u64 bytes) on cpu {
     return unsafe_address(address_bits(data)+bytes);
 }
 
 address resource_storage(u64 bytes) on cpu {
-    let data=malloc(bytes);
-    if(data==address()){abort();}
+    let data=alloc_bytes(bytes==0u64 ? 1u64 : bytes);
+    if(data==address()){abort_memory();}
     return data;
-}
-
-ResourceModules collect_modules(ResourceFeed feed) on cpu requires nonzero(feed.row) {
-    address rows=address();
-    u64 count=0u64;
-    u64 index=0u64;
-    while(index<feed.count){
-        let row=feed.row(feed.context,index);
-        if(row.present!=0u64){
-            if(count==0u64){rows=resource_storage(feed.count*size_of<ResourceModule>());}
-            unsafe_position<ResourceModule>(advance(rows,count*size_of<ResourceModule>()))=row.module;
-            count+=1u64;
-        }
-        index+=1u64;
-    }
-    return ResourceModules(rows,count);
 }
 
 ResourceIssue resource_issue(ResourceInput input,ResourceStatus status) on cpu {
@@ -354,8 +333,9 @@ extern "C" GeneratedResourceObject generate_object(address modules, u64 module_c
     u64 rels_off = defs_off + def_cap * size_of<GeneratedResourceDefinition>();
     u64 data_off = rels_off + rel_cap * size_of<GeneratedResourceRelocation>();
     u64 names_off = data_off + planned.data + planned.text;
-    address storage = calloc(1u64, names_off + name_bytes);
-    if (storage == address()) { abort(); }
+    u64 total = names_off + name_bytes;
+    address storage = alloc_zeroed(total == 0u64 ? 1u64 : total);
+    if (storage == address()) { abort_memory(); }
 
     GeneratedBuilder builder = GeneratedBuilder(
         storage, advance(storage, defs_off), advance(storage, rels_off),
@@ -369,7 +349,7 @@ extern "C" GeneratedResourceObject generate_object(address modules, u64 module_c
 }
 
 extern "C" void release_generated_object(address storage) on cpu {
-    if (storage != address()) { free(storage); }
+    if (storage != address()) { free_bytes(storage); }
 }
 
 struct CoffResources {
@@ -397,8 +377,8 @@ BindingBytes coff_resource_name(address owner,ResourceName name) on cpu {
 }
 
 extern "C" address coff_resource_section(address owner,BindingBytes name,u64 bytes,u32 flags) on cpu {
-    address payload=calloc(1u64,bytes);
-    if(payload==address()){abort();}
+    address payload=alloc_zeroed(bytes==0u64 ? 1u64 : bytes);
+    if(payload==address()){abort_memory();}
     BindingBytes stored=coff_resource_name(owner,ResourceName(name,BindingBytes(address(),0u64)));
     let relocations=unsafe_position<CoffResources>(owner).relocations;
     unsafe_position<CoffResources>(owner).section=CoffSection(stored.bytes,stored.length,bytes,u64(flags),
@@ -461,12 +441,11 @@ CoffResources coff_resources(ResourceInput input) on cpu {
         0u64,0u64,0u64,0u64,BindingBytes(address(),0u64));
 }
 
-extern "C" ResourceCoff encode_object(ResourceFeed feed) on cpu requires nonzero(feed.row) {
+extern "C" ResourceCoff encode_object(address modules,u64 module_count) on cpu {
     let empty=BindingBytes(address(),0u64);
     ResourceCoff result=ResourceCoff(empty,ResourceIssue(0u64,empty),0);
-    let rows=collect_modules(feed);
-    if(rows.count!=0u64){
-        let input=ResourceInput(rows.rows,rows.count,address(),0u64,address(),0u64,empty,empty,0u64,0u64,0u64);
+    if(module_count!=0u64){
+        let input=ResourceInput(modules,module_count,address(),0u64,address(),0u64,empty,empty,0u64,0u64,0u64);
         CoffResources output=coff_resources(input);
         let context=address_of(output);
         let host=ResourceHost(context,c_function(coff_resource_section),c_function(coff_resource_definition),
@@ -481,11 +460,10 @@ extern "C" ResourceCoff encode_object(ResourceFeed feed) on cpu requires nonzero
             result.coff=with_output(source,CoffWork(context,c_function(write_resource_coff),address()));
             result.bytes=output.bytes;
         }
-        free(output.section.body);
-        free(output.definitions);
+        free_bytes(output.section.body);
+        free_bytes(output.definitions);
     }
-    free(rows.rows);
     return result;
 }
 
-extern "C" void release_object(address data) on cpu { free(data); }
+extern "C" void release_object(address data) on cpu { free_bytes(data); }

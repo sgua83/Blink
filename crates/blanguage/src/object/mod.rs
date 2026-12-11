@@ -1,6 +1,6 @@
 //! 编译完成的 Windows x64 COFF 目标文件；机器码、重定位及运行库依赖在编译阶段确定。
 mod coff;
-pub(crate) use coff::{CoffEncoded, CoffError, NativeImports};
+pub(crate) use coff::{CoffError, NativeArchiveStatus};
 pub(crate) mod stack {
     pub(crate) use super::coff::stack_report::{report, report_selected};
 }
@@ -227,15 +227,6 @@ impl Object {
             out.insert(unsafe { row.name.as_str() }.to_owned(), kind);
         }
         out
-    }
-
-    pub(crate) fn library_bindings(&self) -> (&str, &str, &str) {
-        let hdr = self.header();
-        if hdr.kind == 1 {
-            unsafe { (hdr.header.as_str(), hdr.binding.as_str(), hdr.prefix.as_str()) }
-        } else {
-            ("", "", "")
-        }
     }
 
     pub(crate) fn symbols(&self) -> &[ObjSymbol] {

@@ -68,12 +68,11 @@ l	s	object_read	bootstrap/object_read.b	bindings;coff_read;metadata_read;names;b
 l	s	combine	bootstrap/combine.b	native_select;coff_write;coff_format;coff;bindings;host_file	
 l	s	pe	bootstrap/pe.b	coff_read;combine	
 l	s	native_import	bootstrap/native_import.b	archive;bindings;names;coff;coff_format;coff_write;host_file;object_read;unicode_scalar;path_core	
-l	s	native_resources	bootstrap/native_resources.b	bindings;coff;metadata;names;coff_format;coff_write	
+l	s	native_resources	bootstrap/native_resources.b	bindings;coff;metadata;names;coff_format;coff_write;native_rows	
 l	s	artifact_encoding	bootstrap/artifact_encoding.b	artifact_buffer;bindings;text_core	
 l	s	native_select	bootstrap/native_select.b	build_digest	
 l	s	entry_contracts	bootstrap/entry_contracts.b	bindings;native_select;ordered_tree;value_wire	
 l	s	runtime_report	bootstrap/runtime_report.b	host_file;path_core;plugin_dependencies;plugin_json;plugin_package;plugin_paths	
-l	s	msvc_link	bootstrap/msvc_link.b	artifact_encoding;bindings;export_output;host_file;host_sdk;metadata;names;native_select;native_resources;path_core	
 l	s	export_output	bootstrap/export_output.b	host_file;path_core	
 l	s	command_arguments	bootstrap/command_arguments.b	process_core	is_token<2>;is_token<3>;is_token<4>;is_token<5>;is_token<6>;is_token<7>;is_token<8>;is_token<9>;is_token<10>;is_token<14>;is_token<16>;is_token<21>
 l	s	build_digest	bootstrap/build_digest.b	text_core	
@@ -110,6 +109,7 @@ l	s	object_store	bootstrap/object_store.b	native_rows;bindings;coff_format;metad
 l	s	object_encode	bootstrap/object_encode.b	native_rows;bindings;coff_format;coff;coff_write;metadata;host_file;object_store	
 l	s	object_restore	bootstrap/object_restore.b	native_rows;bindings;coff_read;metadata_read;object_read;object_store	
 l	s	object_link	bootstrap/object_link.b	native_rows;bindings;coff;native_select;native_resources;combine;stack_report;object_store	
+l	s	msvc_link	bootstrap/msvc_link.b	bindings;coff_write;combine;host_file;host_sdk;metadata;names;native_import;native_resources;native_rows;native_select;object_store;path_core;pe	
 l	s	module_code_link	bootstrap/module_code_link.b	combine;module_code_store	
 c	s	lexer	bootstrap/lexer.b		
 c	s	ast_storage	bootstrap/ast_storage.b		

@@ -40,6 +40,17 @@ extern "C" handle CreateEventW(address attributes,i32 manual_reset,i32 initial,a
 extern "C" i32 SetEvent(handle event) on cpu
     from "KERNEL32.dll";
 
+extern "C" i32 MultiByteToWideChar(u32 page,u32 flags,address bytes,i32 length,address output,i32 size) on cpu
+    from "KERNEL32.dll";
+extern "C" i32 WideCharToMultiByte(u32 page,u32 flags,address text,i32 units,address output,i32 length,
+    address default_char,address used_default) on cpu
+    from "KERNEL32.dll";
+extern "C" u32 GetTempPathW(u32 capacity,address output) on cpu
+    from "KERNEL32.dll";
+extern "C" i32 RegGetValueW(handle key,address subkey,address value,u32 flags,
+    address type_output,address data,inout u32 size) on cpu
+    from "ADVAPI32.dll";
+
 struct SRWLock { address state; };
 
 extern "C" void InitializeSRWLock(write SRWLock lock) on cpu

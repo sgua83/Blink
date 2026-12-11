@@ -175,7 +175,7 @@ void add_import_if_absent(address obj, BindingBytes name) on cpu {
     object_store_add_import(obj, name, BindingBytes(address(), 0u64));
 }
 
-extern "C" ResourceObjectOut object_store_from_resources(
+ResourceObjectOut build_resource_object(
     address modules, u64 module_count, ResourceRoot root
 ) on cpu {
     GeneratedResourceObject gen = generate_object(modules, module_count, root);
@@ -256,4 +256,33 @@ extern "C" ResourceObjectOut object_store_from_resources(
 
     release_generated_object(gen.storage);
     return ResourceObjectOut(obj, ResourceIssue(0u64, empty));
+}
+
+extern "C" ResourceObjectOut object_store_bind_active_resources(
+    address handles, u64 handle_count, read SelectView view, SelectResource request,
+    BindingBytes abi, BindingBytes runtime_library
+) on cpu {
+    address modules = handle_count > 0u64 ? obj_must_alloc_bytes(handle_count * size_of<ResourceModule>()) : address();
+    u64 module_count = 0u64;
+    u64 i = 0u64;
+    while (i < handle_count) {
+        SelectObject obj_row = unsafe_position<SelectObject>(obj_row_ptr(view.objects, i, size_of<SelectObject>()));
+        if (obj_row.active_archive != 0u64) {
+            address handle = unsafe_position<address>(obj_row_ptr(handles, i, size_of<address>()));
+            ResourceRow row = object_store_resource_row(handle);
+            if (row.present != 0u64) {
+                unsafe_position<ResourceModule>(obj_row_ptr(modules, module_count, size_of<ResourceModule>())) = row.module;
+                module_count += 1u64;
+            }
+        }
+        i += 1u64;
+    }
+    ResourceRoot root = ResourceRoot(
+        request.locals, usize(request.local_count),
+        request.runtime, usize(request.runtime_count),
+        abi, runtime_library, request.types, request.programs
+    );
+    ResourceObjectOut out = build_resource_object(modules, module_count, root);
+    free_bytes(modules);
+    return out;
 }

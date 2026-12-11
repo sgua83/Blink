@@ -3,9 +3,9 @@ use std::marker::PhantomData;
 pub use crate::object::host_archive;
 use crate::{
     native::{CoffRelocationStatus, ModuleCode, ModuleName},
-    object::{CoffEncoded, Input, Library, NativeImports, Object, ObjectBytes, ReadMode, stack},
+    object::{Input, Library, Object, ObjectBytes, ReadMode, stack},
 };
-use std::{collections::BTreeMap, ffi::c_void, path::Path, ptr::NonNull};
+use std::{ffi::c_void, path::Path, ptr::NonNull};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub fn link(input: &Path, output: &Path) -> Result<()> {
     link_inputs(&[input], output)
@@ -178,27 +178,12 @@ impl<'a> Selection<'a> {
         }
     }
 
-    fn exports(&self, index: usize) -> &[ExportView] {
-        let row = self.row(index);
-        unsafe { row_slice(self.product.view.exports, row.export_start, row.export_count) }
-    }
-
-    fn library_bindings(&self, index: usize) -> (&str, &str, &str) {
-        self.object(index).library_bindings()
-    }
-
     fn project(&self) -> Result<LinkProjection> {
         let projection = unsafe { project_selection(&self.product) };
         if projection.storage.is_null() && self.len() != 0 {
             return Err("无法分配COFF节组合工作区".into());
         }
         Ok(projection)
-    }
-
-    fn encode_coff<'selected>(&'selected self, index: usize, imports: &mut NativeImports<'selected>) -> Result<crate::file_bytes::FileBytes> {
-        let encoded = unsafe { encode_selected_coff(&self.product.view, index as u64, imports.slot()) };
-        encoded.error.check()?;
-        Ok(encoded.bytes)
     }
 }
 
@@ -304,45 +289,19 @@ use windows_output::link_objects;
 mod windows_output {
     use super::*;
     use crate::{
-        file_bytes::{FileBytes, HostFilePart, HostWriteResult, InstalledSdk, ProcessOutput, host_path},
-        object::CoffError,
+        file_bytes::{HostWriteResult, InstalledSdk, ProcessOutput, host_path},
+        object::NativeArchiveStatus,
         file_bytes::paths::{UnitSpan, absolute},
     };
     use std::{ffi::c_void, io, ptr};
 
     #[repr(C)]
-    struct LinkBindings { header: HostFilePart, rust: HostFilePart, prefix: HostFilePart }
-
-    #[repr(C)]
     struct LinkRequest {
         path: UnitSpan,
         parent: UnitSpan,
-        plan: EntryPlan,
-        bindings: LinkBindings,
-        objects: usize,
-    }
-
-    #[repr(C)]
-    struct LinkArchive { bytes: HostFilePart, libraries: usize, exports: usize }
-
-
-    #[repr(u32)]
-    #[allow(dead_code)]
-    enum LinkInputKind { Archive, Code, Imports, Resources }
-
-    #[repr(C)]
-    struct LinkInput { bytes: HostFilePart, failed: u32 }
-
-    #[repr(C)]
-    struct LinkCallbacks {
-        context: *mut c_void,
-        archive: unsafe extern "C" fn(*const c_void, usize) -> LinkArchive,
-        name: unsafe extern "C" fn(*const c_void, usize, bool, usize) -> HostFilePart,
-        resource: unsafe extern "C" fn(*const c_void, usize) -> ResourceRow,
-        input: unsafe extern "C" fn(*mut c_void, LinkInputKind, usize) -> LinkInput,
-        consumed: unsafe extern "C" fn(*mut c_void),
-        sdk: unsafe extern "C" fn(*mut c_void) -> UnitSpan,
-        pe: unsafe extern "C" fn(*mut c_void, u64) -> HostFilePart,
+        sdk: UnitSpan,
+        handles: *const *mut c_void,
+        runtime_library: ImportBytes,
     }
 
     #[repr(u32)]
@@ -358,7 +317,7 @@ mod windows_output {
 
     #[repr(u32)]
     #[allow(dead_code)]
-    enum LinkFailure { None, Native, MissingArchive, LibraryName, NoProduct, MissingProgramFiles }
+    enum LinkFailure { None, Native, MissingArchive, LibraryName, NoProduct, MissingProgramFiles, MissingSdkRoot }
 
     #[repr(C)]
     struct HostWide { data: *const u16, first: u32, units: u32, status: i32 }
@@ -387,13 +346,17 @@ mod windows_output {
         written: HostWriteResult,
         process: ProcessOutput,
         diagnostic: HostWide,
+        combine: CombineIssue,
+        pe_error: u64,
+        reloc_status: CoffRelocationStatus,
+        reloc_kind: u32,
         cleanup: u32,
         failure: MsvcFailure,
         status: u32,
         discovery: MsvcDiscovery,
         output: LinkFailure,
         resources: ResourceIssue,
-        coff: CoffError,
+        archive: NativeArchiveStatus,
     }
 
     fn invalid_tool_name() -> io::Error {
@@ -402,14 +365,27 @@ mod windows_output {
 
     impl LinkResult {
         fn into_result(self, path: &Path) -> Result<()> {
+            self.combine.result()?;
+            match self.pe_error {
+                0 => {}
+                1 => return Err("PE映像或节目录超出格式范围".into()),
+                2 => return Err("重定位引用未知节".into()),
+                3 => return Err("无法分配PE链接工作区或输出缓冲".into()),
+                4 => return Err("应用目标文件缺少展开信息".into()),
+                code => return Err(format!("PE格式生成失败 {code}").into()),
+            }
+            self.reloc_status.result(self.reloc_kind)?;
             self.resources.result()?;
-            self.coff.check()?;
+            self.archive.check()?;
             self.written.into_result()?;
             match self.output {
                 LinkFailure::None => return Ok(()),
                 LinkFailure::MissingArchive => return Err("DLL 目标文件没有静态目标库".into()),
                 LinkFailure::LibraryName => return Err("DLL 文件名不是 UTF-8".into()),
                 LinkFailure::MissingProgramFiles => return Err("缺少 Windows ProgramFiles(x86)".into()),
+                LinkFailure::MissingSdkRoot => {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "没有找到安装工具所属的 SDK 根").into());
+                }
                 LinkFailure::NoProduct => unreachable!(),
                 LinkFailure::Native => {}
             }
@@ -457,108 +433,11 @@ mod windows_output {
         }
     }
 
-    struct Link<'a, 'code> {
-        selected: &'a Selection<'code>,
-        sdk: Option<InstalledSdk>,
-        imports: NativeImports<'a>,
-        bytes: Option<FileBytes>,
-        error: Result<()>,
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.msvc_link::deliver_link_output"]
-        fn deliver_link_output(request: LinkRequest, host: LinkCallbacks) -> LinkResult;
+        fn deliver_link_output(request: LinkRequest, product: &SelectionProduct) -> LinkResult;
         #[link_name = "bootstrap.host_sdk::release_host_wide"]
         fn release_host_wide(data: *const u16) -> i32;
-    }
-
-    unsafe extern "C" fn link_archive(context: *const c_void, index: usize) -> LinkArchive {
-        let link = unsafe { &*context.cast::<Link<'_, '_>>() };
-        if !link.selected.keep_archive(index) {
-            return LinkArchive { bytes: HostFilePart::absent(), libraries: 0, exports: 0 };
-        }
-        let hdr = link.selected.object(index).header();
-        if hdr.has_archive == 0 {
-            return LinkArchive { bytes: HostFilePart::absent(), libraries: 0, exports: 0 };
-        }
-        LinkArchive {
-            bytes: unsafe { hdr.archive_bytes.as_bytes() }.into(),
-            libraries: hdr.library_count as usize,
-            exports: link.selected.exports(index).len(),
-        }
-    }
-
-    unsafe extern "C" fn link_name(context: *const c_void, index: usize, exports: bool, slot: usize) -> HostFilePart {
-        let link = unsafe { &*context.cast::<Link<'_, '_>>() };
-        if exports {
-            text(&link.selected.exports(index)[slot].name).as_bytes().into()
-        } else {
-            unsafe { link.selected.object(index).archive_libraries()[slot].as_bytes() }.into()
-        }
-    }
-
-    unsafe extern "C" fn link_resource(context: *const c_void, index: usize) -> ResourceRow {
-        let link = unsafe { &*context.cast::<Link<'_, '_>>() };
-        if !link.selected.keep_archive(index) {
-            return ResourceRow::EMPTY;
-        }
-        unsafe { object_store_resource_row(link.selected.object(index).handle()) }
-    }
-
-    impl Link<'_, '_> {
-        fn encode(&mut self, kind: LinkInputKind, index: usize) -> Result<Option<FileBytes>> {
-            Ok(match kind {
-                LinkInputKind::Archive | LinkInputKind::Resources => unreachable!("B owns these link inputs"),
-                LinkInputKind::Code => Some(self.selected.encode_coff(index, &mut self.imports)?),
-                LinkInputKind::Imports => {
-                    if self.imports.is_empty() { return Ok(None); }
-                    Some(std::mem::take(&mut self.imports).archive()?)
-                }
-            })
-        }
-    }
-
-    unsafe extern "C" fn link_input(context: *mut c_void, kind: LinkInputKind, index: usize) -> LinkInput {
-        let link = unsafe { &mut *context.cast::<Link<'_, '_>>() };
-        link.bytes = None;
-        match link.encode(kind, index) {
-            Ok(Some(bytes)) => {
-                let bytes = link.bytes.insert(bytes);
-                LinkInput { bytes: (&bytes[..]).into(), failed: 0 }
-            }
-            Ok(None) => LinkInput { bytes: HostFilePart::absent(), failed: 0 },
-            Err(error) => {
-                link.error = Err(error);
-                LinkInput { bytes: HostFilePart::absent(), failed: 1 }
-            }
-        }
-    }
-
-    unsafe extern "C" fn release_input(context: *mut c_void) {
-        unsafe { &mut *context.cast::<Link<'_, '_>>() }.bytes = None;
-    }
-
-    unsafe extern "C" fn open_sdk(context: *mut c_void) -> UnitSpan {
-        let link = unsafe { &mut *context.cast::<Link<'_, '_>>() };
-        if let Some(sdk) = &link.sdk {
-            return UnitSpan::of(sdk.root());
-        }
-        match InstalledSdk::open() {
-            Ok(sdk) => UnitSpan::of(link.sdk.insert(sdk).root()),
-            Err(error) => {
-                link.error = Err(error.into());
-                UnitSpan::absent()
-            }
-        }
-    }
-
-    unsafe extern "C" fn link_pe(context: *mut c_void, reserve: u64) -> HostFilePart {
-        let link = unsafe { &mut *context.cast::<Link<'_, '_>>() };
-        let image = link.selected.project().and_then(|physical| link_pe_image(physical.source, reserve));
-        match image {
-            Ok(bytes) => (&link.bytes.insert(bytes)[..]).into(),
-            Err(error) => { link.error = Err(error); HostFilePart::absent() }
-        }
     }
 
     fn runtime_libraries(sdk: &InstalledSdk) -> Result<Vec<String>> {
@@ -600,25 +479,15 @@ mod windows_output {
         let output = absolute(path)?;
         let path = host_path(&output)?;
         let parent = host_path(output.parent().unwrap())?;
-        let (header, rust, prefix) = selected.library_bindings(0);
+        let handles: Vec<*mut c_void> = selected.sources.iter().map(|source| source.object().handle()).collect();
         let request = LinkRequest {
-            path: UnitSpan::terminated(&path), parent: UnitSpan::terminated(&parent),
-            plan: selected.plan(), objects: selected.len(),
-            bindings: LinkBindings {
-                header: header.as_bytes().into(), rust: rust.as_bytes().into(), prefix: prefix.as_bytes().into(),
-            },
+            path: UnitSpan::terminated(&path),
+            parent: UnitSpan::terminated(&parent),
+            sdk: sdk.as_ref().map_or_else(UnitSpan::absent, |sdk| UnitSpan::of(sdk.root())),
+            handles: handles.as_ptr(),
+            runtime_library: ImportBytes::new(crate::resource::RUNTIME_LIBRARY),
         };
-        let mut link = Link {
-            selected: &selected, sdk, imports: NativeImports::default(),
-            bytes: None, error: Ok(()),
-        };
-        let result = unsafe { deliver_link_output(request, LinkCallbacks {
-            context: ptr::from_mut(&mut link).cast(), archive: link_archive, name: link_name,
-            resource: link_resource, input: link_input, consumed: release_input,
-            sdk: open_sdk, pe: link_pe,
-        }) };
-        link.error?;
-        result.into_result(&output)
+        unsafe { deliver_link_output(request, &selected.product) }.into_result(&output)
     }
 }
 
@@ -688,23 +557,11 @@ struct CombinedModuleCode {
     module_code: *mut c_void,
 }
 
-#[repr(C)]
-struct PeWriteResult {
-    bytes: crate::file_bytes::FileBytes,
-    error: u64,
-    status: CoffRelocationStatus,
-    kind: u32,
-}
-#[repr(C)]
-struct PeCombination { issue: CombineIssue, written: PeWriteResult }
-
 unsafe extern "C" {
     #[link_name = "bootstrap.module_code_link::module_code_combine"]
     fn module_code_combine(source: CombineSource, local: *const ModuleName<'_>, count: usize) -> CombinedModuleCode;
     #[link_name = "bootstrap.combine::release"]
     fn release_projection(storage: *mut c_void);
-    #[link_name = "bootstrap.pe::link_objects"]
-    fn write_pe(source: CombineSource, stack_reserve: u64) -> PeCombination;
 }
 
 #[repr(C)]
@@ -722,21 +579,6 @@ fn combine_module(source: CombineSource, local: &[ModuleName<'_>]) -> Result<Mod
     owned.issue.result()?;
     let handle = std::ptr::NonNull::new(owned.module_code).expect("B module_code_combine returned null");
     Ok(unsafe { ModuleCode::from_handle(handle) })
-}
-
-fn link_pe_image(source: CombineSource, stack_reserve: u64) -> Result<crate::file_bytes::FileBytes> {
-    let PeCombination { issue, written } = unsafe { write_pe(source, stack_reserve) };
-    issue.result()?;
-    match written.error {
-        0 => {}
-        1 => return Err("PE映像或节目录超出格式范围".into()),
-        2 => return Err("重定位引用未知节".into()),
-        3 => return Err("无法分配PE链接工作区或输出缓冲".into()),
-        4 => return Err("应用目标文件缺少展开信息".into()),
-        code => return Err(format!("PE格式生成失败 {code}").into()),
-    }
-    written.status.result(written.kind)?;
-    Ok(written.bytes)
 }
 
 #[derive(Clone, Copy)]
@@ -762,40 +604,10 @@ impl ImportBytes {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub(super) struct ResourceModule { prefix: ImportBytes, abi: ImportBytes, types: u64, programs: u64 }
-
-#[derive(Clone, Copy)]
-#[repr(C)]
 pub(super) struct ResourceLocal { pub(super) slot: ImportBytes, pub(super) name: ImportBytes }
 
 #[repr(C)]
 pub(super) struct ResourceRuntime { pub(super) name: ImportBytes, pub(super) used: u64 }
-
-#[repr(C)]
-struct ResourceRow { module: ResourceModule, present: u64 }
-
-impl ResourceRow {
-    const EMPTY: Self = Self {
-        module: ResourceModule {
-            prefix: ImportBytes { bytes: std::ptr::null(), length: 0 },
-            abi: ImportBytes { bytes: std::ptr::null(), length: 0 },
-            types: 0, programs: 0,
-        },
-        present: 0,
-    };
-}
-
-#[repr(C)]
-struct ResourceRoot {
-    locals: *const ResourceLocal,
-    local_count: usize,
-    runtime: *const ResourceRuntime,
-    runtime_count: usize,
-    abi: ImportBytes,
-    runtime_library: ImportBytes,
-    types: u64,
-    programs: u64,
-}
 
 #[repr(C)]
 struct ResourceIssue { error: u64, prefix: ImportBytes }
@@ -821,28 +633,15 @@ struct ResourceObjectOut {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.object_store::object_store_resource_row"]
-    fn object_store_resource_row(obj: *mut c_void) -> ResourceRow;
     #[link_name = "bootstrap.object_link::object_store_describe_select"]
     fn object_store_describe_select(obj: *mut c_void, source_index: u64, is_borrowed: u32, stack_output: u32) -> ObjectView;
     #[link_name = "bootstrap.object_link::object_store_write_select_rows"]
     fn object_store_write_select_rows(obj: *mut c_void, index: u64, row: &ObjectView, view: &View, discard_body: u32);
-    #[link_name = "bootstrap.object_link::object_store_from_resources"]
-    fn object_store_from_resources(modules: *const ResourceModule, count: u64, root: ResourceRoot) -> ResourceObjectOut;
-}
-
-fn resource_object(
-    modules: &[ResourceModule], types: u64, programs: u64,
-    runtime: &[ResourceRuntime], locals: &[ResourceLocal],
-) -> Result<Option<Object>> {
-    let root = ResourceRoot {
-        locals: locals.as_ptr(), local_count: locals.len(), runtime: runtime.as_ptr(), runtime_count: runtime.len(),
-        abi: ImportBytes::borrow(crate::resource::ABI), runtime_library: ImportBytes::new(crate::resource::RUNTIME_LIBRARY),
-        types, programs,
-    };
-    let out = unsafe { object_store_from_resources(modules.as_ptr(), modules.len() as u64, root) };
-    out.issue.result()?;
-    Ok(NonNull::new(out.object).map(|handle| unsafe { Object::from_handle(handle, None) }))
+    #[link_name = "bootstrap.object_link::object_store_bind_active_resources"]
+    fn object_store_bind_active_resources(
+        handles: *const *mut c_void, handle_count: u64, view: &View, request: ResourceRequest,
+        abi: ImportBytes, runtime_library: ImportBytes,
+    ) -> ResourceObjectOut;
 }
 
 #[derive(Clone,Copy)]#[repr(C)]
@@ -860,8 +659,6 @@ struct RelocationView {kind:u64,section:u64,name:ImportBytes,dll:ImportBytes,rew
 struct SymbolView {name:ImportBytes,contract:ImportBytes,owner:u64,section:u64,keep:u64,value:u64,function:u64}
 #[derive(Clone,Copy)]#[repr(C)]
 struct ImportView {name:ImportBytes,contract:ImportBytes}
-#[derive(Clone,Copy)]#[repr(C)]
-struct ExportView {name:ImportBytes,keep:u64}
 #[derive(Clone,Copy)]#[repr(C)]
 struct FrameView {section:u64,present:u64,keep:u64,mapping:u64,start:u64,original:*const c_void}
 #[repr(C)]
@@ -950,7 +747,7 @@ fn bind_wire_root_contracts<'a>(names: &[ModuleName<'a>], contracts: &'a [u8]) -
 struct View {
     objects:*mut ObjectView,object_count:u64,sections:*mut SectionView,section_count:u64,
     relocations:*mut RelocationView,symbols:*mut SymbolView,symbol_count:u64,imports:*mut ImportView,
-    exports:*mut ExportView,code:*mut ImportBytes,frames:*mut FrameView,
+    exports:*mut c_void,code:*mut ImportBytes,frames:*mut FrameView,
     runtime:*mut ResourceRuntime,runtime_count:u64,library_count:u64,
 }
 #[derive(Clone,Copy)]#[repr(C)]
@@ -998,8 +795,6 @@ unsafe extern "C" {
     fn retain_selection(view: &mut View);
     #[link_name = "bootstrap.combine::project_selection"]
     fn project_selection(product: &SelectionProduct) -> LinkProjection;
-    #[link_name = "bootstrap.combine::encode_selected_coff"]
-    fn encode_selected_coff(view: &View, index: u64, imports: *mut c_void) -> CoffEncoded;
 }
 fn borrowed(bytes:&[u8])->ImportBytes {ImportBytes{bytes:bytes.as_ptr(),length:bytes.len() as u64}}
 fn text(bytes: &ImportBytes) -> &str { unsafe { bytes.text() } }
@@ -1051,11 +846,6 @@ unsafe extern "C" fn runtime_name(_: *const c_void, index: u64) -> ImportBytes {
     ImportBytes::new(crate::resource::MODULE_RUNTIME_SYMBOLS[index as usize])
 }
 
-unsafe fn row_slice<'a, T>(rows: *const T, start: u64, count: u64) -> &'a [T] {
-    if count == 0 { return &[]; }
-    unsafe { std::slice::from_raw_parts(rows.add(start as usize), count as usize) }
-}
-
 unsafe extern "C" fn extract(context: *mut c_void, library: u64, name: ImportBytes) -> AppendStatus {
     let context = unsafe { &mut *context.cast::<Context<'_>>() };
     let result = context.libraries[library as usize].extract(text(&name), context.stack_output);
@@ -1079,21 +869,16 @@ unsafe extern "C" fn binding(
     context: *mut c_void, view: &View, request: ResourceRequest,
 ) -> AppendStatus {
     let context = unsafe { &mut *context.cast::<Context<'_>>() };
-    let runtime = unsafe { std::slice::from_raw_parts(request.runtime, request.runtime_count as usize) };
-    let locals = if request.local_count == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(request.locals, request.local_count as usize) }
+    let handles: Vec<*mut c_void> = context.sources.iter().map(|source| source.object().handle()).collect();
+    let out = unsafe {
+        object_store_bind_active_resources(
+            handles.as_ptr(), handles.len() as u64, view, request,
+            ImportBytes::borrow(crate::resource::ABI), ImportBytes::new(crate::resource::RUNTIME_LIBRARY),
+        )
     };
-    // B activates archives from live sections. Borrow those sources in their original order.
-    let modules: Vec<ResourceModule> = context.sources.iter().enumerate().filter_map(|(index, source)| {
-        if unsafe { (*view.objects.add(index)).active_archive == 0 } {
-            return None;
-        }
-        let row = unsafe { object_store_resource_row(source.object().handle()) };
-        (row.present != 0).then_some(row.module)
-    }).collect();
-    let result = resource_object(&modules, request.types, request.programs, runtime, locals);
+    let result = out.issue.result().map(|()| {
+        NonNull::new(out.object).map(|handle| unsafe { Object::from_handle(handle, None) })
+    });
     context.append_result(result)
 }
 fn entry(inputs: Inputs<'_>, stack_output: bool, discard_body: bool) -> Result<Selection<'_>> {

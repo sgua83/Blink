@@ -18,6 +18,10 @@ struct FindData {
 extern "C" handle FindFirstFileW(address pattern,write FindData data) on cpu
     ensures initialized(data,returned != INVALID_HANDLE_VALUE)
     from "KERNEL32.dll";
+extern "C" handle FindFirstFileExW(address pattern,i32 information,write FindData data,
+    i32 search,address filter,u32 flags) on cpu
+    ensures initialized(data,returned != INVALID_HANDLE_VALUE)
+    from "KERNEL32.dll";
 extern "C" i32 FindNextFileW(handle search,write FindData data) on cpu
     ensures initialized(data,returned != 0) from "KERNEL32.dll";
 extern "C" i32 FindClose(handle search) on cpu from "KERNEL32.dll";

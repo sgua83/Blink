@@ -9,6 +9,7 @@ import bootstrap.archive;
 import bootstrap.object_read;
 import blink.unicode_scalar;
 import blink.windows.path_core;
+import blink.windows.system;
 
 
 
@@ -478,9 +479,6 @@ struct ArchiveFile {
 };
 
 struct ArchiveFiles { address files; u64 count; u64 members; };
-
-extern "C" i32 WideCharToMultiByte(u32 page,u32 flags,address text,i32 units,address output,i32 length,
-    address replacement,address substituted) on cpu from "KERNEL32.dll";
 
 address archive_file_at(address files,u64 index) on cpu {
     return unsafe_address(address_bits(files)+index*size_of<ArchiveFile>());

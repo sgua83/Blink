@@ -26,6 +26,7 @@ extern "C" void object_store_write_select_rows(
     address obj, u64 index, read SelectObject row, read SelectView view, u32 discard_body
 ) on cpu;
 
-extern "C" ResourceObjectOut object_store_from_resources(
-    address modules, u64 module_count, ResourceRoot root
+extern "C" ResourceObjectOut object_store_bind_active_resources(
+    address handles, u64 handle_count, read SelectView view, SelectResource request,
+    BindingBytes abi, BindingBytes runtime_library
 ) on cpu;
