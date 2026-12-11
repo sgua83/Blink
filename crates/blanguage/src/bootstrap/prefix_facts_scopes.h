@@ -33,7 +33,6 @@ struct CallLayout {
     u32 bytes;
     u32 readable_count;
 };
-enum CounterProjection:u32 { Length=0; Swizzle=1; };
 enum CallPrefixKind:u32 { Missing=0; Alias=1; InvalidCounter=2; Member=3; Domain=4; Application=5; };
 enum CounterMemberIssue:u32 { Missing=0; Variant=1; HiddenView=2; UnknownComponent=6; ComponentBounds=7; };
 struct CallPrefix {
@@ -44,17 +43,15 @@ struct CallPrefix {
     CallPrefixKind kind;
     CounterMemberIssue issue;
 };
-struct CallPrefixHost {
-    MemberHost members;
-    cfn<CallLayout,address,Text> ensures memory(read) layout;
-    cfn<u32,address,u32> ensures memory(read) component_offset;
-    cfn<address,address,address,CounterProjection,u32> materialize;
-    cfn<u32,address> ensures memory(read) counter_type;
-};
-CallPrefix impl_bind_call_prefix(Text domain, Text count, Text field, address context, CallPrefixHost host) on cpu
-    requires nonzero(host.layout) requires nonzero(host.component_offset)
-    requires nonzero(host.materialize) requires nonzero(host.counter_type)
-    requires nonzero(host.members.inspect) requires nonzero(host.members.entry);
+extern "C" CallPrefix bind_call_prefix(Text domain, Text count, Text field, address context,
+    MemberHost members,
+    cfn<CallLayout,address,Text> ensures memory(read) layout,
+    cfn<u32,address,u32> ensures memory(read) component_offset,
+    cfn<address,address,address,u32,u32> materialize,
+    cfn<u32,address> ensures memory(read) counter_type) on cpu
+    requires nonzero(layout) requires nonzero(component_offset)
+    requires nonzero(materialize) requires nonzero(counter_type)
+    requires nonzero(members.inspect) requires nonzero(members.entry);
 address impl_push_scope(address parent, u64 outputs, address rows, u64 count,
     cfn<PrefixRow,address,u64> read_row) on cpu requires nonzero(read_row);
 address impl_pop_scope(address scope) on cpu;

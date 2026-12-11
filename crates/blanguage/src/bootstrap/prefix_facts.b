@@ -1,9 +1,5 @@
 module bootstrap.prefix_facts;
 
-extern "C" CallPrefix bind_call_prefix(Text domain, Text count, Text field, address context, CallPrefixHost host) on cpu
-    requires nonzero(host.layout) requires nonzero(host.component_offset)
-    requires nonzero(host.materialize) requires nonzero(host.counter_type)
-    requires nonzero(host.members.inspect) requires nonzero(host.members.entry) { return impl_bind_call_prefix(domain, count, field, context, host); }
 extern "C" address push_scope(address parent, u64 outputs, address rows, u64 count,
     cfn<PrefixRow,address,u64> read_row) on cpu requires nonzero(read_row) { return impl_push_scope(parent, outputs, rows, count, read_row); }
 extern "C" address pop_scope(address scope) on cpu { return impl_pop_scope(scope); }

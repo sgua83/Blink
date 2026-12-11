@@ -30,15 +30,20 @@ CallPrefix call_prefix_status(CallPrefixKind kind) on cpu {
     return CallPrefix(PrefixRow(0u64,0u64,0,0,0,0), address(), address(), Text(address(),0u64),
         kind, CounterMemberIssue::Missing);
 }
-CallPrefix impl_bind_call_prefix(Text domain, Text count, Text field, address context, CallPrefixHost host) on cpu
-    requires nonzero(host.layout) requires nonzero(host.component_offset)
-    requires nonzero(host.materialize) requires nonzero(host.counter_type)
-    requires nonzero(host.members.inspect) requires nonzero(host.members.entry) {
+extern "C" CallPrefix bind_call_prefix(Text domain, Text count, Text field, address context,
+    MemberHost members,
+    cfn<CallLayout,address,Text> ensures memory(read) layout,
+    cfn<u32,address,u32> ensures memory(read) component_offset,
+    cfn<address,address,address,u32,u32> materialize,
+    cfn<u32,address> ensures memory(read) counter_type) on cpu
+    requires nonzero(layout) requires nonzero(component_offset)
+    requires nonzero(materialize) requires nonzero(counter_type)
+    requires nonzero(members.inspect) requires nonzero(members.entry) {
     if (compare_name(NameBytes(domain.bytes,domain.length),NameBytes(count.bytes,count.length)) == 0) {
         return call_prefix_status(CallPrefixKind::Alias);
     }
-    CallLayout data = host.layout(context,domain);
-    CallLayout counter = host.layout(context,count);
+    CallLayout data = layout(context,domain);
+    CallLayout counter = layout(context,count);
     if (data.kind == CallBindingKind::Missing || data.kind != counter.kind) {
         return call_prefix_status(CallPrefixKind::Missing);
     }
@@ -54,14 +59,14 @@ CallPrefix impl_bind_call_prefix(Text domain, Text count, Text field, address co
             end += 1u64;
         }
         Text name = Text(unsafe_address(address_bits(field.bytes)+start),end-start);
-        MemberSelection member = source_member(value,name,host.members);
+        MemberSelection member = source_member(value,name,members);
         if (member.kind == MemberKind::Declared) {
             offset += member.part.offset;
             value = member.part.value;
         } else if (member.kind == MemberKind::Length) {
-            offsets[0] = offset + host.component_offset(value,2);
+            offsets[0] = offset + component_offset(value,2);
             remapped = true;
-            value = host.materialize(context,value,CounterProjection::Length,1);
+            value = materialize(context,value,0,1);
         } else if (member.kind == MemberKind::Swizzle) {
             array<u32,4> projected = array<u32,4>(0,0,0,0);
             for (index in 0..4) {
@@ -70,11 +75,11 @@ CallPrefix impl_bind_call_prefix(Text domain, Text count, Text field, address co
                 // The original member selector has already resolved and bounded each lane.
                 projected[index] = remapped
                     ? unsafe_position<u32>(unsafe_address(address_bits(address_of(offsets[0]))+u64(lane)*4u64))
-                    : offset + host.component_offset(value,lane);
+                    : offset + component_offset(value,lane);
             }
             offsets = projected;
             remapped = true;
-            value = host.materialize(context,value,CounterProjection::Swizzle,member.count);
+            value = materialize(context,value,1,member.count);
         } else {
             CallPrefix result = call_prefix_status(CallPrefixKind::Member);
             result.member_type = value;
@@ -86,10 +91,10 @@ CallPrefix impl_bind_call_prefix(Text domain, Text count, Text field, address co
         start = end + 1u64;
     }
 
-    if (host.counter_type(value) == 0 || counter.readable_count == 0) {
+    if (counter_type(value) == 0 || counter.readable_count == 0) {
         return call_prefix_status(CallPrefixKind::InvalidCounter);
     }
-    u32 word = remapped ? offsets[0] : offset + host.component_offset(value,0);
+    u32 word = remapped ? offsets[0] : offset + component_offset(value,0);
     if (data.kind == CallBindingKind::Domain) {
         CallPrefix result = call_prefix_status(CallPrefixKind::Domain);
         result.row = PrefixRow(data.binding,counter.binding,data.offset,data.bytes,word,1);
