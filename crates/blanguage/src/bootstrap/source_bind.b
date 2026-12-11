@@ -1,5 +1,6 @@
 module bootstrap.source_bind;
 import bootstrap.names;
+import bootstrap.static_uses;
 
 address at(address data, u64 offset) on cpu {
     return unsafe_address(address_bits(data) + offset);
@@ -52,7 +53,7 @@ extern "C" void write_bound_shape(address result,BoundTypeLayout layout,u32 wrap
 extern "C" BindingRequest bind_source(address context,BindingSlot slot,StorageView storage,BindingView bindings,u32 resolved,BindingHost host) on cpu
     requires nonzero(host.contracts.condition) requires nonzero(host.contracts.predicate) requires nonzero(host.contracts.text)
     requires nonzero(host.contracts.interval) requires nonzero(host.contracts.access)
-    requires nonzero(host.check) requires nonzero(host.append_literal) requires nonzero(host.push_contract)
+    requires nonzero(host.append_literal) requires nonzero(host.push_contract)
     requires nonzero(host.construct_fields) requires nonzero(host.clone_actual) requires nonzero(host.put_count)
     requires nonzero(host.descend) requires nonzero(host.finish_child) {
     BindingSlot frame=slot;
@@ -78,8 +79,9 @@ extern "C" BindingRequest bind_source(address context,BindingSlot slot,StorageVi
                             continue;
                         }
                     }
-                    if(cursor.mode!=0&&host.check(context,reference)==0) {
-                        return BindingRequest(2,0u64);
+                    if(cursor.mode!=0&&bindings.count!=0u64) {
+                        UseError checked=check_type(UseContext(storage,bindings),reference,bootstrap.ast_storage::Span(0u64,0u64));
+                        if(checked.code!=0) { return BindingRequest(2,u64(checked.code)); }
                     }
                     cursor.index+=1u64;
                     unsafe_position<BindingCursor>(frame.cursor)=cursor;

@@ -1,6 +1,36 @@
 //! 从声明绑定具体类型与静态值；具体实例沿原入口检查和 IR 执行。
-use crate::{World, ast::*, ir::Ty};
+use crate::{World, ast::*, ir::Ty, names::Bytes as NameBytes};
 use std::{ffi::c_void, marker::PhantomData};
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.generic_diagnostics::format_generic_diagnostic"]
+    fn format_generic_diagnostic(
+        domain: u32, status: u32, name: NameBytes, first_text: NameBytes, second_text: NameBytes,
+        first_value: u32, second_value: u32, context: *mut c_void,
+        emit: unsafe extern "C" fn(*mut c_void, u32, NameBytes),
+    );
+}
+unsafe extern "C" fn record_diagnostic(raw: *mut c_void, code: u32, message: NameBytes) {
+    unsafe { *raw.cast::<(u32, String)>() = (code, message.text().into()); }
+}
+fn generic_error(
+    source: &Source, span: Span, domain: u32, status: u32, name: &str,
+    first_text: &str, second_text: &str, first_value: u32, second_value: u32,
+) -> Diagnostic {
+    let mut out = (0u32, String::new());
+    unsafe {
+        format_generic_diagnostic(
+            domain, status, NameBytes::new(name), NameBytes::new(first_text), NameBytes::new(second_text),
+            first_value, second_value, std::ptr::from_mut(&mut out).cast(), record_diagnostic,
+        );
+    }
+    let code = match out.0 {
+        31 => "B031", 124 => "B124", 226 => "B226", 231 => "B231", 232 => "B232",
+        233 => "B233", 235 => "B235", 238 => "B238", 263 => "B263", 269 => "B269",
+        _ => unreachable!(),
+    };
+    Diagnostic { source: source.clone(), span, code, message: out.1 }
+}
 
 pub(crate) mod source_bind {
     //! B reads the one sealed syntax store and selects the instance's binding.
@@ -19,16 +49,8 @@ pub(crate) mod source_bind {
         stage: u32,
     }
 
-    #[repr(u32)]
-    #[allow(dead_code)]
-    enum BindingStatus {
-        Complete = 0,
-        Shape = 1,
-        Failed = 2,
-    }
-
     #[repr(C)]
-    struct BindingRequest { kind: BindingStatus, reference: u64 }
+    struct BindingRequest { kind: u32, reference: u64 }
 
     #[repr(C)]
     struct BindingSlot {
@@ -91,7 +113,6 @@ pub(crate) mod source_bind {
     struct BindingHost {
         layout: BoundTypeLayout,
         contracts: SourceContractHost,
-        check: unsafe extern "C" fn(*mut c_void, wire::TypeRef) -> u32,
         append_literal: unsafe extern "C" fn(*mut c_void, u32),
         push_contract: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
         construct_fields: unsafe extern "C" fn(*mut c_void, *mut c_void, wire::Text, u32),
@@ -141,7 +162,6 @@ pub(crate) mod source_bind {
         context: (&'a Source, &'a str, &'a crate::names::Imports),
         span: Span,
         frames: Vec<BindingFrame>,
-        error: Option<Diagnostic>,
     }
 
     impl<'a> SourceBinding<'a> {
@@ -149,7 +169,7 @@ pub(crate) mod source_bind {
             source: syntax::SourceView<'a>, bindings: &'a Arc<Bindings>, cursor: BindingCursor,
             context: (&'a Source, &'a str, &'a crate::names::Imports), span: Span,
         ) -> Self {
-            Self { source, bindings, context, span, frames: vec![BindingFrame::new(MaybeUninit::new(cursor))], error: None }
+            Self { source, bindings, context, span, frames: vec![BindingFrame::new(MaybeUninit::new(cursor))] }
         }
 
         fn frame(&mut self) -> *mut BindingFrame {
@@ -170,17 +190,6 @@ pub(crate) mod source_bind {
         }
 
         unsafe fn state<'b>(raw: *mut c_void) -> &'b mut Self { unsafe { &mut *raw.cast() } }
-
-        unsafe extern "C" fn check_type(raw: *mut c_void, reference: wire::TypeRef) -> u32 {
-            let state = unsafe { Self::state(raw) };
-            match state.bindings.check_type(&state.source.node(reference.offset), state.context.0, state.span) {
-                Ok(()) => 1,
-                Err(error) => {
-                    state.error = Some(error);
-                    0
-                }
-            }
-        }
 
         unsafe extern "C" fn append_literal(raw: *mut c_void, value: u32) {
             unsafe { (*Self::state(raw).frame()).arguments.push(GenericArgument::Value(Shape::Literal(value))); }
@@ -229,7 +238,7 @@ pub(crate) mod source_bind {
 
         const HOST: BindingHost = BindingHost {
             layout: BOUND_TYPE_LAYOUT, contracts: SOURCE_CONTRACT_HOST,
-            check: Self::check_type, append_literal: Self::append_literal, push_contract: Self::push_contract,
+            append_literal: Self::append_literal, push_contract: Self::push_contract,
             construct_fields: Self::construct_type_fields, clone_actual: Self::clone_actual, put_count: put_bound_count,
             descend: Self::descend, finish_child: Self::finish_child,
         };
@@ -242,9 +251,9 @@ pub(crate) mod source_bind {
                     bind_source(ptr::from_mut(&mut self).cast(), slot, self.source.storage(), self.bindings.view(), resolved, Self::HOST)
                 };
                 match request.kind {
-                    BindingStatus::Complete => return Ok(self.frames.pop().unwrap()),
-                    BindingStatus::Failed => return Err(self.error.take().unwrap()),
-                    BindingStatus::Shape => {
+                    0 => return Ok(self.frames.pop().unwrap()),
+                    2 => return Err(generic_error(self.context.0, self.span, 3, request.reference as u32, "", "", "", 0, 0)),
+                    _ => {
                         let node = self.source.node(request.reference);
                         let (source, module, imports) = self.context;
                         resolved = unsafe {
@@ -296,10 +305,6 @@ pub(crate) mod source_bind {
     #[repr(u32)]
     enum NamedSetUse { Validate, Match, Enumerate }
 
-    #[allow(dead_code)] // The native B cursor produces these actions.
-    #[repr(u32)]
-    enum NamedSetNeed { Empty, Recursive, Wrapped, Bind, Done }
-
     #[repr(C)]
     struct NamedSetCursor {
         storage: wire::StorageView,
@@ -311,7 +316,7 @@ pub(crate) mod source_bind {
     }
 
     #[repr(C)]
-    struct NamedSetStep { need: NamedSetNeed, matched: u32, member: wire::TypeRef }
+    struct NamedSetStep { need: u32, matched: u32, member: wire::TypeRef }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.type_families::named_set_next"]
@@ -406,12 +411,7 @@ pub(crate) mod source_bind {
                 });
             }
             let key = self.declarations.resolve_type_set(name, module, imports)
-                .ok_or_else(|| Diagnostic {
-                    source: source.clone(),
-                    span,
-                    code: "B233",
-                    message: format!("未知或不明确的类型集合 {name}"),
-                })?;
+                .ok_or_else(|| generic_error(source, span, 1, 0, name, "", "", 0, 0))?;
             unsafe { self.call(self.named_type_set(&key, stack, usage)).await }
         }
 
@@ -437,10 +437,8 @@ pub(crate) mod source_bind {
             loop {
                 let step = unsafe { named_set_next(&mut cursor, stack, identity) };
                 match step.need {
-                    NamedSetNeed::Empty => return source.fail(span, "B233", "类型集合至少需要一个具体成员类型"),
-                    NamedSetNeed::Recursive => return source.fail(span, "B233", format!("类型集合与记录约束递归引用 {key}")),
-                    NamedSetNeed::Wrapped => return source.fail(span, "B233", "类型集合成员必须是普通值类型，不能直接是资源包装"),
-                    NamedSetNeed::Bind => {
+                    0..=2 => return Err(generic_error(source, span, 1, step.need + 1, key, "", "", 0, 0)),
+                    3 => {
                         let member = set.child(step.member.offset);
                         let bindings = bindings.get_or_insert_with(|| std::sync::Arc::new(crate::generics::Bindings::default()));
                         let member = unsafe { self.call(bindings.type_name(self, &member, (source, module, imports), span)).await }?;
@@ -451,7 +449,7 @@ pub(crate) mod source_bind {
                             output.push(TypeArgument { name: ty.name, syntax });
                         }
                     }
-                    NamedSetNeed::Done => return Ok(step.matched != 0),
+                    _ => return Ok(step.matched != 0),
                 }
             }
         }
@@ -565,7 +563,7 @@ mod instance {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct Failure {
-        problem: Problem,
+        problem: u32,
         name: NameBytes,
         actual: *const c_void,
         first: u32,
@@ -742,47 +740,6 @@ mod instance {
     }
 
     #[derive(Clone, Copy)]
-    #[repr(u32)]
-    enum Problem {
-        GenericArguments,
-        TypePosition,
-        TypeWrapped,
-        ExplicitFamily,
-        Resource,
-        MissingType,
-        ConstShape,
-        RepeatCount,
-        MissingValue,
-        ValueDomain,
-        ViewExpected,
-        TypeParameterArguments,
-        InferredFamily,
-        TypeMismatch,
-        CfnType,
-        CfnArity,
-        CfnTypeArgument,
-        CfnAccess,
-        CfnPosition,
-        ResultType,
-        ResultTypeArgument,
-        ArrayType,
-        ArrayElement,
-        ArrayArity,
-        RecordType,
-        RecordTypeArgument,
-        DatasetCount,
-        CfnValue,
-        CfnValueArity,
-        ResultValue,
-        ArrayValue,
-        ArrayCount,
-        RecordValue,
-        RecordConstConflict,
-        UnknownRecordType,
-        UnknownRecordValue,
-    }
-
-    #[derive(Clone, Copy)]
     struct Context<'a> {
         world: &'a World,
         callee: &'a Arc<Definition>,
@@ -818,113 +775,11 @@ mod instance {
     unsafe fn semantic<'a>(value: SemanticInfo) -> &'a TypeName {
         unsafe { &*value.value.cast() }
     }
-    unsafe fn text<'a>(value: NameBytes) -> &'a str {
-        unsafe {
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-                value.bytes,
-                value.length as usize,
-            ))
-        }
-    }
-    fn optional(value: Option<u32>) -> wire::Optional<u32> {
-        wire::Optional {
-            present: u32::from(value.is_some()),
-            value: value.unwrap_or(0),
-        }
-    }
     fn diagnostic(f: &Frame<'_, '_>, failure: Failure) -> Diagnostic {
-        let Failure { problem, name, actual, first, second } = failure;
-        let name = unsafe { text(name) };
-        let (code, message): (&'static str, String) = match problem {
-            Problem::UnknownRecordType => ("B031", format!("未知或不明确的记录类型 {name}")),
-            Problem::UnknownRecordValue => ("B031", format!("未知记录 {name}")),
-            Problem::GenericArguments => (
-                "B235",
-                "泛型实参必须完整给出，或只给全部 const 实参并推导类型".into(),
-            ),
-            Problem::TypePosition => ("B231", "此泛型位置需要普通值类型".into()),
-            Problem::TypeWrapped => ("B231", "类型实参不能直接是资源包装".into()),
-            Problem::ExplicitFamily => (
-                "B231",
-                format!(
-                    "类型 {} 不属于参数 {name} 的允许集合",
-                    f.current.as_ref().unwrap().name
-                ),
-            ),
-            Problem::Resource => ("B231", "资源句柄不能用于普通值类型参数推导".into()),
-            Problem::MissingType => (
-                "B231",
-                format!("无法推导类型参数 {name}，请显式指定全部类型实参"),
-            ),
-            Problem::ConstShape => ("B235", "const 实参需要 u32 编译期表达式".into()),
-            Problem::RepeatCount => ("B235", "const 参数的重复静态推导不一致".into()),
-            Problem::MissingValue => (
-                "B235",
-                format!("const 参数 {name} 无法从静态形状或名义类型推导，请显式指定"),
-            ),
-            Problem::ValueDomain => (
-                "B235",
-                format!("const 实参 {first} 不属于 {name} 的允许值域"),
-            ),
-            Problem::ViewExpected => ("B231", "view 类型参数需要不可变 view 实参或位置".into()),
-            Problem::TypeParameterArguments => {
-                ("B232", "类型参数已代表完整类型，不能再附加实参".into())
-            }
-            Problem::InferredFamily => (
-                "B231",
-                format!(
-                    "类型 {} 不满足参数 {name} 的普通值类型或有限集合约束",
-                    unsafe { ty(actual) }.name
-                ),
-            ),
-            Problem::TypeMismatch => (
-                "B124",
-                format!(
-                    "类型不匹配：需要 {}，实际为 {}",
-                    f.current.as_ref().unwrap().name,
-                    unsafe { ty(actual) }.name
-                ),
-            ),
-            Problem::CfnType => ("B263", "cfn类型推导需要相同函数签名种类".into()),
-            Problem::CfnArity => ("B263", "cfn类型推导需要相同参数数量".into()),
-            Problem::CfnTypeArgument => ("B263", "cfn签名只接受类型".into()),
-            Problem::CfnAccess => ("B124", "cfn参数访问方式不匹配".into()),
-            Problem::CfnPosition => ("B263", "cfn位置参数使用read<T>／write<T>／inout<T>".into()),
-            Problem::ResultType => ("B269", "结果类型推导需要相同结果种类".into()),
-            Problem::ResultTypeArgument => ("B269", "结果实参需要类型".into()),
-            Problem::ArrayType => ("B238", "array 类型推导需要相同数组种类".into()),
-            Problem::ArrayElement => ("B238", "array 首参数需要值类型".into()),
-            Problem::ArrayArity => ("B238", "array 需要元素类型和固定长度".into()),
-            Problem::RecordType => (
-                "B232",
-                format!(
-                    "不能从 {} 推导记录 {name} 的类型参数",
-                    unsafe { ty(actual) }.name
-                ),
-            ),
-            Problem::RecordTypeArgument => ("B232", "记录类型位置需要类型实参".into()),
-            Problem::DatasetCount => ("B235", "dataset 的重复长度推导不一致".into()),
-            Problem::CfnValue => ("B263", "cfn const推导需要同类函数签名".into()),
-            Problem::CfnValueArity => ("B263", "cfn const推导需要相同参数数量".into()),
-            Problem::ResultValue => ("B269", "结果 const 推导需要相同结果种类".into()),
-            Problem::ArrayValue => ("B238", "array 值推导需要相同数组种类".into()),
-            Problem::ArrayCount => ("B235", "array 的重复长度推导不一致".into()),
-            Problem::RecordValue => ("B232", "无法从不同名义记录推导 const 参数".into()),
-            Problem::RecordConstConflict => (
-                "B235",
-                format!("const 参数 {name} 的名义实参不一致：{first} 与 {second}"),
-            ),
-        };
-        Diagnostic {
-            source: if matches!(problem, Problem::UnknownRecordType | Problem::UnknownRecordValue) {
-                f.context.callee.source.clone()
-            } else {
-                f.context.source.clone()
-            },
-            span: f.context.span,
-            code,
-            message,
-        }
+        let source = if failure.problem >= 34 { &f.context.callee.source } else { f.context.source };
+        let current = f.current.as_ref().map_or("", |t| t.name.as_str());
+        let actual = if failure.actual.is_null() { "" } else { unsafe { ty(failure.actual) }.name.as_str() };
+        generic_error(source, f.context.span, 0, failure.problem, unsafe { failure.name.text() }, current, actual, failure.first, failure.second)
     }
     unsafe extern "C" fn actual(raw: *mut c_void, index: u64) -> ActualArgument {
         let f = unsafe { frame(raw) };
@@ -935,9 +790,10 @@ mod instance {
             Actuals::Projected { read, .. } => Some(f.projected.insert(read(index as usize))),
             Actuals::Source { values, .. } => values[index as usize].as_ref(),
         };
+        let count = selected.and_then(|actual| actual.count);
         ActualArgument {
             ty: selected.and_then(|actual| actual.ty.as_deref()).map_or_else(TypeInfo::absent, TypeInfo::of),
-            count: optional(selected.and_then(|actual| actual.count)),
+            count: wire::Optional { present: u32::from(count.is_some()), value: count.unwrap_or(0) },
             ready: u32::from(selected.is_some()),
         }
     }
@@ -1011,7 +867,7 @@ mod instance {
     unsafe extern "C" fn track_record_name(raw: *mut c_void, name: NameBytes) {
         let context = unsafe { frame(raw) }.context;
         let input = crate::build::Declaration::RecordName {
-            name: unsafe { text(name) }.into(),
+            name: unsafe { name.text() }.into(),
             module: context.callee.module.clone(),
             imports: context.callee.imports.iter().map(str::to_owned).collect(),
         };
@@ -1294,13 +1150,8 @@ mod instance {
                 }
             }
             if result.nonzero_contract.present != 0 {
-                let param = unsafe { text(result.nonzero_name) };
-                return Err(Diagnostic {
-                    source: self.definition.source.clone(),
-                    span: self.definition.function.contracts().at(result.nonzero_contract.value as usize).span(),
-                    code: "B226",
-                    message: format!("const 参数 {param}=0 不满足 requires nonzero({param})"),
-                });
+                let span = self.definition.function.contracts().at(result.nonzero_contract.value as usize).span();
+                return Err(generic_error(&self.definition.source, span, 2, 0, unsafe { result.nonzero_name.text() }, "", "", 0, 0));
             }
             if !matches!(result.checks, InstanceChecks::None) {
                 bindings.check_function(&self.definition.function, &self.definition.source)?;
@@ -1370,12 +1221,6 @@ impl<'a> Actual<'a> {
 pub(crate) use instance::is_open;
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct NameBytes { bytes: *const u8, length: u64 }
-impl NameBytes {
-    fn new(text: &str) -> Self { Self { bytes: text.as_ptr(), length: text.len() as u64 } }
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
 struct InstanceName {
     base: NameBytes,
     type_context: *mut c_void,
@@ -1398,10 +1243,7 @@ unsafe extern "C" fn next_instance_type<'a, I: ExactSizeIterator<Item = &'a str>
 }
 
 unsafe extern "C" fn append_instance_key(output: *mut c_void, part: NameBytes) -> bool {
-    let output = unsafe { &mut *output.cast::<String>() };
-    let bytes = unsafe { std::slice::from_raw_parts(part.bytes, part.length as usize) };
-    // Parts are original UTF-8 names or ASCII punctuation and digits.
-    output.push_str(unsafe { std::str::from_utf8_unchecked(bytes) });
+    unsafe { &mut *output.cast::<String>() }.push_str(unsafe { part.text() });
     true
 }
 
@@ -1523,14 +1365,7 @@ impl Bindings {
         if self.0.view.count == 0 { return Ok(()); }
         let error = inspect(self.view());
         if error.code == 0 { return Ok(()); }
-        let (code, message) = [
-            ("B232", "类型参数已代表完整具体类型，不能再附加类型实参"),
-            ("B232", "资源包装的元素需要普通存储类型，不能再次包装资源"),
-            ("B232", "类型参数已代表完整类型，不能再附加实参"),
-            ("B235", "const 参数不是可调用函数"),
-            ("B235", "局部绑定不能覆盖本函数的 const 参数"),
-        ][error.code as usize - 1];
-        source.fail(Span { start: error.span.start as usize, end: error.span.end as usize }, code, message)
+        Err(generic_error(source, Span { start: error.span.start as usize, end: error.span.end as usize }, 3, error.code, "", "", "", 0, 0))
     }
     fn check_type(&self, ty: &crate::syntax::Type, source: &Source, span: Span) -> Result<()> {
         let span = crate::syntax::wire::Span { start: span.start as u64, end: span.end as u64 };
@@ -1618,13 +1453,8 @@ pub(crate) fn validate_record_parameters(record: &crate::syntax::Record, source:
 }
 
 fn parameter_diagnostic(error: crate::syntax::wire::ParameterError, source: &Source, span: Span) -> Result<()> {
-    use crate::syntax::wire::ParameterError;
-    match error {
-        ParameterError::Valid => Ok(()),
-        ParameterError::TypeName => source.fail(span, "B231", "类型参数不能覆盖内置类型或当前声明名"),
-        ParameterError::EmptyConstDomain => source.fail(span, "B235", "const 参数至少需要一个允许的 u32 值"),
-        ParameterError::ConstName => source.fail(span, "B235", "const 参数不能覆盖内置名称、当前声明名或普通参数"),
-    }
+    let code = error as u32;
+    if code == 0 { Ok(()) } else { Err(generic_error(source, span, 4, code, "", "", "", 0, 0)) }
 }
 
 pub(crate) async fn for_each_combination(

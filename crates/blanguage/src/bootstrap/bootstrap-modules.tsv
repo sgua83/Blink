@@ -219,7 +219,7 @@ c	s	stage_fusion_state	bootstrap/stage_fusion_state.b	ir_dataflow;ir_rewrite;sha
 c	s	stage_fusion_tables	bootstrap/stage_fusion_tables.b	stage_fusion_state;ir_dataflow;ir_rewrite;shared_ir_dataflow;names	
 c	s	stage_fusion_value	bootstrap/stage_fusion_value.b	stage_fusion_state;stage_fusion_tables;ir_reduction;ir_dataflow;ir_rewrite;shared_ir_dataflow	
 c	s	stage_fusion	bootstrap/stage_fusion.b	stage_fusion_tiles;stage_fusion_state;stage_fusion_value;ir_reduction;native_rows	
-c	s	source_bind	bootstrap/source_bind.b		
+c	s	source_bind	bootstrap/source_bind.b	static_uses	
 c	s	generic_bindings	bootstrap/generic_bindings.b	native_rows	
 c	s	declarations	bootstrap/declarations.b	build_digest	
 c	s	capture_inputs	bootstrap/capture_inputs.b	native_rows;declarations;ordered_tree;module_load	
@@ -229,6 +229,7 @@ c	s	type_value	bootstrap/type_value.b	native_rows;active_types;ordered_tree;inst
 c	s	generic_match	bootstrap/generic_match.b	native_rows	
 c	s	generic_specialize	bootstrap/generic_specialize.b	generic_match	
 c	s	generic_instance	bootstrap/generic_instance.b	generic_match;generic_specialize;native_rows	
+c	s	generic_diagnostics	bootstrap/generic_diagnostics.b	native_rows;names	
 c	s	participation	bootstrap/participation.b	native_rows	
 c	s	program_description	bootstrap/program_description.b		
 c	s	cli	bootstrap/cli.b	artifact_buffer;artifact_encoding;spirv_observation_catalog;spirv_observation_image;spirv_observation;spirv_reports;spirv_file;export_output;program_description;host_file;metadata_read;build_digest;number_text;command_arguments;process_core	

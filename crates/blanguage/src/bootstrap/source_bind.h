@@ -30,7 +30,6 @@ struct SourceContractHost {
 struct BindingHost {
     BoundTypeLayout layout;
     SourceContractHost contracts;
-    cfn<u32,address,TypeRef> check;
     cfn<void,address,u32> append_literal;
     cfn<address,address> push_contract;
     cfn<void,address,address,Text,u32> construct_fields;
@@ -46,7 +45,7 @@ extern "C" BindingCursor arguments_start(Slice arguments) on cpu;
 extern "C" BindingRequest bind_source(address context,BindingSlot slot,StorageView storage,BindingView bindings,u32 resolved,BindingHost host) on cpu
     requires nonzero(host.contracts.condition) requires nonzero(host.contracts.predicate) requires nonzero(host.contracts.text)
     requires nonzero(host.contracts.interval) requires nonzero(host.contracts.access)
-    requires nonzero(host.check) requires nonzero(host.append_literal) requires nonzero(host.push_contract)
+    requires nonzero(host.append_literal) requires nonzero(host.push_contract)
     requires nonzero(host.construct_fields) requires nonzero(host.clone_actual) requires nonzero(host.put_count)
     requires nonzero(host.descend) requires nonzero(host.finish_child);
 
