@@ -1,6 +1,7 @@
 module bootstrap.relation_minimize;
 import blink.windows.native_rows;
 import bootstrap.compiled_relation;
+import bootstrap.relation_graph;
 import bootstrap.ordered_tree;
 import bootstrap.clause_storage;
 import bootstrap.condition_index;
@@ -169,21 +170,21 @@ void min_sort_spans(address spans, address scratch, usize count, address words) 
     }
 }
 
-i32 min_compare_part(address graph, u32 part, address meta, usize a, usize b,
+i32 min_compare_part(address src_store, u32 part, address meta, usize a, usize b,
     cfn<i32,address,u32,usize,usize,usize,usize> compare) on cpu
     requires nonzero(compare)
 {
     if (part == 0) {
-        return compare(graph, 0, a, 0u64, b, 0u64);
+        return compare(src_store, 0, a, 0u64, b, 0u64);
     }
     if (part == 1) {
         MinEdge ea = unsafe_position<MinEdge>(relation_cell(meta, a, size_of<MinEdge>()));
         MinEdge eb = unsafe_position<MinEdge>(relation_cell(meta, b, size_of<MinEdge>()));
-        return compare(graph, 1, ea.node_id, ea.edge_idx, eb.node_id, eb.edge_idx);
+        return compare(src_store, 1, ea.node_id, ea.edge_idx, eb.node_id, eb.edge_idx);
     }
     MinWrite wa = unsafe_position<MinWrite>(relation_cell(meta, a, size_of<MinWrite>()));
     MinWrite wb = unsafe_position<MinWrite>(relation_cell(meta, b, size_of<MinWrite>()));
-    return compare(graph, 2, wa.frame_id, wa.write_idx, wb.frame_id, wb.write_idx);
+    return compare_relation_write_shape(wa.raw, wb.raw);
 }
 
 struct MinHashItem {
@@ -231,7 +232,7 @@ u64 min_clause_hash(address clause_ref, u32 depth) on cpu {
     return h;
 }
 
-bool min_edge_unconditional_identity(address edge_ptr, MinLayout layout) on cpu {
+bool min_edge_unconditional_identity(address edge_ptr, RelationLayout layout) on cpu {
     u32 op_tag = unsafe_position<u32>(unsafe_address(address_bits(edge_ptr) + layout.edge_op));
     if (op_tag != 0) { return false; }
     u64 wb = address_bits(edge_ptr) + layout.edge_when;
@@ -297,9 +298,9 @@ void min_sort_hash_items(address items, address scratch, usize count) on cpu {
     }
 }
 
-void min_assign_part_shapes(address graph, u32 part, address meta, address items, usize count,
+void min_assign_part_shapes(address src_store, u32 part, address meta, address items, usize count,
     address hash_items, address hash_scratch, address bucket_ids, address bucket_scratch,
-    address out_seed_class, MinLayout layout, RelationMinimizeHost host) on cpu
+    address out_seed_class, RelationLayout layout, RelationMinimizeHost host) on cpu
     requires nonzero(host.compare)
 {
     usize non_trivial = 0u64;
@@ -308,7 +309,7 @@ void min_assign_part_shapes(address graph, u32 part, address meta, address items
         usize id = unsafe_position<usize>(relation_cell(items, i, size_of<usize>()));
         u64 h = 0u64;
         if (part == 0) {
-            address seeds = unsafe_address(address_bits(relation_cell(layout.nodes.data, id, layout.node_stride)) + layout.node_seeds);
+            address seeds = relation_store_seed_slot(src_store, id, layout.seed_stride);
             if (min_borrow_empty(seeds)) {
                 unsafe_position<usize>(relation_cell(out_seed_class, id, size_of<usize>())) = 0u64;
                 i += 1u64;
@@ -327,7 +328,7 @@ void min_assign_part_shapes(address graph, u32 part, address meta, address items
             h = min_mix64(tag ^ min_mix64(h1 ^ 0x9e3779b97f4a7c15u64) ^ min_mix64(h2 ^ 0x517cc1b727220a95u64));
         } else {
             MinWrite w = unsafe_position<MinWrite>(relation_cell(meta, id, size_of<MinWrite>()));
-            u64 wb = address_bits(w.raw) + layout.write_when;
+            u64 wb = address_bits(w.raw) + 40u64;
             u64 h1 = min_clause_hash(unsafe_address(wb), 3);
             u64 h2 = min_clause_hash(unsafe_address(wb + size_of<address>()), 3);
             u64 tag = u64(w.has_fields) | (u64(w.field_count) << 8u64);
@@ -374,7 +375,7 @@ void min_assign_part_shapes(address graph, u32 part, address meta, address items
             k = 1u64;
             while (k < run_len) {
                 usize other_id = unsafe_position<usize>(relation_cell(bucket_ids, k, size_of<usize>()));
-                if (min_compare_part(graph, part, meta, first_id, other_id, host.compare) != i32(0)) {
+                if (min_compare_part(src_store, part, meta, first_id, other_id, host.compare) != i32(0)) {
                     all_equal = false;
                     break;
                 }
@@ -394,13 +395,13 @@ void min_assign_part_shapes(address graph, u32 part, address meta, address items
                     k += 1u64;
                 }
             } else {
-                min_sort_part(bucket_ids, bucket_scratch, run_len, graph, part, meta, host.compare);
+                min_sort_part(bucket_ids, bucket_scratch, run_len, src_store, part, meta, host.compare);
                 k = 0u64;
                 while (k < run_len) {
                     usize cur_id = unsafe_position<usize>(relation_cell(bucket_ids, k, size_of<usize>()));
                     if (k > 0u64) {
                         usize prev_id = unsafe_position<usize>(relation_cell(bucket_ids, k - 1u64, size_of<usize>()));
-                        if (min_compare_part(graph, part, meta, prev_id, cur_id, host.compare) != i32(0)) {
+                        if (min_compare_part(src_store, part, meta, prev_id, cur_id, host.compare) != i32(0)) {
                             next_shape += 1u64;
                         }
                     }
@@ -699,13 +700,17 @@ void min_mark_reachable(usize cur_root, address nodes_meta, address frames_meta,
     }
 }
 
-void min_emit_nodes(address graph, address destination, address bindings,
+void min_emit_nodes(address src_store, address dst_store, RelationLayout layout,
     usize n_classes, address node_rep, address nodes_meta, address edges, address caps,
     address node_class, address frame_class, address node_indices,
     inout MinBuf edge_words, inout MinBuf edge_spans, inout MinBuf edge_scratch, inout MinBuf keep_buf,
-    RelationSource source, RelationOutput output) on cpu
-    requires nonzero(source.edges) requires nonzero(output.node) requires nonzero(output.edge)
+    RelationMinimizeHost host) on cpu
+    requires nonzero(host.copy_seed) requires nonzero(host.copy_edge)
 {
+    unsafe_position<RelationStore>(dst_store) = RelationStore(address(), address(), 0u64, 0u64, 0u64, address(), 0u64, 0u64);
+    if (n_classes == 0u64) { return; }
+    relation_store_reserve_nodes(dst_store, n_classes, layout.seed_stride);
+    unsafe_position<RelationStore>(dst_store).node_count = n_classes;
     usize c = 0u64;
     while (c < n_classes) {
         usize rep = unsafe_position<usize>(relation_cell(node_rep, c, size_of<usize>()));
@@ -733,51 +738,58 @@ void min_emit_nodes(address graph, address destination, address bindings,
                 k += 1u64;
             }
         }
-        address dst_node = output.node(destination, rep, c, kept);
-        WalkSlice orig_edges = source.edges(graph, rep);
-        usize k = 0u64;
-        while (k < nm.edge_count) {
-            if (nm.edge_count <= 1u64 || unsafe_position<u8>(relation_cell(keep_buf.data, k, 1u64)) != u8(0)) {
-                MinEdge e = unsafe_position<MinEdge>(relation_cell(edges, nm.edge_start + k, size_of<MinEdge>()));
-                usize dst_from = unsafe_position<usize>(relation_cell(node_class, e.from, size_of<usize>()));
-                usize dst_frame = e.frame == WALK_END ? WALK_END
-                    : unsafe_position<usize>(relation_cell(frame_class, e.frame, size_of<usize>()));
-                output.edge(dst_node, orig_edges.data, e.edge_idx, dst_from, dst_frame,
-                    bindings, CaptureRemap(node_indices, 0u64));
+        host.copy_seed(relation_store_seed_slot(dst_store, c, layout.seed_stride),
+            relation_store_seed_slot(src_store, rep, layout.seed_stride));
+        address dst_edges = address();
+        if (kept > 0u64) {
+            dst_edges = alloc_bytes(u64(kept) * u64(layout.edge_stride));
+            WalkSlice orig_edges = relation_store_edges_slice(src_store, rep);
+            usize out_e = 0u64;
+            usize k = 0u64;
+            while (k < nm.edge_count) {
+                if (nm.edge_count <= 1u64 || unsafe_position<u8>(relation_cell(keep_buf.data, k, 1u64)) != u8(0)) {
+                    MinEdge e = unsafe_position<MinEdge>(relation_cell(edges, nm.edge_start + k, size_of<MinEdge>()));
+                    usize dst_from = unsafe_position<usize>(relation_cell(node_class, e.from, size_of<usize>()));
+                    usize dst_frame = e.frame == WALK_END ? WALK_END
+                        : unsafe_position<usize>(relation_cell(frame_class, e.frame, size_of<usize>()));
+                    host.copy_edge(relation_cell(dst_edges, out_e, u64(layout.edge_stride)),
+                        relation_cell(orig_edges.data, e.edge_idx, u64(layout.edge_stride)),
+                        dst_from, dst_frame, CaptureRemap(node_indices, 0u64));
+                    out_e += 1u64;
+                }
+                k += 1u64;
             }
-            k += 1u64;
+        }
+        unsafe_position<RelationNode>(relation_store_node_slot(dst_store, c)) =
+            RelationNode(dst_edges, kept, kept, nm.is_var, 0);
+        if (nm.is_var != 0) {
+            unsafe_position<RelationStore>(dst_store).var_count += 1u64;
         }
         c += 1u64;
     }
 }
 
-void min_emit_frames(address graph, address destination, address bindings,
-    usize f_classes, address frame_rep, address frames_meta, address writes, address fields,
-    address node_class, address frame_class, RelationSource source, RelationOutput output) on cpu
-    requires nonzero(source.frame) requires nonzero(source.write)
-    requires nonzero(output.frame) requires nonzero(output.write) requires nonzero(output.field)
+void min_emit_frames(address src_store, address dst_store,
+    usize f_classes, address frame_rep, address frames_meta, address writes,
+    address node_class, address frame_class, address node_indices) on cpu
 {
+    if (f_classes == 0u64) { return; }
+    relation_store_reserve_frames(dst_store, f_classes);
     usize c = 0u64;
     while (c < f_classes) {
         usize rep = unsafe_position<usize>(relation_cell(frame_rep, c, size_of<usize>()));
         MinFrameMeta fm = unsafe_position<MinFrameMeta>(relation_cell(frames_meta, rep, size_of<MinFrameMeta>()));
         usize dst_parent = fm.parent == WALK_END ? WALK_END
             : unsafe_position<usize>(relation_cell(frame_class, fm.parent, size_of<usize>()));
-        WalkFrame orig_fr = source.frame(graph, rep);
-        address dst_frame = output.frame(destination, dst_parent, fm.write_count);
+        usize dst_fid = relation_store_push_frame(dst_store, dst_parent, fm.write_count);
         usize wi = 0u64;
         while (wi < fm.write_count) {
             MinWrite w = unsafe_position<MinWrite>(relation_cell(writes, fm.write_start + wi, size_of<MinWrite>()));
             usize dst_target = unsafe_position<usize>(relation_cell(node_class, w.target, size_of<usize>()));
-            address dst_fields = output.write(dst_frame, orig_fr.writes.data, wi, dst_target, bindings);
-            WalkWrite orig_w = source.write(orig_fr.writes.data, wi);
-            usize fi = 0u64;
-            while (fi < w.field_count) {
-                usize fn_id = unsafe_position<usize>(relation_cell(fields, w.field_start + fi, size_of<usize>()));
-                usize dst_field = unsafe_position<usize>(relation_cell(node_class, fn_id, size_of<usize>()));
-                output.field(dst_fields, orig_w.fields.data, fi, dst_field);
-                fi += 1u64;
-            }
+            RelationWrite sw = unsafe_position<RelationWrite>(w.raw);
+            relation_store_alloc_write_copy(dst_store, dst_fid, w.raw, dst_target, node_indices, 0u64, 0);
+            clause_retain(sw.when_false);
+            clause_retain(sw.when_true);
             wi += 1u64;
         }
         c += 1u64;
@@ -833,18 +845,17 @@ void min_compress_forward(address forward, usize count, bool allow_end, address 
     }
 }
 
-extern "C" usize minimize_relation(address graph, address destination, WalkLimits limits, usize root,
-    address bindings, MinLayout layout, RelationSource source, RelationOutput output, RelationMinimizeHost host) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge)
-    requires nonzero(source.frame) requires nonzero(source.write) requires nonzero(source.field)
-    requires nonzero(output.node) requires nonzero(output.edge)
-    requires nonzero(output.frame) requires nonzero(output.write) requires nonzero(output.field)
-    requires nonzero(host.variable) requires nonzero(host.compare) requires nonzero(host.remap_inputs)
+extern "C" usize minimize_relation(address src_store, address dst_store, address inputs_ctx,
+    usize root, RelationLayout layout, RelationMinimizeHost host) on cpu
+    requires nonzero(host.edge) requires nonzero(host.compare)
+    requires nonzero(host.copy_seed) requires nonzero(host.copy_edge)
+    requires nonzero(host.remap_inputs)
 {
-    if (limits.nodes == 0u64) { return WALK_END; }
+    RelationStore src = unsafe_position<RelationStore>(src_store);
+    if (src.node_count == 0u64) { return WALK_END; }
 
-    usize n = limits.nodes;
-    usize f = limits.frames;
+    usize n = src.node_count;
+    usize f = src.frame_count;
     usize max_lim = n > f ? n : f;
     u64 off_nm = 0u64;
     u64 off_fm = off_nm + u64(n) * size_of<MinNodeMeta>();
@@ -895,16 +906,16 @@ extern "C" usize minimize_relation(address graph, address destination, WalkLimit
 
     // Phase A: snapshot topology and identify unconditional Op::Identity forwarders & empty frames.
     usize id = 0u64;
-    while (id < limits.nodes) {
-        u32 is_var = host.variable(graph, id);
-        WalkSlice es = source.edges(graph, id);
+    while (id < n) {
+        u32 is_var = relation_store_is_var(src_store, id);
+        WalkSlice es = relation_store_edges_slice(src_store, id);
         unsafe_position<MinNodeMeta>(relation_cell(nodes_meta, id, size_of<MinNodeMeta>())) =
             MinNodeMeta(edges.count, es.count, is_var, 0);
         usize dst = id;
         if (is_var == 0 && es.count == 1u64) {
-            address seeds = unsafe_address(address_bits(relation_cell(layout.nodes.data, id, layout.node_stride)) + layout.node_seeds);
+            address seeds = relation_store_seed_slot(src_store, id, layout.seed_stride);
             if (min_borrow_empty(seeds) && min_edge_unconditional_identity(es.data, layout)) {
-                WalkEdge fe = source.edge(es.data, 0u64);
+                WalkEdge fe = host.edge(es.data, 0u64);
                 if (fe.source != WALK_END && fe.source != id) { dst = fe.source; }
             }
         }
@@ -912,7 +923,7 @@ extern "C" usize minimize_relation(address graph, address destination, WalkLimit
 
         usize ei = 0u64;
         while (ei < es.count) {
-            WalkEdge e = source.edge(es.data, ei);
+            WalkEdge e = host.edge(es.data, ei);
             usize cap_start = caps.count;
             if (e.captures.count != 0u64) {
                 min_buf_reserve(caps, caps.count + e.captures.count, size_of<ReadCapture>());
@@ -929,37 +940,37 @@ extern "C" usize minimize_relation(address graph, address destination, WalkLimit
         }
         id += 1u64;
     }
-    min_compress_forward(forward, limits.nodes, false, bucket_tmp, canon_tmp);
+    min_compress_forward(forward, n, false, bucket_tmp, canon_tmp);
 
     usize fid = 0u64;
-    while (fid < limits.frames) {
-        WalkFrame fr = source.frame(graph, fid);
+    while (fid < f) {
+        WalkFrame fr = relation_store_frame_walk(src_store, fid);
         unsafe_position<MinFrameMeta>(relation_cell(frames_meta, fid, size_of<MinFrameMeta>())) =
             MinFrameMeta(fr.parent, writes.count, fr.writes.count, 0, 0);
         unsafe_position<usize>(relation_cell(frame_forward, fid, size_of<usize>())) =
             fr.writes.count == 0u64 ? fr.parent : fid;
         usize wi = 0u64;
         while (wi < fr.writes.count) {
-            WalkWrite w = source.write(fr.writes.data, wi);
+            address raw_write = relation_cell(fr.writes.data, wi, size_of<RelationWrite>());
+            RelationWrite rw = unsafe_position<RelationWrite>(raw_write);
             usize fstart = fields.count;
+            usize fcount = rw.has_fields != 0 ? rw.field_count : 0u64;
             usize fi = 0u64;
-            while (fi < w.fields.count) {
-                usize fn_id = source.field(w.fields.data, fi);
+            while (fi < fcount) {
+                usize fn_id = relation_store_field_walk(rw.fields, fi);
                 min_buf_push_word(fields, unsafe_position<usize>(relation_cell(forward, fn_id, size_of<usize>())));
                 fi += 1u64;
             }
-            usize wt = unsafe_position<usize>(relation_cell(forward, w.target, size_of<usize>()));
+            usize wt = unsafe_position<usize>(relation_cell(forward, rw.target, size_of<usize>()));
             min_buf_reserve(writes, writes.count + 1u64, size_of<MinWrite>());
-            address raw_write = relation_cell(fr.writes.data, wi, layout.write_stride);
-            u32 has_fields = w.fields.data != address() ? 1 : 0;
             unsafe_position<MinWrite>(relation_cell(writes.data, writes.count, size_of<MinWrite>())) =
-                MinWrite(wt, fstart, w.fields.count, fid, wi, 0u64, raw_write, has_fields, 0);
+                MinWrite(wt, fstart, fcount, fid, wi, 0u64, raw_write, rw.has_fields, 0);
             writes.count += 1u64;
             wi += 1u64;
         }
         fid += 1u64;
     }
-    min_compress_forward(frame_forward, limits.frames, true, bucket_tmp, canon_tmp);
+    min_compress_forward(frame_forward, f, true, bucket_tmp, canon_tmp);
 
     usize cur_root = unsafe_position<usize>(relation_cell(forward, root, size_of<usize>()));
     usize ei = 0u64;
@@ -987,7 +998,7 @@ extern "C" usize minimize_relation(address graph, address destination, WalkLimit
         ci += 1u64;
     }
     fid = 0u64;
-    while (fid < limits.frames) {
+    while (fid < f) {
         address fslot = relation_cell(frames_meta, fid, size_of<MinFrameMeta>());
         usize p = unsafe_position<MinFrameMeta>(fslot).parent;
         if (p != WALK_END) {
@@ -1003,7 +1014,7 @@ extern "C" usize minimize_relation(address graph, address destination, WalkLimit
     usize an = 0u64;
     MinBuf active_edges = MinBuf(address(), 0u64, 0u64);
     id = 0u64;
-    while (id < limits.nodes) {
+    while (id < n) {
         MinNodeMeta nm = unsafe_position<MinNodeMeta>(relation_cell(nodes_meta, id, size_of<MinNodeMeta>()));
         if (nm.active != 0) {
             unsafe_position<usize>(relation_cell(active_nodes, an, size_of<usize>())) = id;
@@ -1020,7 +1031,7 @@ extern "C" usize minimize_relation(address graph, address destination, WalkLimit
     usize af = 0u64;
     MinBuf active_writes = MinBuf(address(), 0u64, 0u64);
     fid = 0u64;
-    while (fid < limits.frames) {
+    while (fid < f) {
         MinFrameMeta fm = unsafe_position<MinFrameMeta>(relation_cell(frames_meta, fid, size_of<MinFrameMeta>()));
         if (fm.active != 0) {
             unsafe_position<usize>(relation_cell(active_frames, af, size_of<usize>())) = fid;
@@ -1043,14 +1054,14 @@ extern "C" usize minimize_relation(address graph, address destination, WalkLimit
     address hash_scratch = min_alloc_cells(max_items, size_of<MinHashItem>());
     address bucket_ids = min_alloc_cells(max_items, size_of<usize>());
 
-    min_assign_part_shapes(graph, 0, address(), active_nodes, an,
+    min_assign_part_shapes(src_store, 0, address(), active_nodes, an,
         hash_items, hash_scratch, bucket_ids, item_scratch, seed_class, layout, host);
     if (active_edges.count > 0u64) {
-        min_assign_part_shapes(graph, 1, edges.data, active_edges.data, active_edges.count,
+        min_assign_part_shapes(src_store, 1, edges.data, active_edges.data, active_edges.count,
             hash_items, hash_scratch, bucket_ids, item_scratch, seed_class, layout, host);
     }
     if (active_writes.count > 0u64) {
-        min_assign_part_shapes(graph, 2, writes.data, active_writes.data, active_writes.count,
+        min_assign_part_shapes(src_store, 2, writes.data, active_writes.data, active_writes.count,
             hash_items, hash_scratch, bucket_ids, item_scratch, seed_class, layout, host);
     }
     free_bytes(bucket_ids);
@@ -1109,7 +1120,7 @@ extern "C" usize minimize_relation(address graph, address destination, WalkLimit
 
     // Phase D: zero-copy fast path if graph is already minimal; otherwise emit quotient graph.
     usize result_root = WALK_END;
-    if (n_classes < limits.nodes || f_classes < limits.frames || any_dup_edge) {
+    if (n_classes < n || f_classes < f || any_dup_edge) {
         zero_bytes(canon_tmp, u64(n_classes) * size_of<usize>());
         i = 0u64;
         while (i < an) {
@@ -1139,7 +1150,7 @@ extern "C" usize minimize_relation(address graph, address destination, WalkLimit
         }
 
         id = 0u64;
-        while (id < limits.nodes) {
+        while (id < n) {
             usize t = unsafe_position<usize>(relation_cell(forward, id, size_of<usize>()));
             if (unsafe_position<MinNodeMeta>(relation_cell(nodes_meta, t, size_of<MinNodeMeta>())).active != 0) {
                 unsafe_position<usize>(relation_cell(node_indices, id, size_of<usize>())) =
@@ -1149,11 +1160,11 @@ extern "C" usize minimize_relation(address graph, address destination, WalkLimit
         }
 
         MinBuf keep_buf = MinBuf(address(), 0u64, 0u64);
-        min_emit_nodes(graph, destination, bindings, n_classes, node_rep, nodes_meta, edges.data, caps.data,
-            node_class, frame_class, node_indices, edge_words, edge_spans, edge_scratch, keep_buf, source, output);
-        min_emit_frames(graph, destination, bindings, f_classes, frame_rep, frames_meta, writes.data, fields.data,
-            node_class, frame_class, source, output);
-        host.remap_inputs(destination, node_indices, limits.nodes);
+        min_emit_nodes(src_store, dst_store, layout, n_classes, node_rep, nodes_meta, edges.data, caps.data,
+            node_class, frame_class, node_indices, edge_words, edge_spans, edge_scratch, keep_buf, host);
+        min_emit_frames(src_store, dst_store, f_classes, frame_rep, frames_meta, writes.data,
+            node_class, frame_class, node_indices);
+        host.remap_inputs(inputs_ctx, node_indices, n, 0u64);
         result_root = unsafe_position<usize>(relation_cell(node_class, cur_root, size_of<usize>()));
 
         free_bytes(keep_buf.data);

@@ -1,16 +1,5 @@
 module bootstrap.compiled_relation;
-
-struct GraphOrderOperand {
-    address graph;
-    usize nodes;
-    usize frames;
-};
-
-enum GraphOrderPart : u32 { Node = 0; Variables = 1; Frame = 2; Inputs = 3; };
-enum GraphOrderMode : u32 { Full = 0; Prefix = 1; };
-
-extern "C" i32 compare_graph(GraphOrderOperand left, GraphOrderOperand right, GraphOrderMode mode,
-    cfn<i32,address,address,GraphOrderPart,usize> item) on cpu requires nonzero(item);
+import bootstrap.relation_graph;
 
 struct Input {
     address rows;
@@ -24,38 +13,6 @@ struct Workspace {
     address ready;
 };
 
-const usize WALK_END = 18446744073709551615u64;
-
-address relation_cell(address data, usize index, u64 stride) on cpu;
-
-struct WalkSlice { address data; usize count; };
-struct WalkVisit { usize node; u32 read; };
-struct ReadCapture { usize position; usize value; };
-struct CaptureRemap { address nodes; usize offset; };
-struct WalkEdge { usize source; usize frame; u32 read; WalkSlice captures; };
-struct WalkFrame { usize parent; WalkSlice writes; };
-struct WalkWrite { usize target; WalkSlice fields; };
-
-struct RelationSource {
-    cfn<WalkSlice,address,usize> edges;
-    cfn<WalkEdge,address,usize> edge;
-    cfn<WalkFrame,address,usize> frame;
-    cfn<WalkWrite,address,usize> write;
-    cfn<usize,address,usize> field;
-};
-
-struct WalkEdges {
-    RelationSource source;
-    cfn<u32,address,WalkVisit> mark_frame;
-    cfn<void,address,WalkVisit> publish;
-};
-
-struct WalkLimits { usize nodes; usize frames; };
-
-extern "C" u32 has_read_feedback(address graph,WalkLimits limits,usize root,RelationSource source) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field);
-
 struct EvaluationPlan {
     Input graph;
     Workspace work;
@@ -67,24 +24,38 @@ struct EvaluationPlan {
     usize value_count;
 };
 
-extern "C" EvaluationPlan prepare_relation_plan(address graph,WalkLimits limits,usize root,usize stride,
-    RelationSource source,cfn<u32,address,usize> variable) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field) requires nonzero(variable);
+struct RelationSelection {
+    WalkSlice nodes;
+    WalkSlice frames;
+    usize root;
+    WalkSlice node_indices;
+    address frame_indices;
+};
 
-extern "C" void release_relation_plan(EvaluationPlan plan,cfn<void,address> release) on cpu
+struct ResidualPlan {
+    WalkSlice node_actions;
+    WalkSlice writes;
+    WalkSlice fields;
+};
+
+extern "C" u32 relation_store_has_read_feedback(address store, usize root,
+    cfn<WalkEdge,address,usize> edge_fn) on cpu requires nonzero(edge_fn);
+extern "C" RelationSelection relation_store_reachable(address store, usize root,
+    cfn<WalkEdge,address,usize> edge_fn, u32 with_frames) on cpu requires nonzero(edge_fn);
+extern "C" void release_reachable(RelationSelection selection) on cpu;
+extern "C" usize compact_index(RelationSelection selection, usize id) on cpu;
+
+extern "C" EvaluationPlan relation_store_prepare_plan(address store, usize root, usize stride,
+    cfn<WalkEdge,address,usize> edge_fn) on cpu requires nonzero(edge_fn);
+extern "C" void release_relation_plan(EvaluationPlan plan, cfn<void,address> release) on cpu
     requires nonzero(release);
-
 extern "C" usize count_acyclic(Input input, Workspace work) on cpu;
-extern "C" u32 validate_relation_graph(address graph, WalkLimits limits, usize stride, u32 invalid_variable,
-    RelationSource source, cfn<u32,address,usize> variable, cfn<void,address> release) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field)
-    requires nonzero(variable) requires nonzero(release);
+extern "C" u32 relation_store_validate(address store, usize stride, u32 invalid_variable,
+    cfn<WalkEdge,address,usize> edge_fn, cfn<void,address> release) on cpu
+    requires nonzero(edge_fn) requires nonzero(release);
 
-extern "C" usize prune_identity_feedback(address graph, address edges, usize count, usize edge_stride,
-    usize from_offset, usize op_offset, usize variable, cfn<usize,address,usize> next) on cpu
-    requires nonzero(next);
+extern "C" void relation_store_prune_identity_feedback(address store, RelationLayout layout,
+    cfn<void,address> drop_edge) on cpu requires nonzero(drop_edge);
 extern "C" usize resolve_identity_binding(address context, usize root, cfn<usize,address,usize> next) on cpu
     requires nonzero(next);
 
@@ -101,67 +72,18 @@ extern "C" void solve_relation(address context, EvaluationPlan plan, usize sourc
     requires nonzero(evaluate) requires nonzero(observe) requires nonzero(same_source)
     requires nonzero(equivalent_path) requires nonzero(release);
 
-struct RelationSelection {
-    WalkSlice nodes;
-    WalkSlice frames;
-    usize root;
-    WalkSlice node_indices;
-    address frame_indices;
-};
-
-struct RelationOutput {
-    cfn<address,address,usize,usize,usize> node;
-    cfn<void,address,address,usize,usize,usize,address,CaptureRemap> edge;
-    cfn<address,address,usize,usize> frame;
-    cfn<address,address,address,usize,usize,address> write;
-    cfn<void,address,address,usize,usize> field;
-};
-
-extern "C" RelationSelection reachable_relation(address graph,WalkLimits limits,usize root,RelationSource source,u32 with_frames) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field);
-extern "C" void release_reachable(RelationSelection selection) on cpu;
-
-extern "C" usize compact_index(RelationSelection selection, usize id) on cpu;
-
-struct RelationOffsets {
-    usize nodes;
-    usize frames;
-    usize prefix;
-};
-
-extern "C" void compact(address graph, address destination, RelationSelection selection,
-    RelationOffsets offsets, address bindings, u32 frames_first, RelationSource source, RelationOutput output) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge)
-    requires nonzero(source.frame) requires nonzero(source.write) requires nonzero(source.field)
-    requires nonzero(output.node) requires nonzero(output.edge)
-    requires nonzero(output.frame) requires nonzero(output.write) requires nonzero(output.field);
-
-struct ResidualWriteSpan {
-    usize frame;
-    usize first;
-    usize end;
-};
-
-struct ResidualPlan {
-    WalkSlice node_actions;
-    WalkSlice writes;
-    WalkSlice fields;
-};
-
-extern "C" ResidualPlan plan_project_return(address graph, address context, WalkLimits limits,
-    address schedule_flags, RelationSource source, cfn<u32,address,usize> keep) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field) requires nonzero(keep);
+extern "C" ResidualPlan relation_store_plan_project_return(address store, address context,
+    address schedule_flags, cfn<WalkEdge,address,usize> edge_fn, cfn<u32,address,usize> keep) on cpu
+    requires nonzero(edge_fn) requires nonzero(keep);
 extern "C" void drop_residual_plan(ResidualPlan plan) on cpu;
 
-struct RelationValueOps {
-    cfn<usize,address,usize> node;
-    cfn<void,address,usize,usize> edge;
-    cfn<usize,address,usize> frame;
-    cfn<void,address,usize,usize> write;
-};
-
-extern "C" void normalize_relation_values(address context, usize nodes, usize frames, RelationValueOps ops) on cpu
-    requires nonzero(ops.node) requires nonzero(ops.edge)
-    requires nonzero(ops.frame) requires nonzero(ops.write);
+extern "C" usize relation_store_select(address view, address dst_store, usize root,
+    RelationLayout layout, address bindings, address inputs_ctx, u32 transform_when,
+    u32 copy_inputs, RelationSelectOps ops) on cpu
+    requires nonzero(ops.edge) requires nonzero(ops.copy_seed) requires nonzero(ops.copy_edge)
+    requires nonzero(ops.map_when) requires nonzero(ops.remap_inputs);
+extern "C" usize relation_store_import(address src_store, address dst_store, usize root,
+    usize prefix, RelationLayout layout, address builder, address entry, address inputs_ctx,
+    RelationImportOps ops) on cpu
+    requires nonzero(ops.edge) requires nonzero(ops.init_seed) requires nonzero(ops.fill_seed)
+    requires nonzero(ops.copy_edge) requires nonzero(ops.remap_inputs);

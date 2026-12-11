@@ -1,10 +1,9 @@
 use super::*;
-use crate::codec::contracts::relation::WalkEdge;
-use bounds::RelationPath;
 use crate::codec::contracts::relation::{
-    self as relation_wire, CompiledEpoch, EvaluationPlan, Frame, PlanNode, RelationSource, WalkFrame,
-    WalkLimits, WalkSlice, Write, prepare_relation_plan, release_relation_plan, walk_edge, walk_field, walk_write,
+    self as relation_wire, CompiledEpoch, EvaluationPlan, PlanNode, RelationLayout, RelationNode,
+    RelationStore, WalkEdge, WalkSlice, Write, WriteField, release_relation_plan, walk_edge,
 };
+use bounds::RelationPath;
 use view::{BorrowEdgeGroup, BorrowExpansion, BorrowVisibility, Edges};
 use std::{borrow::Cow, ffi::c_void, mem::MaybeUninit, ptr};
 
@@ -81,7 +80,6 @@ impl Ord for Epoch{fn cmp(&self,b:&Self)->std::cmp::Ordering{self.key().cmp(&b.k
 
 type Op = relation_wire::Op<address::Origin, Epoch>;
 type Edge = relation_wire::Edge<address::Origin, Epoch>;
-type Node = relation_wire::Node<Borrow, address::Origin, Epoch>;
 pub(crate) type Graph = relation_wire::Graph<Borrow, address::Origin, Epoch, BTreeMap<LoopInput, usize>>;
 
 #[derive(Clone, Copy)]
@@ -106,129 +104,39 @@ impl CompiledEpoch for Epoch {
     fn input() -> Self { Self::Input }
 }
 
-impl RelationSource {
-    const GRAPH: Self = Self {
-        edges: walk_edges, edge: walk_captured_edge, frame: walk_frame, write: walk_write, field: walk_field,
-    };
-    const WITHOUT_LOCAL_CAPTURES: Self = Self { edge: walk_edge::<address::Origin, Epoch>, ..Self::GRAPH };
+type WalkEdgeFn = unsafe extern "C" fn(Borrowed, usize) -> WalkEdge;
+
+#[repr(C)]
+struct ResidualWrites {
+    frames: Slot,
+    frame_count: usize,
 }
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.compiled_relation::has_read_feedback"]
-    fn has_read_feedback(graph: Borrowed, limits: WalkLimits, root: usize, source: RelationSource) -> u32;
-    #[link_name = "bootstrap.compiled_relation::reachable_relation"]
-    fn reachable_relation(
-        graph: Borrowed, limits: WalkLimits, root: usize, source: RelationSource, with_frames: u32,
-    ) -> RelationSelection;
-    #[link_name = "bootstrap.compiled_relation::release_reachable"]
-    fn release_reachable(selection: RelationSelection);
+impl Default for ResidualWrites {
+    fn default() -> Self { Self { frames: ptr::null_mut(), frame_count: 0 } }
 }
 
-struct Reachable(RelationSelection);
-
-impl Reachable {
-    fn nodes(&self) -> &[usize] {
-        // A reachable selection contains its root and owns this storage.
-        unsafe { std::slice::from_raw_parts(self.0.nodes.data.cast(), self.0.nodes.count) }
-    }
-}
-
-impl Drop for Reachable {
+impl Drop for ResidualWrites {
     fn drop(&mut self) {
-        unsafe { release_reachable(self.0) };
+        unsafe { residual_writes_drop(self) };
     }
 }
 
-#[derive(Clone, Copy)]
-struct RelationView<'g> {
-    base: &'g Graph,
-    tail: &'g [Node],
-    residual: Option<&'g ResidualRelation>,
+#[repr(C)]
+struct RelationResidualHost {
+    seeds: unsafe extern "C" fn(Borrowed, usize) -> Borrowed,
+    edges: unsafe extern "C" fn(Borrowed, usize) -> WalkSlice,
 }
 
-struct RelationNode<'g> {
-    seeds: &'g Borrow,
-    edges: &'g [Edge],
-}
-
-impl<'g> RelationView<'g> {
-    fn node(self, id: usize) -> RelationNode<'g> {
-        if id >= self.base.nodes.len() {
-            let node = &self.tail[id - self.base.nodes.len()];
-            return RelationNode { seeds: &node.seeds, edges: &node.edges };
-        }
-        let original = &self.base.nodes[id];
-        match self.residual.and_then(|residual| residual.nodes.get(&id)) {
-            Some(node) => RelationNode {
-                seeds: &node.seeds,
-                edges: node.edges.as_deref().unwrap_or(&original.edges),
-            },
-            None => RelationNode { seeds: &original.seeds, edges: &original.edges },
-        }
-    }
-
-    fn limits(self) -> WalkLimits {
-        WalkLimits { nodes: self.base.nodes.len() + self.tail.len(), frames: self.base.frames.len() }
-    }
-
-    fn reachable(self, root: usize, with_frames: bool) -> Reachable {
-        Reachable(unsafe {
-            reachable_relation(ptr::from_ref(&self).cast(), self.limits(), root, RelationSource::GRAPH, u32::from(with_frames))
-        })
-    }
-
-    fn selected(self, root: usize, values: RelationValues<'_>) -> (Graph, usize) {
-        let reachable = Reachable(unsafe {
-            reachable_relation(ptr::from_ref(&self).cast(), self.limits(), root, values.source(), 1)
-        });
-        let selection = reachable.0;
-        let source = values.source();
-        let mut selected = SelectedRelation {
-            source: self,
-            values,
-            result: Graph {
-                nodes: Vec::with_capacity(selection.nodes.count),
-                frames: Vec::with_capacity(selection.frames.count),
-                ..Graph::default()
-            },
-        };
-        let offsets = RelationOffsets { nodes: 0, frames: 0, prefix: usize::MAX };
-        unsafe {
-            compact_relation(
-                ptr::from_ref(&self).cast(), ptr::from_mut(&mut selected).cast(),
-                selection, offsets, ptr::from_ref(&values).cast(), 0, source, SelectedRelation::OUTPUT,
-            );
-        }
-        if !matches!(values, RelationValues::Public(_)) {
-            selected.result.inputs.extend(self.base.inputs.iter().filter_map(|(&input, &id)| {
-                let id = unsafe { compact_relation_index(selection, id) };
-                (id != usize::MAX).then_some((input, id))
-            }));
-        }
-        (selected.result, unsafe { compact_relation_index(selection, selection.root) })
-    }
-}
-
-unsafe extern "C" fn walk_edges(graph: Borrowed, node: usize) -> WalkSlice {
-    let graph = unsafe { *graph.cast::<RelationView<'_>>() };
-    WalkSlice::of(graph.node(node).edges)
-}
-
-unsafe extern "C" fn walk_captured_edge(edges: Borrowed, index: usize) -> WalkEdge {
-    let mut output = unsafe { walk_edge::<address::Origin, Epoch>(edges,index) };
-    let edge = unsafe { &*edges.cast::<Edge>().add(index) };
-    if let Op::Read { epoch: Epoch::Local { captures, .. }, .. } = &edge.op {
-        output.captures = WalkSlice::of(captures);
-    }
-    output
-}
-
-unsafe extern "C" fn walk_frame(graph: Borrowed, frame: usize) -> WalkFrame {
-    let graph = unsafe { *graph.cast::<RelationView<'_>>() };
-    let original = &graph.base.frames[frame];
-    let writes = graph.residual.and_then(|residual| residual.writes.get(&frame))
-        .map_or(original.writes.as_slice(), Vec::as_slice);
-    WalkFrame { parent: original.parent.unwrap_or(usize::MAX), writes: WalkSlice::of(writes) }
+#[repr(C)]
+struct RelationStoreView {
+    base: *const RelationStore,
+    tail_seeds: Borrowed,
+    tail_nodes: *const RelationNode,
+    tail_count: usize,
+    residual_nodes: Borrowed,
+    residual_writes: *const ResidualWrites,
+    host: RelationResidualHost,
 }
 
 #[derive(Clone, Copy)]
@@ -242,53 +150,183 @@ struct RelationSelection {
 }
 
 #[repr(C)]
-struct RelationOutput {
-    node: unsafe extern "C" fn(Slot, usize, usize, usize) -> Slot,
-    edge: unsafe extern "C" fn(Slot, Borrowed, usize, usize, usize, Borrowed, CaptureRemap),
-    frame: unsafe extern "C" fn(Slot, usize, usize) -> Slot,
-    write: unsafe extern "C" fn(Slot, Borrowed, usize, usize, Borrowed) -> Slot,
-    field: unsafe extern "C" fn(Slot, Borrowed, usize, usize),
+struct RelationSelectOps {
+    edge: WalkEdgeFn,
+    copy_seed: unsafe extern "C" fn(Slot, Borrowed, Borrowed),
+    copy_edge: unsafe extern "C" fn(Slot, Borrowed, usize, usize, Borrowed, CaptureRemap),
+    map_when: unsafe extern "C" fn(Slot, Borrowed, Borrowed),
+    remap_inputs: unsafe extern "C" fn(Slot, *const usize, usize, usize),
 }
 
 #[repr(C)]
-struct MinLayout {
-    nodes: WalkSlice,
-    node_stride: usize,
-    node_seeds: usize,
-    edge_stride: usize,
-    edge_op: usize,
-    edge_when: usize,
-    write_stride: usize,
-    write_when: usize,
+struct RelationImportOps {
+    edge: WalkEdgeFn,
+    init_seed: unsafe extern "C" fn(Slot),
+    fill_seed: unsafe extern "C" fn(Slot, usize, Borrowed),
+    copy_edge: unsafe extern "C" fn(Slot, Borrowed, usize, usize, Borrowed, CaptureRemap),
+    remap_inputs: unsafe extern "C" fn(Slot, *const usize, usize, usize),
 }
 
 #[repr(C)]
 struct RelationMinimizeHost {
-    variable: unsafe extern "C" fn(Borrowed, usize) -> u32,
+    edge: WalkEdgeFn,
     compare: unsafe extern "C" fn(Borrowed, u32, usize, usize, usize, usize) -> i32,
-    remap_inputs: unsafe extern "C" fn(Slot, *const usize, usize),
-}
-
-#[repr(C)]
-struct RelationOffsets {
-    nodes: usize,
-    frames: usize,
-    prefix: usize,
+    copy_seed: unsafe extern "C" fn(Slot, Borrowed),
+    copy_edge: unsafe extern "C" fn(Slot, Borrowed, usize, usize, CaptureRemap),
+    remap_inputs: unsafe extern "C" fn(Slot, *const usize, usize, usize),
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.compiled_relation::compact"]
-    fn compact_relation(
-        source: Borrowed, destination: Slot, selection: RelationSelection, offsets: RelationOffsets,
-        bindings: Borrowed, frames_first: u32, graph: RelationSource, output: RelationOutput,
-    );
-    #[link_name = "bootstrap.compiled_relation::compact_index"]
-    fn compact_relation_index(selection: RelationSelection, original: usize) -> usize;
+    #[link_name = "bootstrap.compiled_relation::relation_store_has_read_feedback"]
+    fn store_has_read_feedback(store: *const RelationStore, root: usize, edge: WalkEdgeFn) -> u32;
+    #[link_name = "bootstrap.compiled_relation::relation_store_reachable"]
+    fn store_reachable(store: *const RelationStore, root: usize, edge: WalkEdgeFn, with_frames: u32) -> RelationSelection;
+    #[link_name = "bootstrap.compiled_relation::release_reachable"]
+    fn release_reachable(selection: RelationSelection);
+    #[link_name = "bootstrap.compiled_relation::relation_store_prepare_plan"]
+    fn store_prepare_plan(store: *const RelationStore, root: usize, seed_stride: usize, edge: WalkEdgeFn) -> EvaluationPlan;
+    #[link_name = "bootstrap.compiled_relation::relation_store_select"]
+    fn store_select(
+        view: *const RelationStoreView, dst: *mut RelationStore, root: usize, layout: RelationLayout,
+        bindings: Borrowed, inputs_ctx: Slot, transform_when: u32, copy_inputs: u32, ops: RelationSelectOps,
+    ) -> usize;
+    #[link_name = "bootstrap.compiled_relation::relation_store_import"]
+    fn store_import(
+        src: *const RelationStore, dst: *mut RelationStore, root: usize, prefix: usize,
+        layout: RelationLayout, builder: Slot, entry: Borrowed, inputs_ctx: Slot, ops: RelationImportOps,
+    ) -> usize;
+    #[link_name = "bootstrap.compiled_relation::relation_store_prune_identity_feedback"]
+    fn store_prune_identity_feedback(store: *mut RelationStore, layout: RelationLayout, drop_edge: unsafe extern "C" fn(Slot));
+    #[link_name = "bootstrap.compiled_relation::relation_store_plan_project_return"]
+    fn store_plan_project_return(
+        store: *const RelationStore, context: Borrowed, schedule_flags: *const u8,
+        edge: WalkEdgeFn, keep: unsafe extern "C" fn(Borrowed, usize) -> u32,
+    ) -> ResidualPlan;
+    #[link_name = "bootstrap.relation_graph::relation_store_replay_writes"]
+    fn store_replay_writes(
+        store: *const RelationStore, context: Slot, frame: usize,
+        write: unsafe extern "C" fn(Slot, Borrowed, usize) -> u32,
+    ) -> u32;
+    #[link_name = "bootstrap.relation_graph::relation_residual_writes_build"]
+    fn residual_writes_build(src: *const RelationStore, spans: WalkSlice) -> ResidualWrites;
+    #[link_name = "bootstrap.relation_graph::relation_residual_writes_drop"]
+    fn residual_writes_drop(rw: *mut ResidualWrites);
     #[link_name = "bootstrap.relation_minimize::minimize_relation"]
     fn minimize_relation(
-        graph: Borrowed, destination: Slot, limits: WalkLimits, root: usize, bindings: Borrowed,
-        layout: MinLayout, source: RelationSource, output: RelationOutput, host: RelationMinimizeHost,
+        src: *const RelationStore, dst: *mut RelationStore, inputs_ctx: Slot,
+        root: usize, layout: RelationLayout, host: RelationMinimizeHost,
     ) -> usize;
+}
+
+struct Reachable(RelationSelection);
+
+impl Reachable {
+    fn nodes(&self) -> &[usize] {
+        unsafe { std::slice::from_raw_parts(self.0.nodes.data.cast(), self.0.nodes.count) }
+    }
+}
+
+impl Drop for Reachable {
+    fn drop(&mut self) {
+        unsafe { release_reachable(self.0) };
+    }
+}
+
+unsafe extern "C" fn walk_captured_edge(edges: Borrowed, index: usize) -> WalkEdge {
+    let mut output = unsafe { walk_edge::<address::Origin, Epoch>(edges, index) };
+    let edge = unsafe { &*edges.cast::<Edge>().add(index) };
+    if let Op::Read { epoch: Epoch::Local { captures, .. }, .. } = &edge.op {
+        output.captures = WalkSlice::of(captures);
+    }
+    output
+}
+
+unsafe extern "C" fn residual_seeds(ctx: Borrowed, id: usize) -> Borrowed {
+    unsafe { &*ctx.cast::<BTreeMap<usize, ResidualNode>>() }.get(&id)
+        .map_or(ptr::null(), |n| ptr::from_ref(&n.seeds).cast())
+}
+
+unsafe extern "C" fn residual_edges(ctx: Borrowed, id: usize) -> WalkSlice {
+    unsafe { &*ctx.cast::<BTreeMap<usize, ResidualNode>>() }.get(&id)
+        .and_then(|n| n.edges.as_deref())
+        .map_or(WalkSlice { data: ptr::null(), count: usize::MAX }, WalkSlice::of)
+}
+
+const RESIDUAL_HOST: RelationResidualHost = RelationResidualHost {
+    seeds: residual_seeds, edges: residual_edges,
+};
+
+fn build_relation_edge(
+    old: &Edge, from: usize, frame: usize, local: Option<&Epoch>, values: RelationValues<'_>,
+    capture: CaptureRemap,
+) -> Edge {
+    let mut op = values.operation(&old.op);
+    let parent = (frame != usize::MAX).then_some(frame);
+    match &mut op {
+        Op::Read { frame, epoch, .. } => {
+            *frame = parent;
+            if let Some(local) = local {
+                *epoch = local.clone();
+            } else if let Epoch::Local { captures, .. } = epoch {
+                *captures = captures.iter().map(|row| unsafe {
+                    ReadCapture { position: capture.slot(row.position), value: capture.slot(row.value) }
+                }).collect();
+            }
+        }
+        Op::Initial { frame, .. } => *frame = parent,
+        _ => {}
+    }
+    Edge { from, op, when: values.guard(&old.when) }
+}
+
+unsafe extern "C" fn select_copy_seed(dst: Slot, src: Borrowed, bindings: Borrowed) {
+    let values = unsafe { *bindings.cast::<RelationValues<'_>>() };
+    unsafe { dst.cast::<Borrow>().write(values.seed(&*src.cast::<Borrow>())) };
+}
+
+unsafe extern "C" fn select_copy_edge(
+    dst: Slot, src: Borrowed, from: usize, frame: usize, bindings: Borrowed, capture: CaptureRemap,
+) {
+    let values = unsafe { *bindings.cast::<RelationValues<'_>>() };
+    let edge = build_relation_edge(unsafe { &*src.cast::<Edge>() }, from, frame, None, values, capture);
+    unsafe { dst.cast::<Edge>().write(edge) };
+}
+
+unsafe extern "C" fn select_map_when(dst: Slot, src: Borrowed, bindings: Borrowed) {
+    let values = unsafe { *bindings.cast::<RelationValues<'_>>() };
+    unsafe { dst.cast::<bounds::Condition>().write(values.condition(&*src.cast::<bounds::Condition>())) };
+}
+
+unsafe extern "C" fn remap_graph_inputs(ctx: Slot, indices: *const usize, count: usize, offset: usize) {
+    let (src, dst) = unsafe { *ctx.cast::<(*const BTreeMap<LoopInput, usize>, *mut BTreeMap<LoopInput, usize>)>() };
+    let (src, dst, indices) = unsafe { (&*src, &mut *dst, std::slice::from_raw_parts(indices, count)) };
+    for (&input, &id) in src {
+        if id < count && indices[id] != 0 {
+            dst.entry(input).or_insert(offset + indices[id] - 1);
+        }
+    }
+}
+
+fn select_view(view: &RelationStoreView, base: &Graph, root: usize, values: RelationValues<'_>) -> (Graph, usize) {
+    let mut result = Graph::default();
+    let mut inputs_ctx = (ptr::from_ref(&base.inputs), ptr::from_mut(&mut result.inputs));
+    let ops = RelationSelectOps {
+        edge: values.edge_walk(),
+        copy_seed: select_copy_seed,
+        copy_edge: select_copy_edge,
+        map_when: select_map_when,
+        remap_inputs: remap_graph_inputs,
+    };
+    let root = unsafe {
+        store_select(
+            view, &mut result.store, root, Graph::layout(), ptr::from_ref(&values).cast(),
+            ptr::from_mut(&mut inputs_ctx).cast(),
+            u32::from(!matches!(values, RelationValues::Unchanged)),
+            u32::from(!matches!(values, RelationValues::Public(_))),
+            ops,
+        )
+    };
+    (result, root)
 }
 
 fn compare_epoch_snapshots(left: &Epoch, right: &Epoch) -> std::cmp::Ordering {
@@ -325,216 +363,56 @@ fn compare_epoch_snapshots(left: &Epoch, right: &Epoch) -> std::cmp::Ordering {
     }
 }
 
-unsafe extern "C" fn minimize_compare(graph: Borrowed, part: u32, a0: usize, a1: usize, b0: usize, b1: usize) -> i32 {
-    let graph = unsafe { &*graph.cast::<RelationView<'_>>() }.base;
-    let order = match part {
-        0 => graph.nodes[a0].seeds.cmp(&graph.nodes[b0].seeds),
-        1 => {
-            let (left, right) = (&graph.nodes[a0].edges[a1], &graph.nodes[b0].edges[b1]);
-            let op = match (&left.op, &right.op) {
-                (Op::Read { word: lw, epoch: le, frame: lf }, Op::Read { word: rw, epoch: re, frame: rf }) => {
-                    lw.cmp(rw)
-                        .then_with(|| le.cmp(re))
-                        .then_with(|| compare_epoch_snapshots(le, re))
-                        .then_with(|| lf.is_some().cmp(&rf.is_some()))
-                }
-                (Op::Initial { origin: lo, frame: lf }, Op::Initial { origin: ro, frame: rf }) => {
-                    lo.cmp(ro).then_with(|| lf.is_some().cmp(&rf.is_some()))
-                }
-                _ => left.op.cmp(&right.op),
-            };
-            op.then_with(|| left.when.cmp(&right.when))
-        }
-        _ => {
-            let (left, right) = (&graph.frames[a0].writes[a1], &graph.frames[b0].writes[b1]);
-            let fields = match (&left.fields, &right.fields) {
-                (Some(lf), Some(rf)) => lf.len().cmp(&rf.len()).then_with(|| lf.iter().map(|&(w, _)| w).cmp(rf.iter().map(|&(w, _)| w))),
-                (lf, rf) => lf.is_some().cmp(&rf.is_some()),
-            };
-            fields.then_with(|| left.when.cmp(&right.when))
-        }
+unsafe extern "C" fn minimize_compare(store: Borrowed, part: u32, a0: usize, a1: usize, b0: usize, b1: usize) -> i32 {
+    let store = unsafe { &*store.cast::<RelationStore>() };
+    let order = if part == 0 {
+        unsafe { (&*store.seeds.cast::<Borrow>().add(a0)).cmp(&*store.seeds.cast::<Borrow>().add(b0)) }
+    } else {
+        let ea = unsafe { &*(*store.nodes.add(a0)).edges.cast::<Edge>().add(a1) };
+        let eb = unsafe { &*(*store.nodes.add(b0)).edges.cast::<Edge>().add(b1) };
+        let op = match (&ea.op, &eb.op) {
+            (Op::Read { word: lw, epoch: le, frame: lf }, Op::Read { word: rw, epoch: re, frame: rf }) => {
+                lw.cmp(rw)
+                    .then_with(|| le.cmp(re))
+                    .then_with(|| compare_epoch_snapshots(le, re))
+                    .then_with(|| lf.is_some().cmp(&rf.is_some()))
+            }
+            (Op::Initial { origin: lo, frame: lf }, Op::Initial { origin: ro, frame: rf }) => {
+                lo.cmp(ro).then_with(|| lf.is_some().cmp(&rf.is_some()))
+            }
+            _ => ea.op.cmp(&eb.op),
+        };
+        op.then_with(|| ea.when.cmp(&eb.when))
     };
     order as i32
 }
 
-unsafe extern "C" fn minimize_inputs(destination: Slot, indices: *const usize, count: usize) {
-    let selected = unsafe { &mut *destination.cast::<SelectedRelation<'_, '_>>() };
-    let indices = unsafe { std::slice::from_raw_parts(indices, count) };
-    selected.result.inputs.extend(selected.source.base.inputs.iter().filter_map(|(&input, &id)| {
-        let mapped = indices[id];
-        (mapped != 0).then_some((input, mapped - 1))
-    }));
+unsafe extern "C" fn minimize_copy_edge(dst: Slot, src: Borrowed, from: usize, frame: usize, capture: CaptureRemap) {
+    let edge = build_relation_edge(unsafe { &*src.cast::<Edge>() }, from, frame, None, RelationValues::Unchanged, capture);
+    unsafe { dst.cast::<Edge>().write(edge) };
 }
 
 impl Graph {
     fn minimize(self, root: usize) -> (Self, usize) {
-        if self.nodes.len() <= 1 && self.frames.is_empty() {
+        if self.node_count() <= 1 && self.frame_count() == 0 {
             return (self, root);
         }
-        let view = RelationView { base: &self, tail: &[], residual: None };
-        let values = RelationValues::Unchanged;
-        let mut selected = SelectedRelation { source: view, values, result: Self::default() };
-        let layout = MinLayout {
-            nodes: WalkSlice::of(&self.nodes),
-            node_stride: std::mem::size_of::<Node>(),
-            node_seeds: std::mem::offset_of!(Node, seeds),
-            edge_stride: std::mem::size_of::<Edge>(),
-            edge_op: std::mem::offset_of!(Edge, op),
-            edge_when: std::mem::offset_of!(Edge, when),
-            write_stride: std::mem::size_of::<Write>(),
-            write_when: std::mem::offset_of!(Write, when),
-        };
+        let mut result = Self::default();
+        let mut inputs_ctx = (ptr::from_ref(&self.inputs), ptr::from_mut(&mut result.inputs));
         let host = RelationMinimizeHost {
-            variable: plan_variable,
+            edge: walk_captured_edge,
             compare: minimize_compare,
-            remap_inputs: minimize_inputs,
+            copy_seed: relation_wire::clone_value::<Borrow>,
+            copy_edge: minimize_copy_edge,
+            remap_inputs: remap_graph_inputs,
         };
         let next = unsafe {
             minimize_relation(
-                ptr::from_ref(&view).cast(), ptr::from_mut(&mut selected).cast(),
-                view.limits(), root, ptr::from_ref(&values).cast(),
-                layout, RelationSource::GRAPH, SelectedRelation::OUTPUT, host,
+                &self.store, &mut result.store, ptr::from_mut(&mut inputs_ctx).cast(),
+                root, Self::layout(), host,
             )
         };
-        if next == usize::MAX { (self, root) } else { (selected.result, next) }
-    }
-}
-struct SelectedRelation<'g, 'b> {
-    source: RelationView<'g>,
-    values: RelationValues<'b>,
-    result: Graph,
-}
-
-impl SelectedRelation<'_, '_> {
-    const OUTPUT: RelationOutput = RelationOutput {
-        node: Self::node, edge: Self::edge, frame: Self::frame,
-        write: Self::write, field: emit_relation_field,
-    };
-
-    unsafe extern "C" fn node(destination: Slot, id: usize, index: usize, count: usize) -> Slot {
-        let selected = unsafe { &mut *destination.cast::<Self>() };
-        let graph = &mut selected.result;
-        if selected.source.base.variables.contains(&id) {
-            graph.variables.insert(index);
-        }
-        graph.nodes.push(Node {
-            seeds: selected.values.seed(selected.source.node(id).seeds),
-            edges: Vec::with_capacity(count),
-        });
-        ptr::from_mut(&mut graph.nodes[index]).cast()
-    }
-
-    unsafe extern "C" fn edge(
-        destination: Slot, edges: Borrowed, index: usize, from: usize, frame: usize, bindings: Borrowed, capture: CaptureRemap,
-    ) {
-        let node = unsafe { &mut *destination.cast::<Node>() };
-        let old = unsafe { &*edges.cast::<Edge>().add(index) };
-        let values = unsafe { *bindings.cast::<RelationValues<'_>>() };
-        append_relation_edge(node, old, from, frame, None, values, capture);
-    }
-
-    unsafe extern "C" fn frame(destination: Slot, parent: usize, count: usize) -> Slot {
-        let selected = unsafe { &mut *destination.cast::<Self>() };
-        append_relation_frame(&mut selected.result.frames, parent, count)
-    }
-
-    unsafe extern "C" fn write(destination: Slot, writes: Borrowed, index: usize, target: usize, bindings: Borrowed) -> Slot {
-        let frame = unsafe { &mut *destination.cast::<Frame>() };
-        let old = unsafe { &*writes.cast::<Write>().add(index) };
-        let values = unsafe { *bindings.cast::<RelationValues<'_>>() };
-        append_relation_write(frame, old, target, values.condition(&old.when))
-    }
-}
-
-fn append_relation_frame(frames: &mut Vec<Frame>, parent: usize, count: usize) -> Slot {
-    let index = frames.len();
-    frames.push(Frame {
-        parent: (parent != usize::MAX).then_some(parent),
-        writes: Vec::with_capacity(count),
-    });
-    ptr::from_mut(&mut frames[index]).cast()
-}
-
-unsafe extern "C" fn emit_relation_edge(
-    destination: Slot, edges: Borrowed, index: usize, from: usize, frame: usize, entry: Borrowed, capture: CaptureRemap,
-) {
-    let node = unsafe { &mut *destination.cast::<Node>() };
-    let old = unsafe { &*edges.cast::<Edge>().add(index) };
-    let local = unsafe { entry.cast::<Epoch>().as_ref() };
-    append_relation_edge(node, old, from, frame, local, RelationValues::Unchanged, capture);
-}
-
-fn append_relation_edge(
-    node: &mut Node, old: &Edge, from: usize, frame: usize, local: Option<&Epoch>, values: RelationValues<'_>,
-    capture: CaptureRemap,
-) {
-    let mut op = values.operation(&old.op);
-    let parent = (frame != usize::MAX).then_some(frame);
-    match &mut op {
-        Op::Read { frame, epoch, .. } => {
-            *frame = parent;
-            if let Some(local) = local {
-                *epoch = local.clone();
-            } else if let Epoch::Local { captures, .. } = epoch {
-                *captures = captures.iter().map(|row| unsafe {
-                    ReadCapture { position: capture.slot(row.position), value: capture.slot(row.value) }
-                }).collect();
-            }
-        }
-        Op::Initial { frame, .. } => *frame = parent,
-        _ => {}
-    }
-    node.edges.push(Edge { from, op, when: values.guard(&old.when) });
-}
-
-unsafe extern "C" fn emit_relation_write(destination: Slot, writes: Borrowed, index: usize, target: usize, _: Borrowed) -> Slot {
-    let frame = unsafe { &mut *destination.cast::<Frame>() };
-    let old = unsafe { &*writes.cast::<Write>().add(index) };
-    append_relation_write(frame, old, target, old.when.clone())
-}
-
-fn append_relation_write(frame: &mut Frame, old: &Write, target: usize, when: bounds::Condition) -> Slot {
-    let index = frame.writes.len();
-    frame.writes.push(Write {
-        target,
-        fields: old.fields.as_ref().map(|fields| Vec::with_capacity(fields.len())),
-        when,
-    });
-    frame.writes[index].fields.as_mut()
-        .map_or(ptr::null_mut(), |fields| ptr::from_mut(fields).cast())
-}
-
-unsafe extern "C" fn emit_relation_field(destination: Slot, fields: Borrowed, index: usize, target: usize) {
-    let output = unsafe { &mut *destination.cast::<Vec<(u32, usize)>>() };
-    let (word, _) = unsafe { *fields.cast::<(u32, usize)>().add(index) };
-    output.push((word, target));
-}
-
-struct RelationImport<'work, 'source> {
-    builder: &'work mut Builder<'source>,
-    graph: &'work Graph,
-}
-
-impl RelationImport<'_, '_> {
-    const OUTPUT: RelationOutput = RelationOutput {
-        node: Self::node, edge: emit_relation_edge, frame: Self::frame,
-        write: emit_relation_write, field: emit_relation_field,
-    };
-
-    unsafe extern "C" fn node(context: Slot, id: usize, node: usize, count: usize) -> Slot {
-        let import = unsafe { &mut *context.cast::<Self>() };
-        if import.graph.variables.contains(&id) {
-            import.builder.graph.variables.insert(node);
-        }
-        import.builder.fill(node, &import.graph.nodes[id].seeds, &Epoch::Input);
-        let output = &mut import.builder.graph.nodes[node];
-        output.edges.reserve(count);
-        ptr::from_mut(output).cast()
-    }
-
-    unsafe extern "C" fn frame(context: Slot, parent: usize, count: usize) -> Slot {
-        let import = unsafe { &mut *context.cast::<Self>() };
-        append_relation_frame(&mut import.builder.graph.frames, parent, count)
+        if next == usize::MAX { (self, root) } else { (result, next) }
     }
 }
 
@@ -557,10 +435,10 @@ enum RelationValues<'a> {
 }
 
 impl RelationValues<'_> {
-    fn source(self) -> RelationSource {
+    fn edge_walk(self) -> WalkEdgeFn {
         match self {
-            Self::Public(_) => RelationSource::WITHOUT_LOCAL_CAPTURES,
-            _ => RelationSource::GRAPH,
+            Self::Public(_) => walk_edge::<address::Origin, Epoch>,
+            _ => walk_captured_edge,
         }
     }
 
@@ -628,46 +506,26 @@ impl RelationValues<'_> {
     }
 }
 
-unsafe extern "C" fn plan_variable(graph: Borrowed, id: usize) -> u32 {
-    let graph = unsafe { &*graph.cast::<RelationView<'_>>() };
-    u32::from(graph.base.variables.contains(&id))
-}
-
 #[derive(Clone,PartialEq,Eq,PartialOrd,Ord)]
 enum Key { Loop(LoopInput), Read(ContentRead), Call(CallResult) }
 type IdentityNext = unsafe extern "C" fn(Borrowed, usize) -> usize;
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.compiled_relation::prune_identity_feedback"]
-    fn prune_identity_feedback(
-        graph: Borrowed, edges: Slot, count: usize, edge_stride: usize,
-        from_offset: usize, op_offset: usize, variable: usize, next: IdentityNext,
-    ) -> usize;
     #[link_name = "bootstrap.compiled_relation::resolve_identity_binding"]
     fn resolve_identity_binding(context: Borrowed, root: usize, next: IdentityNext) -> usize;
 }
 
-impl Node {
-    fn unseeded_edge(&self) -> Option<&Edge> {
-        match self.edges.as_slice() {
-            [edge] if self.seeds.empty() => Some(edge),
+impl Graph {
+    fn unseeded_edge(&self, id: usize) -> Option<&Edge> {
+        match self.node_edges(id) {
+            [edge] if self.node_seeds(id).empty() => Some(edge),
             _ => None,
         }
     }
-}
 
-impl Graph {
     fn forwarding_edge(&self, id: usize) -> Option<&Edge> {
-        let edge = self.nodes[id].unseeded_edge()?;
-        (!self.variables.contains(&id)).then_some(edge)
-    }
-}
-
-unsafe extern "C" fn identity_feedback_next(graph: Borrowed, id: usize) -> usize {
-    let graph = unsafe { &*graph.cast::<Graph>() };
-    match graph.forwarding_edge(id) {
-        Some(edge) if edge.op == Op::Identity => edge.from,
-        _ => usize::MAX,
+        let edge = self.unseeded_edge(id)?;
+        (!self.is_variable(id)).then_some(edge)
     }
 }
 
@@ -1183,12 +1041,14 @@ impl BorrowEvaluation<'_> {
 
 struct Builder<'a> { function:&'a Function,state:LoopScope<'a>,known:&'a States,keys:BTreeMap<Key,usize>,build:RelationBuild,graph:Graph,parameters:BTreeMap<ValueIdentity,usize> }
 impl Builder<'_> {
-    fn empty(&mut self)->usize{let id=self.graph.nodes.len();self.graph.nodes.push(Node::default());id}
-    fn edge(&mut self,to:usize,from:usize,op:Op,when:bounds::Clause){self.graph.nodes[to].edges.push(Edge{from,op,when:RelationPath::Guard(when)})}
-    fn borrow(&mut self,value:&Borrow,epoch:&Epoch)->usize{let id=self.empty();self.fill(id,value,epoch);id}
+    fn empty(&mut self) -> usize { self.graph.alloc_node() }
+    fn edge(&mut self, to: usize, from: usize, op: Op, when: bounds::Clause) {
+        self.graph.push_edge(to, Edge { from, op, when: RelationPath::Guard(when) });
+    }
+    fn borrow(&mut self, value: &Borrow, epoch: &Epoch) -> usize { let id = self.empty(); self.fill(id, value, epoch); id }
     fn read(&mut self, to: usize, from: usize, word: u32, mut epoch: Epoch, when: RelationPath) {
         let frame = self.read_frame(to, &mut epoch);
-        self.graph.nodes[to].edges.push(Edge { from, op: Op::Read { word, epoch, frame }, when });
+        self.graph.push_edge(to, Edge { from, op: Op::Read { word, epoch, frame }, when });
     }
     fn fill(&mut self,id:usize,value:&Borrow,epoch:&Epoch){
         self.fill_with_seeds(id, value, epoch, |seeds, source, when| {
@@ -1212,7 +1072,7 @@ impl Builder<'_> {
             if let Some(from) = target {
                 self.edge(id, from, Op::Identity, when);
             } else {
-                add_seed(&mut self.graph.nodes[id].seeds, source, when);
+                add_seed(self.graph.node_seeds_mut(id), source, when);
             }
         }
         for(input,when)in value.inputs.entries(){let from=self.key(Key::Loop(*input));self.edge(id,from,Op::Identity,when);}
@@ -1226,15 +1086,14 @@ impl Builder<'_> {
         let parent=match &value.root{address::Root::Derived(b)|address::Root::Resource{borrow:b,..}|address::Root::Dataset{borrow:b,..}|address::Root::External(address::Identity::Storage(b))=>Some(b),_=>None};
         let id=self.empty();
         if let Some(parent)=parent{let from=self.borrow(parent,epoch);let mut template=value.map_borrows(|_|Borrow::default());template.positions=Default::default();self.edge(id,from,Op::Position(template),bounds::Clause::default());}
-        else{self.graph.nodes[id].seeds.sources.insert(Origin::Position(Arc::new(value.clone())));}
+        else{self.graph.node_seeds_mut(id).sources.insert(Origin::Position(Arc::new(value.clone())));}
         id
     }
-    fn writes(&mut self, memory: usize, names: &bounds::OutputBindings) -> Vec<Write> {
+    fn emit_writes(&mut self, frame: usize, memory: usize, names: &bounds::OutputBindings) {
         let usage = &self.function.uses[memory];
         let Requirement::Memory { borrow, access, written, address_fields, .. } = &usage.requirement else {
-            return Vec::new();
+            return;
         };
-        let mut writes = Vec::new();
         let bind = |value: Borrow| {
             if names.is_empty() { value } else { value.output_bound(names) }
         };
@@ -1244,11 +1103,9 @@ impl Builder<'_> {
                 if let Access::Stored { borrows, word, value, when } = access {
                     let target = self.borrow(&bind(CallWritePaths::borrow_raw(cache, call_index, index, 1, borrows, call)), &Epoch::Input);
                     let value = self.borrow(&bind(CallWritePaths::borrow_raw(cache, call_index, index, 2, value, call)), &Epoch::Input);
-                    writes.push(Write {
-                        target,
-                        fields: Some(vec![(*word, value)]),
-                        when: CallWritePaths::write_when_raw(cache, call_index, index, when, call).output_bound(names),
-                    });
+                    let field = [WriteField { word: *word, value }];
+                    let when = CallWritePaths::write_when_raw(cache, call_index, index, when, call).output_bound(names);
+                    self.graph.push_write(frame, target, Some(&field), when);
                 }
             }
         } else if access.is_some_and(super::super::Access::writes) {
@@ -1257,20 +1114,14 @@ impl Builder<'_> {
             } else {
                 self.borrow(&borrow.output_bound(names), &Epoch::Input)
             };
-            let fields = written.as_ref().map(|value| {
-                address_fields.iter().map(|&(word, component)| {
-                    (word, self.borrow(&bind(value.view_borrow(component)), &Epoch::Input))
+            let fields: Option<Vec<WriteField>> = written.as_ref().map(|value| {
+                address_fields.iter().map(|&(word, component)| WriteField {
+                    word,
+                    value: self.borrow(&bind(value.view_borrow(component)), &Epoch::Input),
                 }).collect()
             });
-            writes.push(Write { target, fields, when: bounds::Condition::constant(true) });
+            self.graph.push_write(frame, target, fields.as_deref(), bounds::Condition::constant(true));
         }
-        writes
-    }
-
-    fn push_frame(&mut self, parent: Option<usize>, writes: Vec<Write>) -> usize {
-        let id = self.graph.frames.len();
-        self.graph.frames.push(Frame { parent, writes });
-        id
     }
 
     unsafe extern "C" fn emit_frame(
@@ -1283,21 +1134,21 @@ impl Builder<'_> {
         } else {
             function.history_names(at, memory, (scope != usize::MAX).then_some(scope))
         };
-        let mut writes = builder.writes(at, &names);
-        if writes.is_empty() { return usize::MAX; }
-        let parent = (parent != usize::MAX).then_some(parent);
+        let frame = builder.graph.begin_frame((parent != usize::MAX).then_some(parent));
+        builder.emit_writes(frame, at, &names);
+        let Some(frame) = builder.graph.finish_frame(frame) else { return usize::MAX; };
         if let Some(prior) = unsafe { backedge.cast::<bounds::Clause>().as_ref() } {
             let prior = prior.output_bound(&names);
-            for write in &mut writes {
+            for write in builder.graph.frame_writes_mut(frame) {
                 write.when = bounds::Condition::paths(write.when.assume(&prior, true), bounds::Clause::default());
             }
-            return builder.push_frame(parent, writes);
+            return frame;
         }
         let execution = bounds::Condition::execution(&function.uses[at].path).output_bound(&names);
-        for write in &mut writes {
+        for write in builder.graph.frame_writes_mut(frame) {
             write.when = write.when.clone().logical(execution.clone(), false);
         }
-        builder.push_frame(parent, writes)
+        frame
     }
 
     unsafe extern "C" fn active_scopes(function: Borrowed, at: usize, list: Slot) {
@@ -1310,16 +1161,16 @@ impl Builder<'_> {
         context: Slot, memory: usize, parent: usize, source_frame: usize, restrict: u32,
     ) -> usize {
         let builder = unsafe { &mut *context.cast::<Self>() };
-        let mut writes = builder.graph.frames[source_frame].writes.clone();
+        let frame = builder.graph.clone_frame((parent != usize::MAX).then_some(parent), source_frame);
         if restrict != 0 {
             let path = &builder.function.uses[memory].path;
-            for write in &mut writes {
+            for write in builder.graph.frame_writes_mut(frame) {
                 write.when = bounds::Condition::paths(
                     write.when.assume(path, true), write.when.assume(path, false),
                 );
             }
         }
-        builder.push_frame((parent != usize::MAX).then_some(parent), writes)
+        frame
     }
 
     fn read_frame(&mut self, target: usize, epoch: &mut Epoch) -> Option<usize> {
@@ -1350,7 +1201,7 @@ impl Builder<'_> {
             let value = AddressCaptures::before_replay(snapshot, replayed_events);
             ReadCapture { position, value: self.borrow(&value, &Epoch::Input) }
         }).collect();
-        if result.carried != 0 && target != usize::MAX { self.graph.variables.insert(target); }
+        if result.carried != 0 && target != usize::MAX { self.graph.set_variable(target); }
         unsafe { finish_read_frame(state, ptr::from_mut(self).cast(), Self::expand_key) };
         (result.parent != usize::MAX).then_some(result.parent)
     }
@@ -1360,7 +1211,7 @@ impl Builder<'_> {
         if context.is_null() { return; }
         let builder = unsafe { &mut *context.cast::<Self>() };
         match key {
-            Key::Loop(input)=>{builder.graph.inputs.insert(input,id);builder.graph.variables.insert(id);builder.fill(id,&builder.function.loops[&input].borrow.clone(),&Epoch::Input)},
+            Key::Loop(input)=>{builder.graph.inputs.insert(input,id);builder.graph.set_variable(id);builder.fill(id,&builder.function.loops[&input].borrow.clone(),&Epoch::Input)},
             Key::Read(ContentRead::Relation { memory, graph, root, snapshots }) => {
                 let mut epoch = Epoch::local(memory, snapshots);
                 let prefix = builder.read_frame(id, &mut epoch);
@@ -1379,12 +1230,13 @@ impl Builder<'_> {
             },
             Key::Read(ContentRead::Snapshot{memory,position:Position::Local(slot),initial,..})=>{
                 let from=builder.borrow(&initial.view_borrow(0),&Epoch::Input);
-                let writes = builder.writes(memory, &bounds::OutputBindings::new());
-                let frame = (!writes.is_empty()).then(|| builder.push_frame(None, writes));
+                let frame = builder.graph.begin_frame(None);
+                builder.emit_writes(frame, memory, &bounds::OutputBindings::new());
+                let frame = builder.graph.finish_frame(frame);
                 let layout=address::Layout::of(&Ty::scalar(Scalar::U64));
                 let origin=address::Origin{root:address::Root::Local{base:slot,len:1},layout:layout.clone(),base:layout,words:Arc::from([0]),positions:vec![Position::Local(slot)].into(),writable:true,initialized:Arc::from([true])};
                 let path = builder.function.uses[memory].path.clone();
-                builder.graph.nodes[id].edges.push(Edge {
+                builder.graph.push_edge(id, Edge {
                     from,
                     op: Op::Initial { origin, frame },
                     when: RelationPath::Cases(bounds::Condition::paths(path, bounds::Clause::impossible())),
@@ -1410,35 +1262,36 @@ impl Builder<'_> {
         unsafe { enqueue_relation_key(state, id, boxed, ptr::from_mut(self).cast(), Self::expand_key) };
         id
     }
+    unsafe extern "C" fn import_fill_seed(builder: Slot, node: usize, seed: Borrowed) {
+        unsafe { (&mut *builder.cast::<Self>()).fill(node, &*seed.cast::<Borrow>(), &Epoch::Input) };
+    }
+    unsafe extern "C" fn import_copy_edge(
+        dst: Slot, src: Borrowed, from: usize, frame: usize, entry: Borrowed, capture: CaptureRemap,
+    ) {
+        let local = unsafe { entry.cast::<Epoch>().as_ref() };
+        let edge = build_relation_edge(unsafe { &*src.cast::<Edge>() }, from, frame, local, RelationValues::Unchanged, capture);
+        unsafe { dst.cast::<Edge>().write(edge) };
+    }
     fn import(&mut self, graph: &Graph, root: usize, prefix: Option<usize>, entry: &Epoch) -> usize {
-        let offsets = RelationOffsets {
-            nodes: self.graph.nodes.len(),
-            frames: self.graph.frames.len(),
-            prefix: prefix.unwrap_or(usize::MAX),
-        };
-        let source = RelationView { base: graph, tail: &[], residual: None };
         let entry: Borrowed = match entry {
             Epoch::Input => ptr::null(),
             Epoch::Local { .. } => ptr::from_ref(entry).cast(),
         };
-        let node_offset = offsets.nodes;
-        let input = || if entry.is_null() { RelationSource::GRAPH } else { RelationSource::WITHOUT_LOCAL_CAPTURES };
-        let reachable = Reachable(unsafe {
-            reachable_relation(ptr::from_ref(&source).cast(), source.limits(), root, input(), 1)
-        });
-        let selection = reachable.0;
-        self.graph.nodes.resize_with(node_offset + selection.nodes.count, Node::default);
-        if entry.is_null() {
-            for (&key, &id) in &graph.inputs {
-                let index = unsafe { compact_relation_index(selection, id) };
-                if index != usize::MAX { self.graph.inputs.entry(key).or_insert(node_offset + index); }
-            }
-        }
-        let mut import = RelationImport { builder: self, graph };
+        let builder = ptr::from_mut(self);
+        let dst_store = unsafe { ptr::addr_of_mut!((*builder).graph.store) };
+        let mut inputs_ctx = (ptr::from_ref(&graph.inputs), unsafe { ptr::addr_of_mut!((*builder).graph.inputs) });
+        let ops = RelationImportOps {
+            edge: if entry.is_null() { walk_captured_edge } else { walk_edge::<address::Origin, Epoch> },
+            init_seed: relation_wire::init_default::<Borrow>,
+            fill_seed: Self::import_fill_seed,
+            copy_edge: Self::import_copy_edge,
+            remap_inputs: remap_graph_inputs,
+        };
         unsafe {
-            compact_relation(ptr::from_ref(&source).cast(), ptr::from_mut(&mut import).cast(),
-                selection, offsets, entry, 1, input(), RelationImport::OUTPUT);
-            node_offset + compact_relation_index(selection, selection.root)
+            store_import(
+                &graph.store, dst_store, root, prefix.unwrap_or(usize::MAX), Graph::layout(),
+                builder.cast(), entry, ptr::from_mut(&mut inputs_ctx).cast(), ops,
+            )
         }
     }
     fn finish(self, root: usize) -> (Arc<Graph>, usize) {
@@ -1459,9 +1312,9 @@ impl<'name> ComponentPort<'name> {
     ) -> Self {
         let roots = scalars.keys().map(|&input| {
             let root = builder.empty();
-            builder.graph.variables.insert(root);
+            builder.graph.set_variable(root);
             if initial {
-                builder.graph.nodes[root].seeds = Borrow::source(Origin::Parameter(input, Vec::new()));
+                *builder.graph.node_seeds_mut(root) = Borrow::source(Origin::Parameter(input, Vec::new()));
             }
             (input, root)
         }).collect();
@@ -1639,8 +1492,8 @@ impl SelfCallInputs<'_, '_> {
                 if function.input(formal) {
                     let id = *nodes.entry(formal).or_insert_with(|| {
                         let id = builder.empty();
-                        builder.graph.variables.insert(id);
-                        builder.graph.nodes[id].seeds = Borrow::source(Origin::Parameter(local, Vec::new()));
+                        builder.graph.set_variable(id);
+                        *builder.graph.node_seeds_mut(id) = Borrow::source(Origin::Parameter(local, Vec::new()));
                         id
                     });
                     builder.parameters.insert(local, id);
@@ -1685,7 +1538,7 @@ impl Graph {
         }
         // Read feedback depends on graph edges and writes. Merge the seeds in argument order.
         for (id, source, when) in seeds {
-            builder.graph.nodes[id].seeds.sources.insert_when(source, when);
+            builder.graph.node_seeds_mut(id).sources.insert_when(source, when);
         }
         let graph = Arc::new(builder.graph);
         let mut evaluation = BorrowEvaluation {
@@ -1802,64 +1655,50 @@ impl Graph {
         builder.finish(root)
     }
     fn remove_identity_feedback(&mut self) {
-        for &variable in &self.variables {
-            let mut edges = std::mem::take(&mut self.nodes[variable].edges);
-            let retained = unsafe {
-                prune_identity_feedback(
-                    std::ptr::from_ref(self).cast(), edges.as_mut_ptr().cast(), edges.len(),
-                    size_of::<Edge>(), std::mem::offset_of!(Edge, from), std::mem::offset_of!(Edge, op),
-                    variable, identity_feedback_next,
-                )
-            };
-            edges.truncate(retained);
-            self.nodes[variable].edges = edges;
+        unsafe {
+            store_prune_identity_feedback(&mut self.store, Self::layout(), relation_wire::release_value::<Edge>);
         }
     }
 
     fn read_feedback(&self, root: usize) -> bool {
-        let view = RelationView { base: self, tail: &[], residual: None };
-        unsafe { has_read_feedback(ptr::from_ref(&view).cast(), view.limits(), root, RelationSource::GRAPH) != 0 }
+        unsafe { store_has_read_feedback(&self.store, root, walk_captured_edge) != 0 }
     }
 
     fn reachable(&self, root: usize) -> Reachable {
-        RelationView { base: self, tail: &[], residual: None }.reachable(root, false)
+        Reachable(unsafe { store_reachable(&self.store, root, walk_captured_edge, 0) })
     }
 
-    fn any_reachable<'g>(&'g self, root: usize, mut accepts: impl FnMut(RelationNode<'g>) -> bool) -> bool {
-        let view = RelationView { base: self, tail: &[], residual: None };
-        view.reachable(root, false).nodes().iter().any(|&id| accepts(view.node(id)))
+    fn any_reachable<'g>(&'g self, root: usize, mut accepts: impl FnMut(&'g Borrow, &'g [Edge]) -> bool) -> bool {
+        self.reachable(root).nodes().iter().any(|&id| accepts(self.node_seeds(id), self.node_edges(id)))
     }
-
 
     fn evaluation_graph(&self, root: Option<usize>) -> EvaluationGraph {
-        let graph = RelationView { base: self, tail: &[], residual: None };
         EvaluationGraph(unsafe {
-            prepare_relation_plan(ptr::from_ref(&graph).cast(), graph.limits(), root.unwrap_or(usize::MAX),
-                size_of::<Borrow>(), RelationSource::GRAPH, plan_variable)
+            store_prepare_plan(&self.store, root.unwrap_or(usize::MAX), size_of::<Borrow>(), walk_captured_edge)
         })
     }
     pub(in crate::check) fn has_local(&self, root: usize) -> bool {
-        self.any_reachable(root, |node| node.seeds.has_local())
+        self.any_reachable(root, |seeds, _| seeds.has_local())
     }
     pub(in crate::check) fn unresolved(&self, root: usize) -> bool {
-        self.any_reachable(root, |node| node.seeds.unresolved())
+        self.any_reachable(root, |seeds, _| seeds.unresolved())
     }
     pub(in crate::check) fn symbolic(&self, root: usize) -> bool {
-        self.any_reachable(root, |node| {
-            node.seeds.sources.iter().any(|source| {
+        self.any_reachable(root, |seeds, _| {
+            seeds.sources.iter().any(|source| {
                 matches!(source, Origin::Parameter(..) | Origin::Contents { .. } | Origin::Relation(..))
             })
         })
     }
     pub(in crate::check) fn content_inputs(&self, root: usize) -> bool {
-        self.any_reachable(root, |node| {
-            node.edges.iter().any(|edge| matches!(edge.op, Op::Read { .. }))
-                || node.seeds.content_inputs()
+        self.any_reachable(root, |seeds, edges| {
+            edges.iter().any(|edge| matches!(edge.op, Op::Read { .. }))
+                || seeds.content_inputs()
         })
     }
     pub(in crate::check) fn pending(&self, root: usize) -> bool {
-        self.any_reachable(root, |node| {
-            node.seeds.pending() || node.seeds.sources.iter().any(|source| {
+        self.any_reachable(root, |seeds, _| {
+            seeds.pending() || seeds.sources.iter().any(|source| {
                 matches!(source, Origin::Relation(..) | Origin::Element { .. } | Origin::Projection { .. })
                     || matches!(source, Origin::Position(position) if matches!(
                         position.root, address::Root::Derived(_) | address::Root::Resource { .. }
@@ -1869,26 +1708,33 @@ impl Graph {
         })
     }
     fn project(self: &Arc<Self>, root: usize, op: Op) -> Borrow {
-        let node = &self.nodes[root];
+        let edges = self.node_edges(root);
         if matches!(op, Op::Resources | Op::Owners)
-            && node.seeds.empty()
-            && node.edges.len() == 1
-            && node.edges[0].op == op
-            && node.edges[0].when.condition().boolean_constant() == Some(true)
+            && self.node_seeds(root).empty()
+            && edges.len() == 1
+            && edges[0].op == op
+            && edges[0].when.condition().boolean_constant() == Some(true)
         {
             return Borrow::source(Origin::Relation(Arc::clone(self), root));
         }
 
-        let selected = Node {
-            seeds: Borrow::default(),
-            edges: vec![Edge { from: root, op, when: RelationPath::Guard(bounds::Clause::default()) }],
-        };
-        if let Some(id) = self.nodes.iter().position(|node| *node == selected) {
+        let edge = Edge { from: root, op, when: RelationPath::Guard(bounds::Clause::default()) };
+        if let Some(id) = (0..self.node_count()).find(|&id| {
+            self.node_seeds(id).empty() && self.node_edges(id) == std::slice::from_ref(&edge)
+        }) {
             return Borrow::source(Origin::Relation(Arc::clone(self), id));
         }
 
-        let (graph, root) = RelationView { base: self, tail: std::slice::from_ref(&selected), residual: None }
-            .selected(self.nodes.len(), RelationValues::Unchanged);
+        let tail_seed = Borrow::default();
+        let tail_node = RelationNode {
+            edges: ptr::from_ref(&edge).cast_mut().cast(), edge_count: 1, edge_cap: 1, is_variable: 0, _pad: 0,
+        };
+        let view = RelationStoreView {
+            base: &self.store, tail_seeds: ptr::from_ref(&tail_seed).cast(),
+            tail_nodes: &tail_node, tail_count: 1, residual_nodes: ptr::null(),
+            residual_writes: ptr::null(), host: RESIDUAL_HOST,
+        };
+        let (graph, root) = select_view(&view, self, self.node_count(), RelationValues::Unchanged);
         Borrow::source(Origin::Relation(Arc::new(graph), root))
     }
     pub(in crate::check) fn resources(self: &Arc<Self>, root: usize) -> Borrow {
@@ -1901,20 +1747,27 @@ impl Graph {
         self.project(root, Op::Select(indices.to_vec()))
     }
     pub(in crate::check) fn seed_borrows(&self, root: usize) -> Vec<&Borrow> {
-        self.reachable(root).nodes().iter().map(|&id| &self.nodes[id].seeds).collect()
+        self.reachable(root).nodes().iter().map(|&id| self.node_seeds(id)).collect()
+    }
+    fn selected(&self, root: usize, values: RelationValues<'_>) -> (Self, usize) {
+        let view = RelationStoreView {
+            base: &self.store, tail_seeds: ptr::null(), tail_nodes: ptr::null(),
+            tail_count: 0, residual_nodes: ptr::null(), residual_writes: ptr::null(), host: RESIDUAL_HOST,
+        };
+        select_view(&view, self, root, values)
     }
     pub(in crate::check) fn at_call(&self, root: usize, values: &BTreeMap<ValueIdentity, bounds::Proof>) -> (Self, usize) {
         let guards = bounds::RelationGuards::borrowed(values);
-        RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Arguments(&guards))
+        self.selected(root, RelationValues::Arguments(&guards))
     }
 
     pub(in crate::check) fn substitute_values(&self, root: usize, values: &BTreeMap<ValueIdentity, bounds::Proof>) -> (Self, usize) {
         let guards = bounds::RelationGuards::borrowed(values);
-        RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Substitution(&guards))
+        self.selected(root, RelationValues::Substitution(&guards))
     }
 
     pub(in crate::check) fn output_bound(&self, root: usize, values: &bounds::OutputBindings) -> (Self, usize) {
-        RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Outputs(values))
+        self.selected(root, RelationValues::Outputs(values))
     }
 
     pub(super) fn canonical(
@@ -1932,41 +1785,32 @@ impl Graph {
             }
         };
         let public = PublicRelationValues { function, exposed, guards, relation, parameters };
-        let (graph, root) = RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Public(&public));
+        let (graph, root) = self.selected(root, RelationValues::Public(&public));
         graph.minimize(root)
     }
     fn private(&self, source: &Origin) -> bool {
         Borrow::source_visibility(source, self) == BorrowVisibility::Local
     }
     fn residual(&self, query: &Query<'_>, schedule_flags: &[u8]) -> ResidualRelation {
-        let graph = RelationView { base: self, tail: &[], residual: None };
         let plan = unsafe {
-            plan_project_return(
-                ptr::from_ref(&graph).cast(), ptr::from_ref(query).cast(),
-                graph.limits(), schedule_flags.as_ptr(), RelationSource::GRAPH, keep_residual_target,
+            store_plan_project_return(
+                &self.store, ptr::from_ref(query).cast(), schedule_flags.as_ptr(),
+                walk_captured_edge, keep_residual_target,
             )
         };
         let mut result = ResidualRelation::default();
         if plan.node_actions.count != 0 {
             for (id, &action) in unsafe { std::slice::from_raw_parts(plan.node_actions.data.cast::<u8>(), plan.node_actions.count) }.iter().enumerate() {
-                let original = &self.nodes[id];
-                let mut patch = (action & 1 != 0).then(|| match query.local_definition(id) {
-                    Cow::Owned(node) => Some(ResidualNode { seeds: node.seeds, edges: Some(node.edges) }),
-                    Cow::Borrowed(_) => None,
-                }).flatten();
-                if patch.is_none() && original.seeds.sources.iter().any(|source| self.private(source)) {
-                    patch = Some(ResidualNode::seeds_of(original));
+                let mut patch = (action & 1 != 0).then(|| query.local_definition(id)).flatten();
+                if patch.is_none() && self.node_seeds(id).sources.iter().any(|source| self.private(source)) {
+                    patch = Some(ResidualNode { seeds: self.node_seeds(id).clone(), edges: None });
                 }
                 if let Some(node) = &mut patch { node.seeds.retain_sources(|source| !self.private(source)); }
                 if let Some(node) = patch { result.nodes.insert(id, node); }
                 if (action & 2) != 0 { publish_residual_sources(query, &mut result.nodes, id, false); }
             }
         }
-        if plan.writes.count != 0 {
-            for span in unsafe { std::slice::from_raw_parts(plan.writes.data.cast::<ResidualWriteSpan>(), plan.writes.count) } {
-                result.writes.entry(span.frame).or_default().extend_from_slice(&self.frames[span.frame].writes[span.first..span.end]);
-            }
-        }
+        result.writes = unsafe { residual_writes_build(&self.store, plan.writes) };
         if plan.fields.count != 0 {
             for &id in unsafe { std::slice::from_raw_parts(plan.fields.data.cast::<usize>(), plan.fields.count) } {
                 publish_residual_sources(query, &mut result.nodes, id, true);
@@ -1978,9 +1822,19 @@ impl Graph {
     fn rebind<'r>(&self, value: &Borrow, residual: &impl Fn() -> &'r ResidualRelation) -> Borrow {
         value.map_sources(|source|match source{
             Origin::Relation(graph, root) if self.extension(&graph) => {
-                let tail = &graph.nodes[self.nodes.len()..];
-                let (selected, root) = RelationView { base: self, tail, residual: Some(residual()) }
-                    .selected(root, RelationValues::Unchanged);
+                let base_nodes = self.node_count();
+                let tail_count = graph.node_count() - base_nodes;
+                let residual = residual();
+                let view = RelationStoreView {
+                    base: &self.store,
+                    tail_seeds: if tail_count == 0 { ptr::null() } else { unsafe { graph.store.seeds.cast::<Borrow>().add(base_nodes).cast() } },
+                    tail_nodes: if tail_count == 0 { ptr::null() } else { unsafe { graph.store.nodes.add(base_nodes) } },
+                    tail_count,
+                    residual_nodes: ptr::from_ref(&residual.nodes).cast(),
+                    residual_writes: &residual.writes,
+                    host: RESIDUAL_HOST,
+                };
+                let (selected, root) = select_view(&view, self, root, RelationValues::Unchanged);
                 let (selected, root) = selected.minimize(root);
                 Borrow::source(Origin::Relation(Arc::new(selected), root))
             },
@@ -2136,8 +1990,8 @@ impl RelationSolve<'_, '_> {
             use crate::compiler::{AnalysisStorage, BorrowSolveStorage};
             observe(solve.evaluation.state.name, BorrowSolveStorage::Relation {
                 root: solve.root,
-                nodes: AnalysisStorage::vector(&solve.graph.nodes),
-                frames: AnalysisStorage::vector(&solve.graph.frames),
+                nodes: AnalysisStorage::entries::<(), Borrow>(solve.graph.node_count(), Some(solve.graph.store.node_cap)),
+                frames: AnalysisStorage::entries::<(), relation_wire::RelationFrame>(solve.graph.frame_count(), Some(solve.graph.store.frame_cap)),
                 resolved: AnalysisStorage::entries::<(), Borrow>(resolved, Some(solve.plan.0.value_count)),
                 previous_inputs: AnalysisStorage::entries::<(), Borrow>(previous, None),
                 next_inputs: AnalysisStorage::entries::<usize, Borrow>(active, Some(previous)),
@@ -2150,7 +2004,7 @@ impl RelationSolve<'_, '_> {
 #[derive(Default)]
 struct ResidualRelation {
     nodes: BTreeMap<usize, ResidualNode>,
-    writes: BTreeMap<usize, Vec<Write>>,
+    writes: ResidualWrites,
 }
 
 struct ResidualNode {
@@ -2158,23 +2012,10 @@ struct ResidualNode {
     edges: Option<Vec<Edge>>,
 }
 
-impl ResidualNode {
-    fn seeds_of(node: &Node) -> Self {
-        Self { seeds: node.seeds.clone(), edges: None }
-    }
-}
-
-#[repr(C)]
-struct ResidualWriteSpan { frame: usize, first: usize, end: usize }
 #[repr(C)]
 struct ResidualPlan { node_actions: WalkSlice, writes: WalkSlice, fields: WalkSlice }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.compiled_relation::plan_project_return"]
-    fn plan_project_return(
-        graph: Borrowed, context: Borrowed, limits: WalkLimits, schedule_flags: *const u8,
-        source: RelationSource, keep: unsafe extern "C" fn(Borrowed, usize) -> u32,
-    ) -> ResidualPlan;
     #[link_name = "bootstrap.compiled_relation::drop_residual_plan"]
     fn drop_residual_plan(plan: ResidualPlan);
 }
@@ -2203,18 +2044,9 @@ impl ResidualSources<'_> {
     unsafe extern "C" fn destination(context: Slot) -> Slot {
         let selection = unsafe { &mut *context.cast::<Self>() };
         let (graph, id) = (selection.graph, selection.id);
-        selection.nodes.entry(id).or_insert_with(|| ResidualNode::seeds_of(&graph.nodes[id]))
+        selection.nodes.entry(id).or_insert_with(|| ResidualNode { seeds: graph.node_seeds(id).clone(), edges: None })
             .seeds.sources.tree_address()
     }
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.relation_order::replay_writes"]
-    fn replay_relation_writes(
-        graph: Borrowed, context: Slot, frame: usize,
-        frame_at: unsafe extern "C" fn(Borrowed, usize) -> WalkFrame,
-        write: unsafe extern "C" fn(Slot, Borrowed, usize) -> u32,
-    ) -> u32;
 }
 
 unsafe extern "C" {
@@ -2269,7 +2101,7 @@ struct InitialReplay<'a, 'g, 'out> {
 
 impl InitialReplay<'_, '_, '_> {
     fn write(&mut self, write: &Write) -> u32 {
-        let fields = WalkSlice::optional(write.fields.as_deref());
+        let fields = WalkSlice::optional(write.fields());
         let targets = (&self.query.node(write.target).sources).into();
         let path = self.edge.when.path();
         let publish = u32::from(self.output.is_some());
@@ -2304,7 +2136,7 @@ impl InitialReplay<'_, '_, '_> {
 
     unsafe extern "C" fn field(context: Slot, fields: Borrowed, index: usize, selected: &bounds::Clause) -> ReadReplayField {
         let replay = unsafe { &*context.cast::<Self>() };
-        let (word, value) = unsafe { *fields.cast::<(u32, usize)>().add(index) };
+        let WriteField { word, value } = unsafe { *fields.cast::<WriteField>().add(index) };
         // B visits the fields only after the target callback provided a position.
         let target = unsafe { replay.target.as_ref().unwrap_unchecked() };
         let coverage = match target.overlap(word, selected) {
@@ -2374,7 +2206,7 @@ struct ReadHistory<'a, 'g> {
 
 impl ReadHistory<'_, '_> {
     fn write(&mut self, write: &Write) -> u32 {
-        let fields = WalkSlice::optional(write.fields.as_deref());
+        let fields = WalkSlice::optional(write.fields());
         let targets = (&self.query.node(write.target).sources).into();
         let path = self.path;
         let mut replay = ReadHistoryWrite {
@@ -2413,8 +2245,9 @@ impl ReadHistoryWrite<'_, '_, '_> {
         let Some((write_binding, target)) = query.location(replay.write.target) else { return 0; };
         let graph = query.graph;
         let same_binding = read_binding == write_binding
-            || (!graph.variables.contains(&read_binding) && !graph.variables.contains(&write_binding)
-                && graph.nodes[read_binding] == graph.nodes[write_binding]);
+            || (!graph.is_variable(read_binding) && !graph.is_variable(write_binding)
+                && graph.node_seeds(read_binding) == graph.node_seeds(write_binding)
+                && graph.node_edges(read_binding) == graph.node_edges(write_binding));
         if same_binding && origin.root == target.root && origin.base == target.base {
             replay.bound = Some((target, word));
             1
@@ -2442,7 +2275,7 @@ impl ReadHistoryWrite<'_, '_, '_> {
 
     unsafe extern "C" fn field(context: Slot, fields: Borrowed, index: usize, selected: *const bounds::Clause) -> ReadReplayField {
         let replay = unsafe { &*context.cast::<Self>() };
-        let (word, value) = unsafe { *fields.cast::<(u32, usize)>().add(index) };
+        let WriteField { word, value } = unsafe { *fields.cast::<WriteField>().add(index) };
         let coverage = if let Some(selected) = unsafe { selected.as_ref() } {
             let target = unsafe { replay.target.as_ref().unwrap_unchecked() };
             match target.overlap(word, selected) {
@@ -2506,15 +2339,15 @@ impl<'g> Query<'g> {
     }
 
     fn definition(&self, id: usize, function: &Function) -> Borrow {
-        let node = &self.graph.nodes[id];
-        let mut sources = node.seeds.sources.clone();
+        let mut sources = self.graph.node_seeds(id).sources.clone();
+        let node_edges = self.graph.node_edges(id);
         let initial = unsafe {
-            initial_edge_indices(WalkSlice::of(&node.edges), size_of::<Edge>(), std::mem::offset_of!(Edge, op))
+            initial_edge_indices(WalkSlice::of(node_edges), size_of::<Edge>(), std::mem::offset_of!(Edge, op))
         };
         let (mut spans, mut values) = (Vec::new(), Vec::new());
         if initial.count != 0 {
             for &index in unsafe { std::slice::from_raw_parts(initial.data.cast::<usize>(), initial.count) } {
-                let edge = &node.edges[index];
+                let edge = &node_edges[index];
                 if let Op::Initial { origin, frame } = &edge.op {
                     let output = InitialOutput { sources: &mut sources, edges: InitialEdges::Values(&mut values) };
                     self.replay_initial(edge, origin, *frame, Some(output));
@@ -2523,12 +2356,12 @@ impl<'g> Query<'g> {
             }
             unsafe { drop_relation_slice(initial) };
         }
-        sources.merge_evaluated(node.edges.len(), &spans, |index, expanded| {
+        sources.merge_evaluated(node_edges.len(), &spans, |index, expanded| {
             if expanded {
                 let (from, path) = &values[index];
                 return (path, Cow::Borrowed(self.node(*from)));
             }
-            let edge = &node.edges[index];
+            let edge = &node_edges[index];
             let from = self.node(edge.from);
             (edge.when.path(), self.apply(id, edge.from, &edge.op, from, function))
         });
@@ -2563,34 +2396,34 @@ impl<'g> Query<'g> {
             let write = unsafe { &*writes.cast::<Write>().add(index) };
             (unsafe { &mut *context.cast::<F>() })(write)
         }
-        let graph = RelationView { base: self.graph, tail: &[], residual: None };
         unsafe {
-            replay_relation_writes(ptr::from_ref(&graph).cast(), ptr::from_mut(&mut write).cast(),
-                frame.unwrap_or(usize::MAX), walk_frame, visit::<F>) != 0
+            store_replay_writes(&self.graph.store, ptr::from_mut(&mut write).cast(),
+                frame.unwrap_or(usize::MAX), visit::<F>) != 0
         }
     }
 
-    fn local_definition(&self, id: usize) -> Cow<'g, Node> {
-        let original = &self.graph.nodes[id];
+    fn local_definition(&self, id: usize) -> Option<ResidualNode> {
+        let orig_edges = self.graph.node_edges(id);
         let first = unsafe {
-            first_initial_edge(WalkSlice::of(&original.edges), size_of::<Edge>(), std::mem::offset_of!(Edge, op))
+            first_initial_edge(WalkSlice::of(orig_edges), size_of::<Edge>(), std::mem::offset_of!(Edge, op))
         };
-        if first == usize::MAX { return Cow::Borrowed(original); }
-        let mut result = Node { seeds: original.seeds.clone(), edges: Vec::with_capacity(original.edges.len()) };
-        result.edges.extend_from_slice(&original.edges[..first]);
-        for edge in &original.edges[first..] {
+        if first == usize::MAX { return None; }
+        let mut seeds = self.graph.node_seeds(id).clone();
+        let mut edges = Vec::with_capacity(orig_edges.len());
+        edges.extend_from_slice(&orig_edges[..first]);
+        for edge in &orig_edges[first..] {
             match &edge.op {
                 Op::Initial { origin, frame } => {
                     let output = InitialOutput {
-                        sources: &mut result.seeds.sources,
-                        edges: InitialEdges::Relation(&mut result.edges),
+                        sources: &mut seeds.sources,
+                        edges: InitialEdges::Relation(&mut edges),
                     };
                     self.replay_initial(edge, origin, *frame, Some(output));
                 }
-                _ => result.edges.push(edge.clone()),
+                _ => edges.push(edge.clone()),
             }
         }
-        Cow::Owned(result)
+        Some(ResidualNode { seeds, edges: Some(edges) })
     }
 
     fn replay_initial(
@@ -2634,7 +2467,7 @@ impl<'g> Query<'g> {
     }
 
     fn location(&self, id: usize) -> Option<(usize, &'g address::Origin)> {
-        let edge = self.graph.nodes[self.binding(id)].unseeded_edge()?;
+        let edge = self.graph.unseeded_edge(self.binding(id))?;
         let Op::Position(origin) = &edge.op else {
             return None;
         };

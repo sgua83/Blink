@@ -1,4 +1,5 @@
 module bootstrap.relation_order;
+import bootstrap.relation_graph;
 import bootstrap.compiled_relation;
 
 extern "C" void drop_relation_slice(WalkSlice slice) on cpu;
@@ -6,10 +7,6 @@ extern "C" void drop_relation_slice(WalkSlice slice) on cpu;
 extern "C" usize first_initial_edge(WalkSlice edges, usize edge_stride, usize edge_op) on cpu;
 
 extern "C" WalkSlice initial_edge_indices(WalkSlice edges, usize edge_stride, usize edge_op) on cpu;
-
-extern "C" u32 replay_writes(address graph, address context, usize frame,
-    cfn<WalkFrame,address,usize> frame_at, cfn<u32,address,address,usize> write) on cpu
-    requires nonzero(frame_at) requires nonzero(write);
 
 struct RelationTargets {
     address tree;

@@ -1,44 +1,8 @@
 module bootstrap.compiled_relation;
 import blink.windows.native_rows;
 import bootstrap.ordered_tree;
-
-i32 compare_graph_rows_reverse(address left, address right, usize count,
-    GraphOrderPart part, cfn<i32,address,address,GraphOrderPart,usize> item) on cpu
-    requires nonzero(item)
-{
-    usize index = count;
-    while (index != 0u64) {
-        index -= 1u64;
-        let order = item(left,right,part,index);
-        if (order != i32(0)) { return order; }
-    }
-    return i32(0);
-}
-
-extern "C" i32 compare_graph(GraphOrderOperand left, GraphOrderOperand right, GraphOrderMode mode,
-    cfn<i32,address,address,GraphOrderPart,usize> item) on cpu
-    requires nonzero(item)
-{
-    if (left.graph == right.graph) { return i32(0); }
-    let prefix = mode == GraphOrderMode::Prefix;
-    if (prefix) {
-        if (left.nodes > right.nodes || left.frames != right.frames) { return i32(1); }
-    } else {
-        if (left.nodes != right.nodes) { return left.nodes < right.nodes ? i32(-1) : i32(1); }
-        if (left.frames != right.frames) { return left.frames < right.frames ? i32(-1) : i32(1); }
-    }
-
-    i32 order = item(left.graph,right.graph,GraphOrderPart::Variables,0u64);
-    if (order != i32(0)) { return order; }
-
-    order = item(left.graph,right.graph,GraphOrderPart::Inputs,0u64);
-    if (order != i32(0)) { return order; }
-
-    order = compare_graph_rows_reverse(left.graph,right.graph,left.frames,GraphOrderPart::Frame,item);
-    if (order != i32(0)) { return order; }
-
-    return compare_graph_rows_reverse(left.graph,right.graph,left.nodes,GraphOrderPart::Node,item);
-}
+import bootstrap.clause_storage;
+import bootstrap.relation_graph;
 
 const u8 VALUE_LIVE = u8(16);
 const u64 REACHABLE = 1u64;
@@ -99,30 +63,30 @@ struct State {
     usize users_count;
 };
 
-address relation_cell(address data, usize index, u64 stride) on cpu {
-    return unsafe_address(address_bits(data) + u64(index) * stride);
-}
+struct WalkEdges {
+    cfn<WalkEdge,address,usize> edge;
+    cfn<u32,address,WalkVisit> mark_frame;
+    cfn<void,address,WalkVisit> publish;
+};
 
-
-void walk_frames(address graph,address work,WalkSlice edges,u32 frame_read,WalkEdges host) on cpu
-    requires nonzero(host.source.edge) requires nonzero(host.source.frame) requires nonzero(host.source.write)
-    requires nonzero(host.source.field) requires nonzero(host.mark_frame) requires nonzero(host.publish)
+void walk_frames(address store, address work, WalkSlice edges, u32 frame_read, WalkEdges host) on cpu
+    requires nonzero(host.edge) requires nonzero(host.mark_frame) requires nonzero(host.publish)
 {
     usize index = 0u64;
     while (index < edges.count) {
-        usize frame = host.source.edge(edges.data,index).frame;
+        usize frame = host.edge(edges.data, index).frame;
         index += 1u64;
-        while (frame != WALK_END && host.mark_frame(work,WalkVisit(frame,frame_read)) != 0) {
-            WalkFrame current = host.source.frame(graph,frame);
+        while (frame != WALK_END && host.mark_frame(work, WalkVisit(frame, frame_read)) != 0) {
+            WalkFrame current = relation_store_frame_walk(store, frame);
             frame = current.parent;
             usize item = 0u64;
             while (item < current.writes.count) {
-                WalkWrite write = host.source.write(current.writes.data,item);
+                WalkWrite write = relation_store_write_walk(current.writes.data, item);
                 item += 1u64;
-                host.publish(work,WalkVisit(write.target,frame_read));
+                host.publish(work, WalkVisit(write.target, frame_read));
                 usize field = 0u64;
                 while (field < write.fields.count) {
-                    host.publish(work,WalkVisit(host.source.field(write.fields.data,field),frame_read));
+                    host.publish(work, WalkVisit(relation_store_field_walk(write.fields.data, field), frame_read));
                     field += 1u64;
                 }
             }
@@ -130,30 +94,28 @@ void walk_frames(address graph,address work,WalkSlice edges,u32 frame_read,WalkE
     }
 }
 
-u32 walk_inputs(address graph,address work,WalkVisit visit,u32 feedback,WalkEdges host) on cpu
-    requires nonzero(host.source.edges) requires nonzero(host.source.edge)
-    requires nonzero(host.source.frame) requires nonzero(host.source.write)
-    requires nonzero(host.source.field) requires nonzero(host.mark_frame) requires nonzero(host.publish)
+u32 walk_inputs(address store, address work, WalkVisit visit, u32 feedback, WalkEdges host) on cpu
+    requires nonzero(host.edge) requires nonzero(host.mark_frame) requires nonzero(host.publish)
 {
-    WalkSlice edges = host.source.edges(graph,visit.node);
+    WalkSlice edges = relation_store_edges_slice(store, visit.node);
     u32 reads = 0;
     usize index = 0u64;
     while (index < edges.count) {
-        WalkEdge edge = host.source.edge(edges.data,index);
+        WalkEdge edge = host.edge(edges.data, index);
         u32 read = visit.read | (feedback & edge.read);
         reads |= edge.read;
-        host.publish(work,WalkVisit(edge.source,read));
+        host.publish(work, WalkVisit(edge.source, read));
         usize capture = 0u64;
         while (capture < edge.captures.count) {
-            let binding = unsafe_position<ReadCapture>(relation_cell(edge.captures.data,capture,size_of<ReadCapture>()));
-            if (binding.position != WALK_END) { host.publish(work,WalkVisit(binding.position,read)); }
-            if (binding.value != WALK_END) { host.publish(work,WalkVisit(binding.value,read)); }
+            let binding = unsafe_position<ReadCapture>(relation_cell(edge.captures.data, capture, size_of<ReadCapture>()));
+            if (binding.position != WALK_END) { host.publish(work, WalkVisit(binding.position, read)); }
+            if (binding.value != WALK_END) { host.publish(work, WalkVisit(binding.value, read)); }
             capture += 1u64;
         }
         index += 1u64;
     }
 
-    walk_frames(graph,work,edges,visit.read | (feedback & reads),host);
+    walk_frames(store, work, edges, visit.read | (feedback & reads), host);
     return reads;
 }
 
@@ -203,10 +165,8 @@ void push_visit_fast(inout ReachWork work, address local_buf, inout usize local_
     }
 }
 
-u32 run_traverse_reachable(address graph,inout ReachWork work,address local_buf,usize root,u32 feedback,
-    RelationSource source) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field)
+u32 run_traverse_reachable(address graph, inout ReachWork work, address local_buf, usize root, u32 feedback,
+    u32 is_view, cfn<WalkEdge,address,usize> edge_fn) on cpu requires nonzero(edge_fn)
 {
     unsafe_position<WalkVisit>(local_buf) = WalkVisit(root, 0);
     usize local_len = 1u64;
@@ -233,11 +193,12 @@ u32 run_traverse_reachable(address graph,inout ReachWork work,address local_buf,
         unsafe_position<u8>(nslot) = nflags | nbit;
         work.nodes.count += 1u64;
 
-        WalkSlice edges = source.edges(graph, visit.node);
+        WalkSlice edges = is_view != 0 ? relation_view_edges_slice(graph, visit.node)
+            : relation_store_edges_slice(graph, visit.node);
         u32 reads = 0;
         usize index = 0u64;
         while (index < edges.count) {
-            WalkEdge edge = source.edge(edges.data, index);
+            WalkEdge edge = edge_fn(edges.data, index);
             u32 read = visit.read | (feedback & edge.read);
             reads |= edge.read;
             push_visit_fast(work, local_buf, local_len, WalkVisit(edge.source, read));
@@ -256,7 +217,7 @@ u32 run_traverse_reachable(address graph,inout ReachWork work,address local_buf,
         u8 fbit = frame_read == 0 ? u8(1) : u8(2);
         usize eidx = 0u64;
         while (eidx < edges.count) {
-            usize frame = source.edge(edges.data, eidx).frame;
+            usize frame = edge_fn(edges.data, eidx).frame;
             eidx += 1u64;
             while (frame != WALK_END) {
                 address fslot = unsafe_address(frames_base + frame);
@@ -264,16 +225,17 @@ u32 run_traverse_reachable(address graph,inout ReachWork work,address local_buf,
                 if ((fflags & fbit) != u8(0)) { break; }
                 unsafe_position<u8>(fslot) = fflags | fbit;
                 work.frames.count += 1u64;
-                WalkFrame current = source.frame(graph, frame);
+                WalkFrame current = is_view != 0 ? relation_view_frame_walk(graph, frame)
+                    : relation_store_frame_walk(graph, frame);
                 frame = current.parent;
                 usize item = 0u64;
                 while (item < current.writes.count) {
-                    WalkWrite write = source.write(current.writes.data, item);
+                    WalkWrite write = relation_store_write_walk(current.writes.data, item);
                     item += 1u64;
                     push_visit_fast(work, local_buf, local_len, WalkVisit(write.target, frame_read));
                     usize field = 0u64;
                     while (field < write.fields.count) {
-                        push_visit_fast(work, local_buf, local_len, WalkVisit(source.field(write.fields.data, field), frame_read));
+                        push_visit_fast(work, local_buf, local_len, WalkVisit(relation_store_field_walk(write.fields.data, field), frame_read));
                         field += 1u64;
                     }
                 }
@@ -282,13 +244,11 @@ u32 run_traverse_reachable(address graph,inout ReachWork work,address local_buf,
     }
 }
 
-u32 traverse_reachable(address graph,inout ReachWork work,usize root,u32 feedback,
-    RelationSource source) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field)
+u32 traverse_reachable(address graph, inout ReachWork work, usize root, u32 feedback,
+    u32 is_view, cfn<WalkEdge,address,usize> edge_fn) on cpu requires nonzero(edge_fn)
 {
     array<WalkVisit, 128> local_buf = array<WalkVisit, 128>(WalkVisit(0u64, 0));
-    return run_traverse_reachable(graph, work, address_of(local_buf[0]), root, feedback, source);
+    return run_traverse_reachable(graph, work, address_of(local_buf[0]), root, feedback, is_view, edge_fn);
 }
 
 void free_reach_work(ReachWork work) on cpu {
@@ -315,58 +275,56 @@ WalkSlice reachable_ids(ReachMarks marks, address indices) on cpu {
     return WalkSlice(data,count);
 }
 
-extern "C" u32 has_read_feedback(address graph,WalkLimits limits,usize root,RelationSource source) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field)
+extern "C" u32 relation_store_has_read_feedback(address store, usize root,
+    cfn<WalkEdge,address,usize> edge_fn) on cpu requires nonzero(edge_fn)
 {
-    if (source.edges(graph,root).count == 0u64) { return 0; }
+    if (relation_store_edges_slice(store, root).count == 0u64) { return 0; }
+    WalkLimits limits = relation_store_limits(store);
     if (limits.nodes <= 1024u64 && limits.frames <= 1024u64) {
         array<u8,1024> node_buf = array<u8,1024>(u8(0));
         array<u8,1024> frame_buf = array<u8,1024>(u8(0));
-        ReachWork work = ReachWork(ReachMarks(address_of(node_buf[0]),limits.nodes,0u64),
-            ReachMarks(address_of(frame_buf[0]),limits.frames,0u64),address(),0u64,0u64);
-        u32 found = traverse_reachable(graph,work,root,1,source);
+        ReachWork work = ReachWork(ReachMarks(address_of(node_buf[0]), limits.nodes, 0u64),
+            ReachMarks(address_of(frame_buf[0]), limits.frames, 0u64), address(), 0u64, 0u64);
+        u32 found = traverse_reachable(store, work, root, 1, 0, edge_fn);
         free_bytes(work.pending);
         return found;
     }
     ReachWork work = reach_work(limits);
-    u32 found = traverse_reachable(graph,work,root,1,source);
+    u32 found = traverse_reachable(store, work, root, 1, 0, edge_fn);
     free_reach_work(work);
     return found;
 }
 
-RelationSelection select_reachable(address graph,WalkLimits limits,usize root,RelationSource source,u32 with_frames) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field)
+RelationSelection select_reachable(address graph, WalkLimits limits, usize root, u32 is_view,
+    cfn<WalkEdge,address,usize> edge_fn, u32 with_frames) on cpu requires nonzero(edge_fn)
 {
     if (limits.nodes <= 1024u64 && limits.frames <= 1024u64) {
         array<u8,1024> node_buf = array<u8,1024>(u8(0));
         array<u8,1024> frame_buf = array<u8,1024>(u8(0));
-        ReachWork work = ReachWork(ReachMarks(address_of(node_buf[0]),limits.nodes,0u64),
-            ReachMarks(address_of(frame_buf[0]),limits.frames,0u64),address(),0u64,0u64);
-        traverse_reachable(graph,work,root,0,source);
-        let node_indices = with_frames != 0 ? plan_cells(limits.nodes,size_of<usize>()) : address();
-        let frame_indices = with_frames != 0 ? plan_cells(limits.frames,size_of<usize>()) : address();
-        let nodes = reachable_ids(work.nodes,node_indices);
-        let frames = with_frames != 0 ? reachable_ids(work.frames,frame_indices) : WalkSlice(address(),0u64);
+        ReachWork work = ReachWork(ReachMarks(address_of(node_buf[0]), limits.nodes, 0u64),
+            ReachMarks(address_of(frame_buf[0]), limits.frames, 0u64), address(), 0u64, 0u64);
+        traverse_reachable(graph, work, root, 0, is_view, edge_fn);
+        let node_indices = with_frames != 0 ? plan_cells(limits.nodes, size_of<usize>()) : address();
+        let frame_indices = with_frames != 0 ? plan_cells(limits.frames, size_of<usize>()) : address();
+        let nodes = reachable_ids(work.nodes, node_indices);
+        let frames = with_frames != 0 ? reachable_ids(work.frames, frame_indices) : WalkSlice(address(), 0u64);
         free_bytes(work.pending);
-        return RelationSelection(nodes,frames,root,WalkSlice(node_indices,limits.nodes),frame_indices);
+        return RelationSelection(nodes, frames, root, WalkSlice(node_indices, limits.nodes), frame_indices);
     }
     ReachWork work = reach_work(limits);
-    traverse_reachable(graph,work,root,0,source);
-    let node_indices = with_frames != 0 ? plan_cells(limits.nodes,size_of<usize>()) : address();
-    let frame_indices = with_frames != 0 ? plan_cells(limits.frames,size_of<usize>()) : address();
-    let nodes = reachable_ids(work.nodes,node_indices);
-    let frames = with_frames != 0 ? reachable_ids(work.frames,frame_indices) : WalkSlice(address(),0u64);
+    traverse_reachable(graph, work, root, 0, is_view, edge_fn);
+    let node_indices = with_frames != 0 ? plan_cells(limits.nodes, size_of<usize>()) : address();
+    let frame_indices = with_frames != 0 ? plan_cells(limits.frames, size_of<usize>()) : address();
+    let nodes = reachable_ids(work.nodes, node_indices);
+    let frames = with_frames != 0 ? reachable_ids(work.frames, frame_indices) : WalkSlice(address(), 0u64);
     free_reach_work(work);
-    return RelationSelection(nodes,frames,root,WalkSlice(node_indices,limits.nodes),frame_indices);
+    return RelationSelection(nodes, frames, root, WalkSlice(node_indices, limits.nodes), frame_indices);
 }
 
-extern "C" RelationSelection reachable_relation(address graph,WalkLimits limits,usize root,RelationSource source,u32 with_frames) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge)
-    requires nonzero(source.frame) requires nonzero(source.write) requires nonzero(source.field)
+extern "C" RelationSelection relation_store_reachable(address store, usize root,
+    cfn<WalkEdge,address,usize> edge_fn, u32 with_frames) on cpu requires nonzero(edge_fn)
 {
-    return select_reachable(graph,limits,root,source,with_frames);
+    return select_reachable(store, relation_store_limits(store), root, 0, edge_fn, with_frames);
 }
 
 extern "C" void release_reachable(RelationSelection selection) on cpu {
@@ -423,51 +381,50 @@ extern "C" void publish_plan_dependency(address context,WalkVisit visit) on cpu 
     unsafe_position<PlanDependencies>(context).length = plan.length + 1u64;
 }
 
-extern "C" EvaluationPlan prepare_relation_plan(address graph,WalkLimits limits,usize root,usize stride,
-    RelationSource source,cfn<u32,address,usize> variable) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field) requires nonzero(variable)
+extern "C" EvaluationPlan relation_store_prepare_plan(address store, usize root, usize stride,
+    cfn<WalkEdge,address,usize> edge_fn) on cpu requires nonzero(edge_fn)
 {
-    let rows = plan_cells(limits.nodes,size_of<Dependencies>());
-    let ready = plan_cells(limits.nodes,size_of<usize>());
+    WalkLimits limits = relation_store_limits(store);
+    let rows = plan_cells(limits.nodes, size_of<Dependencies>());
+    let ready = plan_cells(limits.nodes, size_of<usize>());
     let evaluate = root != WALK_END;
     let discovered = evaluate ? ready : address();
-    PlanDependencies dependencies = PlanDependencies(plan_cells(limits.nodes,size_of<usize>()),
-        plan_cells(limits.frames,size_of<usize>()),address(),0u64,0u64,0u64,rows,discovered,
+    PlanDependencies dependencies = PlanDependencies(plan_cells(limits.nodes, size_of<usize>()),
+        plan_cells(limits.frames, size_of<usize>()), address(), 0u64, 0u64, 0u64, rows, discovered,
         evaluate ? 1u64 : limits.nodes);
     if (evaluate) {
-        unsafe_position<Dependencies>(relation_cell(rows,root,size_of<Dependencies>())).flags = REACHABLE;
+        unsafe_position<Dependencies>(relation_cell(rows, root, size_of<Dependencies>())).flags = REACHABLE;
         unsafe_position<usize>(ready) = root;
     }
     let pending = address_of(dependencies);
-    let edges = WalkEdges(source,c_function(mark_plan_frame),c_function(publish_plan_dependency));
+    let edges = WalkEdges(edge_fn, c_function(mark_plan_frame), c_function(publish_plan_dependency));
     usize ordinary_count = 0u64;
     usize index = 0u64;
     while (index < dependencies.count) {
-        let id = evaluate ? unsafe_position<usize>(relation_cell(ready,index,size_of<usize>())) : index;
-        let bound = variable(graph,id);
+        let id = evaluate ? unsafe_position<usize>(relation_cell(ready, index, size_of<usize>())) : index;
+        let bound = relation_store_is_var(store, id);
         if (bound == 0) { ordinary_count += 1u64; }
         let first = dependencies.length;
         u64 flags = REACHABLE | (bound != 0 ? VARIABLE : 0u64);
         if (evaluate || bound == 0) {
             dependencies.stamp = id + 1u64;
-            let reads = walk_inputs(graph,pending,WalkVisit(id,0),0,edges);
+            let reads = walk_inputs(store, pending, WalkVisit(id, 0), 0, edges);
             if (evaluate && reads != 0) { flags |= READS; }
         }
-        unsafe_position<Dependencies>(relation_cell(rows,id,size_of<Dependencies>())) =
-            Dependencies(first,dependencies.length,flags,index);
+        unsafe_position<Dependencies>(relation_cell(rows, id, size_of<Dependencies>())) =
+            Dependencies(first, dependencies.length, flags, index);
         index += 1u64;
     }
     free_bytes(dependencies.frames);
     free_bytes(dependencies.nodes);
 
-    let input = Input(rows,dependencies.values,limits.nodes);
-    let work = Workspace(plan_cells(limits.nodes,size_of<State>()),
-        plan_cells(dependencies.length,size_of<usize>()),ready);
-    let flags = evaluate ? plan_cells(limits.nodes,1u64) : address();
-    let inputs = evaluate ? plan_cells(dependencies.count,size_of<usize>()) : address();
-    let values = evaluate ? plan_cells(dependencies.count,stride) : address();
-    return EvaluationPlan(input,work,flags,inputs,ordinary_count,values,stride,dependencies.count);
+    let input = Input(rows, dependencies.values, limits.nodes);
+    let work = Workspace(plan_cells(limits.nodes, size_of<State>()),
+        plan_cells(dependencies.length, size_of<usize>()), ready);
+    let flags = evaluate ? plan_cells(limits.nodes, 1u64) : address();
+    let inputs = evaluate ? plan_cells(dependencies.count, size_of<usize>()) : address();
+    let values = evaluate ? plan_cells(dependencies.count, stride) : address();
+    return EvaluationPlan(input, work, flags, inputs, ordinary_count, values, stride, dependencies.count);
 }
 
 
@@ -764,26 +721,61 @@ extern "C" usize resolve_identity_binding(address context, usize root, cfn<usize
     return follow_identity(context,root,WALK_END,next);
 }
 
-extern "C" usize prune_identity_feedback(address graph, address edges, usize count, usize edge_stride,
-    usize from_offset, usize op_offset, usize variable, cfn<usize,address,usize> next) on cpu
-    requires nonzero(next)
-{
-    usize index = 0u64;
-    usize retained = 0u64;
-    while (index < count) {
-        address slot = relation_cell(edges, index, edge_stride);
-        usize from = read_tag_u32(slot, op_offset) == OP_IDENTITY_TAG
-            ? read_usize_at(slot, from_offset)
-            : WALK_END;
-        if (from == WALK_END || follow_identity(graph, from, variable, next) != variable) {
-            if (retained != index) {
-                swap_raw_bytes(relation_cell(edges, retained, edge_stride), slot, edge_stride);
-            }
-            retained += 1u64;
-        }
-        index += 1u64;
+usize store_identity_next(address store, RelationLayout layout, usize id) on cpu {
+    RelationNode n = unsafe_position<RelationNode>(relation_store_node_slot(store, id));
+    if (n.is_variable != 0 || n.edge_count != 1u64) { return WALK_END; }
+    if (!relation_store_borrow_empty(relation_store_seed_slot(store, id, layout.seed_stride))) {
+        return WALK_END;
     }
-    return retained;
+    if (read_tag_u32(n.edges, layout.edge_op) != OP_IDENTITY_TAG) { return WALK_END; }
+    return read_usize_at(n.edges, layout.edge_from);
+}
+
+usize follow_store_identity(address store, RelationLayout layout, usize root, usize stop) on cpu {
+    usize node = root;
+    while (node != stop) {
+        usize destination = store_identity_next(store, layout, node);
+        if (destination == WALK_END) { break; }
+        node = destination;
+    }
+    return node;
+}
+
+extern "C" void relation_store_prune_identity_feedback(address store, RelationLayout layout,
+    cfn<void,address> drop_edge) on cpu requires nonzero(drop_edge)
+{
+    RelationStore s = unsafe_position<RelationStore>(store);
+    if (s.var_count == 0u64) { return; }
+    usize id = 0u64;
+    while (id < s.node_count) {
+        address node_slot = relation_cell(s.nodes, id, size_of<RelationNode>());
+        RelationNode n = unsafe_position<RelationNode>(node_slot);
+        if (n.is_variable != 0 && n.edge_count > 0u64) {
+            usize index = 0u64;
+            usize retained = 0u64;
+            while (index < n.edge_count) {
+                address slot = relation_cell(n.edges, index, u64(layout.edge_stride));
+                usize from = read_tag_u32(slot, layout.edge_op) == OP_IDENTITY_TAG
+                    ? read_usize_at(slot, layout.edge_from)
+                    : WALK_END;
+                if (from == WALK_END || follow_store_identity(store, layout, from, id) != id) {
+                    if (retained != index) {
+                        swap_raw_bytes(relation_cell(n.edges, retained, u64(layout.edge_stride)),
+                            slot, layout.edge_stride);
+                    }
+                    retained += 1u64;
+                }
+                index += 1u64;
+            }
+            usize drop_i = retained;
+            while (drop_i < n.edge_count) {
+                drop_edge(relation_cell(n.edges, drop_i, u64(layout.edge_stride)));
+                drop_i += 1u64;
+            }
+            unsafe_position<RelationNode>(node_slot).edge_count = retained;
+        }
+        id += 1u64;
+    }
 }
 
 struct RoundPathPair { address before; address after; };
@@ -1044,106 +1036,19 @@ extern "C" usize compact_index(RelationSelection selection, usize id) on cpu {
     return index == 0u64 ? WALK_END : index - 1u64;
 }
 
-struct RelationIndices {
-    address nodes;
-    address frames;
-    RelationOffsets offsets;
-};
-
-usize relation_node_index(RelationIndices map, usize id) on cpu {
-    return map.offsets.nodes + selected_index(map.nodes,id) - 1u64;
-}
-
-usize relation_frame_index(RelationIndices map, usize id) on cpu {
-    if (id == WALK_END) { return map.offsets.prefix; }
-    return map.offsets.frames + selected_index(map.frames,id) - 1u64;
-}
-
-void transfer_node(address graph, address destination, RelationIndices map, usize id,
-    address entry, RelationSource source, RelationOutput output) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge)
-    requires nonzero(output.node) requires nonzero(output.edge)
+void mark_project_frames(address store, usize id, address marks, cfn<WalkEdge,address,usize> edge_fn) on cpu
+    requires nonzero(edge_fn)
 {
-    WalkSlice edges = source.edges(graph,id);
-    address node = output.node(destination,id,relation_node_index(map,id),edges.count);
+    WalkSlice edges = relation_store_edges_slice(store, id);
     usize index = 0u64;
     while (index < edges.count) {
-        WalkEdge edge = source.edge(edges.data,index);
-        output.edge(node,edges.data,index,relation_node_index(map,edge.source),relation_frame_index(map,edge.frame),
-            entry,CaptureRemap(map.nodes,map.offsets.nodes));
-        index += 1u64;
-    }
-}
-
-void transfer_frame(address graph, address destination, RelationIndices map, usize id, address bindings,
-    RelationSource source, RelationOutput output) on cpu
-    requires nonzero(source.frame) requires nonzero(source.write) requires nonzero(source.field)
-    requires nonzero(output.frame) requires nonzero(output.write) requires nonzero(output.field)
-{
-    WalkFrame frame = source.frame(graph,id);
-    address next_frame = output.frame(destination,relation_frame_index(map,frame.parent),frame.writes.count);
-    usize item = 0u64;
-    while (item < frame.writes.count) {
-        WalkWrite write = source.write(frame.writes.data,item);
-        address fields = output.write(next_frame,frame.writes.data,item,relation_node_index(map,write.target),bindings);
-        usize field = 0u64;
-        while (field < write.fields.count) {
-            usize target = source.field(write.fields.data,field);
-            output.field(fields,write.fields.data,field,relation_node_index(map,target));
-            field += 1u64;
-        }
-        item += 1u64;
-    }
-}
-
-extern "C" void compact(address graph, address destination, RelationSelection selection,
-    RelationOffsets offsets, address bindings, u32 frames_first, RelationSource source, RelationOutput output) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge)
-    requires nonzero(source.frame) requires nonzero(source.write) requires nonzero(source.field)
-    requires nonzero(output.node) requires nonzero(output.edge)
-    requires nonzero(output.frame) requires nonzero(output.write) requires nonzero(output.field)
-{
-    RelationIndices map = RelationIndices(selection.node_indices.data,selection.frame_indices,offsets);
-    if (frames_first != 0) {
-        usize index = 0u64;
-        while (index < selection.frames.count) {
-            transfer_frame(graph,destination,map,old_id(selection.frames,index),address(),source,output);
-            index += 1u64;
-        }
-        index = 0u64;
-        while (index < selection.nodes.count) {
-            transfer_node(graph,destination,map,old_id(selection.nodes,index),bindings,source,output);
-            index += 1u64;
-        }
-        return;
-    }
-
-    usize index = 0u64;
-    while (index < selection.nodes.count) {
-        transfer_node(graph,destination,map,old_id(selection.nodes,index),bindings,source,output);
-        index += 1u64;
-    }
-
-    index = 0u64;
-    while (index < selection.frames.count) {
-        transfer_frame(graph,destination,map,old_id(selection.frames,index),bindings,source,output);
-        index += 1u64;
-    }
-}
-
-void mark_project_frames(address graph, usize id, address marks, RelationSource source) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-{
-    WalkSlice edges = source.edges(graph,id);
-    usize index = 0u64;
-    while (index < edges.count) {
-        usize frame = source.edge(edges.data,index).frame;
+        usize frame = edge_fn(edges.data, index).frame;
         index += 1u64;
         while (frame != WALK_END) {
-            address mark = relation_cell(marks,frame,1u64);
+            address mark = relation_cell(marks, frame, 1u64);
             if (unsafe_position<u8>(mark) != u8(0)) { break; }
             unsafe_position<u8>(mark) = u8(1);
-            frame = source.frame(graph,frame).parent;
+            frame = relation_store_frame_walk(store, frame).parent;
         }
     }
 }
@@ -1173,22 +1078,22 @@ void push_residual_field(inout address data, inout usize count, inout usize capa
     count += 1u64;
 }
 
-extern "C" ResidualPlan plan_project_return(address graph, address context, WalkLimits limits,
-    address schedule_flags, RelationSource source, cfn<u32,address,usize> keep) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field) requires nonzero(keep)
+extern "C" ResidualPlan relation_store_plan_project_return(address store, address context,
+    address schedule_flags, cfn<WalkEdge,address,usize> edge_fn, cfn<u32,address,usize> keep) on cpu
+    requires nonzero(edge_fn) requires nonzero(keep)
 {
+    WalkLimits limits = relation_store_limits(store);
     address node_actions = limits.nodes == 0u64 ? address() : alloc_bytes(u64(limits.nodes));
-    address frame_marks = plan_cells(limits.frames,1u64);
+    address frame_marks = plan_cells(limits.frames, 1u64);
     usize id = 0u64;
     while (id < limits.nodes) {
-        u8 flags = unsafe_position<u8>(relation_cell(schedule_flags,id,1u64));
+        u8 flags = unsafe_position<u8>(relation_cell(schedule_flags, id, 1u64));
         bool resolved = (flags & RESOLVED_NODE) != u8(0);
         bool bound = (flags & BOUND_NODE) != u8(0);
-        if (resolved || bound) { mark_project_frames(graph,id,frame_marks,source); }
+        if (resolved || bound) { mark_project_frames(store, id, frame_marks, edge_fn); }
         bool publishes = bound || (resolved && (flags & DIRECT_READ) != u8(0));
         u8 action = u8(resolved ? 1 : 0) | u8(publishes ? 2 : 0);
-        unsafe_position<u8>(relation_cell(node_actions,id,1u64)) = action;
+        unsafe_position<u8>(relation_cell(node_actions, id, 1u64)) = action;
         id += 1u64;
     }
 
@@ -1203,18 +1108,18 @@ extern "C" ResidualPlan plan_project_return(address graph, address context, Walk
     while (index < limits.frames) {
         usize frame_id = index;
         index += 1u64;
-        if (unsafe_position<u8>(relation_cell(frame_marks,frame_id,1u64)) == u8(0)) { continue; }
-        WalkFrame frame = source.frame(graph,frame_id);
+        if (unsafe_position<u8>(relation_cell(frame_marks, frame_id, 1u64)) == u8(0)) { continue; }
+        WalkFrame frame = relation_store_frame_walk(store, frame_id);
         usize first = 0u64;
         usize item = 0u64;
         bool changed = false;
         while (item < frame.writes.count) {
-            WalkWrite write = source.write(frame.writes.data,item);
-            if (keep(context,write.target) != 0) {
+            WalkWrite write = relation_store_write_walk(frame.writes.data, item);
+            if (keep(context, write.target) != 0) {
                 usize field_index = 0u64;
                 while (field_index < write.fields.count) {
                     push_residual_field(field_data, field_count, field_cap,
-                        source.field(write.fields.data,field_index));
+                        relation_store_field_walk(write.fields.data, field_index));
                     field_index += 1u64;
                 }
             } else {
@@ -1241,46 +1146,16 @@ extern "C" void drop_residual_plan(ResidualPlan plan) on cpu {
     if (plan.fields.data != address()) { free_bytes(plan.fields.data); }
 }
 
-void normalize_relation_items(address context, usize parent, usize count, cfn<void,address,usize,usize> apply) on cpu
-    requires nonzero(apply)
-{
-    usize index = 0u64;
-    while (index < count) {
-        apply(context,parent,index);
-        index += 1u64;
-    }
-}
-
-extern "C" void normalize_relation_values(address context, usize nodes, usize frames, RelationValueOps ops) on cpu
-    requires nonzero(ops.node) requires nonzero(ops.edge)
-    requires nonzero(ops.frame) requires nonzero(ops.write)
-{
-    usize index = 0u64;
-    while (index < nodes) {
-        usize count = ops.node(context,index);
-        normalize_relation_items(context,index,count,ops.edge);
-        index += 1u64;
-    }
-
-    index = 0u64;
-    while (index < frames) {
-        usize count = ops.frame(context,index);
-        normalize_relation_items(context,index,count,ops.write);
-        index += 1u64;
-    }
-}
-
-bool valid_relation_indices(address graph, WalkLimits limits, u32 invalid_variable, RelationSource source) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field)
+bool valid_relation_indices(address store, WalkLimits limits, u32 invalid_variable,
+    cfn<WalkEdge,address,usize> edge_fn) on cpu requires nonzero(edge_fn)
 {
     if (limits.nodes == 0u64 || invalid_variable != 0) { return false; }
     usize node = 0u64;
     while (node < limits.nodes) {
-        WalkSlice edges = source.edges(graph,node);
+        WalkSlice edges = relation_store_edges_slice(store, node);
         usize edge_index = 0u64;
         while (edge_index < edges.count) {
-            WalkEdge edge = source.edge(edges.data,edge_index);
+            WalkEdge edge = edge_fn(edges.data, edge_index);
             if (edge.source >= limits.nodes) { return false; }
             if (edge.frame != WALK_END && edge.frame >= limits.frames) { return false; }
             edge_index += 1u64;
@@ -1289,15 +1164,15 @@ bool valid_relation_indices(address graph, WalkLimits limits, u32 invalid_variab
     }
     usize frame_index = 0u64;
     while (frame_index < limits.frames) {
-        WalkFrame frame = source.frame(graph,frame_index);
+        WalkFrame frame = relation_store_frame_walk(store, frame_index);
         if (frame.parent != WALK_END && frame.parent >= frame_index) { return false; }
         usize write_index = 0u64;
         while (write_index < frame.writes.count) {
-            WalkWrite write = source.write(frame.writes.data,write_index);
+            WalkWrite write = relation_store_write_walk(frame.writes.data, write_index);
             if (write.target >= limits.nodes) { return false; }
             usize field_index = 0u64;
             while (field_index < write.fields.count) {
-                if (source.field(write.fields.data,field_index) >= limits.nodes) { return false; }
+                if (relation_store_field_walk(write.fields.data, field_index) >= limits.nodes) { return false; }
                 field_index += 1u64;
             }
             write_index += 1u64;
@@ -1307,15 +1182,175 @@ bool valid_relation_indices(address graph, WalkLimits limits, u32 invalid_variab
     return true;
 }
 
-extern "C" u32 validate_relation_graph(address graph, WalkLimits limits, usize stride, u32 invalid_variable,
-    RelationSource source, cfn<u32,address,usize> variable, cfn<void,address> release) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field)
-    requires nonzero(variable) requires nonzero(release)
+extern "C" u32 relation_store_validate(address store, usize stride, u32 invalid_variable,
+    cfn<WalkEdge,address,usize> edge_fn, cfn<void,address> release) on cpu
+    requires nonzero(edge_fn) requires nonzero(release)
 {
-    if (!valid_relation_indices(graph,limits,invalid_variable,source)) { return 1; }
-    EvaluationPlan plan = prepare_relation_plan(graph,limits,WALK_END,stride,source,variable);
-    u32 status = count_acyclic(plan.graph,plan.work) == plan.ordinary ? 0 : 2;
-    release_relation_plan(plan,release);
+    WalkLimits limits = relation_store_limits(store);
+    if (!valid_relation_indices(store, limits, invalid_variable, edge_fn)) { return 1; }
+    EvaluationPlan plan = relation_store_prepare_plan(store, WALK_END, stride, edge_fn);
+    u32 status = count_acyclic(plan.graph, plan.work) == plan.ordinary ? 0 : 2;
+    release_relation_plan(plan, release);
     return status;
+}
+
+usize map_sel_node(address node_indices, usize offset, usize id) on cpu {
+    return offset + unsafe_position<usize>(relation_cell(node_indices, id, size_of<usize>())) - 1u64;
+}
+
+usize map_sel_frame(address frame_indices, usize offset, usize prefix, usize id) on cpu {
+    if (id == WALK_END) { return prefix; }
+    return offset + unsafe_position<usize>(relation_cell(frame_indices, id, size_of<usize>())) - 1u64;
+}
+
+extern "C" usize relation_store_select(address view, address dst_store, usize root,
+    RelationLayout layout, address bindings, address inputs_ctx, u32 transform_when,
+    u32 copy_inputs, RelationSelectOps ops) on cpu
+    requires nonzero(ops.edge) requires nonzero(ops.copy_seed) requires nonzero(ops.copy_edge)
+    requires nonzero(ops.map_when) requires nonzero(ops.remap_inputs)
+{
+    RelationStoreView v = unsafe_position<RelationStoreView>(view);
+    RelationStore base = unsafe_position<RelationStore>(v.base);
+    WalkLimits limits = WalkLimits(base.node_count + v.tail_count, base.frame_count);
+    RelationSelection sel = select_reachable(view, limits, root, 1, ops.edge, 1);
+
+    unsafe_position<RelationStore>(dst_store) = RelationStore(address(), address(), 0u64, 0u64, 0u64, address(), 0u64, 0u64);
+    if (sel.nodes.count > 0u64) {
+        relation_store_reserve_nodes(dst_store, sel.nodes.count, layout.seed_stride);
+        unsafe_position<RelationStore>(dst_store).node_count = sel.nodes.count;
+        usize i = 0u64;
+        while (i < sel.nodes.count) {
+            usize old_id = unsafe_position<usize>(relation_cell(sel.nodes.data, i, size_of<usize>()));
+            usize new_id = map_sel_node(sel.node_indices.data, 0u64, old_id);
+            u32 is_var = relation_store_is_var(v.base, old_id);
+            ops.copy_seed(relation_store_seed_slot(dst_store, new_id, layout.seed_stride),
+                relation_view_seed_slot(view, old_id, layout.seed_stride), bindings);
+            WalkSlice edges = relation_view_edges_slice(view, old_id);
+            address dst_edges = address();
+            if (edges.count > 0u64) {
+                dst_edges = alloc_bytes(u64(edges.count) * u64(layout.edge_stride));
+                usize e = 0u64;
+                while (e < edges.count) {
+                    WalkEdge we = ops.edge(edges.data, e);
+                    usize nf = map_sel_node(sel.node_indices.data, 0u64, we.source);
+                    usize nfr = map_sel_frame(sel.frame_indices, 0u64, WALK_END, we.frame);
+                    ops.copy_edge(relation_cell(dst_edges, e, u64(layout.edge_stride)),
+                        relation_cell(edges.data, e, u64(layout.edge_stride)), nf, nfr, bindings,
+                        CaptureRemap(sel.node_indices.data, 0u64));
+                    e += 1u64;
+                }
+            }
+            unsafe_position<RelationNode>(relation_store_node_slot(dst_store, new_id)) =
+                RelationNode(dst_edges, edges.count, edges.count, is_var, 0);
+            if (is_var != 0) {
+                unsafe_position<RelationStore>(dst_store).var_count += 1u64;
+            }
+            i += 1u64;
+        }
+    }
+
+    if (sel.frames.count > 0u64) {
+        relation_store_reserve_frames(dst_store, sel.frames.count);
+        usize fi = 0u64;
+        while (fi < sel.frames.count) {
+            usize old_fid = unsafe_position<usize>(relation_cell(sel.frames.data, fi, size_of<usize>()));
+            WalkFrame fr = relation_view_frame_walk(view, old_fid);
+            usize np = map_sel_frame(sel.frame_indices, 0u64, WALK_END, fr.parent);
+            usize dst_fid = relation_store_push_frame(dst_store, np, fr.writes.count);
+            usize wi = 0u64;
+            while (wi < fr.writes.count) {
+                address sw_ptr = relation_cell(fr.writes.data, wi, size_of<RelationWrite>());
+                RelationWrite sw = unsafe_position<RelationWrite>(sw_ptr);
+                usize nt = map_sel_node(sel.node_indices.data, 0u64, sw.target);
+                address dw_ptr = relation_store_alloc_write_copy(dst_store, dst_fid, sw_ptr, nt,
+                    sel.node_indices.data, 0u64, 0);
+                if (transform_when != 0) {
+                    ops.map_when(unsafe_address(address_bits(dw_ptr) + 40u64),
+                        unsafe_address(address_bits(sw_ptr) + 40u64), bindings);
+                } else {
+                    clause_retain(sw.when_false);
+                    clause_retain(sw.when_true);
+                }
+                wi += 1u64;
+            }
+            fi += 1u64;
+        }
+    }
+
+    if (copy_inputs != 0) {
+        ops.remap_inputs(inputs_ctx, sel.node_indices.data, sel.node_indices.count, 0u64);
+    }
+    usize new_root = compact_index(sel, sel.root);
+    release_reachable(sel);
+    return new_root;
+}
+
+extern "C" usize relation_store_import(address src_store, address dst_store, usize root,
+    usize prefix, RelationLayout layout, address builder, address entry, address inputs_ctx,
+    RelationImportOps ops) on cpu
+    requires nonzero(ops.edge) requires nonzero(ops.init_seed) requires nonzero(ops.fill_seed)
+    requires nonzero(ops.copy_edge) requires nonzero(ops.remap_inputs)
+{
+    usize node_offset = unsafe_position<RelationStore>(dst_store).node_count;
+    usize frame_offset = unsafe_position<RelationStore>(dst_store).frame_count;
+    RelationSelection sel = select_reachable(src_store, relation_store_limits(src_store), root, 0, ops.edge, 1);
+
+    relation_store_alloc_nodes(dst_store, sel.nodes.count, layout.seed_stride, ops.init_seed);
+    if (entry == address()) {
+        ops.remap_inputs(inputs_ctx, sel.node_indices.data, sel.node_indices.count, node_offset);
+    }
+
+    if (sel.frames.count > 0u64) {
+        relation_store_reserve_frames(dst_store, frame_offset + sel.frames.count);
+        usize fi = 0u64;
+        while (fi < sel.frames.count) {
+            usize old_fid = unsafe_position<usize>(relation_cell(sel.frames.data, fi, size_of<usize>()));
+            WalkFrame fr = relation_store_frame_walk(src_store, old_fid);
+            usize np = map_sel_frame(sel.frame_indices, frame_offset, prefix, fr.parent);
+            usize dst_fid = relation_store_push_frame(dst_store, np, fr.writes.count);
+            usize wi = 0u64;
+            while (wi < fr.writes.count) {
+                address sw_ptr = relation_cell(fr.writes.data, wi, size_of<RelationWrite>());
+                RelationWrite sw = unsafe_position<RelationWrite>(sw_ptr);
+                usize nt = map_sel_node(sel.node_indices.data, node_offset, sw.target);
+                relation_store_alloc_write_copy(dst_store, dst_fid, sw_ptr, nt,
+                    sel.node_indices.data, node_offset, 0);
+                clause_retain(sw.when_false);
+                clause_retain(sw.when_true);
+                wi += 1u64;
+            }
+            fi += 1u64;
+        }
+    }
+
+    usize i = 0u64;
+    while (i < sel.nodes.count) {
+        usize old_id = unsafe_position<usize>(relation_cell(sel.nodes.data, i, size_of<usize>()));
+        usize new_id = map_sel_node(sel.node_indices.data, node_offset, old_id);
+        if (relation_store_is_var(src_store, old_id) != 0) {
+            relation_store_set_variable(dst_store, new_id);
+        }
+        ops.fill_seed(builder, new_id, relation_store_seed_slot(src_store, old_id, layout.seed_stride));
+        WalkSlice edges = relation_store_edges_slice(src_store, old_id);
+        if (edges.count > 0u64) {
+            address node_slot = relation_store_node_slot(dst_store, new_id);
+            RelationNode dn = unsafe_position<RelationNode>(node_slot);
+            relation_store_reserve_edges(node_slot, dn.edge_count + edges.count, layout.edge_stride);
+            usize e = 0u64;
+            while (e < edges.count) {
+                WalkEdge we = ops.edge(edges.data, e);
+                usize nf = map_sel_node(sel.node_indices.data, node_offset, we.source);
+                usize nfr = map_sel_frame(sel.frame_indices, frame_offset, prefix, we.frame);
+                address dst_edge = relation_store_push_edge(dst_store, new_id, layout.edge_stride);
+                ops.copy_edge(dst_edge, relation_cell(edges.data, e, u64(layout.edge_stride)),
+                    nf, nfr, entry, CaptureRemap(sel.node_indices.data, node_offset));
+                e += 1u64;
+            }
+        }
+        i += 1u64;
+    }
+
+    usize new_root = node_offset + compact_index(sel, sel.root);
+    release_reachable(sel);
+    return new_root;
 }

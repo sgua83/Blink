@@ -2977,7 +2977,6 @@ pub(crate) mod compiled_function {
         codec::ReadStatus,
         compiled_facts::{columns::{ProofColumnElement, ProofRecord, ProofView}, contract::Normalizer},
     };
-    use std::sync::Arc;
 
     #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
     #[repr(transparent)]
@@ -3059,15 +3058,15 @@ pub(crate) mod compiled_function {
     }
 
     impl PublishedRelation for Relation {
-        fn has_root(&self, root: usize) -> bool { root < self.nodes.len() }
+        fn has_root(&self, root: usize) -> bool { root < self.node_count() }
     }
 }
 
 #[cfg(feature = "linker")]
 pub(crate) mod relation {
     use crate::compiled_facts::{Selector, conditions::{Condition, RelationPath}};
-    use std::{collections::BTreeSet, ptr};
-    use super::{Address as Borrowed, Native, Slot};
+    use std::{marker::PhantomData, mem::ManuallyDrop, ptr};
+    use super::{Address as Borrowed, Bytes, Native, ReadStatus, Slot};
 
     pub(crate) trait CompiledEpoch {
         fn input() -> Self;
@@ -3076,66 +3075,33 @@ pub(crate) mod relation {
     use super::NormalizeContract;
     use crate::compiled_facts::contract::Normalizer;
 
-    #[repr(C)]
-    struct RelationValueOps {
-        node: unsafe extern "C" fn(Slot, usize) -> usize,
-        edge: unsafe extern "C" fn(Slot, usize, usize),
-        frame: unsafe extern "C" fn(Slot, usize) -> usize,
-        write: unsafe extern "C" fn(Slot, usize, usize),
+    unsafe extern "C" fn norm_seed<Borrow: NormalizeContract>(normal: Slot, seed: Slot) {
+        unsafe { (&mut *seed.cast::<Borrow>()).normalize_contract(&mut *normal.cast::<Normalizer>()) };
     }
 
-    unsafe extern "C" {
-        #[link_name = "bootstrap.compiled_relation::normalize_relation_values"]
-        fn normalize_relation_values(context: Slot, nodes: usize, frames: usize, ops: RelationValueOps);
-    }
-
-    struct NormalizeRelation<'a, Borrow, Origin, Epoch, Inputs> {
-        graph: &'a mut Graph<Borrow, Origin, Epoch, Inputs>,
-        normal: &'a mut Normalizer,
-    }
-
-    impl<Borrow: NormalizeContract, Origin: NormalizeContract, Epoch, Inputs>
-        NormalizeRelation<'_, Borrow, Origin, Epoch, Inputs> {
-        const OPS: RelationValueOps = RelationValueOps {
-            node: Self::node, edge: Self::edge, frame: Self::frame, write: Self::write,
-        };
-
-        unsafe extern "C" fn node(context: Slot, index: usize) -> usize {
-            let scope = unsafe { &mut *context.cast::<Self>() };
-            let node = &mut scope.graph.nodes[index];
-            node.seeds.normalize_contract(scope.normal);
-            node.edges.len()
-        }
-
-        unsafe extern "C" fn edge(context: Slot, node: usize, index: usize) {
-            let scope = unsafe { &mut *context.cast::<Self>() };
-            let edge = &mut scope.graph.nodes[node].edges[index];
-            edge.when = RelationPath::Cases(scope.normal.condition(&edge.when.condition()));
-            if let Op::Position(position) = &mut edge.op {
-                position.normalize_contract(scope.normal);
-            }
-        }
-
-        unsafe extern "C" fn frame(context: Slot, index: usize) -> usize {
-            let scope = unsafe { &*context.cast::<Self>() };
-            scope.graph.frames[index].writes.len()
-        }
-
-        unsafe extern "C" fn write(context: Slot, frame: usize, index: usize) {
-            let scope = unsafe { &mut *context.cast::<Self>() };
-            let write = &mut scope.graph.frames[frame].writes[index];
-            write.when = scope.normal.condition(&write.when);
+    unsafe extern "C" fn norm_edge<Origin: NormalizeContract, Epoch>(normal: Slot, edge: Slot) {
+        let (normal, edge) = unsafe { (&mut *normal.cast::<Normalizer>(), &mut *edge.cast::<Edge<Origin, Epoch>>()) };
+        edge.when = RelationPath::Cases(normal.condition(&edge.when.condition()));
+        if let Op::Position(position) = &mut edge.op {
+            position.normalize_contract(normal);
         }
     }
 
+    unsafe extern "C" fn norm_when(normal: Slot, when: Slot) {
+        let (normal, when) = unsafe { (&mut *normal.cast::<Normalizer>(), &mut *when.cast::<Condition>()) };
+        *when = normal.condition(when);
+    }
 
     impl<Borrow: NormalizeContract, Origin: NormalizeContract, Epoch, Inputs> NormalizeContract
         for Graph<Borrow, Origin, Epoch, Inputs> {
         fn normalize_contract(&mut self, normal: &mut Normalizer) {
-            let nodes = self.nodes.len();
-            let frames = self.frames.len();
-            let mut scope = NormalizeRelation { graph: self, normal };
-            unsafe { normalize_relation_values(ptr::from_mut(&mut scope).cast(), nodes, frames, NormalizeRelation::<Borrow, Origin, Epoch, Inputs>::OPS) };
+            unsafe {
+                relation_store_normalize(
+                    &mut self.store, ptr::from_mut(normal).cast(),
+                    size_of::<Borrow>(), size_of::<Edge<Origin, Epoch>>(),
+                    norm_seed::<Borrow>, norm_edge::<Origin, Epoch>, norm_when,
+                );
+            }
         }
     }
 
@@ -3160,101 +3126,328 @@ pub(crate) mod relation {
         pub(crate) when: RelationPath,
     }
 
-    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-    pub(crate) struct Node<Borrow, Origin, Epoch> {
-        pub(crate) seeds: Borrow,
-        pub(crate) edges: Vec<Edge<Origin, Epoch>>,
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    #[repr(C)]
+    pub(crate) struct WriteField {
+        pub(crate) word: u32,
+        pub(crate) value: usize,
     }
 
-    impl<Borrow: Default, Origin, Epoch> Default for Node<Borrow, Origin, Epoch> {
-        fn default() -> Self { Self { seeds: Borrow::default(), edges: Vec::new() } }
-    }
-
-    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    #[repr(C)]
     pub(crate) struct Write {
         pub(crate) target: usize,
-        pub(crate) fields: Option<Vec<(u32, usize)>>,
+        fields: *mut WriteField,
+        field_count: usize,
+        field_cap: usize,
+        has_fields: u32,
+        _pad: u32,
         pub(crate) when: Condition,
     }
 
-    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-    pub(crate) struct Frame {
-        pub(crate) parent: Option<usize>,
-        pub(crate) writes: Vec<Write>,
-    }
-
-    #[derive(Clone)]
-    pub(crate) struct Graph<Borrow, Origin, Epoch, Inputs> {
-        pub(crate) nodes: Vec<Node<Borrow, Origin, Epoch>>,
-        pub(crate) variables: BTreeSet<usize>,
-        pub(crate) frames: Vec<Frame>,
-        pub(crate) inputs: Inputs,
-    }
-
-    impl<Borrow, Origin, Epoch, Inputs: Default> Default for Graph<Borrow, Origin, Epoch, Inputs> {
-        fn default() -> Self {
-            Self { nodes: Vec::new(), variables: BTreeSet::new(), frames: Vec::new(), inputs: Inputs::default() }
+    impl Write {
+        pub(crate) fn fields(&self) -> Option<&[WriteField]> {
+            (self.has_fields != 0).then(|| unsafe { raw_slice(self.fields, self.field_count) })
         }
     }
 
     #[repr(C)]
-    struct GraphOrderOperand {
-        graph: Borrowed,
-        nodes: usize,
-        frames: usize,
+    pub(crate) struct RelationFrame {
+        pub(crate) parent: usize,
+        pub(crate) writes: *mut Write,
+        pub(crate) write_count: usize,
+        pub(crate) write_cap: usize,
     }
 
-    #[repr(u32)]
-    enum GraphOrderPart { Node, Variables, Frame, Inputs }
+    #[repr(C)]
+    pub(crate) struct RelationNode {
+        pub(crate) edges: Slot,
+        pub(crate) edge_count: usize,
+        pub(crate) edge_cap: usize,
+        pub(crate) is_variable: u32,
+        pub(crate) _pad: u32,
+    }
 
-    #[repr(u32)]
-    enum GraphOrderMode { Full, Prefix }
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub(crate) struct RelationStore {
+        pub(crate) seeds: Slot,
+        pub(crate) nodes: *mut RelationNode,
+        pub(crate) node_count: usize,
+        pub(crate) node_cap: usize,
+        pub(crate) var_count: usize,
+        pub(crate) frames: *mut RelationFrame,
+        pub(crate) frame_count: usize,
+        pub(crate) frame_cap: usize,
+    }
+
+    impl RelationStore {
+        pub(crate) const EMPTY: Self = Self {
+            seeds: ptr::null_mut(), nodes: ptr::null_mut(), node_count: 0, node_cap: 0,
+            var_count: 0, frames: ptr::null_mut(), frame_count: 0, frame_cap: 0,
+        };
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub(crate) struct RelationLayout {
+        pub(crate) seed_stride: usize,
+        pub(crate) edge_stride: usize,
+        pub(crate) edge_from: usize,
+        pub(crate) edge_op: usize,
+        pub(crate) edge_when: usize,
+    }
+
+    #[repr(C)]
+    struct RelationCompareOps {
+        seed_stride: usize,
+        edge_stride: usize,
+        seed: unsafe extern "C" fn(Borrowed, Borrowed) -> i32,
+        edge: unsafe extern "C" fn(Borrowed, Borrowed) -> i32,
+        left_inputs: Borrowed,
+        right_inputs: Borrowed,
+        inputs: unsafe extern "C" fn(Borrowed, Borrowed) -> i32,
+    }
+
+    #[repr(C)]
+    struct RelationWriteOps {
+        seed_stride: usize,
+        edge_stride: usize,
+        write_seed: super::Write,
+        write_edge: super::Write,
+        append: unsafe extern "C" fn(Slot, *const u8, usize),
+    }
+
+    #[repr(C)]
+    struct RelationReadOps {
+        seed_stride: usize,
+        edge_stride: usize,
+        init_seed: unsafe extern "C" fn(Slot),
+        read_seed: super::Read,
+        drop_seed: unsafe extern "C" fn(Slot),
+        init_edge: unsafe extern "C" fn(Slot),
+        read_edge: super::Read,
+        drop_edge: unsafe extern "C" fn(Slot),
+        read_condition: super::Read,
+    }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.compiled_relation::compare_graph"]
-        fn compare_graph(
-            left: GraphOrderOperand,
-            right: GraphOrderOperand,
-            mode: GraphOrderMode,
-            item: unsafe extern "C" fn(Borrowed, Borrowed, GraphOrderPart, usize) -> i32,
+        #[link_name = "bootstrap.relation_graph::relation_store_drop"]
+        fn relation_store_drop(
+            store: *mut RelationStore, seed_stride: usize, drop_seed: unsafe extern "C" fn(Slot),
+            edge_stride: usize, drop_edge: unsafe extern "C" fn(Slot),
+        );
+        #[link_name = "bootstrap.relation_graph::relation_store_clone"]
+        fn relation_store_clone(
+            src: *const RelationStore, dst: *mut RelationStore,
+            seed_stride: usize, clone_seed: unsafe extern "C" fn(Slot, Borrowed),
+            edge_stride: usize, clone_edge: unsafe extern "C" fn(Slot, Borrowed),
+        );
+        #[link_name = "bootstrap.relation_graph::relation_store_normalize"]
+        fn relation_store_normalize(
+            store: *mut RelationStore, normal: Slot, seed_stride: usize, edge_stride: usize,
+            norm_seed: unsafe extern "C" fn(Slot, Slot),
+            norm_edge: unsafe extern "C" fn(Slot, Slot),
+            norm_when: unsafe extern "C" fn(Slot, Slot),
+        );
+        #[link_name = "bootstrap.relation_graph::relation_store_alloc_nodes"]
+        fn relation_store_alloc_nodes(
+            store: *mut RelationStore, count: usize, seed_stride: usize,
+            init_seed: unsafe extern "C" fn(Slot),
+        ) -> usize;
+        #[link_name = "bootstrap.relation_graph::relation_store_set_variable"]
+        fn relation_store_set_variable(store: *mut RelationStore, id: usize);
+        #[link_name = "bootstrap.relation_graph::relation_store_push_edge"]
+        fn relation_store_push_edge(store: *mut RelationStore, node: usize, edge_stride: usize) -> Slot;
+        #[link_name = "bootstrap.relation_graph::relation_store_push_frame"]
+        fn relation_store_push_frame(store: *mut RelationStore, parent: usize, reserve_writes: usize) -> usize;
+        #[link_name = "bootstrap.relation_graph::relation_store_pop_empty_frame"]
+        fn relation_store_pop_empty_frame(store: *mut RelationStore, frame: usize) -> usize;
+        #[link_name = "bootstrap.relation_graph::relation_store_push_write_fields"]
+        fn relation_store_push_write_fields(
+            store: *mut RelationStore, frame: usize, target: usize, has_fields: u32,
+            fields: Borrowed, field_count: usize, when_false: Borrowed, when_true: Borrowed,
+        );
+        #[link_name = "bootstrap.relation_graph::relation_store_clone_frame"]
+        fn relation_store_clone_frame(store: *mut RelationStore, parent: usize, source_frame: usize) -> usize;
+        #[link_name = "bootstrap.relation_graph::relation_store_compare"]
+        fn relation_store_compare(
+            left: *const RelationStore, right: *const RelationStore, mode: u32, ops: RelationCompareOps,
         ) -> i32;
+        #[link_name = "bootstrap.relation_graph::relation_store_write"]
+        fn relation_store_write(store: *const RelationStore, output: Slot, ops: RelationWriteOps);
+        #[link_name = "bootstrap.relation_graph::relation_store_read"]
+        fn relation_store_read(
+            input: Bytes, position: *mut usize, context: Slot, store: *mut RelationStore,
+            invalid_variable: *mut u32, ops: RelationReadOps,
+        ) -> ReadStatus;
+        #[link_name = "bootstrap.compiled_relation::relation_store_validate"]
+        fn relation_store_validate(
+            store: *const RelationStore, seed_stride: usize, invalid_variable: u32,
+            edge: unsafe extern "C" fn(Borrowed, usize) -> WalkEdge,
+            release_seed: unsafe extern "C" fn(Slot),
+        ) -> u32;
+    }
+
+    unsafe fn raw_slice<'a, T>(data: *const T, len: usize) -> &'a [T] {
+        if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(data, len) } }
+    }
+
+    unsafe fn raw_slice_mut<'a, T>(data: *mut T, len: usize) -> &'a mut [T] {
+        if len == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(data, len) } }
+    }
+
+    pub(crate) struct Graph<Borrow, Origin, Epoch, Inputs> {
+        pub(crate) store: RelationStore,
+        pub(crate) inputs: Inputs,
+        _marker: PhantomData<(Borrow, Origin, Epoch)>,
+    }
+
+    unsafe impl<Borrow: Send, Origin: Send, Epoch: Send, Inputs: Send> Send for Graph<Borrow, Origin, Epoch, Inputs> {}
+    unsafe impl<Borrow: Sync, Origin: Sync, Epoch: Sync, Inputs: Sync> Sync for Graph<Borrow, Origin, Epoch, Inputs> {}
+
+    impl<Borrow, Origin, Epoch, Inputs: Default> Default for Graph<Borrow, Origin, Epoch, Inputs> {
+        fn default() -> Self {
+            Self { store: RelationStore::EMPTY, inputs: Inputs::default(), _marker: PhantomData }
+        }
+    }
+
+    impl<Borrow, Origin, Epoch, Inputs> Drop for Graph<Borrow, Origin, Epoch, Inputs> {
+        fn drop(&mut self) {
+            unsafe {
+                relation_store_drop(
+                    &mut self.store, size_of::<Borrow>(), release_value::<Borrow>,
+                    size_of::<Edge<Origin, Epoch>>(), release_value::<Edge<Origin, Epoch>>,
+                );
+            }
+        }
+    }
+
+    pub(crate) unsafe extern "C" fn clone_value<T: Clone>(dst: Slot, src: Borrowed) {
+        unsafe { dst.cast::<T>().write((*src.cast::<T>()).clone()) };
+    }
+    pub(crate) unsafe extern "C" fn init_default<T: Default>(slot: Slot) {
+        unsafe { slot.cast::<T>().write(T::default()) };
+    }
+    unsafe extern "C" fn init_native<T: Native>(slot: Slot) {
+        unsafe { slot.cast::<T>().write(T::empty()) };
+    }
+    unsafe extern "C" fn eq_value<T: PartialEq>(a: Borrowed, b: Borrowed) -> i32 {
+        i32::from(unsafe { *a.cast::<T>() != *b.cast::<T>() })
+    }
+    unsafe extern "C" fn cmp_value<T: Ord>(a: Borrowed, b: Borrowed) -> i32 {
+        unsafe { (*a.cast::<T>()).cmp(&*b.cast::<T>()) as i32 }
+    }
+
+    impl<Borrow: Clone, Origin: Clone, Epoch: Clone, Inputs: Clone> Clone for Graph<Borrow, Origin, Epoch, Inputs> {
+        fn clone(&self) -> Self {
+            let mut store = RelationStore::EMPTY;
+            unsafe {
+                relation_store_clone(
+                    &self.store, &mut store, size_of::<Borrow>(), clone_value::<Borrow>,
+                    size_of::<Edge<Origin, Epoch>>(), clone_value::<Edge<Origin, Epoch>>,
+                );
+            }
+            Self { store, inputs: self.inputs.clone(), _marker: PhantomData }
+        }
+    }
+
+    impl<Borrow, Origin, Epoch, Inputs> Graph<Borrow, Origin, Epoch, Inputs> {
+        pub(crate) fn layout() -> RelationLayout {
+            RelationLayout {
+                seed_stride: size_of::<Borrow>(),
+                edge_stride: size_of::<Edge<Origin, Epoch>>(),
+                edge_from: std::mem::offset_of!(Edge<Origin, Epoch>, from),
+                edge_op: std::mem::offset_of!(Edge<Origin, Epoch>, op),
+                edge_when: std::mem::offset_of!(Edge<Origin, Epoch>, when),
+            }
+        }
+
+        pub(crate) fn node_count(&self) -> usize { self.store.node_count }
+        pub(crate) fn frame_count(&self) -> usize { self.store.frame_count }
+
+        pub(crate) fn is_variable(&self, id: usize) -> bool {
+            id < self.store.node_count && unsafe { (*self.store.nodes.add(id)).is_variable != 0 }
+        }
+
+        pub(crate) fn node_seeds(&self, id: usize) -> &Borrow {
+            assert!(id < self.store.node_count);
+            unsafe { &*self.store.seeds.cast::<Borrow>().add(id) }
+        }
+
+        pub(crate) fn node_seeds_mut(&mut self, id: usize) -> &mut Borrow {
+            assert!(id < self.store.node_count);
+            unsafe { &mut *self.store.seeds.cast::<Borrow>().add(id) }
+        }
+
+        pub(crate) fn node_edges(&self, id: usize) -> &[Edge<Origin, Epoch>] {
+            let node = unsafe { &*self.store.nodes.add(id) };
+            unsafe { raw_slice(node.edges.cast(), node.edge_count) }
+        }
+
+        pub(crate) fn frame_writes_mut(&mut self, id: usize) -> &mut [Write] {
+            let frame = unsafe { &*self.store.frames.add(id) };
+            unsafe { raw_slice_mut(frame.writes, frame.write_count) }
+        }
+
+        pub(crate) fn alloc_node(&mut self) -> usize where Borrow: Default {
+            unsafe { relation_store_alloc_nodes(&mut self.store, 1, size_of::<Borrow>(), init_default::<Borrow>) }
+        }
+
+        pub(crate) fn set_variable(&mut self, id: usize) {
+            unsafe { relation_store_set_variable(&mut self.store, id) };
+        }
+
+        pub(crate) fn push_edge(&mut self, node: usize, edge: Edge<Origin, Epoch>) {
+            let slot = unsafe { relation_store_push_edge(&mut self.store, node, size_of::<Edge<Origin, Epoch>>()) };
+            unsafe { slot.cast::<Edge<Origin, Epoch>>().write(edge) };
+        }
+
+        pub(crate) fn begin_frame(&mut self, parent: Option<usize>) -> usize {
+            unsafe { relation_store_push_frame(&mut self.store, parent.unwrap_or(usize::MAX), 0) }
+        }
+
+        pub(crate) fn finish_frame(&mut self, frame: usize) -> Option<usize> {
+            let id = unsafe { relation_store_pop_empty_frame(&mut self.store, frame) };
+            (id != usize::MAX).then_some(id)
+        }
+
+        pub(crate) fn push_write(&mut self, frame: usize, target: usize, fields: Option<&[WriteField]>, when: Condition) {
+            let when = ManuallyDrop::new(when);
+            let (ptr, len, has) = fields.map_or((ptr::null(), 0, 0), |s| (s.as_ptr().cast(), s.len(), 1));
+            unsafe {
+                relation_store_push_write_fields(
+                    &mut self.store, frame, target, has, ptr, len,
+                    when.cases[0].0.as_ptr().cast(), when.cases[1].0.as_ptr().cast(),
+                );
+            }
+        }
+
+        pub(crate) fn clone_frame(&mut self, parent: Option<usize>, source_frame: usize) -> usize {
+            unsafe { relation_store_clone_frame(&mut self.store, parent.unwrap_or(usize::MAX), source_frame) }
+        }
     }
 
     impl<Borrow: Ord, Origin: Ord, Epoch: Ord, Inputs: Ord> Graph<Borrow, Origin, Epoch, Inputs> {
+        fn compare_ops(&self, other: &Self, ordered: bool) -> RelationCompareOps {
+            RelationCompareOps {
+                seed_stride: size_of::<Borrow>(),
+                edge_stride: size_of::<Edge<Origin, Epoch>>(),
+                seed: if ordered { cmp_value::<Borrow> } else { eq_value::<Borrow> },
+                edge: if ordered { cmp_value::<Edge<Origin, Epoch>> } else { eq_value::<Edge<Origin, Epoch>> },
+                left_inputs: ptr::from_ref(&self.inputs).cast(),
+                right_inputs: ptr::from_ref(&other.inputs).cast(),
+                inputs: if ordered { cmp_value::<Inputs> } else { eq_value::<Inputs> },
+            }
+        }
+
         pub(crate) fn extension(&self, other: &Self) -> bool {
-            unsafe { compare_graph(self.order_operand(), other.order_operand(), GraphOrderMode::Prefix, Self::equal_item) == 0 }
-        }
-
-        fn order_operand(&self) -> GraphOrderOperand {
-            GraphOrderOperand { graph: ptr::from_ref(self).cast(), nodes: self.nodes.len(), frames: self.frames.len() }
-        }
-
-        unsafe extern "C" fn equal_item(left: Borrowed, right: Borrowed, part: GraphOrderPart, index: usize) -> i32 {
-            let (left, right) = unsafe { (&*left.cast::<Self>(), &*right.cast::<Self>()) };
-            let equal = match part {
-                GraphOrderPart::Node => left.nodes[index] == right.nodes[index],
-                GraphOrderPart::Variables => left.variables == right.variables,
-                GraphOrderPart::Frame => left.frames[index] == right.frames[index],
-                GraphOrderPart::Inputs => left.inputs == right.inputs,
-            };
-            i32::from(!equal)
-        }
-
-        unsafe extern "C" fn order_item(left: Borrowed, right: Borrowed, part: GraphOrderPart, index: usize) -> i32 {
-            let (left, right) = unsafe { (&*left.cast::<Self>(), &*right.cast::<Self>()) };
-            let order = match part {
-                GraphOrderPart::Node => left.nodes[index].cmp(&right.nodes[index]),
-                GraphOrderPart::Variables => left.variables.cmp(&right.variables),
-                GraphOrderPart::Frame => left.frames[index].cmp(&right.frames[index]),
-                GraphOrderPart::Inputs => left.inputs.cmp(&right.inputs),
-            };
-            order as i32
+            unsafe { relation_store_compare(&self.store, &other.store, 2, self.compare_ops(other, false)) == 0 }
         }
     }
 
     impl<Borrow: Ord, Origin: Ord, Epoch: Ord, Inputs: Ord> PartialEq for Graph<Borrow, Origin, Epoch, Inputs> {
         fn eq(&self, other: &Self) -> bool {
-            unsafe { compare_graph(self.order_operand(), other.order_operand(), GraphOrderMode::Full, Self::equal_item) == 0 }
+            unsafe { relation_store_compare(&self.store, &other.store, 0, self.compare_ops(other, false)) == 0 }
         }
     }
 
@@ -3266,7 +3459,7 @@ pub(crate) mod relation {
 
     impl<Borrow: Ord, Origin: Ord, Epoch: Ord, Inputs: Ord> Ord for Graph<Borrow, Origin, Epoch, Inputs> {
         fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-            unsafe { compare_graph(self.order_operand(), other.order_operand(), GraphOrderMode::Full, Self::order_item) }.cmp(&0)
+            unsafe { relation_store_compare(&self.store, &other.store, 1, self.compare_ops(other, true)) }.cmp(&0)
         }
     }
 
@@ -3288,22 +3481,6 @@ pub(crate) mod relation {
         pub(crate) read: u32,
         pub(crate) captures: WalkSlice,
     }
-    #[repr(C)]
-    pub(crate) struct WalkFrame { pub(crate) parent: usize, pub(crate) writes: WalkSlice }
-    #[repr(C)]
-    pub(crate) struct WalkWrite { pub(crate) target: usize, pub(crate) fields: WalkSlice }
-
-    #[repr(C)]
-    pub(crate) struct RelationSource {
-        pub(crate) edges: unsafe extern "C" fn(Borrowed, usize) -> WalkSlice,
-        pub(crate) edge: unsafe extern "C" fn(Borrowed, usize) -> WalkEdge,
-        pub(crate) frame: unsafe extern "C" fn(Borrowed, usize) -> WalkFrame,
-        pub(crate) write: unsafe extern "C" fn(Borrowed, usize) -> WalkWrite,
-        pub(crate) field: unsafe extern "C" fn(Borrowed, usize) -> usize,
-    }
-
-    #[repr(C)]
-    pub(crate) struct WalkLimits { pub(crate) nodes: usize, pub(crate) frames: usize }
 
     #[repr(C)]
     pub(crate) struct PlanNode {
@@ -3343,18 +3520,8 @@ pub(crate) mod relation {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.compiled_relation::prepare_relation_plan"]
-        pub(crate) fn prepare_relation_plan(
-            graph: Borrowed, limits: WalkLimits, root: usize, stride: usize, source: RelationSource,
-            variable: unsafe extern "C" fn(Borrowed, usize) -> u32,
-        ) -> EvaluationPlan;
         #[link_name = "bootstrap.compiled_relation::release_relation_plan"]
         pub(crate) fn release_relation_plan(plan: EvaluationPlan, release: unsafe extern "C" fn(Slot));
-        #[link_name = "bootstrap.compiled_relation::validate_relation_graph"]
-        fn validate_relation_graph(
-            graph: Borrowed, limits: WalkLimits, stride: usize, invalid_variable: u32, source: RelationSource,
-            variable: unsafe extern "C" fn(Borrowed, usize) -> u32, release: unsafe extern "C" fn(Slot),
-        ) -> u32;
     }
 
     pub(crate) unsafe extern "C" fn walk_edge<Origin, Epoch>(edges: Borrowed, index: usize) -> WalkEdge {
@@ -3366,47 +3533,6 @@ pub(crate) mod relation {
         };
         WalkEdge {
             source: edge.from, frame: frame.unwrap_or(usize::MAX), read, captures: WalkSlice::optional::<()>(None),
-        }
-    }
-
-    pub(crate) unsafe extern "C" fn walk_write(writes: Borrowed, index: usize) -> WalkWrite {
-        let write = unsafe { &*writes.cast::<Write>().add(index) };
-        WalkWrite { target: write.target, fields: WalkSlice::of(write.fields.as_deref().unwrap_or_default()) }
-    }
-
-    pub(crate) unsafe extern "C" fn walk_field(fields: Borrowed, index: usize) -> usize {
-        unsafe { (*fields.cast::<(u32, usize)>().add(index)).1 }
-    }
-
-
-    impl<Borrow, Origin, Epoch, Inputs> Graph<Borrow, Origin, Epoch, Inputs> {
-        unsafe extern "C" fn validation_edges(graph: Borrowed, node: usize) -> WalkSlice {
-            let graph = unsafe { &*graph.cast::<Self>() };
-            WalkSlice::of(&graph.nodes[node].edges)
-        }
-
-        unsafe extern "C" fn validation_frame(graph: Borrowed, frame: usize) -> WalkFrame {
-            let graph = unsafe { &*graph.cast::<Self>() };
-            let frame = &graph.frames[frame];
-            WalkFrame { parent: frame.parent.unwrap_or(usize::MAX), writes: WalkSlice::of(&frame.writes) }
-        }
-
-        unsafe extern "C" fn validation_variable(graph: Borrowed, node: usize) -> u32 {
-            let graph = unsafe { &*graph.cast::<Self>() };
-            u32::from(graph.variables.contains(&node))
-        }
-
-        fn validate(&self) -> u32 {
-            let source = RelationSource {
-                edges: Self::validation_edges, edge: walk_edge::<Origin, Epoch>, frame: Self::validation_frame,
-                write: walk_write, field: walk_field,
-            };
-            let limits = WalkLimits { nodes: self.nodes.len(), frames: self.frames.len() };
-            let invalid_variable = u32::from(self.variables.last().is_some_and(|&id| id >= limits.nodes));
-            unsafe {
-                validate_relation_graph(ptr::from_ref(self).cast(), limits, size_of::<Borrow>(), invalid_variable,
-                    source, Self::validation_variable, super::release_value::<Borrow>)
-            }
         }
     }
 
@@ -3491,46 +3617,43 @@ pub(crate) mod relation {
         }
     }
 
-    crate::codec::contracts::projected_record!(@ [(Borrow: Native, Origin: Native, Epoch: CompiledEpoch)], Node<Borrow, Origin, Epoch>,
-        "codec.value_format::contract_write_pair", "codec.value_format::contract_read_pair", {
-            seeds: Borrow,
-            edges: Vec<Edge<Origin, Epoch>>,
-        }, {});
-
-    crate::codec::contracts::projected_record!(Write,
-        "codec.value_format::contract_write_triple", "codec.value_format::contract_read_triple", {
-            target: usize,
-            fields: Option<Vec<(u32, usize)>>,
-            when: Condition,
-        });
-
-    crate::codec::contracts::projected_record!(Frame,
-        "codec.value_format::contract_write_pair", "codec.value_format::contract_read_pair", {
-            parent: Option<usize>,
-            writes: Vec<Write>,
-        });
-
     impl<Borrow: Native, Origin: Native, Epoch: CompiledEpoch, Inputs: Default> Native for Graph<Borrow, Origin, Epoch, Inputs> {
         fn empty() -> Self { Self::default() }
         unsafe fn write(&self, output: Slot) {
-            unsafe {
-                super::write_triple(output,
-                    super::TripleFields { first: super::address(&self.nodes).cast_mut(),
-                        second: super::address(&self.variables).cast_mut(), third: super::address(&self.frames).cast_mut() },
-                    super::TripleWriter { first: super::write_value::<Vec<Node<Borrow, Origin, Epoch>>>,
-                        second: super::write_value::<BTreeSet<usize>>, third: super::write_value::<Vec<Frame>> });
-            }
+            let ops = RelationWriteOps {
+                seed_stride: size_of::<Borrow>(),
+                edge_stride: size_of::<Edge<Origin, Epoch>>(),
+                write_seed: super::write_value::<Borrow>,
+                write_edge: super::write_value::<Edge<Origin, Epoch>>,
+                append: super::append,
+            };
+            unsafe { relation_store_write(&self.store, output, ops) };
         }
         unsafe fn read(context: Slot, output: &mut Self) -> crate::codec::ReadStatus {
+            let (bytes, position) = unsafe { super::input(context) };
+            let mut invalid_variable = 0u32;
+            let ops = RelationReadOps {
+                seed_stride: size_of::<Borrow>(),
+                edge_stride: size_of::<Edge<Origin, Epoch>>(),
+                init_seed: init_native::<Borrow>,
+                read_seed: super::read_value::<Borrow>,
+                drop_seed: release_value::<Borrow>,
+                init_edge: init_native::<Edge<Origin, Epoch>>,
+                read_edge: super::read_value::<Edge<Origin, Epoch>>,
+                drop_edge: release_value::<Edge<Origin, Epoch>>,
+                read_condition: super::read_value::<Condition>,
+            };
             let status = unsafe {
-                super::read_triple(context,
-                    super::TripleFields { first: super::slot(&mut output.nodes),
-                        second: super::slot(&mut output.variables), third: super::slot(&mut output.frames) },
-                    super::TripleReader { first: super::read_value::<Vec<Node<Borrow, Origin, Epoch>>>,
-                        second: super::read_value::<BTreeSet<usize>>, third: super::read_value::<Vec<Frame>> })
+                relation_store_read(bytes, position, context, &mut output.store, &mut invalid_variable, ops)
             };
             if status != crate::codec::ReadStatus::Success { return status; }
-            match output.validate() {
+            let valid = unsafe {
+                relation_store_validate(
+                    &output.store, size_of::<Borrow>(), invalid_variable,
+                    walk_edge::<Origin, Epoch>, release_value::<Borrow>,
+                )
+            };
+            match valid {
                 0 => crate::codec::ReadStatus::Success,
                 1 => unsafe { super::fail(context, "invalid bound read relation") },
                 _ => unsafe { super::fail(context, "cyclic read expression without an input binding") },

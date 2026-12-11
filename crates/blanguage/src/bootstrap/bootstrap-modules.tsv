@@ -56,7 +56,6 @@ s	s	native_code_store	codec/native_code_store.b	native_rows;value_wire;unicode_s
 s	s	resource_pod_wire	codec/resource_pod_wire.b	value_wire	
 l	l	process_core	blink/windows/process_core.b	unicode_scalar	
 l	s	compiled_task_inputs	bootstrap/compiled_task_inputs.b	native_rows;names;ordered_tree	
-l	s	compiled_relation	bootstrap/compiled_relation.b	ordered_tree;native_rows	
 l	s	archive	bootstrap/archive.b		
 l	s	coff_format	bootstrap/coff_format.b	bindings	
 l	s	coff	bootstrap/coff.b	bindings;coff_format	
@@ -102,7 +101,9 @@ l	s	numeric_bounds	bootstrap/numeric_bounds.b	fact_key;proof_facts;output_bindin
 l	s	condition_evaluation	bootstrap/condition_evaluation.b	clause_storage;proof_facts;fact_key;ordered_tree	
 l	s	condition_contract	bootstrap/condition_contract.b	builtin_type;ordered_tree;proof_facts;clause_storage;fact_key;scalar_values;condition_index;contract_apply;contract_codec;condition_evaluation	
 l	s	borrow_storage	bootstrap/borrow_storage.b	native_rows;ordered_tree;clause_storage	
-l	s	relation_minimize	bootstrap/relation_minimize.b	compiled_relation;clause_storage;ordered_tree;native_rows;condition_index	
+l	s	relation_graph	bootstrap/relation_graph.b	native_rows;value_wire;ordered_tree;clause_storage;condition_order;condition_codec	
+l	s	compiled_relation	bootstrap/compiled_relation.b	ordered_tree;native_rows;clause_storage;relation_graph	
+l	s	relation_minimize	bootstrap/relation_minimize.b	compiled_relation;relation_graph;clause_storage;ordered_tree;native_rows;condition_index	
 l	s	contract_apply	bootstrap/contract_apply.b	native_rows;condition_index	
 l	s	condition_slot_fields	bootstrap/condition_slot_fields.b	ordered_tree;clause_storage	
 l	s	condition_slots	bootstrap/condition_slots.b	ordered_tree;proof_facts;fact_key;clause_storage;condition_slot_fields;condition_index;output_bindings;proof_origins;scalar_values	
@@ -248,7 +249,7 @@ c	s	view_liveness_store	bootstrap/view_liveness_store.b	native_rows;ordered_tree
 c	s	view_liveness_expression	bootstrap/view_liveness_expression.b	native_rows;view_liveness_store	
 c	s	view_liveness	bootstrap/view_liveness.b	native_rows;view_liveness_store;view_liveness_expression	
 c	s	call_projection	bootstrap/call_projection.b	native_rows;clause_storage;proof_facts;ordered_tree	
-c	s	relation_order	bootstrap/relation_order.b	compiled_relation;clause_storage;ordered_tree;call_projection;native_rows;fact_key;output_bindings;predicate_cases;predicate_cases_types	
+c	s	relation_order	bootstrap/relation_order.b	compiled_relation;relation_graph;clause_storage;ordered_tree;call_projection;native_rows;fact_key;output_bindings;predicate_cases;predicate_cases_types	
 c	s	view_call_topology	bootstrap/view_call_topology.b	native_rows	
 c	s	return_scope	bootstrap/return_scope.b		
 c	s	source_writes_core	bootstrap/source_writes_core.b	native_rows;ordered_tree;clause_storage;signatures;names	

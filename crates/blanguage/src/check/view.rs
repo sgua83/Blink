@@ -1452,7 +1452,7 @@ impl Requirement {
 pub(super) type Source = CompiledSource<Borrow, address::Origin, view_contracts::relation::Graph, outputs::TaskGuard, TaskInputCompletion>;
 
 impl PublishedRelation for view_contracts::relation::Graph {
-    fn has_root(&self, root: usize) -> bool { root < self.nodes.len() }
+    fn has_root(&self, root: usize) -> bool { root < self.node_count() }
 }
 
 #[repr(u32)]

@@ -1,27 +1,17 @@
 module bootstrap.relation_minimize;
 import bootstrap.compiled_relation;
-
-struct MinLayout {
-    WalkSlice nodes;
-    usize node_stride;
-    usize node_seeds;
-    usize edge_stride;
-    usize edge_op;
-    usize edge_when;
-    usize write_stride;
-    usize write_when;
-};
+import bootstrap.relation_graph;
 
 struct RelationMinimizeHost {
-    cfn<u32,address,usize> variable;
+    cfn<WalkEdge,address,usize> edge;
     cfn<i32,address,u32,usize,usize,usize,usize> compare;
-    cfn<void,address,address,usize> remap_inputs;
+    cfn<void,address,address> copy_seed;
+    cfn<void,address,address,usize,usize,CaptureRemap> copy_edge;
+    cfn<void,address,address,usize,usize> remap_inputs;
 };
 
-extern "C" usize minimize_relation(address graph, address destination, WalkLimits limits, usize root,
-    address bindings, MinLayout layout, RelationSource source, RelationOutput output, RelationMinimizeHost host) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field)
-    requires nonzero(output.node) requires nonzero(output.edge) requires nonzero(output.frame)
-    requires nonzero(output.write) requires nonzero(output.field)
-    requires nonzero(host.variable) requires nonzero(host.compare) requires nonzero(host.remap_inputs);
+extern "C" usize minimize_relation(address src_store, address dst_store, address inputs_ctx,
+    usize root, RelationLayout layout, RelationMinimizeHost host) on cpu
+    requires nonzero(host.edge) requires nonzero(host.compare)
+    requires nonzero(host.copy_seed) requires nonzero(host.copy_edge)
+    requires nonzero(host.remap_inputs);
