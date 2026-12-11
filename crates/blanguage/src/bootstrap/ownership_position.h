@@ -123,17 +123,13 @@ extern "C" address dataset_position(address value, PositionIndex selected, Host 
     requires nonzero(release_position);
 enum DatasetLeafAction:u32 { Unchanged=0; Rejected=1; Rewrite=2; Materialized=3; };
 struct DatasetMappedLeaf { PositionNode shape; address position; DatasetLeafAction action; };
-struct DatasetOutputMapping {
-    address context;
-    u64 scope;
-    cfn<DatasetMappedLeaf,address,PositionNode> field;
-};
-extern "C" address dataset_output_position(address value, DatasetOutputMapping output, Host host,
+extern "C" address dataset_output_position(address value, address context, u64 scope,
+    cfn<DatasetMappedLeaf,address,PositionNode> field, Host host,
     cfn<void,address> release_position) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.transfer) requires nonzero(host.clone_position)
     requires nonzero(release_position)
-    requires nonzero(output.field);
+    requires nonzero(field);
 
 extern "C" u32 ready(address value,address known,Host host) on cpu
     requires nonzero(host.equal)
@@ -144,19 +140,14 @@ extern "C" u32 ready(address value,address known,Host host) on cpu
     requires nonzero(host.next)
     requires nonzero(host.drop_iterator);
 enum InitializationReadMode:u32 { Complete=0; Borrow=1; };
-struct InitializationReadHost {
-    cfn<u32,address> input;
-    cfn<void,address,address> emit;
-};
-struct InitializationReadSpan { address positions; usize count; usize stride; };
-extern "C" u32 initialization_read(InitializationReadSpan positions, address known, address output,
-    InitializationReadMode mode, Host host, InitializationReadHost read) on cpu
+extern "C" u32 initialization_read(SharedPositionSpan positions, address known, address output,
+    InitializationReadMode mode, Host host, cfn<u32,address> input, cfn<void,address,address> emit) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
     requires nonzero(host.field_coverage) requires nonzero(host.iterate)
     requires nonzero(host.next) requires nonzero(host.drop_iterator)
-    requires nonzero(read.input) requires nonzero(read.emit);
+    requires nonzero(input) requires nonzero(emit);
 
 extern "C" u32 word_ready(address value,PositionIndex selected,u32 field,address known,Host host) on cpu
     requires nonzero(host.equal)

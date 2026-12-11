@@ -1,5 +1,6 @@
 module bootstrap.ownership_cleanup;
 import blink.windows.native_rows;
+import bootstrap.clause_storage;
 
 enum WalkRole:u32 { Owner=0; Children=1; Data=2; Awaiting=3; FinishData=4; };
 struct WalkFrame {
@@ -181,21 +182,21 @@ extern "C" void cleanup_cancel(address current,CleanupHost host) on cpu requires
 }
 
 void emit_borrow_fields(address ty, u32 base, address path, PackedValueLayout root_components,
-    address context, ViewHost host, FieldHost fields) on cpu
-    requires nonzero(host.emit) requires nonzero(fields.types.inspect)
+    address context, cfn<void,address,u64,address,address> emit, FieldHost fields) on cpu
+    requires nonzero(emit) requires nonzero(fields.types.inspect)
     requires nonzero(fields.types.child) requires nonzero(fields.part) {
     TypeNode node = fields.types.inspect(ty);
     if (node.task != 0 || node.view != 0 || node.address != 0) {
         u64 component = 0u64;
         while (component_word_at(root_components, component) != base) { component += 1u64; }
-        host.emit(context, component, ty, path);
+        emit(context, component, ty, path);
         return;
     }
     if (node.variants != 0u64) {
         usize i = 0u64;
         while (i < node.variants) {
             emit_borrow_fields(fields.types.child(ty, Child::Variant, i), base + node.alignment,
-                path, root_components, context, host, fields);
+                path, root_components, context, emit, fields);
             i += 1u64;
         }
         return;
@@ -209,13 +210,15 @@ void emit_borrow_fields(address ty, u32 base, address path, PackedValueLayout ro
     usize i = 0u64;
     while (i < count) {
         TypePart part = fields.part(ty, i);
-        emit_borrow_fields(part.value, base + part.offset, path, root_components, context, host, fields);
+        emit_borrow_fields(part.value, base + part.offset, path, root_components, context, emit, fields);
         i += 1u64;
     }
 }
 
-struct ViewFrame { address node; u32 offset; bool check_conditional; };
+struct ViewFrame { address node; u32 offset; address clause; };
 struct ViewStack { address data; u64 count; u64 capacity; };
+struct ClausePool { address data; u64 count; u64 capacity; };
+struct OwnerCondition { address no; address yes; };
 
 void push_view_frame(inout ViewStack stack, ViewFrame frame) on cpu {
     if (stack.count >= stack.capacity) {
@@ -227,39 +230,64 @@ void push_view_frame(inout ViewStack stack, ViewFrame frame) on cpu {
     stack.count += 1u64;
 }
 
+address assume_owner_clause(inout ClausePool pool, address node, PayloadOffsets offsets, address cur_clause,
+    bootstrap.ownership_presence::Host presence) on cpu
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.condition_substitute)
+    requires nonzero(presence.input_offset) {
+    OwnershipNode own = read_ownership(unsafe_address(address_bits(node) + offsets.ownership), presence.layout);
+    OwnerCondition cond = OwnerCondition(address(), address());
+    condition(address_of(cond), own.presence, presence);
+    address joined = combine_clause_both(cur_clause, cond.yes);
+    clause_release(cond.no);
+    clause_release(cond.yes);
+    if (pool.count >= pool.capacity) {
+        u64 next = pool.capacity == 0u64 ? 4u64 : pool.capacity * 2u64;
+        pool.data = realloc_bytes(pool.data, next * size_of<address>());
+        pool.capacity = next;
+    }
+    unsafe_position<address>(unsafe_address(address_bits(pool.data) + pool.count * size_of<address>())) = joined;
+    pool.count += 1u64;
+    return joined;
+}
+
 extern "C" void views(address node,u32 offset,address path,address root_ty,address context,
-    u32 mode,ViewHost host,FieldHost fields) on cpu
-    requires nonzero(host.count) requires nonzero(host.child)
-    requires nonzero(host.selected) requires nonzero(host.emit)
+    u32 mode,PayloadOffsets offsets,cfn<u64,address> count,cfn<address,address,u64> child,
+    cfn<void,address,u64,address,address> emit,FieldHost fields,bootstrap.ownership_presence::Host presence) on cpu
+    requires nonzero(count) requires nonzero(child) requires nonzero(emit)
     requires nonzero(fields.types.inspect) requires nonzero(fields.types.child)
-    requires nonzero(fields.part) {
+    requires nonzero(fields.part)
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.condition_substitute)
+    requires nonzero(presence.input_offset) {
+    ClausePool pool = ClausePool(address(), 0u64, 0u64);
+    address root_clause = unsafe_position<address>(path);
     if (mode < 2) {
-        u32 tag = owner_tag(node, host.offsets);
+        u32 tag = owner_tag(node, offsets);
         if (mode == 0 && tag != 1 && tag != 3) { return; }
-        if (tag == 3) { host.selected(node, offset, path, context); return; }
+        if (tag == 3) { root_clause = assume_owner_clause(pool, node, offsets, root_clause, presence); }
     }
     PackedValueLayout root_components = view_root_components(root_ty, fields.types);
     ViewStack stack = ViewStack(address(), 0u64, 0u64);
-    ViewFrame cur = ViewFrame(node, offset, false);
+    ViewFrame cur = ViewFrame(node, offset, root_clause);
     while (true) {
-        if (cur.check_conditional && owner_tag(cur.node, host.offsets) == 3) {
-            host.selected(cur.node, cur.offset, path, context);
+        address ty = owner_type(cur.node, offsets);
+        CleanupTypeShape shape = view_type_shape(ty, fields.types);
+        if (shape.leaf) {
+            emit_borrow_fields(ty, cur.offset, address_of(cur.clause), root_components, context, emit, fields);
         } else {
-            address ty = owner_type(cur.node, host.offsets);
-            CleanupTypeShape shape = view_type_shape(ty, fields.types);
-            if (shape.leaf) {
-                emit_borrow_fields(ty, cur.offset, path, root_components, context, host, fields);
-            } else {
-                u64 rem = host.count(cur.node);
-                while (rem > 0u64) {
-                    rem -= 1u64;
-                    let item = returned_item(host.child(cur.node, rem));
-                    if (item.kind == 4) {
-                        u32 tag = owner_tag(item.node, host.offsets);
-                        if (tag == 1 || tag == 3) {
-                            u32 child_offset = shape.variants ? shape.alignment : fields.part(ty, rem).offset;
-                            push_view_frame(stack, ViewFrame(item.node, cur.offset + child_offset, true));
-                        }
+            u64 rem = count(cur.node);
+            while (rem > 0u64) {
+                rem -= 1u64;
+                let item = returned_item(child(cur.node, rem));
+                if (item.kind == 4) {
+                    u32 tag = owner_tag(item.node, offsets);
+                    if (tag == 1 || tag == 3) {
+                        u32 child_offset = shape.variants ? shape.alignment : fields.part(ty, rem).offset;
+                        address child_clause = tag == 3
+                            ? assume_owner_clause(pool, item.node, offsets, cur.clause, presence)
+                            : cur.clause;
+                        push_view_frame(stack, ViewFrame(item.node, cur.offset + child_offset, child_clause));
                     }
                 }
             }
@@ -269,6 +297,12 @@ extern "C" void views(address node,u32 offset,address path,address root_ty,addre
         cur = unsafe_position<ViewFrame>(unsafe_address(address_bits(stack.data) + stack.count * size_of<ViewFrame>()));
     }
     if (address_bits(stack.data) != 0u64) { free_bytes(stack.data); }
+    u64 pi = 0u64;
+    while (pi < pool.count) {
+        clause_release(unsafe_position<address>(unsafe_address(address_bits(pool.data) + pi * size_of<address>())));
+        pi += 1u64;
+    }
+    if (address_bits(pool.data) != 0u64) { free_bytes(pool.data); }
 }
 
 extern "C" UserInput user_input(bool wrapping,u64 count,bool cpu_application) on cpu {

@@ -865,13 +865,14 @@ extern "C" address dataset_position(address value, PositionIndex selected, Host 
     return map_dataset_positions(value, mapping, host, release_position);
 }
 
-extern "C" address dataset_output_position(address value, DatasetOutputMapping output, Host host,
+extern "C" address dataset_output_position(address value, address context, u64 scope,
+    cfn<DatasetMappedLeaf,address,PositionNode> field, Host host,
     cfn<void,address> release_position) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.transfer) requires nonzero(host.clone_position)
     requires nonzero(release_position)
-    requires nonzero(output.field) {
-    let mapping = DatasetPositionMapping(output.context, output.scope, true, true, output.field);
+    requires nonzero(field) {
+    let mapping = DatasetPositionMapping(context, scope, true, true, field);
     return map_dataset_positions(value, mapping, host, release_position);
 }
 
@@ -884,13 +885,13 @@ extern "C" u32 ready(address value,address known,Host host) on cpu
     requires nonzero(host.next)
     requires nonzero(host.drop_iterator) { return initialized(original(value),unconditional(known),host) ? 1 : 0;}
 bool visit_missing_read_position(address value, address output, InitializationReadMode mode,
-    Host host, InitializationReadHost read) on cpu
-    requires nonzero(read.input) requires nonzero(read.emit) {
+    Host host, cfn<u32,address> input, cfn<void,address,address> emit) on cpu
+    requires nonzero(input) requires nonzero(emit) {
     let shape = inspect_position(value,host.positions);
     if (shape.kind == 10 || shape.kind == 11 || shape.kind == 12) {
         u64 slot = 0u64;
         while (slot < shape.count) {
-            if (!visit_missing_read_position(position_child(value, slot,host.positions), output, mode, host, read)) {
+            if (!visit_missing_read_position(position_child(value, slot,host.positions), output, mode, host, input, emit)) {
                 return false;
             }
             slot += 1u64;
@@ -898,29 +899,29 @@ bool visit_missing_read_position(address value, address output, InitializationRe
         return true;
     }
     if (mode == InitializationReadMode::Complete) {
-        return shape.kind == 0 || (shape.kind == 2 && read.input(value) != 0);
+        return shape.kind == 0 || (shape.kind == 2 && input(value) != 0);
     }
     if (shape.kind == 2 || shape.kind == 9) {
-        read.emit(output, value);
+        emit(output, value);
     }
     return true;
 }
 
-extern "C" u32 initialization_read(InitializationReadSpan positions, address known, address output,
-    InitializationReadMode mode, Host host, InitializationReadHost read) on cpu
+extern "C" u32 initialization_read(SharedPositionSpan positions, address known, address output,
+    InitializationReadMode mode, Host host, cfn<u32,address> input, cfn<void,address,address> emit) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
     requires nonzero(host.field_coverage) requires nonzero(host.iterate)
     requires nonzero(host.next) requires nonzero(host.drop_iterator)
-    requires nonzero(read.input) requires nonzero(read.emit) {
+    requires nonzero(input) requires nonzero(emit) {
     u32 missing = 0;
     usize slot = 0u64;
     while (slot < positions.count) {
-        let value = unsafe_address(address_bits(positions.positions) + slot * positions.stride);
+        let value = unsafe_address(address_bits(positions.positions) + slot * host.positions.stride);
         if (ready(value, known, host) == 0) {
             missing = 1;
-            if (!visit_missing_read_position(value, output, mode, host, read)) {
+            if (!visit_missing_read_position(value, output, mode, host, input, emit)) {
                 return 0;
             }
         }

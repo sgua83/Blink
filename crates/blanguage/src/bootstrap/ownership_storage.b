@@ -161,11 +161,11 @@ u32 scalar_bytes(u32 scalar) on cpu {
     if(scalar<=8){return 1;}
     return 2;
 }
-extern "C" void variant_projection(address root,address child,u32 offset,address output,VariantHost host,TypeHost types) on cpu
-    requires nonzero(host.proof) requires nonzero(host.forget) requires nonzero(types.inspect) {
+extern "C" void variant_projection(address root,address child,u32 offset,address output,cfn<void,address,address,u64> proof,cfn<void,address,u64,u64> forget,TypeHost types) on cpu
+    requires nonzero(proof) requires nonzero(forget) requires nonzero(types.inspect) {
     PackedValueLayout child_layout=types.inspect(child).components;
     u64 count=child_layout.count;
-    if(count==0u64){u64 empty=0u64;host.proof(output,address_of(empty),0u64);return;}
+    if(count==0u64){u64 empty=0u64;proof(output,address_of(empty),0u64);return;}
     PackedValueLayout root_layout=types.inspect(root).components;
     address indices=alloc_bytes(count*size_of<u64>());
     u64 i=0u64;
@@ -181,14 +181,14 @@ extern "C" void variant_projection(address root,address child,u32 offset,address
         unsafe_position<u64>(unsafe_address(address_bits(indices)+i*size_of<u64>()))=source;
         i+=1u64;
     }
-    host.proof(output,indices,count);i=0u64;
+    proof(output,indices,count);i=0u64;
     while(i<count){
         u64 selected=unsafe_position<u64>(unsafe_address(address_bits(indices)+i*size_of<u64>()));
         u32 wanted_scalar=component_scalar_at(child_layout,i);
         u32 wanted_word=component_word_at(child_layout,i);
         u32 actual_scalar=component_scalar_at(root_layout,selected);
         u32 actual_word=component_word_at(root_layout,selected);
-        if(wanted_scalar!=actual_scalar||wanted_word!=actual_word-offset){host.forget(output,i,count);}
+        if(wanted_scalar!=actual_scalar||wanted_word!=actual_word-offset){forget(output,i,count);}
         i+=1u64;
     }
     free_bytes(indices);

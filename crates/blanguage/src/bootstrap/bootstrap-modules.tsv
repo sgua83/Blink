@@ -266,7 +266,7 @@ c	s	residency_analysis	bootstrap/residency_analysis.b	native_rows;clause_storage
 c	s	ownership_projection	bootstrap/ownership_projection.b	numeric_literal	
 c	s	ownership_storage	bootstrap/ownership_storage.b	native_rows	
 c	s	ownership_release	bootstrap/ownership_release.b		
-c	s	ownership_cleanup	bootstrap/ownership_cleanup.b	native_rows	
+c	s	ownership_cleanup	bootstrap/ownership_cleanup.b	native_rows;ownership_position;ownership_presence;ownership_payload;clause_storage;contract_codec;shared_type_layout	
 c	s	dataset_drop	bootstrap/dataset_drop.b		
 c	s	task_completion	bootstrap/task_completion.b		
 c	s	task_callbacks	bootstrap/task_callbacks.b	shared_ir_dataflow	
@@ -275,7 +275,7 @@ c	s	native_canonical	bootstrap/native_canonical.b	borrow_storage;ordered_tree
 c	s	function_inputs	bootstrap/function_inputs.b	native_rows	
 c	s	contract_diagnostics	bootstrap/contract_diagnostics.b	native_rows;names	
 c	s	task_parameters	bootstrap/task_parameters.b	native_rows;compiled_task_inputs;type_layout;shared_type_layout;ordered_tree;names;fact_key;output_bindings;integer_ranges	
-c	s	ownership_payload	bootstrap/ownership_payload.b	native_rows	
+c	s	ownership_payload	bootstrap/ownership_payload.b	native_rows;ownership_position;ownership_presence;contract_codec;shared_type_layout	
 c	s	ownership_place	bootstrap/ownership_place.b	ownership_position;fact_key	
 c	s	active_types	bootstrap/active_types.b	native_rows;names;ordered_tree	
 c	s	sparse_proof_columns	bootstrap/sparse_proof_columns.b	clause_storage;condition_slot_fields;fact_key;ordered_tree;proof_facts;proof_ranges;scalar_values;proof_range_storage;scalar_fold;proof_columns	

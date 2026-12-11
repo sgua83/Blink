@@ -78,6 +78,10 @@ extern "C" void ownership_from_presence(address output,address value,Host host) 
 extern "C" void ownership_either(address output,address a,address b,address choice,u32 has_choice,Host host) on cpu
     requires nonzero(host.drop_payload);
 
+struct OwnershipAlternative { address owner; address choice; address when; };
+extern "C" void ownership_select(address dest,address alternatives,u64 count,Host host) on cpu
+    requires nonzero(host.drop_payload);
+
 extern "C" void ownership_restricted(address output,address value,address when,Host host) on cpu
     requires nonzero(host.drop_payload);
 
@@ -107,39 +111,17 @@ extern "C" void emit_presence_branch(address context,EmitBranch work,address rig
     requires nonzero(host.fixed_store)
     requires nonzero(host.branch);
 
-enum TaskSplit:u32 { Unchanged=0; Unresolved=1; Selected=2; };
-struct TaskSourceBranches {
-    address yes;
-    u64 yes_count;
-    address yes_result;
-    address no;
-    u64 no_count;
-    address no_result;
-};
-struct TaskSourceHost {
-    cfn<u32,address,u64> matches;
-    cfn<address,address> next_control;
-    cfn<TaskSplit,address,address,address> partition;
-    cfn<void,address,address> capture;
-};
-extern "C" u32 task_source_select(address input,u64 count,address output,TaskSourceHost host,Host presence) on cpu
-    requires nonzero(host.matches)
-    requires nonzero(host.next_control)
-    requires nonzero(host.partition)
-    requires nonzero(presence.drop_payload);
-extern "C" TaskSplit task_source_split(u64 count,address control,TaskSourceBranches branches,address output,
-    TaskSourceHost host,Host presence) on cpu
-    requires nonzero(host.matches)
-    requires nonzero(host.next_control)
-    requires nonzero(host.partition)
-    requires nonzero(host.capture)
-    requires nonzero(presence.drop_payload);
-
-struct TaskControlValue { u64 register; address value; address condition; };
+struct TaskEnvControl { u64 register; address value; address no; address yes; };
 // The required fact tree is borrowed until the next source query.
-extern "C" void task_source_controls(address active_clauses,u64 sources,address env_values,u64 env_count,
-    address context,cfn<address,address,u64> required_fn,cfn<void,address,TaskControlValue> append_fn) on cpu
-    requires nonzero(required_fn) requires nonzero(append_fn);
+extern "C" u32 task_source_select(address matches,address clauses,u64 count,
+    address env_controls,u64 env_count,address output,address required_ctx,
+    cfn<address,address,address> required_fn,
+    cfn<void,address,u64,address,address> capture_fn,
+    Host presence) on cpu
+    requires nonzero(required_fn)
+    requires nonzero(capture_fn)
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.condition_query);
 
 extern "C" void merge_output_guards(address values,address declared,address components,usize count,
     address when,Host host) on cpu

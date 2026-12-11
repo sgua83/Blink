@@ -113,24 +113,28 @@ void join_value(address left,address right,JoinStorage stored,address choice,Pay
     if(host.constant_equal(left,right)==0){host.clear_constant(left);}
 }
 void dataset_presence(address left,address right,address presence,u32 take_right,address choice,
-    PayloadOffsets offsets,DataPresenceHost host,bootstrap.ownership_presence::Host presence_host) on cpu
-    requires nonzero(host.ownership_either)
-    requires nonzero(host.initialization) requires nonzero(host.residency) {
+    PayloadOffsets offsets,
+    cfn<void,address,address,address,address,u32,bootstrap.ownership_presence::Host> either,
+    cfn<void,address,address,DataInitial,address,u32> initialization,
+    cfn<void,address,address,DataJoin,address,u32> residency,
+    bootstrap.ownership_presence::Host presence_host) on cpu
+    requires nonzero(either) requires nonzero(initialization) requires nonzero(residency)
+    requires nonzero(presence_host.drop_payload) {
     address left_own=data_ownership_at(left,offsets);
     address right_own=data_ownership_at(right,offsets);
     u32 first=unsafe_position<u32>(left_own)==0 ? 1 : 0;
     u32 second=0;
     if(first==0){second=unsafe_position<u32>(right_own)==0 ? 1 : 0;}
-    host.ownership_either(take_right!=0 ? right_own : left_own,left_own,right_own,presence,1,presence_host);
+    either(take_right!=0 ? right_own : left_own,left_own,right_own,presence,1,presence_host);
     if(first!=0){
-        host.initialization(left,right,DataInitial::Right,presence,take_right);
-        host.residency(left,right,DataJoin::Right,address(),take_right);
+        initialization(left,right,DataInitial::Right,presence,take_right);
+        residency(left,right,DataJoin::Right,address(),take_right);
     }else if(second!=0){
-        host.initialization(left,right,DataInitial::Left,presence,take_right);
-        host.residency(left,right,DataJoin::Left,address(),take_right);
+        initialization(left,right,DataInitial::Left,presence,take_right);
+        residency(left,right,DataJoin::Left,address(),take_right);
     }else{
-        host.initialization(left,right,DataInitial::Selected,presence,take_right);
-        if(address_bits(choice)!=0u64){host.residency(left,right,DataJoin::Selected,choice,take_right);}
+        initialization(left,right,DataInitial::Selected,presence,take_right);
+        if(address_bits(choice)!=0u64){residency(left,right,DataJoin::Selected,choice,take_right);}
     }
 }
 extern "C" void join_returned(Item left,Item right,JoinStorage stored,address choice,address presence,
@@ -139,8 +143,8 @@ extern "C" void join_returned(Item left,Item right,JoinStorage stored,address ch
     requires nonzero(host.values.proof_join_stored) requires nonzero(host.values.proof_join_common)
     requires nonzero(host.values.constant_equal) requires nonzero(host.values.clear_constant)
     requires nonzero(host.values.move_child)
-    requires nonzero(host.data.ownership_either)
-    requires nonzero(host.data.initialization) requires nonzero(host.data.residency)
+    requires nonzero(host.either)
+    requires nonzero(host.initialization) requires nonzero(host.residency)
     requires nonzero(host.save) requires nonzero(host.restore) requires nonzero(host.maximum)
     requires nonzero(host.elements) requires nonzero(host.prefixes)
     requires nonzero(presence_host.drop_payload) {
@@ -151,7 +155,7 @@ extern "C" void join_returned(Item left,Item right,JoinStorage stored,address ch
         if (cur_left.kind == 4) {
             if(merge_metadata!=0){
                 address a=owner_ownership(cur_left.node,host.values.offsets);address b=owner_ownership(cur_right.node,host.values.offsets);
-                if(address_bits(presence)!=0u64){host.data.ownership_either(a,a,b,presence,1,presence_host);}
+                if(address_bits(presence)!=0u64){host.either(a,a,b,presence,1,presence_host);}
                 else if(same_ownership(a,b,presence_host.layout)==0){
                     write_ownership_constant(a,0,presence_host.layout,presence_host.drop_payload);
                 }
@@ -176,13 +180,13 @@ extern "C" void join_returned(Item left,Item right,JoinStorage stored,address ch
         } else if (cur_left.kind != 1) {
             if(address_bits(choice)!=0u64){host.save(host.context,cur_left.node,cur_right.node);}
             if(merge_metadata!=0){
-                if(address_bits(presence)!=0u64){dataset_presence(cur_left.node,cur_right.node,presence,0,choice,host.values.offsets,host.data,presence_host);}
+                if(address_bits(presence)!=0u64){dataset_presence(cur_left.node,cur_right.node,presence,0,choice,host.values.offsets,host.either,host.initialization,host.residency,presence_host);}
                 else{
                     address first=data_ownership_at(cur_left.node,host.values.offsets);address second=data_ownership_at(cur_right.node,host.values.offsets);
                     if(same_ownership(first,second,presence_host.layout)==0){
                         write_ownership_constant(first,0,presence_host.layout,presence_host.drop_payload);
                     }
-                    host.data.residency(cur_left.node,cur_right.node,address_bits(choice)!=0u64?DataJoin::Selected:DataJoin::Common,choice,0);
+                    host.residency(cur_left.node,cur_right.node,address_bits(choice)!=0u64?DataJoin::Selected:DataJoin::Common,choice,0);
                 }
             }
             address first=data_root_at(cur_left.node,host.values.offsets);address second=data_root_at(cur_right.node,host.values.offsets);
@@ -331,17 +335,27 @@ enum LoopPresence:u32 { Mismatch=0; Inactive=1; Active=2; };
 LoopPresence loop_presence(address before,address after,address inputs,address context,address path,
     cfn<u32,address,address,address,address,bootstrap.ownership_presence::Host> compatible,
     cfn<u32,address,address,address> active_path,bootstrap.ownership_presence::Host presence) on cpu
-    requires nonzero(compatible) requires nonzero(active_path) {
+    requires nonzero(compatible)
+    requires nonzero(active_path)
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.condition_substitute)
+    requires nonzero(presence.input_offset)
+    requires nonzero(presence.condition_query) {
     if(compatible(before,after,inputs,path,presence)==0){return LoopPresence::Mismatch;}
     return active_path(after,context,path)==0 ? LoopPresence::Inactive : LoopPresence::Active;
 }
 extern "C" LoopNeed loop_start(address state,address before,address after,address inputs,address context,
-    address path,PayloadHost host,cfn<u32,address,address,address,address,bootstrap.ownership_presence::Host> compatible,
+    address path,PayloadHost host,
+    cfn<u32,address,address,address,address,bootstrap.ownership_presence::Host> compatible,
     cfn<u32,address,address,address> active_path,bootstrap.ownership_presence::Host presence) on cpu
     requires nonzero(host.count)
     requires nonzero(host.child)
     requires nonzero(compatible)
-    requires nonzero(active_path) {
+    requires nonzero(active_path)
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.condition_substitute)
+    requires nonzero(presence.input_offset)
+    requires nonzero(presence.condition_query) {
     LoopPresence state_presence=loop_presence(owner_ownership(before,host.offsets),owner_ownership(after,host.offsets),inputs,context,path,compatible,active_path,presence);
     if(state_presence!=LoopPresence::Active){
         return LoopNeed(0,u32(state_presence==LoopPresence::Inactive),unsafe_address(0u64),unsafe_address(0u64));
@@ -359,7 +373,12 @@ extern "C" LoopDatasetNeed loop_dataset_start(address before,address after,addre
     address path,address before_elements,address after_elements,
     cfn<u32,address,address,address,address,bootstrap.ownership_presence::Host> compatible,
     cfn<u32,address,address,address> active_path,bootstrap.ownership_presence::Host presence) on cpu
-    requires nonzero(compatible) requires nonzero(active_path) {
+    requires nonzero(compatible)
+    requires nonzero(active_path)
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.condition_substitute)
+    requires nonzero(presence.input_offset)
+    requires nonzero(presence.condition_query) {
     LoopPresence state_presence=loop_presence(before,after,inputs,context,path,compatible,active_path,presence);
     if(state_presence==LoopPresence::Mismatch){return LoopDatasetNeed::Mismatch;}
     if(state_presence==LoopPresence::Inactive){return LoopDatasetNeed::Inactive;}
@@ -610,88 +629,39 @@ extern "C" u32 resource_paths(Item item, u32 live, u32 independent, address cont
     return stop;
 }
 
-address alloc_presence_scratch(address layout) on cpu {
-    let width = unsafe_position<PresenceView>(layout).width;
-    let slot = alloc_bytes(width);
-    unsafe_position<PresenceTag>(slot) = PresenceTag::None;
-    return slot;
-}
-
-void free_presence_scratch(address slot, address layout, cfn<void,address,SharedNodeKind> drop_payload) on cpu
-    requires nonzero(drop_payload) {
-    write_truth(slot, 0, layout, drop_payload);
-    free_bytes(slot);
-}
-
 Alternative alternative_at(address alternatives, u64 at) on cpu {
     return unsafe_position<Alternative>(unsafe_address(address_bits(alternatives) + at * size_of<Alternative>()));
 }
 
-extern "C" void select_presence(Item target,address inputs,address alternatives,u64 count,SelectionHost host,
-    PayloadHost values,bootstrap.ownership_presence::Host presence) on cpu
-    requires nonzero(host.ownership_presence)
-    requires nonzero(host.ownership_from_presence)
-    requires nonzero(host.clone_presence)
-    requires nonzero(host.combine)
-    requires nonzero(host.reset_residency)
-    requires nonzero(host.join_residency)
-    requires nonzero(host.push_proof)
-    requires nonzero(host.finish_proofs)
-    requires nonzero(host.select_child)
+extern "C" void select_presence(Item target,address inputs,address alternatives,u64 count,
+    cfn<void,Item> reset_residency,cfn<void,Item,Alternative> join_residency,
+    cfn<void,address,Alternative> push_proof,cfn<void,Item,address> finish_proofs,
+    cfn<void,Item,address,u64> select_child,
+    PayloadHost values) on cpu
+    requires nonzero(reset_residency)
+    requires nonzero(join_residency)
+    requires nonzero(push_proof)
+    requires nonzero(finish_proofs)
+    requires nonzero(select_child)
     requires nonzero(values.count)
-    requires nonzero(values.child)
-    requires nonzero(presence.drop_payload) {
-    address first=alternative_at(alternatives,0u64).owner;
-    u32 same=1;
-    u32 borrowed=unsafe_position<u32>(first)==2 ? 1 : 0;
-    u64 at=1u64;
-    while(at<count){
-        address owner=alternative_at(alternatives,at).owner;
-        if(same!=0){same=same_ownership(first,owner,presence.layout);}
-        if(unsafe_position<u32>(owner)==2){borrowed=1;}
-        at+=1u64;
-    }
-    address dest=target.kind==3 ? data_ownership_at(target.node,values.offsets) : owner_ownership(target.node,values.offsets);
-    if(same!=0){
-        clone_ownership(dest,first,presence.layout,presence.drop_payload);
-    }else if(borrowed!=0){
-        write_ownership_constant(dest,0,presence.layout,presence.drop_payload);
-    }else{
-        let combined=alloc_presence_scratch(presence.layout);
-        let term=alloc_presence_scratch(presence.layout);
-        let own_p=alloc_presence_scratch(presence.layout);
-        at=0u64;
-        while(at<count){
-            Alternative cand=alternative_at(alternatives,at);
-            host.ownership_presence(own_p,cand.owner,presence);
-            host.clone_presence(term,cand.when,presence);
-            host.combine(term,own_p,0,presence);
-            host.combine(combined,term,1,presence);
-            at+=1u64;
-        }
-        host.ownership_from_presence(dest,combined,presence);
-        free_presence_scratch(own_p,presence.layout,presence.drop_payload);
-        free_presence_scratch(term,presence.layout,presence.drop_payload);
-        free_presence_scratch(combined,presence.layout,presence.drop_payload);
-    }
-
-    if(target.kind==3){host.reset_residency(target);}
-    at=0u64;
+    requires nonzero(values.child) {
+    if(target.kind==3){reset_residency(target);}
+    u64 at=0u64;
     while(at<count){
         Alternative candidate=alternative_at(alternatives,at);
-        host.push_proof(inputs,candidate);
+        push_proof(inputs,candidate);
         if(target.kind==3&&unsafe_position<u32>(candidate.owner)!=0){
-            host.join_residency(target,candidate);
+            join_residency(target,candidate);
         }
         at+=1u64;
     }
-    host.finish_proofs(target,inputs);
+    finish_proofs(target,inputs);
     if(target.kind==4){
         u64 fields=values.count(target.node);
         at=0u64;
         while(at<fields){
             Item child=returned_item(values.child(target.node,at));
-            if(child.kind==3||child.kind==4){host.select_child(child,inputs,at);}
+            if(child.kind==3||child.kind==4){select_child(child,inputs,at);}
             at+=1u64;
         }
     }
@@ -786,42 +756,47 @@ extern "C" void find_task_owned_place(address context,usize count,cfn<LookupNode
 }
 
 extern "C" void retain_presence(PayloadPair pair,address presence,u32 take_right,
-    PayloadHost values,DataPresenceHost data,bootstrap.ownership_presence::Host presence_host) on cpu
+    PayloadHost values,
+    cfn<void,address,address,address,address,u32,bootstrap.ownership_presence::Host> either,
+    cfn<void,address,address,DataInitial,address,u32> initialization,
+    cfn<void,address,address,DataJoin,address,u32> residency,
+    bootstrap.ownership_presence::Host presence_host) on cpu
     requires nonzero(values.count)
     requires nonzero(values.child)
-    requires nonzero(data.ownership_either)
-    requires nonzero(data.initialization) requires nonzero(data.residency)
+    requires nonzero(either)
+    requires nonzero(initialization) requires nonzero(residency)
     requires nonzero(presence_host.drop_payload) {
     if(pair.left.kind!=pair.right.kind){return;}
     if(pair.left.kind==3){
-        dataset_presence(pair.left.node,pair.right.node,presence,take_right,address(),values.offsets,data,presence_host);
+        dataset_presence(pair.left.node,pair.right.node,presence,take_right,address(),values.offsets,either,initialization,residency,presence_host);
         PayloadPair child=PayloadPair(
             returned_item(data_known_element(pair.left.node,values.offsets)),
             returned_item(data_known_element(pair.right.node,values.offsets)));
-        retain_presence(child,presence,take_right,values,data,presence_host);
+        retain_presence(child,presence,take_right,values,either,initialization,residency,presence_host);
     }else if(pair.left.kind==4){
         address left_own=owner_ownership(pair.left.node,values.offsets);
         address right_own=owner_ownership(pair.right.node,values.offsets);
-        data.ownership_either(take_right!=0 ? right_own : left_own,left_own,right_own,presence,1,presence_host);
+        either(take_right!=0 ? right_own : left_own,left_own,right_own,presence,1,presence_host);
         address retained=take_right!=0 ? pair.right.node : pair.left.node;
         u64 count=values.count(retained);
         u64 i=0u64;
         while(i<count){
             PayloadPair child=PayloadPair(returned_item(values.child(pair.left.node,i)),returned_item(values.child(pair.right.node,i)));
-            retain_presence(child,presence,take_right,values,data,presence_host);
+            retain_presence(child,presence,take_right,values,either,initialization,residency,presence_host);
             i+=1u64;
         }
     }
 }
 
-extern "C" void join_place_candidates(address context,u64 count,PlaceChoiceHost host) on cpu
-    requires nonzero(host.condition)
-    requires nonzero(host.merge) {
+extern "C" void join_place_candidates(address context,u64 count,
+    cfn<u32,address,u64> condition,cfn<void,address,u64,u32> merge) on cpu
+    requires nonzero(condition)
+    requires nonzero(merge) {
     u32 have=0;
     u64 at=0u64;
     while(at<count){
-        if(host.condition(context,at)!=0){
-            host.merge(context,at,have);
+        if(condition(context,at)!=0){
+            merge(context,at,have);
             have=1;
         }
         at+=1u64;

@@ -449,17 +449,13 @@ pub(super) mod position {
     #[repr(C)]
     struct DatasetMappedLeaf { shape: Node, position: Address, action: u32 }
 
-    #[repr(C)]
-    struct DatasetOutputMapping {
-        context: Address,
-        scope: u64,
-        field: unsafe extern "C" fn(Address, Node) -> DatasetMappedLeaf,
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.ownership_position::dataset_output_position"]
-        fn source_dataset_output_position(value: Address, output: DatasetOutputMapping, host: Host,
-            release_position: unsafe extern "C" fn(Address)) -> Address;
+        fn source_dataset_output_position(
+            value: Address, context: Address, scope: u64,
+            field: unsafe extern "C" fn(Address, Node) -> DatasetMappedLeaf,
+            host: Host, release_position: unsafe extern "C" fn(Address),
+        ) -> Address;
     }
 
     pub(in crate::check) fn project_dataset_output(
@@ -475,42 +471,20 @@ pub(super) mod position {
             DatasetMappedLeaf { shape: node, position, action: 3 }
         }
 
-        let mapping = DatasetOutputMapping { context: pointer(output), scope: scope as u64, field: make_field };
-        let result = unsafe { source_dataset_output_position(pointer(&value), mapping, HOST, drop_position) };
+        let result = unsafe {
+            source_dataset_output_position(pointer(&value), pointer(output), scope as u64, make_field, HOST, drop_position)
+        };
         if result.is_null() { value } else { *unsafe { Box::from_raw(result.cast::<Position>()) } }
-    }
-
-    #[repr(C)]
-    struct InitializationReadSpan {
-        positions: Address,
-        count: usize,
-        stride: usize,
-    }
-
-    impl InitializationReadSpan {
-        fn from_positions(positions: &[Position]) -> Self {
-            Self {
-                positions: positions.as_ptr().cast_mut().cast(),
-                count: positions.len(),
-                stride: size_of::<Position>(),
-            }
-        }
     }
 
     #[repr(u32)]
     enum InitializationReadMode { Complete, Borrow }
 
-    #[repr(C)]
-    struct InitializationReadHost {
-        input: unsafe extern "C" fn(Address) -> u32,
-        emit: unsafe extern "C" fn(Address, Address),
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.ownership_position::initialization_read"]
         fn source_initialization_read(
-            positions: InitializationReadSpan, known: Address, output: Address, mode: InitializationReadMode,
-            host: Host, read: InitializationReadHost,
+            positions: SharedPositionSpan, known: Address, output: Address, mode: InitializationReadMode,
+            host: Host, input: unsafe extern "C" fn(Address) -> u32, emit: unsafe extern "C" fn(Address, Address),
         ) -> u32;
     }
 
@@ -544,24 +518,20 @@ pub(super) mod position {
         }
     }
 
-    // The original read snapshot remains borrowed throughout the B traversal.
-    const READ_HOST: InitializationReadHost = InitializationReadHost {
-        input: input_initialization_read,
-        emit: emit_initialization_read,
-    };
-
     pub(in crate::check) fn initialization_read_complete(read: &address::InitializationRead) -> bool {
+        let span = SharedPositionSpan { positions: read.positions.as_ptr().cast_mut().cast(), count: read.positions.len() };
         unsafe {
-            source_initialization_read(InitializationReadSpan::from_positions(&read.positions), pointer(&read.initialized),
-                std::ptr::null_mut(), InitializationReadMode::Complete, HOST, READ_HOST) != 0
+            source_initialization_read(span, pointer(&read.initialized),
+                std::ptr::null_mut(), InitializationReadMode::Complete, HOST, input_initialization_read, emit_initialization_read) != 0
         }
     }
 
     pub(in crate::check) fn initialization_read_borrow(read: &address::InitializationRead) -> Option<view::Borrow> {
+        let span = SharedPositionSpan { positions: read.positions.as_ptr().cast_mut().cast(), count: read.positions.len() };
         let mut result = view::Borrow::default();
         let missing = unsafe {
-            source_initialization_read(InitializationReadSpan::from_positions(&read.positions), pointer(&read.initialized),
-                std::ptr::from_mut(&mut result).cast(), InitializationReadMode::Borrow, HOST, READ_HOST) != 0
+            source_initialization_read(span, pointer(&read.initialized),
+                std::ptr::from_mut(&mut result).cast(), InitializationReadMode::Borrow, HOST, input_initialization_read, emit_initialization_read) != 0
         };
         missing.then_some(result)
     }

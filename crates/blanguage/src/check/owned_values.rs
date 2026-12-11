@@ -948,24 +948,20 @@ pub(super) mod storage {
     #[repr(u32)]enum ConstructNeed{Variant,Target,Count,Evaluate,AbandonInspect,AbandonRemove,Empty,Missing,InspectArray,ReturnItem,Copy,Check,InspectHold,Hold,Store,Finish,Take,Unhold,InspectItem,MoveValue,Storage,Payload,EmptyPayload,Pack}
     #[derive(Clone,Copy,Default)]
     #[repr(C)]struct ConstructFacts{variant:u32,cpu:u32,application:u32,array:u32,continues:u32,present:u32,kind:Kind,same_array:u32,borrows:u32,held:u32,field_owns:u32,arguments:u64,fields:u64,prepared:u64}
-    #[repr(C)]struct VariantHost{
-     proof:unsafe extern "C" fn(*mut c_void,*const usize,u64),
-     forget:unsafe extern "C" fn(*mut c_void,u64,u64),
-    }
     unsafe extern "C"{
      #[link_name="bootstrap.ownership_storage::start"]fn start()->Cursor;
      #[link_name="bootstrap.ownership_storage::dataset_layout"]fn dataset_layout(root_size:u32,root_align:u32,length_size:u32,length_align:u32)->Layout;
      #[link_name="bootstrap.ownership_storage::unpack_step"]fn unpack_step(cursor:Cursor,facts:UnpackFacts)->Step<UnpackNeed>;
      #[link_name="bootstrap.ownership_storage::template_step"]fn template_step(cursor:Cursor,facts:TemplateFacts)->Step<TemplateNeed>;
      #[link_name="bootstrap.ownership_storage::construct_step"]fn construct_step(cursor:Cursor,facts:ConstructFacts)->Step<ConstructNeed>;
-     #[link_name="bootstrap.ownership_storage::variant_projection"]fn project_variant(root:*const c_void,child:*const c_void,offset:u32,output:*mut c_void,host:VariantHost,types:ir::properties::NumericHost);
+     #[link_name="bootstrap.ownership_storage::variant_projection"]fn project_variant(root:*const c_void,child:*const c_void,offset:u32,output:*mut c_void,proof:unsafe extern "C" fn(*mut c_void,*const usize,u64),forget:unsafe extern "C" fn(*mut c_void,u64,u64),types:ir::properties::NumericHost);
     }
     struct VariantProjection<'a>{value:&'a Value,components:Vec<usize>,proof:Option<bounds::Proof>}
     unsafe extern "C" fn project_proof(output:*mut c_void,values:*const usize,count:u64){let p=unsafe{&mut *output.cast::<VariantProjection<'_>>()};p.components.extend_from_slice(unsafe{std::slice::from_raw_parts(values,count as usize)});p.proof=Some(p.value.projected_proof(&p.components));}
     unsafe extern "C" fn forget(output:*mut c_void,index:u64,count:u64){unsafe{(&mut *output.cast::<VariantProjection<'_>>()).proof.as_mut().unwrap_unchecked().forget_value(&[index as usize],count as usize)};}
     fn variant_value(value:&Value,ty:&Ty,offset:u32)->Value{
      let mut output=VariantProjection{value,components:Vec::new(),proof:None};
-     unsafe{project_variant(ptr::from_ref(&value.ty).cast(),ptr::from_ref(ty).cast(),offset,ptr::from_mut(&mut output).cast(),VariantHost{proof:project_proof,forget},ir::properties::NUMERIC_HOST)};
+     unsafe{project_variant(ptr::from_ref(&value.ty).cast(),ptr::from_ref(ty).cast(),offset,ptr::from_mut(&mut output).cast(),project_proof,forget,ir::properties::NUMERIC_HOST)};
      Value{ty:ty.clone(),regs:crate::check::array::project_slots(&value.regs,&output.components),proof:unsafe{output.proof.take().unwrap_unchecked()},uniform:value.uniform,literal:false,constant:None}
     }
     pub(in crate::check) fn dataset_storage_type(data:&Data)->Ty{
@@ -1130,15 +1126,13 @@ pub(super) mod places {
         result: Option<Returned>,
     }
 
-    #[repr(C)]
-    struct PlaceChoiceHost {
-        condition: unsafe extern "C" fn(*mut c_void, u64) -> u32,
-        merge: unsafe extern "C" fn(*mut c_void, u64, u32),
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.ownership_payload::join_place_candidates"]
-        fn source_join_place_candidates(context: *mut c_void, count: u64, host: PlaceChoiceHost);
+        fn source_join_place_candidates(
+            context: *mut c_void, count: u64,
+            condition: unsafe extern "C" fn(*mut c_void, u64) -> u32,
+            merge: unsafe extern "C" fn(*mut c_void, u64, u32),
+        );
     }
 
     unsafe extern "C" fn place_condition(context: *mut c_void, at: u64) -> u32 {
@@ -1191,8 +1185,11 @@ pub(super) mod places {
                 }).collect(),
             };
             let count = join.sources.len() as u64;
-            let host = PlaceChoiceHost { condition: place_condition, merge: merge_place_payload };
-            unsafe { source_join_place_candidates((&mut join as *mut PlaceJoin<'_, '_>).cast(), count, host) };
+            unsafe {
+                source_join_place_candidates(
+                    (&mut join as *mut PlaceJoin<'_, '_>).cast(), count, place_condition, merge_place_payload,
+                )
+            };
             let mut model = join.result.take().unwrap();
             model.select_place_presence(self, join.sources.iter().filter_map(|source| {
                 source.selected.as_ref().map(|(when, condition)| (when, condition, source.value))
@@ -1334,22 +1331,28 @@ pub(super) mod places {
             }
             Ok(())
         }
-        fn task_source_controls<'a>(&'a self, active: &[(&view::Source, bounds::Clause)]) -> Vec<Cow<'a, Value>> {
-            let values = self.env.values().filter_map(|binding| match binding {
-                Binding::Value(value) if value.ty == Ty::scalar(Scalar::Bool) => Some(value),
-                _ => None,
-            });
-            task_control_values(active, values)
-        }
-
         pub(in crate::check) fn task_source_presence(
             &self, source: &view::Source, active: &[(&view::Source, bounds::Clause)],
         ) -> Option<Presence> {
-            let mut search = TaskSourceSearch::new(self, source, active);
+            let matches: Vec<u8> = active.iter().map(|(s, _)| u8::from(*s == source)).collect();
+            let clauses: Vec<*const c_void> = active.iter().map(|(_, c)| unsafe { *ptr::from_ref(c).cast::<*const c_void>() }).collect();
+            let env_controls: Vec<TaskEnvControl> = self.env.values().filter_map(|binding| match binding {
+                Binding::Value(value) if value.ty == Ty::scalar(Scalar::Bool) => Some(TaskEnvControl {
+                    register: value.regs[0],
+                    value,
+                    condition: bounds::Condition::of(value),
+                }),
+                _ => None,
+            }).collect();
+            let mut required = bounds::TaskControlFacts::default();
             let mut result = Presence::None;
             let selected = unsafe {
-                task_source_select(ptr::from_mut(&mut search).cast(), active.len(),
-                    ptr::from_mut(&mut result).cast(), TASK_SOURCE_HOST, owned_presence::PRESENCE_HOST)
+                task_source_select(
+                    matches.as_ptr(), clauses.as_ptr(), active.len(),
+                    env_controls.as_ptr(), env_controls.len(),
+                    ptr::from_mut(&mut result).cast(), ptr::from_mut(&mut required).cast(),
+                    task_control_required, capture_task_control, owned_presence::PRESENCE_HOST,
+                )
             };
             (selected != 0).then_some(result)
         }
@@ -1473,173 +1476,69 @@ pub(super) mod places {
     }
 
     type Address = *mut c_void;
-    type SourceControls<'a> = std::vec::IntoIter<Cow<'a, Value>>;
 
     #[repr(C)]
-    struct TaskControlValue {
+    struct TaskEnvControl {
         register: Reg,
         value: *const Value,
-        condition: *mut bounds::Condition,
-    }
-
-    unsafe extern "C" {
-        #[link_name = "bootstrap.ownership_presence::task_source_controls"]
-        fn b_task_source_controls(active_clauses: *const *const c_void, sources: usize,
-            env_values: *const TaskControlValue, env_count: usize, context: Address,
-            required: unsafe extern "C" fn(Address, usize) -> *const c_void,
-            append: unsafe extern "C" fn(Address, TaskControlValue));
-    }
-
-    fn task_control_values<'a, I>(active: &[(&view::Source, bounds::Clause)], values: I) -> Vec<Cow<'a, Value>>
-    where I: Iterator<Item = &'a Value> {
-        struct Controls<'a, 'b> {
-            active: &'b [(&'b view::Source, bounds::Clause)],
-            required: bounds::TaskControlFacts,
-            results: Vec<Cow<'a, Value>>,
-        }
-
-        unsafe extern "C" fn required(context: Address, index: usize) -> *const c_void {
-            let state = unsafe { &mut *context.cast::<Controls<'_, '_>>() };
-            state.required.required(&state.active[index].1)
-        }
-
-        unsafe extern "C" fn append<'a>(context: Address, control: TaskControlValue) {
-            let state = unsafe { &mut *context.cast::<Controls<'a, '_>>() };
-            if let Some(value) = unsafe { control.value.as_ref() } {
-                state.results.push(Cow::Borrowed(value));
-            } else {
-                let condition = unsafe { control.condition.read() };
-                state.results.push(Cow::Owned(Value { ty: Ty::scalar(Scalar::Bool), regs: vec![control.register],
-                    proof: bounds::Proof::condition(condition), literal: false, uniform: false, constant: None }));
-            }
-        }
-
-        let active_clauses: Vec<*const c_void> = active.iter().map(|(_, c)| unsafe { *ptr::from_ref(c).cast::<*const c_void>() }).collect();
-        let env_values: Vec<TaskControlValue> = values.map(|value| TaskControlValue { register: value.regs[0], value, condition: ptr::null_mut() }).collect();
-        let mut state = Controls { active, required: bounds::TaskControlFacts::default(), results: Vec::new() };
-        unsafe { b_task_source_controls(active_clauses.as_ptr(), active.len(), env_values.as_ptr(), env_values.len(), ptr::from_mut(&mut state).cast(), required, append) };
-        state.results
-    }
-
-    struct TaskSourceSearch<'a, 'world> {
-        builder: &'a Builder<'world>,
-        source: &'a view::Source,
-        active: &'a [(&'a view::Source, bounds::Clause)],
-        controls: Option<SourceControls<'a>>,
-        current: Option<Cow<'a, Value>>,
-    }
-
-    impl<'a, 'world> TaskSourceSearch<'a, 'world> {
-        fn new(builder: &'a Builder<'world>, source: &'a view::Source,
-            active: &'a [(&'a view::Source, bounds::Clause)]) -> Self {
-            Self { builder, source, active, controls: None, current: None }
-        }
-    }
-
-    #[repr(C)]
-    struct TaskSourceBranches {
-        yes: Address,
-        yes_count: usize,
-        yes_result: Address,
-        no: Address,
-        no_count: usize,
-        no_result: Address,
-    }
-
-    #[repr(C)]
-    struct TaskSourceHost {
-        matches: unsafe extern "C" fn(Address, usize) -> u32,
-        next_control: unsafe extern "C" fn(Address) -> *const c_void,
-        partition: unsafe extern "C" fn(Address, *const c_void, Address) -> u32,
-        capture: unsafe extern "C" fn(Address, Address),
+        condition: bounds::Condition,
     }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.ownership_presence::task_source_select"]
-        fn task_source_select(input: Address, count: usize, output: Address, host: TaskSourceHost,
-            presence: owned_presence::PresenceHost) -> u32;
-        #[link_name = "bootstrap.ownership_presence::task_source_split"]
-        fn task_source_split(count: usize, control: *const c_void, branches: TaskSourceBranches,
-            output: Address, host: TaskSourceHost, presence: owned_presence::PresenceHost) -> u32;
+        fn task_source_select(
+            matches: *const u8, clauses: *const *const c_void, count: usize,
+            env_controls: *const TaskEnvControl, env_count: usize,
+            output: Address, required_ctx: Address,
+            required_fn: unsafe extern "C" fn(Address, *const c_void) -> *const c_void,
+            capture_fn: unsafe extern "C" fn(Address, Reg, *const Value, *const c_void),
+            presence: owned_presence::PresenceHost,
+        ) -> u32;
     }
 
-    unsafe extern "C" fn source_matches(input: Address, index: usize) -> u32 {
-        let search = unsafe { &*input.cast::<TaskSourceSearch<'_, '_>>() };
-        u32::from(search.active[index].0 == search.source)
+    unsafe extern "C" fn task_control_required(context: Address, clause: *const c_void) -> *const c_void {
+        unsafe { &mut *context.cast::<bounds::TaskControlFacts>() }
+            .required(unsafe { &*clause.cast::<bounds::Clause>() })
     }
 
-    unsafe extern "C" fn next_control(input: Address) -> *const c_void {
-        let search = unsafe { &mut *input.cast::<TaskSourceSearch<'_, '_>>() };
-        let controls = search.controls.get_or_insert_with(||
-            search.builder.task_source_controls(search.active).into_iter());
-        search.current = controls.next();
-        search.current.as_deref().map_or(ptr::null(), |value| ptr::from_ref(value).cast())
+    unsafe extern "C" fn capture_task_control(
+        output: Address, register: Reg, value: *const Value, condition: *const c_void,
+    ) {
+        if let Some(value) = unsafe { value.as_ref() } {
+            unsafe { owned_presence::capture_input(output, ptr::from_ref(value).cast_mut().cast()) };
+        } else {
+            let condition = unsafe { &*condition.cast::<bounds::Condition>() }.clone();
+            let value = Value {
+                ty: Ty::scalar(Scalar::Bool), regs: vec![register],
+                proof: bounds::Proof::condition(condition), literal: false, uniform: false, constant: None,
+            };
+            unsafe { owned_presence::capture_input(output, ptr::from_ref(&value).cast_mut().cast()) };
+        }
     }
-
-    // Both branch containers and the selected control live until this synchronous B call returns.
-    unsafe extern "C" fn partition_sources(input: Address, control: *const c_void, output: Address) -> u32 {
-        let search = unsafe { &*input.cast::<TaskSourceSearch<'_, '_>>() };
-        let value = unsafe { &*control.cast::<Value>() };
-        let condition = bounds::Condition::of(value);
-        let select = |truth| search.active.iter().filter_map(|(source, when)| {
-            let when = condition.assume(when, truth);
-            when.possible().then_some((*source, when))
-        }).collect::<Vec<_>>();
-        let yes = select(true);
-        let no = select(false);
-        let mut yes_search = TaskSourceSearch::new(search.builder, search.source, &yes);
-        let mut no_search = TaskSourceSearch::new(search.builder, search.source, &no);
-        let mut yes_result = Presence::None;
-        let mut no_result = Presence::None;
-        let branches = TaskSourceBranches {
-            yes: ptr::from_mut(&mut yes_search).cast(),
-            yes_count: yes.len(),
-            yes_result: ptr::from_mut(&mut yes_result).cast(),
-            no: ptr::from_mut(&mut no_search).cast(),
-            no_count: no.len(),
-            no_result: ptr::from_mut(&mut no_result).cast(),
-        };
-        unsafe { task_source_split(search.active.len(), control, branches, output, TASK_SOURCE_HOST, owned_presence::PRESENCE_HOST) }
-    }
-
-    const TASK_SOURCE_HOST: TaskSourceHost = TaskSourceHost {
-        matches: source_matches,
-        next_control,
-        partition: partition_sources,
-        capture: owned_presence::capture_input,
-    };
 }
 
 pub(super) mod cleanup {
     use super::*;
     use std::{ffi::c_void,ptr};
     type Address=*mut c_void;
-    #[derive(Clone,Copy)]
-    #[repr(C)]struct Host{
-     offsets:model::PayloadOffsets,
-     count:unsafe extern "C" fn(Address)->u64,
-     child:unsafe extern "C" fn(Address,u64)->Address,
-     selected:unsafe extern "C" fn(Address,u32,Address,*mut c_void),
-     emit:unsafe extern "C" fn(*mut c_void,u64,Address,Address),
-    }
     unsafe extern "C"{
-     #[link_name="bootstrap.ownership_cleanup::views"]fn views(node:Address,offset:u32,path:Address,root_ty:Address,context:*mut c_void,mode:u32,host:Host,fields:ir::properties::FieldHost);
+     #[link_name="bootstrap.ownership_cleanup::views"]fn views(
+         node:Address,offset:u32,path:Address,root_ty:Address,context:*mut c_void,mode:u32,
+         offsets:model::PayloadOffsets,
+         count:unsafe extern "C" fn(Address)->u64,
+         child:unsafe extern "C" fn(Address,u64)->Address,
+         emit:unsafe extern "C" fn(*mut c_void,u64,Address,Address),
+         fields:ir::properties::FieldHost,presence:owned_presence::PresenceHost,
+     );
     }
     struct Views<'a,F>{root:&'a Value,into:&'a mut view::Borrow,map:&'a F}
-    fn host<F:Fn(usize,&Ty,view::Borrow)->view::Borrow>()->Host{Host{offsets:model::PAYLOAD_OFFSETS,count:model::payload_count,child:model::child,selected:selected::<F>,emit:emit::<F>}}
-    unsafe extern "C" fn selected<F:Fn(usize,&Ty,view::Borrow)->view::Borrow>(node:Address,offset:u32,path:Address,context:*mut c_void){
-     let value=unsafe{&*node.cast::<OwnedValuePayload>()};let Ownership::Conditional(when)=&value.ownership else{unsafe{std::hint::unreachable_unchecked()}};
-     let selected=when.condition().assume(unsafe{&*path.cast::<bounds::Clause>()},true);
-     let root_ty=model::pointer(&unsafe{&*context.cast::<Views<'_,F>>()}.root.ty);
-     unsafe{views(node,offset,model::pointer(&selected),root_ty,context,2,host::<F>(),ir::properties::FIELD_HOST)};
-    }
     unsafe extern "C" fn emit<F:Fn(usize,&Ty,view::Borrow)->view::Borrow>(context:*mut c_void,index:u64,ty:Address,path:Address){
      let context=unsafe{&mut *context.cast::<Views<'_,F>>()};let borrow=context.root.proof.view_borrow(index as usize).restricted(unsafe{&*path.cast::<bounds::Clause>()});
      context.into.union(&(context.map)(index as usize,unsafe{&*ty.cast::<Ty>()},borrow));
     }
     fn accumulate_views<F:Fn(usize,&Ty,view::Borrow)->view::Borrow>(value:&OwnedValuePayload,into:&mut view::Borrow,map:&F,mode:u32){
      let mut context=Views{root:&value.value,into,map};let path=bounds::Clause::default();
-     unsafe{views(model::pointer(value),0,model::pointer(&path),model::pointer(&value.value.ty),ptr::from_mut(&mut context).cast(),mode,host::<F>(),ir::properties::FIELD_HOST)};
+     unsafe{views(model::pointer(value),0,model::pointer(&path),model::pointer(&value.value.ty),ptr::from_mut(&mut context).cast(),mode,model::PAYLOAD_OFFSETS,model::payload_count,model::child,emit::<F>,ir::properties::FIELD_HOST,owned_presence::PRESENCE_HOST)};
     }
 
     #[repr(C)]
@@ -1756,7 +1655,7 @@ mod model {
     //! B traverses the original owned payloads; native leaves retain their containers.
     use super::*;
     use application::ElementFacts;
-    use crate::check::owned_presence::{PresenceHost, PRESENCE_HOST};
+    use crate::check::owned_presence::{PresenceHost, PRESENCE_HOST, source_compatible, source_either};
     use crate::check::owned_presence::path::resolved_ownership_code;
     use std::borrow::Cow;
     use std::ffi::c_void;
@@ -1966,7 +1865,7 @@ mod model {
         pub(in crate::check) async fn loop_compatible(&self, other: &Self, builder: &mut Builder<'_>, span: Span, path: &bounds::Clause, inputs: &BTreeMap<ValueIdentity, bounds::Proof>) -> Result<bool> {
             let mut active = None::<bounds::Clause>;
             let mut cursor = std::mem::MaybeUninit::<LoopCursor>::uninit();
-            let mut need = unsafe { source_loop_start(cursor.as_mut_ptr(), pointer(self), pointer(other), pointer(inputs), pointer_mut(&mut active), pointer(path), HOST, owned_presence::source_compatible, loop_path, PRESENCE_HOST) };
+            let mut need = unsafe { source_loop_start(cursor.as_mut_ptr(), pointer(self), pointer(other), pointer(inputs), pointer_mut(&mut active), pointer(path), HOST, source_compatible, loop_path, PRESENCE_HOST) };
             while need.kind != 0 {
                 let path = active.as_ref().unwrap();
                 let compatible = unsafe { compare_loop_child(need, builder, span, path, inputs).await }?;
@@ -2052,7 +1951,7 @@ mod model {
                 source_loop_dataset_start(
                     pointer(&self.ownership), pointer(&other.ownership), pointer(inputs),
                     pointer_mut(&mut active), pointer(path), pointer(&self.elements), pointer(&other.elements),
-                    owned_presence::source_compatible, loop_path, PRESENCE_HOST,
+                    source_compatible, loop_path, PRESENCE_HOST,
                 )
             };
             match need {
@@ -2149,32 +2048,20 @@ mod model {
         proofs: Vec<(bounds::Condition, bounds::Proof)>,
     }
 
-    #[repr(C)]
-    struct SelectionHost {
-        ownership_presence: unsafe extern "C" fn(Address, Address, PresenceHost),
-        ownership_from_presence: unsafe extern "C" fn(Address, Address, PresenceHost),
-        clone_presence: unsafe extern "C" fn(Address, Address, PresenceHost),
-        combine: unsafe extern "C" fn(Address, Address, u32, PresenceHost),
-        reset_residency: unsafe extern "C" fn(Item),
-        join_residency: unsafe extern "C" fn(Item, Alternative),
-        push_proof: unsafe extern "C" fn(Address, Alternative),
-        finish_proofs: unsafe extern "C" fn(Item, Address),
-        select_child: unsafe extern "C" fn(Item, Address, usize),
-    }
-
     unsafe extern "C" {
+        #[link_name = "bootstrap.ownership_presence::ownership_select"]
+        fn source_ownership_select(dest: Address, alternatives: Address, count: usize, presence: PresenceHost);
         #[link_name = "bootstrap.ownership_payload::select_presence"]
-        fn source_select_presence(target: Item, inputs: Address, alternatives: Address, count: usize, host: SelectionHost, values: Host, presence: PresenceHost);
+        fn source_select_presence(
+            target: Item, inputs: Address, alternatives: Address, count: usize,
+            reset_residency: unsafe extern "C" fn(Item),
+            join_residency: unsafe extern "C" fn(Item, Alternative),
+            push_proof: unsafe extern "C" fn(Address, Alternative),
+            finish_proofs: unsafe extern "C" fn(Item, Address),
+            select_child: unsafe extern "C" fn(Item, Address, usize),
+            values: Host,
+        );
     }
-
-    const SELECT: SelectionHost = SelectionHost {
-        ownership_presence: owned_presence::source_presence,
-        ownership_from_presence: owned_presence::source_from_presence,
-        clone_presence: owned_presence::source_clone_presence,
-        combine: owned_presence::source_combine,
-        reset_residency: reset_selection_residency, join_residency: join_selection_residency,
-        push_proof: selection_proof, finish_proofs: install_selected_proofs, select_child,
-    };
 
     impl Returned {
         pub(in super::super) fn select_presence<'a>(
@@ -2219,11 +2106,18 @@ mod model {
         let alternatives: Vec<Alternative> = choices.iter().map(|choice| Alternative {
             owner: pointer(choice.owner.as_ref()), choice: pointer(choice), when: pointer(choice.input.when),
         }).collect();
+        let dest = if target.kind == 3 {
+            pointer_mut(&mut unsafe { &mut *target.node.cast::<Data>() }.ownership)
+        } else {
+            pointer_mut(&mut unsafe { &mut *target.node.cast::<OwnedValuePayload>() }.ownership)
+        };
         let mut selection = Selection { choices: &choices, proofs: Vec::new() };
         unsafe {
+            source_ownership_select(dest, alternatives.as_ptr().cast_mut().cast(), alternatives.len(), PRESENCE_HOST);
             source_select_presence(
                 target, pointer_mut(&mut selection), alternatives.as_ptr().cast_mut().cast(),
-                alternatives.len(), SELECT, MUT_HOST, PRESENCE_HOST,
+                alternatives.len(), reset_selection_residency, join_selection_residency,
+                selection_proof, install_selected_proofs, select_child, MUT_HOST,
             );
         }
     }
@@ -2487,17 +2381,6 @@ mod model {
     enum DataInitial { Left,Right,Selected }
     #[repr(u32)]
     enum DataJoin { Left,Right,Selected,Common }
-    #[derive(Clone,Copy)]
-    #[repr(C)]
-    struct DataPresenceHost {
-        ownership_either:unsafe extern "C" fn(Address,Address,Address,Address,u32,PresenceHost),
-        initialization:unsafe extern "C" fn(Address,Address,DataInitial,Address,u32),
-        residency:unsafe extern "C" fn(Address,Address,DataJoin,Address,u32),
-    }
-    const DATA_PRESENCE:DataPresenceHost=DataPresenceHost {
-        ownership_either:owned_presence::source_either,
-        initialization:data_merge_initialization,residency:data_merge_residency,
-    };
     unsafe extern "C" fn data_merge_initialization(a:Address,b:Address,mode:DataInitial,when:Address,take_right:u32) {
         let left=unsafe { &mut *a.cast::<Data>() };let right=unsafe { &mut *b.cast::<Data>() };
         let initialization=match mode {
@@ -2527,7 +2410,10 @@ mod model {
     struct ReturnedJoin {borrows:Option<(view::Borrow,view::Borrow)>}
     #[repr(C)]
     struct ReturnedHost {
-        context:Address,values:Host,data:DataPresenceHost,
+        context:Address,values:Host,
+        either:unsafe extern "C" fn(Address,Address,Address,Address,u32,PresenceHost),
+        initialization:unsafe extern "C" fn(Address,Address,DataInitial,Address,u32),
+        residency:unsafe extern "C" fn(Address,Address,DataJoin,Address,u32),
         save:unsafe extern "C" fn(Address,Address,Address),
         restore:unsafe extern "C" fn(Address,Address,Address),
         maximum:unsafe extern "C" fn(Address)->u32,
@@ -2582,7 +2468,8 @@ mod model {
         let mut context = ReturnedJoin { borrows: None };
         unsafe { source_join_returned(left, right, stored,
             choice.map_or(std::ptr::null_mut(),pointer), presence.map_or(std::ptr::null_mut(),pointer), merge_metadata, ReturnedHost {
-                context:pointer_mut(&mut context),values:MUT_HOST,data:DATA_PRESENCE,
+                context:pointer_mut(&mut context),values:MUT_HOST,either:source_either,
+                initialization:data_merge_initialization,residency:data_merge_residency,
                 save:save_root_borrows,restore:restore_root_borrows,maximum:data_maximum,
                 elements:merge_elements,prefixes:merge_prefixes,
             }, PRESENCE_HOST); }
@@ -2639,8 +2526,13 @@ mod model {
 
     unsafe extern "C" {
         #[link_name = "bootstrap.ownership_payload::retain_presence"]
-        fn source_retain_presence(pair: PayloadPair, presence: Address, take_right: u32,
-            values: Host, data: DataPresenceHost, presence_host: PresenceHost);
+        fn source_retain_presence(
+            pair: PayloadPair, presence: Address, take_right: u32, values: Host,
+            either: unsafe extern "C" fn(Address, Address, Address, Address, u32, PresenceHost),
+            initialization: unsafe extern "C" fn(Address, Address, DataInitial, Address, u32),
+            residency: unsafe extern "C" fn(Address, Address, DataJoin, Address, u32),
+            presence_host: PresenceHost,
+        );
     }
 
     impl Returned {
@@ -2649,7 +2541,10 @@ mod model {
         ) {
             let pair = PayloadPair { left: mutable_item(Some(self)), right: mutable_item(Some(other)) };
             unsafe {
-                source_retain_presence(pair, pointer(presence), u32::from(take_right), MUT_HOST, DATA_PRESENCE, PRESENCE_HOST);
+                source_retain_presence(
+                    pair, pointer(presence), u32::from(take_right), MUT_HOST, source_either,
+                    data_merge_initialization, data_merge_residency, PRESENCE_HOST,
+                );
             }
         }
     }

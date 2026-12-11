@@ -725,6 +725,43 @@ extern "C" void ownership_either(address output, address a, address b, address c
     ownership_either_core(output, a, b, choice, has_choice, host_core(host));
 }
 
+extern "C" void ownership_select(address dest, address alternatives, u64 count, Host host) on cpu
+    requires nonzero(host.drop_payload) {
+    let core = host_core(host);
+    address first = unsafe_position<OwnershipAlternative>(alternatives).owner;
+    u32 same = 1;
+    u32 borrowed = unsafe_position<u32>(first) == 2 ? 1 : 0;
+    u64 at = 1u64;
+    while (at < count) {
+        address owner = unsafe_position<OwnershipAlternative>(unsafe_address(address_bits(alternatives) + at * size_of<OwnershipAlternative>())).owner;
+        if (same != 0) { same = same_ownership(first, owner, core.layout); }
+        if (unsafe_position<u32>(owner) == 2) { borrowed = 1; }
+        at += 1u64;
+    }
+    if (same != 0) {
+        clone_ownership(dest, first, core.layout, core.drop_payload);
+    } else if (borrowed != 0) {
+        write_ownership_constant(dest, 0, core.layout, core.drop_payload);
+    } else {
+        let combined = alloc_presence(core.layout);
+        let term = alloc_presence(core.layout);
+        let own_p = alloc_presence(core.layout);
+        at = 0u64;
+        while (at < count) {
+            let cand = unsafe_position<OwnershipAlternative>(unsafe_address(address_bits(alternatives) + at * size_of<OwnershipAlternative>()));
+            ownership_presence_core(own_p, cand.owner, core);
+            clone_presence_core(term, cand.when, core);
+            combine_core(term, own_p, 0, core);
+            combine_core(combined, term, 1, core);
+            at += 1u64;
+        }
+        ownership_from_presence_core(dest, combined, core);
+        free_presence(own_p, core.layout, core.drop_payload);
+        free_presence(term, core.layout, core.drop_payload);
+        free_presence(combined, core.layout, core.drop_payload);
+    }
+}
+
 extern "C" void ownership_restricted(address output, address value, address when, Host host) on cpu
     requires nonzero(host.drop_payload) {
     OwnershipNode node = read_ownership(value, host.layout);
@@ -822,61 +859,11 @@ extern "C" void emit_presence_branch(address context,EmitBranch work,address rig
     }
 }
 
-extern "C" u32 task_source_select(address input,u64 count,address output,TaskSourceHost host,Host presence) on cpu
-    requires nonzero(host.matches)
-    requires nonzero(host.next_control)
-    requires nonzero(host.partition)
-    requires nonzero(presence.drop_payload) {
-    bool matching=false;
-    bool other=false;
-    u64 index=0u64;
-    while(index<count && !(matching && other)){
-        if(host.matches(input,index)!=0){matching=true;}
-        else{other=true;}
-        index+=1u64;
-    }
-    if(!matching || !other){
-        write_truth(output,u32(matching),presence.layout,presence.drop_payload);
-        return 1;
-    }
-    address control=host.next_control(input);
-    while(address_bits(control)!=0u64){
-        TaskSplit split=host.partition(input,control,output);
-        if(split==TaskSplit::Selected){return 1;}
-        if(split==TaskSplit::Unresolved){return 0;}
-        control=host.next_control(input);
-    }
-    return 0;
-}
-
-extern "C" TaskSplit task_source_split(u64 count,address control,TaskSourceBranches branches,address output,
-    TaskSourceHost host,Host presence) on cpu
-    requires nonzero(host.matches)
-    requires nonzero(host.next_control)
-    requires nonzero(host.partition)
-    requires nonzero(host.capture)
-    requires nonzero(presence.drop_payload) {
-    if(branches.yes_count>=count || branches.no_count>=count){return TaskSplit::Unchanged;}
-    if(task_source_select(branches.yes,branches.yes_count,branches.yes_result,host,presence)==0){return TaskSplit::Unresolved;}
-    if(task_source_select(branches.no,branches.no_count,branches.no_result,host,presence)==0){return TaskSplit::Unresolved;}
-    let core=host_core(presence);
-    let cond_yes=alloc_presence(presence.layout);
-    let cond_no=alloc_presence(presence.layout);
-    from_value(cond_yes,control,0,presence.layout,host.capture,presence.drop_payload);
-    clone_presence_core(cond_no,cond_yes,core);
-    negate_core(cond_no,core);
-    combine_core(cond_yes,branches.yes_result,0,core);
-    combine_core(cond_no,branches.no_result,0,core);
-    combine_core(cond_yes,cond_no,1,core);
-    move_presence(output,cond_yes,presence.layout,presence.drop_payload);
-    free_presence(cond_no,presence.layout,presence.drop_payload);
-    free_presence(cond_yes,presence.layout,presence.drop_payload);
-    return TaskSplit::Selected;
-}
-
 const u64 TASK_ENVIRONMENT_CONTROL=0xffffffffffffffffu64;
 struct TaskControlRow { u64 register; u64 source; u32 truth; address value; };
 struct TaskControlCell { OrderedNode node; TaskControlRow row; };
+struct TaskCandidate { u64 register; address value; ConditionCases cond; u32 owned_cond; };
+struct TaskCandidateList { address data; u64 count; u64 capacity; };
 
 extern "C" i32 order_task_controls(address left,address right) on cpu {
     let a=unsafe_position<TaskControlRow>(left);
@@ -892,22 +879,54 @@ void add_task_control(address rows,u64 stride,TaskControlRow row) on cpu require
     unsafe_position<TaskControlRow>(slot)=row;
 }
 
-extern "C" void task_source_controls(address active_clauses,u64 sources,address env_values,u64 env_count,
-    address context,cfn<address,address,u64> required_fn,cfn<void,address,TaskControlValue> append_fn) on cpu
-    requires nonzero(required_fn) requires nonzero(append_fn) {
+void push_task_candidate(inout TaskCandidateList list,TaskCandidate item) on cpu {
+    if(list.count>=list.capacity) {
+        u64 next=list.capacity==0u64 ? 8u64 : list.capacity*2u64;
+        address grown=HeapAlloc(GetProcessHeap(),0,next*size_of<TaskCandidate>());
+        if(list.data!=address()) {
+            u64 copy_i=0u64;
+            while(copy_i<list.count) {
+                unsafe_position<TaskCandidate>(unsafe_address(address_bits(grown)+copy_i*size_of<TaskCandidate>()))=
+                    unsafe_position<TaskCandidate>(unsafe_address(address_bits(list.data)+copy_i*size_of<TaskCandidate>()));
+                copy_i+=1u64;
+            }
+            HeapFree(GetProcessHeap(),0,list.data);
+        }
+        list.data=grown;
+        list.capacity=next;
+    }
+    unsafe_position<TaskCandidate>(unsafe_address(address_bits(list.data)+list.count*size_of<TaskCandidate>()))=item;
+    list.count+=1u64;
+}
+
+void free_task_candidates(TaskCandidateList list) on cpu {
+    u64 i=0u64;
+    while(i<list.count) {
+        let cand=unsafe_position<TaskCandidate>(unsafe_address(address_bits(list.data)+i*size_of<TaskCandidate>()));
+        if(cand.owned_cond!=0) { release_cases(cand.cond); }
+        i+=1u64;
+    }
+    if(list.data!=address()) { HeapFree(GetProcessHeap(),0,list.data); }
+}
+
+TaskCandidateList collect_task_candidates(address clauses,u64 sources,address env_controls,u64 env_count,
+    address required_ctx,cfn<address,address,address> required_fn) on cpu
+    requires nonzero(required_fn) {
     OrderedTree controls=OrderedTree(address(),0u64,0u64,0u64);
     let rows=address_of(controls);
     let stride=size_of<TaskControlCell>();
     u64 env_index=0u64;
     while(env_index<env_count) {
-        let value=unsafe_position<TaskControlValue>(unsafe_address(address_bits(env_values)+env_index*size_of<TaskControlValue>()));
-        add_task_control(rows,stride,TaskControlRow(value.register,TASK_ENVIRONMENT_CONTROL,0,value.value));
+        let entry_ptr=unsafe_address(address_bits(env_controls)+env_index*size_of<TaskEnvControl>());
+        let ec=unsafe_position<TaskEnvControl>(entry_ptr);
+        add_task_control(rows,stride,TaskControlRow(ec.register,TASK_ENVIRONMENT_CONTROL,0,entry_ptr));
         env_index+=1u64;
     }
     u64 valid=0u64;
     u64 source=0u64;
     while(source<sources) {
-        let required=required_fn(context,source);
+        let clause_slot=unsafe_address(address_bits(clauses)+source*size_of<address>());
+        let required=required_fn(required_ctx,clause_slot);
         if(required!=address()) {
             valid+=1u64;
             FactCursor facts=fact_tree_kind_range(required,u32(FactKind::Boolean),u32(FactKind::Boolean));
@@ -923,6 +942,7 @@ extern "C" void task_source_controls(address active_clauses,u64 sources,address 
         }
         source+=1u64;
     }
+    TaskCandidateList list=TaskCandidateList(address(),0u64,0u64);
     FactCursor cursor=ordered_tree_cursor(rows,stride);
     address entry=ordered_tree_step(rows,stride,address_of(cursor),0);
     while(entry!=address()) {
@@ -930,20 +950,20 @@ extern "C" void task_source_controls(address active_clauses,u64 sources,address 
         address begin=entry;
         FactCursor cases=cursor;
         u64 votes=0u64;
-        address value=address();
+        address env_ptr=address();
         while(entry!=address()) {
             let row=unsafe_position<TaskControlRow>(entry);
             if(row.register!=register) { break; }
-            if(row.source==TASK_ENVIRONMENT_CONTROL) { value=row.value; }
+            if(row.source==TASK_ENVIRONMENT_CONTROL) { env_ptr=row.value; }
             else { votes+=1u64; }
             entry=ordered_tree_step(rows,stride,address_of(cursor),0);
         }
         if(valid!=0u64 && votes==valid) {
-            ConditionCases cond = ConditionCases(clause_impossible(), clause_impossible());
+            ConditionCases cond=ConditionCases(clause_impossible(),clause_impossible());
             u64 remaining=votes;
             while(remaining!=0u64) {
                 let row=unsafe_position<TaskControlRow>(begin);
-                let src_clause=unsafe_position<address>(unsafe_address(address_bits(active_clauses)+row.source*size_of<address>()));
+                let src_clause=unsafe_position<address>(unsafe_address(address_bits(clauses)+row.source*size_of<address>()));
                 if(row.truth==0) {
                     let prev=cond.no;
                     cond.no=combine_clause_either(prev,src_clause);
@@ -956,12 +976,215 @@ extern "C" void task_source_controls(address active_clauses,u64 sources,address 
                 begin=ordered_tree_step(rows,stride,address_of(cases),0);
                 remaining-=1u64;
             }
-            append_fn(context,TaskControlValue(register,address(),address_of(cond)));
-        } else if(value!=address()) {
-            append_fn(context,TaskControlValue(register,value,address()));
+            push_task_candidate(list,TaskCandidate(register,address(),cond,1));
+        } else if(env_ptr!=address()) {
+            let ec=unsafe_position<TaskEnvControl>(env_ptr);
+            push_task_candidate(list,TaskCandidate(ec.register,ec.value,ConditionCases(ec.no,ec.yes),0));
         }
     }
     fact_tree_clear(rows);
+    return list;
+}
+
+void release_clause_slice(address clauses,u64 count) on cpu {
+    u64 i=0u64;
+    while(i<count) {
+        clause_release(unsafe_position<address>(unsafe_address(address_bits(clauses)+i*size_of<address>())));
+        i+=1u64;
+    }
+}
+
+struct TaskSelectFrame {
+    address no_matches;
+    address no_clauses;
+    u64 no_count;
+    address yes_res;
+    address no_res;
+    address output;
+    u64 register;
+    address value;
+    ConditionCases cond;
+    u32 owned_cond;
+    u32 stage;
+};
+struct TaskSelectStack { address data; u64 count; u64 capacity; };
+
+void push_task_frame(inout TaskSelectStack stack,TaskSelectFrame frame) on cpu {
+    if(stack.count>=stack.capacity) {
+        u64 next=stack.capacity==0u64 ? 8u64 : stack.capacity*2u64;
+        address grown=HeapAlloc(GetProcessHeap(),0,next*size_of<TaskSelectFrame>());
+        if(stack.data!=address()) {
+            u64 i=0u64;
+            while(i<stack.count) {
+                unsafe_position<TaskSelectFrame>(unsafe_address(address_bits(grown)+i*size_of<TaskSelectFrame>()))=
+                    unsafe_position<TaskSelectFrame>(unsafe_address(address_bits(stack.data)+i*size_of<TaskSelectFrame>()));
+                i+=1u64;
+            }
+            HeapFree(GetProcessHeap(),0,stack.data);
+        }
+        stack.data=grown;
+        stack.capacity=next;
+    }
+    unsafe_position<TaskSelectFrame>(unsafe_address(address_bits(stack.data)+stack.count*size_of<TaskSelectFrame>()))=frame;
+    stack.count+=1u64;
+}
+
+void release_task_slice(address matches,address clauses,u64 count) on cpu {
+    if(clauses!=address()) {
+        release_clause_slice(clauses,count);
+        HeapFree(GetProcessHeap(),0,clauses);
+    }
+    if(matches!=address()) { HeapFree(GetProcessHeap(),0,matches); }
+}
+
+void cleanup_task_stack(inout TaskSelectStack stack,Host presence) on cpu
+    requires nonzero(presence.drop_payload) {
+    while(stack.count>0u64) {
+        stack.count-=1u64;
+        let f=unsafe_position<TaskSelectFrame>(unsafe_address(address_bits(stack.data)+stack.count*size_of<TaskSelectFrame>()));
+        release_task_slice(f.no_matches,f.no_clauses,f.no_count);
+        free_presence(f.no_res,presence.layout,presence.drop_payload);
+        free_presence(f.yes_res,presence.layout,presence.drop_payload);
+        if(f.owned_cond!=0) { release_cases(f.cond); }
+    }
+    if(stack.data!=address()) { HeapFree(GetProcessHeap(),0,stack.data); }
+}
+
+extern "C" u32 task_source_select(address matches,address clauses,u64 count,
+    address env_controls,u64 env_count,address output,address required_ctx,
+    cfn<address,address,address> required_fn,
+    cfn<void,address,u64,address,address> capture_fn,
+    Host presence) on cpu
+    requires nonzero(required_fn)
+    requires nonzero(capture_fn)
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.condition_query) {
+    let heap=GetProcessHeap();
+    let core=host_core(presence);
+    TaskSelectStack stack=TaskSelectStack(address(),0u64,0u64);
+    address cur_matches=matches;
+    address cur_clauses=clauses;
+    u64 cur_count=count;
+    bool cur_owned=false;
+    address cur_output=output;
+    while(true) {
+        bool matching=false;
+        bool other=false;
+        u64 index=0u64;
+        while(index<cur_count && !(matching && other)) {
+            if(unsafe_position<u8>(unsafe_address(address_bits(cur_matches)+index))!=0) { matching=true; }
+            else { other=true; }
+            index+=1u64;
+        }
+        bool resolved=false;
+        bool pushed=false;
+        if(!matching || !other) {
+            write_truth(cur_output,u32(matching),presence.layout,presence.drop_payload);
+            resolved=true;
+        } else {
+            let candidates=collect_task_candidates(cur_clauses,cur_count,env_controls,env_count,required_ctx,required_fn);
+            u64 ci=0u64;
+            while(ci<candidates.count) {
+                address cand_slot=unsafe_address(address_bits(candidates.data)+ci*size_of<TaskCandidate>());
+                let cand=unsafe_position<TaskCandidate>(cand_slot);
+                address yes_matches=HeapAlloc(heap,0,cur_count);
+                address yes_clauses=HeapAlloc(heap,0,cur_count*size_of<address>());
+                address no_matches=HeapAlloc(heap,0,cur_count);
+                address no_clauses=HeapAlloc(heap,0,cur_count*size_of<address>());
+                u64 yes_count=0u64;
+                u64 no_count=0u64;
+                u64 i=0u64;
+                while(i<cur_count) {
+                    u8 m=unsafe_position<u8>(unsafe_address(address_bits(cur_matches)+i));
+                    address c=unsafe_position<address>(unsafe_address(address_bits(cur_clauses)+i*size_of<address>()));
+                    address y=combine_clause_both(c,cand.cond.yes);
+                    if(clause_possible(address_of(y),presence.condition_query)!=0) {
+                        unsafe_position<u8>(unsafe_address(address_bits(yes_matches)+yes_count))=m;
+                        unsafe_position<address>(unsafe_address(address_bits(yes_clauses)+yes_count*size_of<address>()))=y;
+                        yes_count+=1u64;
+                    } else {
+                        clause_release(y);
+                    }
+                    address n=combine_clause_both(c,cand.cond.no);
+                    if(clause_possible(address_of(n),presence.condition_query)!=0) {
+                        unsafe_position<u8>(unsafe_address(address_bits(no_matches)+no_count))=m;
+                        unsafe_position<address>(unsafe_address(address_bits(no_clauses)+no_count*size_of<address>()))=n;
+                        no_count+=1u64;
+                    } else {
+                        clause_release(n);
+                    }
+                    i+=1u64;
+                }
+                if(yes_count>=cur_count || no_count>=cur_count) {
+                    release_task_slice(yes_matches,yes_clauses,yes_count);
+                    release_task_slice(no_matches,no_clauses,no_count);
+                    ci+=1u64;
+                    continue;
+                }
+                let yes_res=alloc_presence(presence.layout);
+                let no_res=alloc_presence(presence.layout);
+                u32 owned_cond=cand.owned_cond;
+                unsafe_position<TaskCandidate>(cand_slot).owned_cond=0;
+                push_task_frame(stack,TaskSelectFrame(
+                    no_matches,no_clauses,no_count,yes_res,no_res,cur_output,
+                    cand.register,cand.value,cand.cond,owned_cond,0
+                ));
+                if(cur_owned) { release_task_slice(cur_matches,cur_clauses,cur_count); }
+                cur_matches=yes_matches;
+                cur_clauses=yes_clauses;
+                cur_count=yes_count;
+                cur_owned=true;
+                cur_output=yes_res;
+                pushed=true;
+                break;
+            }
+            free_task_candidates(candidates);
+        }
+        if(pushed) { continue; }
+        if(cur_owned) { release_task_slice(cur_matches,cur_clauses,cur_count); cur_owned=false; }
+        if(!resolved) {
+            cleanup_task_stack(stack,presence);
+            return 0;
+        }
+        bool resume_no=false;
+        while(stack.count>0u64) {
+            address slot=unsafe_address(address_bits(stack.data)+(stack.count-1u64)*size_of<TaskSelectFrame>());
+            let f=unsafe_position<TaskSelectFrame>(slot);
+            if(f.stage==0) {
+                unsafe_position<TaskSelectFrame>(slot).stage=1;
+                unsafe_position<TaskSelectFrame>(slot).no_matches=address();
+                unsafe_position<TaskSelectFrame>(slot).no_clauses=address();
+                unsafe_position<TaskSelectFrame>(slot).no_count=0u64;
+                cur_matches=f.no_matches;
+                cur_clauses=f.no_clauses;
+                cur_count=f.no_count;
+                cur_owned=true;
+                cur_output=f.no_res;
+                resume_no=true;
+                break;
+            }
+            stack.count-=1u64;
+            let cond_yes=alloc_presence(presence.layout);
+            let cond_no=alloc_presence(presence.layout);
+            ConditionCases cond=f.cond;
+            capture_fn(cond_yes,f.register,f.value,address_of(cond));
+            clone_presence_core(cond_no,cond_yes,core);
+            negate_core(cond_no,core);
+            combine_core(cond_yes,f.yes_res,0,core);
+            combine_core(cond_no,f.no_res,0,core);
+            combine_core(cond_yes,cond_no,1,core);
+            move_presence(f.output,cond_yes,presence.layout,presence.drop_payload);
+            free_presence(cond_no,presence.layout,presence.drop_payload);
+            free_presence(cond_yes,presence.layout,presence.drop_payload);
+            free_presence(f.no_res,presence.layout,presence.drop_payload);
+            free_presence(f.yes_res,presence.layout,presence.drop_payload);
+            if(f.owned_cond!=0) { release_cases(f.cond); }
+        }
+        if(!resume_no) {
+            if(stack.data!=address()) { HeapFree(heap,0,stack.data); }
+            return 1;
+        }
+    }
 }
 
 extern "C" void merge_output_guards(address values,address declared,address components,usize count,
