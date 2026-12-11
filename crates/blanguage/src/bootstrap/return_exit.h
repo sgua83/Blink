@@ -41,10 +41,10 @@ enum SelectionOutcome:u32 { KnownYes=0; KnownNo=1; Empty=2; OnlyYes=3; OnlyNo=4;
 struct SelectionResultPlan { SelectionOutcome outcome; u32 uniform; };
 extern "C" SelectionResultPlan selection_result_plan(u32 truth, u32 uniform,
     u32 yes, u32 no, u32 yes_uniform, u32 no_uniform) on cpu;
-extern "C" void selection_emit_branch(usize condition, NativeEmitter code, NativeBlocks blocks,
+extern "C" void selection_emit_branch(usize condition, NativeEmitter code, address yes, address no,
     Span slots, Span yes_regs, Span no_regs, Span components, address results,
     address append_context, cfn<void,address,u32,address> append) on cpu
-    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(blocks.take)
+    requires nonzero(code.reg) requires nonzero(code.emit)
     requires nonzero(append);
 
 struct TaskOriginRow { u32 active; usize input; usize origin; };

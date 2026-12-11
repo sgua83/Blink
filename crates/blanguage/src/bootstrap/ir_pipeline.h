@@ -11,17 +11,11 @@ struct SelectionSlot { usize yes; usize no; };
 struct SelectionValue { usize slot; usize destination; usize yes; usize no; };
 struct SelectionInput { Span registers; usize local_count; usize domain; };
 struct StageCode { address code; SelectionInput input; Span tiles; };
-struct SelectionTail { Span code; usize capacity; };
 struct SelectionPlan { address values; usize count; };
 struct SelectionHost {
- cfn<Span,address> ensures memory(read) block;
- cfn<InstructionStorage,address> storage;
- cfn<SelectionTail,address,usize> start;
- cfn<void,address,address> keep;
+ usize inst_stride;
  cfn<void,address,usize,SelectionValue> emit;
- cfn<void,address,usize> discard;
- cfn<void,address,usize> set_len;
- cfn<void,SelectionTail> release;
+ cfn<void,address> drop_inst;
 };
 
 // Complete optimization control borrows the original Program and Stage owners.
@@ -53,7 +47,6 @@ struct PipelineStageHost {
  cfn<void,address> optimize_value;
  cfn<void,address> flow;
  cfn<void,address> eliminate;
- cfn<void,address,usize> resize_root;
  RewriteHost rewrite;
  cfn<StageCode,address> ensures memory(read) select_source;
  SelectionHost selection;
@@ -71,10 +64,7 @@ extern "C" void optimize_stage(PipelineStageHost host,u32 has_tiles) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.custom)
  requires nonzero(host.optimize_value)
  requires nonzero(host.flow) requires nonzero(host.eliminate)
- requires nonzero(host.resize_root)
  requires nonzero(host.rewrite.inspect) requires nonzero(host.access) requires nonzero(host.commit_bindings)
  requires nonzero(host.select_source)
- requires nonzero(host.selection.block) requires nonzero(host.selection.storage)
- requires nonzero(host.selection.start) requires nonzero(host.selection.keep) requires nonzero(host.selection.emit)
- requires nonzero(host.selection.discard) requires nonzero(host.selection.set_len) requires nonzero(host.selection.release)
+ requires nonzero(host.selection.inst_stride) requires nonzero(host.selection.emit) requires nonzero(host.selection.drop_inst)
  requires nonzero(host.compact);

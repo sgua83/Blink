@@ -1,6 +1,7 @@
 module bootstrap.x64_texture;
 import bootstrap.scalar_values;
 import codec.builtin_type;
+import codec.ir_origin_store;
 
 u64 texture_table_at(u64 cursor, u64 offset) on cpu {
     if (offset <= 0x7fffffffu64) {
@@ -68,7 +69,7 @@ u64 sample_register(SampleBuilder host, BuiltinScalar scalar) on cpu requires no
 }
 
 void sample_instruction(SampleHost host, address output, SampleOpcode opcode, u8 scalar, u64 dst, u64 a, u64 b, u64 c) on cpu
-    requires nonzero(host.emit) requires nonzero(host.texture) requires nonzero(host.copy_registers) {
+    requires nonzero(host.emit) requires nonzero(host.texture) {
     address raw = host.scratch;
     if (opcode.tag == OP_CONSTANT) {
         write_constant(raw, dst, scalar, a);
@@ -89,7 +90,7 @@ void sample_instruction(SampleHost host, address output, SampleOpcode opcode, u8
         if (opcode.tag == OP_MATH) {
             unsafe_position<u8>(unsafe_address(data)) = u8(opcode.operation);
             array<u64,2> args = array<u64,2>(a,b);
-            host.copy_registers(unsafe_address(data + 8u64), address_of(args), 2u64);
+            unsafe_position<OriginRows>(unsafe_address(data + 8u64)) = origin_rows_from_bytes(address_of(args), 2u64, size_of<u64>());
         } else {
             host.texture(host.context, unsafe_address(data));
         }
@@ -98,7 +99,7 @@ void sample_instruction(SampleHost host, address output, SampleOpcode opcode, u8
 }
 
 u64 color_emit(SampleBuilder host, SampleOpcode opcode, BuiltinScalar scalar, u64 a, u64 b, u64 c) on cpu
-    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.register) {
     u64 dst = sample_register(host, scalar);
     address output = sample_target(host, unsafe_position<SampleCursor>(host.cursor).block);
     sample_instruction(host.storage, output, opcode, u8(u32(scalar)), dst, a, b, c);
@@ -106,30 +107,30 @@ u64 color_emit(SampleBuilder host, SampleOpcode opcode, BuiltinScalar scalar, u6
 }
 
 u64 color_op(SampleBuilder host, SampleOpcode opcode, BuiltinScalar scalar, u64 a, u64 b) on cpu
-    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.register) {
     return color_emit(host, opcode, scalar, a, b, 0u64);
 }
 
 void color_write(SampleBuilder host, SampleOpcode opcode, BuiltinScalar scalar, u64 dst, u64 source) on cpu
-    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) {
     address output = sample_target(host, unsafe_position<SampleCursor>(host.cursor).block);
     sample_instruction(host.storage, output, opcode, u8(u32(scalar)), dst, source, 0u64, 0u64);
 }
 
-u64 color_word(SampleBuilder host, u32 bits) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
+u64 color_word(SampleBuilder host, u32 bits) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.register) {
     return color_op(host, SampleOpcode(OP_CONSTANT, 0), BuiltinScalar::U32, u64(bits), 0u64);
 }
 
-u64 color_float(SampleBuilder host, f32 value) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
+u64 color_float(SampleBuilder host, f32 value) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.register) {
     return color_op(host, SampleOpcode(OP_CONSTANT, 0), BuiltinScalar::F32, u64(bitcast_u32(value)), 0u64);
 }
 
 u64 color_select(SampleBuilder host, u64 condition, u64 yes, u64 no, BuiltinScalar scalar) on cpu
-    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.register) {
     return color_emit(host, SampleOpcode(OP_SELECT_VALUE, 0), scalar, condition, yes, no);
 }
 
-u64 color_srgb(SampleBuilder host, u64 value) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
+u64 color_srgb(SampleBuilder host, u64 value) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.register) {
     u64 threshold = color_float(host, 0.04045);
     u64 low = color_op(host, SampleOpcode(OP_BINARY, 11), BuiltinScalar::Bool, value, threshold);
     u64 divisor = color_float(host, 12.92);
@@ -144,7 +145,7 @@ u64 color_srgb(SampleBuilder host, u64 value) on cpu requires nonzero(host.stora
 }
 
 u64 color_unsigned_float(SampleBuilder host, u64 value, u32 mantissa_bits, u32 mask) on cpu
-    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.register) {
     u64 shift = color_word(host, mantissa_bits);
     u64 exponent = color_op(host, SampleOpcode(OP_BINARY, 17), BuiltinScalar::U32, value, shift);
     u64 fraction = color_op(host, SampleOpcode(OP_BINARY, 13), BuiltinScalar::U32, value, color_word(host, mask));
@@ -165,7 +166,7 @@ u64 color_unsigned_float(SampleBuilder host, u64 value, u32 mantissa_bits, u32 m
     return color_select(host, tiny, subnormal, converted, BuiltinScalar::F32);
 }
 
-u64 color_binary16(SampleBuilder host, u64 raw) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
+u64 color_binary16(SampleBuilder host, u64 raw) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.register) {
     u64 fraction = color_op(host, SampleOpcode(OP_BINARY, 13), BuiltinScalar::U32, raw, color_word(host, 0x7fff));
     u64 magnitude = color_unsigned_float(host, fraction, 10, 0x3ff);
     u64 bits = color_op(host, SampleOpcode(OP_UNARY, 5), BuiltinScalar::U32, magnitude, 0u64);
@@ -180,7 +181,7 @@ u64 color_result(address result, u32 channel) on cpu {
 }
 
 void texture_color(TextureColor format, u64 raw, address result, SampleBuilder host) on cpu
-    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.register) {
     if (format == TextureColor::Srgb) {
         for (channel in 0..3) {
             u64 dst = color_result(result, channel);
@@ -243,30 +244,30 @@ void sample_block(SampleBuilder host, SampleBlock block) on cpu {
     unsafe_position<SampleCursor>(host.cursor).block = block;
 }
 
-void sample_append(SampleBuilder host, SampleBlock source) on cpu requires nonzero(host.storage.append) {
+void sample_append(SampleBuilder host, SampleBlock source) on cpu requires nonzero(host.storage.inst_stride) {
     address output = sample_target(host, unsafe_position<SampleCursor>(host.cursor).block);
-    host.storage.append(output, sample_target(host, source));
+    origin_rows_append(output, sample_target(host, source), host.storage.inst_stride);
 }
 
-void sample_branch(SampleBuilder host, u64 test, SampleBlock yes, SampleBlock no) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.take) {
+void sample_branch(SampleBuilder host, u64 test, SampleBlock yes, SampleBlock no) on cpu requires nonzero(host.storage.emit) {
     address output = sample_target(host, unsafe_position<SampleCursor>(host.cursor).block);
     SampleHost storage = host.storage;
-    write_branch(storage.scratch,test,NativeBlocks(sample_target(host,yes),sample_target(host,no),storage.block_bytes,storage.take));
+    write_branch(storage.scratch,test,sample_target(host,yes),sample_target(host,no));
     storage.emit(storage.context,output,storage.scratch);
 }
 
 u64 sample_read_at(SampleBuilder host, SampleOpcode opcode, u32 dimensions, u64 level,
     SampleRegisters coordinate, SampleRegisters result) on cpu
     requires nonzero(host.storage.register) requires nonzero(host.storage.emit)
-    requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) {
+    requires nonzero(host.storage.texture) {
     SampleHost storage = host.storage;
     address raw = storage.scratch;
     u64 data = address_bits(raw) + 8u64;
     u64 dst = 0u64;
     unsafe_position<u32>(raw) = opcode.tag;
     if (opcode.tag == OP_TEXTURE_SIZE) {
-        storage.copy_registers(unsafe_address(data),address_of(result),u64(dimensions));
-        data += storage.register_bytes;
+        unsafe_position<OriginRows>(unsafe_address(data)) = origin_rows_from_bytes(address_of(result),u64(dimensions),size_of<u64>());
+        data += size_of<OriginRows>();
         storage.texture(storage.context,unsafe_address(data));
         unsafe_position<u64>(unsafe_address(data + storage.texture_bytes)) = level;
     } else {
@@ -280,8 +281,8 @@ u64 sample_read_at(SampleBuilder host, SampleOpcode opcode, u32 dimensions, u64 
         }
         storage.texture(storage.context,unsafe_address(data));
         data += storage.texture_bytes;
-        storage.copy_registers(unsafe_address(data),address_of(coordinate),u64(dimensions));
-        data += storage.register_bytes;
+        unsafe_position<OriginRows>(unsafe_address(data)) = origin_rows_from_bytes(address_of(coordinate),u64(dimensions),size_of<u64>());
+        data += size_of<OriginRows>();
         unsafe_position<u64>(unsafe_address(data)) = level;
         if (opcode.tag == OP_TEXTURE_READ) {
             unsafe_position<u8>(unsafe_address(data + 8u64)) = u8(opcode.operation);
@@ -291,12 +292,12 @@ u64 sample_read_at(SampleBuilder host, SampleOpcode opcode, u32 dimensions, u64 
     return dst;
 }
 
-u64 sample_equal(SampleBuilder host, u64 value, u32 tag) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
+u64 sample_equal(SampleBuilder host, u64 value, u32 tag) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.register) {
     return color_op(host, SampleOpcode(OP_BINARY, 7), BuiltinScalar::Bool, value, color_word(host, tag));
 }
 
 SampleRegisters sample_texel(SampleBuilder host, SampleRegisters coordinate, u32 dimensions, u64 level, u64 format) on cpu
-    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) requires nonzero(host.storage.append) requires nonzero(host.storage.take) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.register) requires nonzero(host.storage.inst_stride) {
     u64 r = sample_register(host, BuiltinScalar::F32);
     u64 g = sample_register(host, BuiltinScalar::F32);
     u64 b = sample_register(host, BuiltinScalar::F32);
@@ -353,13 +354,13 @@ struct SampleAxis { u64 first; u64 next; u64 weight; };
 
 struct SampleConstants { u64 one; u64 zero_i; u64 zero_u; u64 zero; u64 half; };
 
-u64 sample_min_index(SampleBuilder host, BuiltinScalar scalar, u64 a, u64 b) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
+u64 sample_min_index(SampleBuilder host, BuiltinScalar scalar, u64 a, u64 b) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.register) {
     u64 test = color_op(host, SampleOpcode(OP_BINARY, 9), BuiltinScalar::Bool, a, b);
     return color_select(host, test, a, b, scalar);
 }
 
 SampleAxis sample_axis(SampleBuilder host, SampleConstants k, u64 coordinate, u64 dimension, u64 address_mode, u32 bit) on cpu
-    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.register) {
     // Integer texel addressing stays in 64 bits even when the normalized
     // coordinate or the converted dimension rounds at an edge.
     u64 size = color_op(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::I64, dimension, 0u64);
@@ -399,14 +400,14 @@ SampleAxis sample_axis(SampleBuilder host, SampleConstants k, u64 coordinate, u6
     return SampleAxis(first, next, amount);
 }
 
-u64 sample_lerp(SampleBuilder host, u64 a, u64 b, u64 weight) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
+u64 sample_lerp(SampleBuilder host, u64 a, u64 b, u64 weight) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.register) {
     u64 difference = color_op(host, SampleOpcode(OP_BINARY, 1), BuiltinScalar::F32, b, a);
     u64 scaled = color_op(host, SampleOpcode(OP_BINARY, 2), BuiltinScalar::F32, difference, weight);
     return color_op(host, SampleOpcode(OP_BINARY, 0), BuiltinScalar::F32, a, scaled);
 }
 
 SampleRegisters sample_blend(SampleBuilder host, read SampleRegisters a, read SampleRegisters b, u64 weight) on cpu
-    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.register) {
     SampleRegisters result = sample_values(0u64, 0u64, 0u64, 0u64);
     for (channel in 0..4) {
         result.values[channel] = sample_lerp(host, a.values[channel], b.values[channel], weight);
@@ -415,7 +416,7 @@ SampleRegisters sample_blend(SampleBuilder host, read SampleRegisters a, read Sa
 }
 
 SampleRegisters sample_level(SampleBuilder host, read SampleRegisters coordinate, u32 dimensions, u64 level, u64 address_mode, u64 format) on cpu
-    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) requires nonzero(host.storage.append) requires nonzero(host.storage.take) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.register) requires nonzero(host.storage.inst_stride) {
     bool volume = dimensions == 3;
     u64 width = sample_register(host, BuiltinScalar::U32);
     u64 height = sample_register(host, BuiltinScalar::U32);
@@ -458,8 +459,8 @@ SampleRegisters sample_level(SampleBuilder host, read SampleRegisters coordinate
 }
 
 u64 lower_texture_sample_ir(Span coordinate, u64 lod, Span result, u64 first_register, SampleHost storage) on cpu
-    requires nonzero(storage.register) requires nonzero(storage.emit) requires nonzero(storage.texture) requires nonzero(storage.copy_registers)
-    requires nonzero(storage.append) requires nonzero(storage.take) {
+    requires nonzero(storage.register) requires nonzero(storage.emit) requires nonzero(storage.texture)
+    requires nonzero(storage.inst_stride) {
     u32 dimensions = u32(coordinate.count);
     SampleCursor cursor = SampleCursor(first_register, SampleBlock::Output);
     SampleBuilder host = SampleBuilder(storage, address_of(cursor));

@@ -1736,7 +1736,7 @@ mod returns {
          let mut body = self.code.split_off(code_start);
          match unsafe { body_code_action(dataflow::Span::slice(&body), dataflow::HOST, facts.scoped) } {
           BodyCodeAction::Append => self.code.append(&mut body),
-          BodyCodeAction::AppendTrim => { body.pop(); self.code.append(&mut body); }
+          BodyCodeAction::AppendTrim => { body.truncate(body.len() - 1); self.code.append(&mut body); }
           BodyCodeAction::Scope => self.emit(InstKind::Scope(body)),
          }
         }
@@ -2001,10 +2001,10 @@ mod selection {
                         let res = unsafe { selection_result_plan(truth, u32::from(c.uniform), u32::from(a.is_some()), u32::from(b.is_some()),
                             u32::from(a.as_ref().is_none_or(|v| v.uniform)), u32::from(b.as_ref().is_none_or(|v| v.uniform))) };
                         match res.outcome {
-                            SelectionOutcome::KnownYes => { self.code.extend(yes); return Ok(a_result); }
-                            SelectionOutcome::KnownNo => { self.code.extend(no); return Ok(b_result); }
+                            SelectionOutcome::KnownYes => { self.code.append(&mut yes); return Ok(a_result); }
+                            SelectionOutcome::KnownNo => { self.code.append(&mut no); return Ok(b_result); }
                             SelectionOutcome::Empty => {
-                                self.emit(ir::dataflow::native_branch(c.regs[0], yes, no));
+                                self.emit(InstKind::If { condition: c.regs[0], yes, no });
                                 return Ok(None);
                             }
                             outcome => {
@@ -2016,14 +2016,10 @@ mod selection {
                                     || ir::dataflow::Span::slice::<Reg>(&[]), |v| ir::dataflow::Span::slice(&v.regs));
                                 let mut scratch = std::mem::MaybeUninit::uninit();
                                 let code = NativeEmitter::new(self, scratch.as_mut_ptr());
-                                let blocks = ir::dataflow::NativeBlocks {
-                                    first: (&raw mut yes).cast(), second: (&raw mut no).cast(),
-                                    bytes: std::mem::size_of::<Vec<Inst>>(), take: ir::dataflow::take_block,
-                                };
                                 let mut arms = [&raw mut yes, &raw mut no];
                                 unsafe {
                                     selection_emit_branch(
-                                        c.regs[0], code, blocks, ir::dataflow::Span::slice(&slots),
+                                        c.regs[0], code, &raw mut yes, &raw mut no, ir::dataflow::Span::slice(&slots),
                                         reg_span(&a), reg_span(&b), ir::dataflow::Span::field(&ty.components, |part| &part.0),
                                         regs.as_mut_ptr(), arms.as_mut_ptr().cast(), selection_append,
                                     );
@@ -2105,7 +2101,7 @@ mod selection {
         fn branch_step(cursor:BranchCursor,facts:BranchFacts)->BranchStep;
     }
     struct BranchEntry {environment:BTreeMap<String,Binding>,path:bounds::Clause,initialized:BTreeSet<Position>}
-    struct BranchExit {code:Vec<Inst>,initialized:BTreeSet<Position>,environment:BTreeMap<String,Binding>,path:bounds::Clause,flow:Flow}
+    struct BranchExit {code:InstList,initialized:BTreeSet<Position>,environment:BTreeMap<String,Binding>,path:bounds::Clause,flow:Flow}
     impl Builder<'_> {
         pub(super) async fn conditional_blocks(&mut self,c:Value,
             yes_body:impl std::ops::AsyncFnOnce(&mut Self)->Result<()>,no_body:impl std::ops::AsyncFnOnce(&mut Self)->Result<()>,span:Span)->Result<()> {
@@ -2146,7 +2142,7 @@ mod selection {
                             _=>{self.path=bounds::Clause::impossible();self.env=original.take().unwrap();self.join_initialization(&owned_presence::Presence::input(&c),yes.initialized,no.initialized);},
                         }
                         self.flow=yes.flow.union(no.flow);self.control_uniform=step.uniform!=0;
-                        self.emit(ir::dataflow::native_branch(c.regs[0],yes.code,no.code));
+                        self.emit(InstKind::If { condition: c.regs[0], yes: yes.code, no: no.code });
                     },
                     BranchNeed::Complete=>return Ok(()),
                 }
@@ -2161,14 +2157,14 @@ mod selection {
         fn selection_result_plan(truth:u32, uniform:u32, yes:u32, no:u32, yes_uniform:u32, no_uniform:u32) -> SelectionResultPlan;
         #[link_name="bootstrap.return_exit::selection_emit_branch"]
         fn selection_emit_branch(
-            condition:Reg, code:NativeEmitter, blocks:ir::dataflow::NativeBlocks,
+            condition:Reg, code:NativeEmitter, yes:*mut InstList, no:*mut InstList,
             slots:ir::dataflow::Span, yes_regs:ir::dataflow::Span, no_regs:ir::dataflow::Span,
             components:ir::dataflow::Span, results:*mut Reg,
             append_context:*mut c_void, append:unsafe extern "C" fn(*mut c_void,u32,*mut InstKind),
         );
     }
     unsafe extern "C" fn selection_append(context:*mut c_void,side:u32,kind:*mut InstKind) {
-        let arms=unsafe { &mut *context.cast::<[*mut Vec<Inst>;2]>() };
+        let arms=unsafe { &mut *context.cast::<[*mut InstList;2]>() };
         unsafe { (&mut *arms[side as usize]).push(Inst::new(kind.read())) };
     }
 
@@ -2211,7 +2207,7 @@ mod selection {
     }
     struct SelectionFirst {
      prefix:usize,outer_regions:SelectionRegions,original:BTreeSet<String>,yes_flow:Flow,yes_env:BTreeMap<String,Binding>,yes_path:bounds::Clause,
-     yes_init:BTreeSet<Position>,yes_effects:SelectionEffects,yes:Vec<Inst>,yes_regions:SelectionRegions,first_exit:usize,yes_exit:usize,
+     yes_init:BTreeSet<Position>,yes_effects:SelectionEffects,yes:InstList,yes_regions:SelectionRegions,first_exit:usize,yes_exit:usize,
      a_result:Option<returns::Returned>,yes_owners:Vec<Binding>,
     }
 
@@ -3263,7 +3259,7 @@ mod collective {
         program.stages.push(Stage {
             operation_source, generated_origin: None, domain: source, prefix,
             selection: None, operation, boundary_before: true, registers: Vec::new(),
-            locals: Default::default(), code: Vec::new(), reads: reads.clone(), writes,
+            locals: Default::default(), code: InstList::default(), reads: reads.clone(), writes,
             write_regions, prefix_guarantees, element_guarantees, cross_access: reads,
             tiles: Vec::new(),
         });
@@ -3807,7 +3803,7 @@ async fn expand_stages(
                         control.scope = u32::from(!b.view_model.uses.is_empty() || !b.view_model.calls.is_empty());
                     },
                     ParallelBuildNeed::FrameUse=>control.used=u32::from(ir::dataflow::parallel_frame_used(&b.code,b.application.as_ref().unwrap().frame.as_ref().unwrap())),
-                    ParallelBuildNeed::BindFrame=>{let frame=b.application.as_ref().unwrap().frame.as_ref().unwrap();b.code.splice(0..0,[Inst::new(InstKind::Uniform(frame[0],offset)),Inst::new(InstKind::Uniform(frame[1],offset+4))]);range_frame=Some(offset);},
+                    ParallelBuildNeed::BindFrame=>{let frame=b.application.as_ref().unwrap().frame.as_ref().unwrap();let mut head:InstList=[Inst::new(InstKind::Uniform(frame[0],offset)),Inst::new(InstKind::Uniform(frame[1],offset+4))].into_iter().collect();head.append(&mut b.code);b.code=head;range_frame=Some(offset);},
                     ParallelBuildNeed::Scope=>control.scope=u32::from(ir::dataflow::parallel_scope_required(&b.code)),
                             _ => unsafe { std::hint::unreachable_unchecked() },
                         }
@@ -4909,7 +4905,7 @@ struct Builder<'a> {
     path: bounds::Clause,
     registers: Vec<Scalar>,
     locals: BTreeMap<usize, Ty>,
-    code: Vec<Inst>,
+    code: InstList,
     source_definition: Option<Arc<SourceOrigin>>,
     source_context: Arc<SourceContext>,
     source_site: Option<Arc<SourceSite>>,
@@ -5069,7 +5065,7 @@ impl<'a> Builder<'a> {
             path: bounds::Clause::default(),
             registers: Vec::new(),
             locals: BTreeMap::new(),
-            code: Vec::new(),
+            code: InstList::default(),
             source_definition,
             source_context,
             source_site: None,

@@ -1,5 +1,6 @@
 module bootstrap.cpu_range;
 import codec.ir_dataflow;
+import codec.ir_origin_store;
 import bootstrap.private_slots;
 
 extern "C" CpuRangePlan cpu_range_plan(CpuRangePass pass,u32 value_bytes,u32 has_head,u32 counted,usize buffers) on cpu {
@@ -54,8 +55,8 @@ void range_store(CpuRangeHost host,address output,usize value,usize binding,usiz
 }
 
 void range_branch(CpuRangeHost host,address output,usize test,address yes,address no) on cpu
- requires nonzero(host.emit) requires nonzero(host.take) {
- write_branch(host.scratch,test,NativeBlocks(yes,no,host.block_bytes,host.take));
+ requires nonzero(host.emit) {
+ write_branch(host.scratch,test,yes,no);
  host.emit(output,host.scratch);
 }
 
@@ -80,7 +81,7 @@ void range_add_count(usize slot,usize value,address part,address context,CpuRang
 void range_segment_tail(CpuRangeInput input,usize carry,usize index,usize length_slot,
  inout usize local_end,address context,CpuRangeHost host) on cpu
  requires nonzero(host.reg) requires nonzero(host.local) requires nonzero(host.ir.inspect)
- requires nonzero(host.emit) requires nonzero(host.take) {
+ requires nonzero(host.emit) {
  address body=input.blocks.body;
  address yes=input.blocks.yes;
  address no=input.blocks.no;
@@ -124,7 +125,7 @@ void keep_range_slot(address live,usize slot,bool local) on cpu {
 extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,address context,CpuRangeHost host,address live) on cpu
  requires nonzero(host.ir.inspect)
  requires nonzero(host.reg) requires nonzero(host.local) requires nonzero(host.emit)
- requires nonzero(host.move_block) requires nonzero(host.take) requires nonzero(host.size) {
+ requires nonzero(host.inst_stride) {
  address body=input.blocks.body;
  address yes=input.blocks.yes;
  address no=input.blocks.no;
@@ -189,7 +190,7 @@ extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,add
   }
   range_local_word(host,body,OP_STORE_LOCAL,count_slot,value);
  }
- usize initialization_end=host.size(body);
+ usize initialization_end=unsafe_position<NativeList>(body).count;
  usize index=host.reg(context,CpuRangeType::U32,0u64);
  write_register(host.scratch,OP_INDEX_VALUE,index);
  host.emit(body,host.scratch);
@@ -253,7 +254,7 @@ extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,add
   right_count=host.reg(context,CpuRangeType::U32,0u64);
   range_load(host,body,right_count,input.source,index,payload+4);
  }
- host.move_block(body,input.blocks.project);
+ origin_rows_append(body,input.blocks.project,host.inst_stride);
  if(scan || prefix) {
   usize scan_field=0u64;
   while(scan_field<input.left.count) {
@@ -295,11 +296,11 @@ extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,add
   }
   range_branch(host,body,head,yes,combine);
  }else{
-  host.move_block(body,combine);
+  origin_rows_append(body,combine,host.inst_stride);
  }
  if(counted && packed){range_add_count(count_slot,right_count,body,context,host);}
  if(finish){range_segment_tail(input,carry,index,length_slot,local_end,context,host);}
- usize loop_end=host.size(body);
+ usize loop_end=unsafe_position<NativeList>(body).count;
  if(segment_prefix) {
   usize zero=host.reg(context,CpuRangeType::U32,0u64);
   usize total=host.reg(context,CpuRangeType::U32,0u64);

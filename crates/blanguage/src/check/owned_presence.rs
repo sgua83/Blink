@@ -253,14 +253,14 @@ unsafe extern "C" fn load_bool(context: Address, slot: usize) -> Reg {
     unsafe { &mut *context.cast::<Emission<'_, '_>>() }.value(Scalar::Bool, |dst| InstKind::LoadLocal(dst, slot))
 }
 unsafe extern "C" fn scoped_branch(context: Address, work: EmitBranch) {
-    let (mut right, mut fixed) = (Vec::<Inst>::new(), Vec::<Inst>::new());
+    let (mut right, mut fixed) = (InstList::default(), InstList::default());
     unsafe { source_emit_branch(context, work, std::ptr::from_mut(&mut right).cast(), std::ptr::from_mut(&mut fixed).cast(), EMITTER); }
 }
 unsafe extern "C" fn swap_code(context: Address, code: Address) {
-    std::mem::swap(&mut unsafe { &mut *context.cast::<Emission<'_, '_>>() }.builder.code, unsafe { &mut *code.cast::<Vec<Inst>>() });
+    std::mem::swap(&mut unsafe { &mut *context.cast::<Emission<'_, '_>>() }.builder.code, unsafe { &mut *code.cast::<InstList>() });
 }
 unsafe extern "C" fn emit_branch(context: Address, condition: Reg, yes: Address, no: Address) {
-    let (yes, no) = (std::mem::take(unsafe { &mut *yes.cast::<Vec<Inst>>() }), std::mem::take(unsafe { &mut *no.cast::<Vec<Inst>>() }));
+    let (yes, no) = (std::mem::take(unsafe { &mut *yes.cast::<InstList>() }), std::mem::take(unsafe { &mut *no.cast::<InstList>() }));
     unsafe { &mut *context.cast::<Emission<'_, '_>>() }.emit(InstKind::If { condition, yes, no });
 }
 
@@ -567,7 +567,7 @@ impl Builder<'_>{
                 let selected=self.take_application_initialization_state();
                 self.join_initialization(value,selected,initialized);
                 self.join_environment_selected(unselected,value,&projected);
-                let yes=std::mem::replace(&mut self.code,outer);let kind=InstKind::If{condition,yes,no:Vec::new()};
+                let yes=std::mem::replace(&mut self.code,outer);let kind=InstKind::If{condition,yes,no:InstList::default()};
                 if let Some(origin)=branch_origin{self.code.push(Inst::generated(kind,origin));}else{self.emit(kind);}
                 Ok(())
             }

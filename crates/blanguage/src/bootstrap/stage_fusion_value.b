@@ -33,12 +33,11 @@ address value_frame_values(address frame) on cpu {
     return address_of(unsafe_position<ValueFrame>(frame).values);
 }
 
-VfRows value_frame_push(VfRows storage,usize index,ValueChild input,address expressions,VfHost host) on cpu
-    requires nonzero(host.instruction_span) {
+VfRows value_frame_push(VfRows storage,usize index,ValueChild input,address expressions,VfHost host) on cpu {
     VfRows frames=storage;
     vf_reserve(frames,index+1u64,size_of<ValueFrame>());
     address frame=value_frame_at(frames,index);
-    unsafe_position<ValueFrame>(frame)=ValueFrame(input.block,host.instruction_span(input.block),input.values,
+    unsafe_position<ValueFrame>(frame)=ValueFrame(input.block,native_list_span(input.block,host.inst_stride),input.values,
         VfFlow(vf_no_path(),vf_no_path()),vf_empty_rows(),vf_mark_expressions(expressions),0u64,0u64,
         input.keep_expressions,true,ValuePending::None,ValueJoin(VfFlow(vf_no_path(),vf_no_path()),vf_empty_values(),VfExpressionMark(0u64,0u64)));
     return frames;
@@ -64,19 +63,19 @@ void value_frame_keep(address frame,VfAction action) on cpu {
 }
 
 void value_frame_close(address frame,address expressions,VfHost host) on cpu
-    requires nonzero(host.truncate) {
+    requires nonzero(host.inst_stride) requires nonzero(host.drop_inst) {
     vf_release(unsafe_position<ValueFrame>(frame).divisions);
     if(!unsafe_position<ValueFrame>(frame).keep_expressions){
         vf_rewind_expressions(expressions,unsafe_position<ValueFrame>(frame).mark);
     }
     usize kept=unsafe_position<ValueFrame>(frame).kept;
     if(kept!=unsafe_position<ValueFrame>(frame).code.count){
-        host.truncate(unsafe_position<ValueFrame>(frame).block,kept);
+        origin_rows_truncate(unsafe_position<ValueFrame>(frame).block,kept,host.inst_stride,host.drop_inst);
     }
 }
 
 VfFlow value_frame_finish(address frame,address expressions,VfHost host) on cpu
-    requires nonzero(host.truncate) {
+    requires nonzero(host.inst_stride) requires nonzero(host.drop_inst) {
     value_frame_close(frame,expressions,host);
     VfFlow result=unsafe_position<ValueFrame>(frame).flow;
     if(unsafe_position<ValueFrame>(frame).continuing){
@@ -91,7 +90,7 @@ ValueChild value_no_child() on cpu {
 
 VfAction value_instruction(View node,address instruction,address retained_at,address values,address expressions,
     inout VfRows divisions,inout VfFlow flow,address context,Span registers,VfHost host,bool keep_exits) on cpu
-    requires nonzero(host.values.inspect) requires nonzero(host.storage)
+    requires nonzero(host.values.inspect)
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.pair_origin)
     requires nonzero(host.capture_origin) {
@@ -132,11 +131,11 @@ VfAction value_instruction(View node,address instruction,address retained_at,add
             address earlier=unsafe_address(previous.instruction);
             address quotient_from=retained==1 ? instruction : earlier;
             address remainder_from=retained==2 ? instruction : earlier;
-            write_division_result(host.storage(earlier).payload,3,quotient,remainder);
+            write_division_result(earlier,3,quotient,remainder);
             host.pair_origin(earlier,quotient_from,remainder_from);
             return VfAction::Discard;
         }
-        write_division_result(host.storage(instruction).payload,retained,quotient_result,remainder_result);
+        write_division_result(instruction,retained,quotient_result,remainder_result);
         if(retained!=3){
             VfDivision next=VfDivision(address_bits(retained_at),quotient_result,remainder_result,retained);
             vf_insert_division(divisions,division,VfDivisionEntry(node.a,divisor_kind,divisor.a,next));
@@ -192,9 +191,7 @@ VfAction value_instruction(View node,address instruction,address retained_at,add
     return VfAction::Keep;
 }
 ValueChild value_frame_step(address frame,address expressions,address context,Span registers,VfHost host,bool keep_exits) on cpu
-    requires nonzero(host.values.inspect) requires nonzero(host.storage)
-
-
+    requires nonzero(host.values.inspect)
     requires nonzero(host.rewrite.inspect) requires nonzero(host.pair_origin)
     requires nonzero(host.capture_origin) {
     address values=value_frame_values(frame);
@@ -214,13 +211,13 @@ ValueChild value_frame_step(address frame,address expressions,address context,Sp
     }
     if(kind==OP_SCOPE){
         unsafe_position<ValueFrame>(frame).pending=ValuePending::Scope;
-        return ValueChild(host.storage(instruction).first_code,vf_take_values(values),false);
+        return ValueChild(instruction_storage(instruction).first_code,vf_take_values(values),false);
     }
     if(kind==OP_BRANCH){
         VfValues yes=vf_fork_values(values);
         unsafe_position<ValueFrame>(frame).join.else_values=vf_take_values(values);
         unsafe_position<ValueFrame>(frame).pending=ValuePending::BranchThen;
-        return ValueChild(host.storage(instruction).first_code,yes,false);
+        return ValueChild(instruction_storage(instruction).first_code,yes,false);
     }
     if(kind==OP_LOOP_VALUE){
         visit_local_writes(node.first,host.values,register_state,c_function(vf_remove_local));
@@ -228,7 +225,7 @@ ValueChild value_frame_step(address frame,address expressions,address context,Sp
         unsafe_position<ValueFrame>(frame).join.flow.next=vf_snapshot(register_state);
         vf_clear_memory(values);
         unsafe_position<ValueFrame>(frame).pending=ValuePending::LoopTest;
-        return ValueChild(host.storage(instruction).first_code,vf_take_values(values),true);
+        return ValueChild(instruction_storage(instruction).first_code,vf_take_values(values),true);
     }
     address retained=span_item_at(code,unsafe_position<ValueFrame>(frame).kept);
     VfAction action=value_instruction(node,instruction,retained,values,expressions,
@@ -240,7 +237,7 @@ ValueChild value_frame_step(address frame,address expressions,address context,Sp
 
 ValueChild value_frame_join(address frame,address descendant,VfFlow child,address expressions,VfHost host,
     bool keep_exits) on cpu
-    requires nonzero(host.values.inspect) requires nonzero(host.storage) {
+    requires nonzero(host.values.inspect) {
     address values=value_frame_values(frame);
     address registers=vf_registers(values);
     address child_values=value_frame_values(descendant);
@@ -260,16 +257,16 @@ ValueChild value_frame_join(address frame,address descendant,VfFlow child,addres
         VfValues next=unsafe_position<ValueFrame>(frame).join.else_values;
         unsafe_position<ValueFrame>(frame).join.else_values=vf_empty_values();
         unsafe_position<ValueFrame>(frame).pending=ValuePending::BranchElse;
-        return ValueChild(host.storage(instruction).second_code,next,false);
+        return ValueChild(instruction_storage(instruction).second_code,next,false);
     } else if(pending==ValuePending::BranchElse){
         result=unsafe_position<ValueFrame>(frame).join.flow;
         vf_merge(result.next,child.next);
         vf_merge(result.exits,child.exits);
         vf_merge_aliases(registers,child_registers);
     } else if(pending==ValuePending::LoopTest){
-        InstructionStorage storage=host.storage(instruction);
+        InstructionStorage storage=instruction_storage(instruction);
         View node=host.values.inspect(Node(instruction,N_INSTRUCTION));
-        unsafe_position<u64>(storage.payload)=vf_value_root(child_registers,node.a);
+        unsafe_position<u64>(loop_test_slot(instruction))=vf_value_root(child_registers,node.a);
         VfPath after=unsafe_position<ValueFrame>(frame).join.flow.next;
         if(child.next.reached!=0){
             vf_release(child.next.rows);
@@ -298,11 +295,11 @@ ValueChild value_frame_join(address frame,address descendant,VfFlow child,addres
 
 void vf_walk_values(address block,address values,address expressions,address context,
     Span registers,VfHost host,bool keep_expressions) on cpu
-    requires nonzero(host.values.inspect) requires nonzero(host.storage)
+    requires nonzero(host.values.inspect)
     requires nonzero(host.rewrite.inspect)
+    requires nonzero(host.inst_stride) requires nonzero(host.drop_inst)
     requires nonzero(host.pair_origin)
-    requires nonzero(host.capture_origin)
-    requires nonzero(host.instruction_span) requires nonzero(host.truncate) {
+    requires nonzero(host.capture_origin) {
     ValueChild root=ValueChild(block,vf_take_values(values),keep_expressions);
     VfRows frames=value_frame_push(vf_empty_rows(),0u64,root,expressions,host);
     u64 depth=1u64;
@@ -330,11 +327,11 @@ void vf_walk_values(address block,address values,address expressions,address con
 }
 
 extern "C" void impl_value_block(VfBlockInput input,VfHost host,VfOriginWriter writer,address inputs) on cpu
-    requires nonzero(host.values.inspect) requires nonzero(host.storage)
+    requires nonzero(host.values.inspect)
     requires nonzero(host.rewrite.inspect)
+    requires nonzero(host.inst_stride) requires nonzero(host.drop_inst)
     requires nonzero(host.pair_origin)
     requires nonzero(host.capture_origin) requires nonzero(host.discard_origin)
-    requires nonzero(host.instruction_span) requires nonzero(host.truncate)
     requires nonzero(writer.attach) {
     VfExpressions expressions=VfExpressions(vf_empty_rows(),vf_empty_rows(),vf_empty_rows());
     VfValues values=vf_empty_values();
@@ -344,7 +341,7 @@ extern "C" void impl_value_block(VfBlockInput input,VfHost host,VfOriginWriter w
     address book=address_of(pending);
     vf_walk_values(input.code,state,table,book,input.registers,host,true);
     vf_release_expressions(table);
-    Span code=host.instruction_span(input.code);
+    Span code=native_list_span(input.code,host.inst_stride);
     value_retain_origins(RewriteSpan(code.data,code.count,code.stride),book,host.values,host.rewrite,
         host.origin_stride,writer);
     vf_rebind_roots(vf_registers(state),input.outputs);
@@ -365,11 +362,11 @@ RewriteSpan vf_reduction_root(address roots,u64 index) on cpu {
 struct VfReduction { address parts; Span registers; address roots; };
 
 void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,address inputs) on cpu
-    requires nonzero(host.values.inspect) requires nonzero(host.storage)
+    requires nonzero(host.values.inspect)
     requires nonzero(host.rewrite.inspect)
+    requires nonzero(host.inst_stride) requires nonzero(host.drop_inst)
     requires nonzero(host.pair_origin)
     requires nonzero(host.capture_origin) requires nonzero(host.discard_origin)
-    requires nonzero(host.instruction_span) requires nonzero(host.truncate)
     requires nonzero(writer.attach) {
     VfValues entry=vf_empty_values();
     VfExpressions expressions=VfExpressions(vf_empty_rows(),vf_empty_rows(),vf_empty_rows());
@@ -383,11 +380,11 @@ void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,address
     VfRegisters aliases=VfRegisters(vf_copy_rows(seed,size_of<LocalValue>()),vf_empty_rows());
     address merged=address_of(aliases);
     u64 last=3u64;
-    while(last!=0u64 && host.instruction_span(vf_reduction_part(input.parts,last)).count==0u64){last-=1u64;}
+    while(last!=0u64 && native_list_span(vf_reduction_part(input.parts,last),host.inst_stride).count==0u64){last-=1u64;}
     u64 part=1u64;
     while(part<=last){
         address block=vf_reduction_part(input.parts,part);
-        if(host.instruction_span(block).count!=0u64){
+        if(native_list_span(block,host.inst_stride).count!=0u64){
             bool final_part=part==last;
             VfValues working=final_part ? vf_take_values(state) : vf_fork_values(state);
             address active=address_of(working);
@@ -403,7 +400,7 @@ void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,address
         vf_order_origins(book,host.origin_stride);
         part=0u64;
         while(part<4u64 && pending.facts.count!=0u64){
-            Span code=host.instruction_span(vf_reduction_part(input.parts,part));
+            Span code=native_list_span(vf_reduction_part(input.parts,part),host.inst_stride);
             vf_retain_origin_block(RewriteSpan(code.data,code.count,code.stride),book,host.values,host.rewrite,
                 host.origin_stride,writer);
             part+=1u64;
@@ -433,16 +430,15 @@ RewriteSpan vf_origin_span(address rows_ptr) on cpu {
 }
 
 extern "C" ReductionEnds impl_prepare_reduction(ReductionInput input,ReductionHost kernel,ReductionConsumer consumer,
-    cfn<Span,address> ensures memory(read) registers,cfn<void,address,address> move_part,
+    cfn<Span,address> ensures memory(read) registers,
     VfHost host,VfOriginWriter writer,address inputs) on cpu
-    requires nonzero(move_part) requires nonzero(kernel.clone)
-    requires nonzero(kernel.open_part)
-    requires nonzero(kernel.hoist) requires nonzero(kernel.close_part) requires nonzero(registers)
-    requires nonzero(host.values.inspect) requires nonzero(host.storage)
+    requires nonzero(kernel.clone)
+    requires nonzero(kernel.hoist) requires nonzero(registers)
+    requires nonzero(host.values.inspect)
     requires nonzero(host.rewrite.inspect)
+    requires nonzero(host.inst_stride) requires nonzero(host.drop_inst)
     requires nonzero(host.pair_origin)
     requires nonzero(host.capture_origin) requires nonzero(host.discard_origin)
-    requires nonzero(host.instruction_span) requires nonzero(host.truncate)
     requires nonzero(writer.attach) {
     reduction_kernel(input,kernel,host.values,host.rewrite);
     Span reg_span=registers(kernel.context);
@@ -451,14 +447,14 @@ extern "C" ReductionEnds impl_prepare_reduction(ReductionInput input,ReductionHo
         vf_origin_span(kernel.roots[3]), vf_origin_span(kernel.roots[4]), vf_origin_span(kernel.roots[5]));
     array<address,4> parts=array<address,4>(kernel.entry,kernel.parts[0],kernel.parts[1],kernel.parts[2]);
     value_reduction(VfReduction(address_of(parts),reg_span,address_of(roots)),host,writer,inputs);
-    let invariant=host.instruction_span(kernel.entry).count;
+    let invariant=native_list_span(kernel.entry,host.inst_stride).count;
     if(consumer==ReductionConsumer::Shader){
         return ReductionEnds(invariant,invariant,invariant);
     }
-    move_part(kernel.entry,kernel.parts[0]);
-    let initialized=host.instruction_span(kernel.entry).count;
+    origin_rows_append(kernel.entry,kernel.parts[0],host.inst_stride);
+    let initialized=native_list_span(kernel.entry,host.inst_stride).count;
     if(consumer==ReductionConsumer::CpuRange){
-        let combine=host.instruction_span(kernel.parts[2]);
+        let combine=native_list_span(kernel.parts[2],host.inst_stride);
         let right=roots[4];
         let projected=roots[1];
         bind_reduction_arguments(RewriteSpan(combine.data,combine.count,combine.stride),roots[5],
@@ -466,8 +462,8 @@ extern "C" ReductionEnds impl_prepare_reduction(ReductionInput input,ReductionHo
             reg_span.count,host.rewrite);
         return ReductionEnds(invariant,initialized,initialized);
     }
-    move_part(kernel.entry,kernel.parts[1]);
-    let project_end=host.instruction_span(kernel.entry).count;
-    move_part(kernel.entry,kernel.parts[2]);
+    origin_rows_append(kernel.entry,kernel.parts[1],host.inst_stride);
+    let project_end=native_list_span(kernel.entry,host.inst_stride).count;
+    origin_rows_append(kernel.entry,kernel.parts[2],host.inst_stride);
     return ReductionEnds(invariant,initialized,project_end);
 }

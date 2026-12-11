@@ -16,9 +16,9 @@ extern "C" Release resume_release(inout Cursor cursor,
  address result,u32 result_owns,Span outputs,usize out_low,usize out_high,usize completed,usize error_slot,
  address context,Host ir,cfn<usize,address,Packet,u8,u32> load,
  cfn<void,address,usize> initialize_guards,cfn<void,address,usize,usize> guard,
- NativeEmitter emit_ir,address completed_block,address owner_block,address empty_block,usize block_bytes,
- cfn<void,address,address> take,cfn<usize,address,address> swap) on cpu
- requires nonzero(ir.inspect) requires nonzero(swap) requires nonzero(take)
+ NativeEmitter emit_ir,address completed_block,address owner_block,address empty_block,
+ cfn<usize,address,address> swap) on cpu
+ requires nonzero(ir.inspect) requires nonzero(swap)
  requires nonzero(emit_ir.reg) requires nonzero(emit_ir.emit)
  requires nonzero(load) requires nonzero(initialize_guards) requires nonzero(guard);
 

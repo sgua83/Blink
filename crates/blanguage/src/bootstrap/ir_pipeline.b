@@ -7,6 +7,7 @@ import bootstrap.stage_fusion_tiles;
 import bootstrap.stage_fusion_state;
 import codec.builtin_type;
 import codec.type_layout;
+import codec.ir_origin_store;
 
 struct SelectionScratch { SelectionInput input; address indices; address slots; ReadStorage values; };
 
@@ -96,41 +97,47 @@ SelectionPlan selection_plan(Span yes,Span no,Span following,address work,Host i
 struct SelectionInspection {
  SelectionPlan plan; InstructionStorage arms; usize condition; u32 changed;
 };
-SelectionInspection selection_inspect(address instruction,Span following,address work,Host ir,SelectionHost host) on cpu requires nonzero(ir.inspect) requires nonzero(host.block) requires nonzero(host.storage) requires nonzero(host.start) requires nonzero(host.keep) requires nonzero(host.emit) requires nonzero(host.discard) requires nonzero(host.set_len) requires nonzero(host.release) {
+void selection_discard(address first,usize count,SelectionHost host) on cpu requires nonzero(host.drop_inst) {
+ usize index=0u64;
+ while(index<count){
+  host.drop_inst(unsafe_address(address_bits(first)+index*host.inst_stride));
+  index+=1u64;
+ }
+}
+SelectionInspection selection_inspect(address instruction,Span following,address work,Host ir,SelectionHost host) on cpu requires nonzero(ir.inspect) requires nonzero(host.inst_stride) requires nonzero(host.emit) requires nonzero(host.drop_inst) {
  View value=ir.inspect(Node(instruction,N_INSTRUCTION));u32 changed=0;
  if(value.tag==OP_SCOPE||value.tag==OP_BRANCH||value.tag==OP_LOOP_VALUE){
-  InstructionStorage children=host.storage(instruction);
+  InstructionStorage children=instruction_storage(instruction);
   changed=selection_block(children.first_code,work,ir,host);
   if(value.tag==OP_BRANCH||value.tag==OP_LOOP_VALUE){changed=selection_block(children.second_code,work,ir,host)|changed;}
   if(value.tag==OP_BRANCH){
-   SelectionPlan plan=selection_plan(host.block(children.first_code),host.block(children.second_code),following,work,ir);
+   SelectionPlan plan=selection_plan(native_list_span(children.first_code,host.inst_stride),native_list_span(children.second_code,host.inst_stride),following,work,ir);
    return SelectionInspection(plan,children,value.a,changed);
   }
  }
- return SelectionInspection(SelectionPlan(address(),0u64),InstructionStorage(address(),address(),address()),0u64,changed);
+ return SelectionInspection(SelectionPlan(address(),0u64),InstructionStorage(address(),address()),0u64,changed);
 }
-SelectionInspection selection_at(Span code,usize index,address work,Host ir,SelectionHost host) on cpu requires nonzero(ir.inspect) requires nonzero(host.block) requires nonzero(host.storage) requires nonzero(host.start) requires nonzero(host.keep) requires nonzero(host.emit) requires nonzero(host.discard) requires nonzero(host.set_len) requires nonzero(host.release) {
+SelectionInspection selection_at(Span code,usize index,address work,Host ir,SelectionHost host) on cpu requires nonzero(ir.inspect) requires nonzero(host.inst_stride) requires nonzero(host.emit) requires nonzero(host.drop_inst) {
  address next=unsafe_address(address_bits(code.data)+u64(index+1u64)*u64(code.stride));
  Span following=Span(next,code.count-index-1u64,code.stride);
  return selection_inspect(node_at(code,index,N_INSTRUCTION).data,following,work,ir,host);
 }
 // All arm slots move to the output or are destroyed before B empties the arm.
 void selection_move_arm(address owner,address arm,Host ir,SelectionHost host) on cpu
- requires nonzero(ir.inspect) requires nonzero(host.block)
- requires nonzero(host.keep) requires nonzero(host.discard) requires nonzero(host.set_len) {
- Span code=host.block(arm);
+ requires nonzero(ir.inspect) requires nonzero(host.inst_stride) requires nonzero(host.drop_inst) {
+ Span code=native_list_span(arm,host.inst_stride);
  usize index=0u64;
  while(index<code.count){
   Node instruction=node_at(code,index,N_INSTRUCTION);
-  if(ir.inspect(instruction).tag==OP_STORE_LOCAL){host.discard(instruction.data,1u64);}
-  else{host.keep(owner,instruction.data);}
+  if(ir.inspect(instruction).tag==OP_STORE_LOCAL){host.drop_inst(instruction.data);}
+  else{origin_rows_push(owner,instruction.data,host.inst_stride);}
   index+=1u64;
  }
- host.set_len(arm,0u64);
+ unsafe_position<OriginRows>(arm).count=0u64;
 }
 void selection_apply(address owner,address instruction,SelectionInspection edit,Host ir,SelectionHost host) on cpu
- requires nonzero(ir.inspect) requires nonzero(host.block)
- requires nonzero(host.keep) requires nonzero(host.emit) requires nonzero(host.discard) requires nonzero(host.set_len) {
+ requires nonzero(ir.inspect) requires nonzero(host.inst_stride)
+ requires nonzero(host.emit) requires nonzero(host.drop_inst) {
  selection_move_arm(owner,edit.arms.first_code,ir,host);
  selection_move_arm(owner,edit.arms.second_code,ir,host);
  usize index=0u64;
@@ -139,39 +146,40 @@ void selection_apply(address owner,address instruction,SelectionInspection edit,
   host.emit(owner,edit.condition,value);
   index+=1u64;
  }
- host.discard(instruction,edit.plan.count+1u64);
+ selection_discard(instruction,edit.plan.count+1u64,host);
 }
-u32 selection_block(address owner,address work,Host ir,SelectionHost host) on cpu requires nonzero(ir.inspect) requires nonzero(host.block) requires nonzero(host.storage) requires nonzero(host.start) requires nonzero(host.keep) requires nonzero(host.emit) requires nonzero(host.discard) requires nonzero(host.set_len) requires nonzero(host.release) {
- Span code=host.block(owner);usize index=0u64;u32 changed=0;
+u32 selection_block(address owner,address work,Host ir,SelectionHost host) on cpu requires nonzero(ir.inspect) requires nonzero(host.inst_stride) requires nonzero(host.emit) requires nonzero(host.drop_inst) {
+ Span code=native_list_span(owner,host.inst_stride);usize index=0u64;u32 changed=0;
  while(index<code.count){
   SelectionInspection result=selection_at(code,index,work,ir,host);
   changed=changed|result.changed;
   if(result.plan.count!=0u64){
-   SelectionTail tail=host.start(owner,index);
-   selection_apply(owner,node_at(tail.code,index,N_INSTRUCTION).data,result,ir,host);
+   OriginRows tail=origin_rows_detach_prefix(owner,index,host.inst_stride);
+   Span tail_code=Span(tail.data,tail.count,host.inst_stride);
+   selection_apply(owner,node_at(tail_code,index,N_INSTRUCTION).data,result,ir,host);
    index+=result.plan.count+1u64;
-   while(index<tail.code.count){
-    SelectionInspection next=selection_at(tail.code,index,work,ir,host);
-    address instruction=node_at(tail.code,index,N_INSTRUCTION).data;
+   while(index<tail_code.count){
+    SelectionInspection next=selection_at(tail_code,index,work,ir,host);
+    address instruction=node_at(tail_code,index,N_INSTRUCTION).data;
     if(next.plan.count!=0u64){
      selection_apply(owner,instruction,next,ir,host);
-    }else{host.keep(owner,instruction);}
+    }else{origin_rows_push(owner,instruction,host.inst_stride);}
     index+=next.plan.count+1u64;
    }
-   host.release(tail);
+   origin_rows_free_buffer(tail.data);
    return 1;
   }
   index+=1u64;
  }
  return changed;
 }
-u32 selection_run(address code,SelectionInput input,Host ir,SelectionHost host) on cpu requires nonzero(ir.inspect) requires nonzero(host.block) requires nonzero(host.storage) requires nonzero(host.start) requires nonzero(host.keep) requires nonzero(host.emit) requires nonzero(host.discard) requires nonzero(host.set_len) requires nonzero(host.release) {
+u32 selection_run(address code,SelectionInput input,Host ir,SelectionHost host) on cpu requires nonzero(ir.inspect) requires nonzero(host.inst_stride) requires nonzero(host.emit) requires nonzero(host.drop_inst) {
  ReadStorage indices=ReadStorage(address(),0u64);
  ReadStorage slots=ReadStorage(address(),0u64);
  reserve_reads(indices,input.registers.count,size_of<u8>(),READ_HEAP_ZERO);
  reserve_reads(slots,input.local_count,size_of<SelectionSlot>(),0);
  SelectionScratch work=SelectionScratch(input,indices.data,slots.data,ReadStorage(address(),0u64));
- selection_indices(host.block(code),indices.data,ir);
+ selection_indices(native_list_span(code,host.inst_stride),indices.data,ir);
  u32 changed=selection_block(code,address_of(work),ir,host);
  release_reads(work.values);
  release_reads(slots);
@@ -346,12 +354,9 @@ extern "C" void optimize_stage(PipelineStageHost host,u32 has_tiles) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.custom)
  requires nonzero(host.optimize_value)
  requires nonzero(host.flow) requires nonzero(host.eliminate)
- requires nonzero(host.resize_root)
  requires nonzero(host.rewrite.inspect) requires nonzero(host.access) requires nonzero(host.commit_bindings)
  requires nonzero(host.select_source)
- requires nonzero(host.selection.block) requires nonzero(host.selection.storage)
- requires nonzero(host.selection.start) requires nonzero(host.selection.keep) requires nonzero(host.selection.emit)
- requires nonzero(host.selection.discard) requires nonzero(host.selection.set_len) requires nonzero(host.selection.release)
+ requires nonzero(host.selection.inst_stride) requires nonzero(host.selection.emit) requires nonzero(host.selection.drop_inst)
  requires nonzero(host.compact) {
  View stage=host.ir.inspect(Node(host.context,N_STAGE));
  u32 operation=host.ir.inspect(stage.left).tag;
@@ -368,7 +373,7 @@ extern "C" void optimize_stage(PipelineStageHost host,u32 has_tiles) on cpu
   u32 changed=0;
    if(has_tiles!=0){
     impl_release_tile_uses(words.data);
-    Span code=host.selection.block(source.code);
+    Span code=native_list_span(source.code,host.selection.inst_stride);
     TileUsageInput input=TileUsageInput(code,StorageHost(source.tiles,source.input.registers,host.ir),address(),-i64(1));
     TileUsageResult usage=impl_collect_tile_usage(input);
     words=Span(usage.uses,usage.count,size_of<TileUse>());
@@ -421,9 +426,9 @@ PipelineRootEdit optimize_root(address instruction,u32 preserve_scope,Span words
 struct PipelinePublicationInst { u32 tag; NativePublication payload; };
 
 u32 pipeline_prune(StageCode source,Span words,u32 preserve,PipelineStageHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.rewrite.inspect) requires nonzero(host.selection.block)
- requires nonzero(host.resize_root) {
- Span code=host.selection.block(source.code);
+ requires nonzero(host.ir.inspect) requires nonzero(host.rewrite.inspect)
+ requires nonzero(host.selection.inst_stride) requires nonzero(host.selection.drop_inst) {
+ Span code=native_list_span(source.code,host.selection.inst_stride);
  usize read=0u64;usize kept=0u64;u32 changed=0;
  while(read<code.count){
   address instruction=node_at(code,read,N_INSTRUCTION).data;
@@ -438,7 +443,7 @@ u32 pipeline_prune(StageCode source,Span words,u32 preserve,PipelineStageHost ho
   if(edit.action!=PipelineRootAction::Keep){changed=1;}
   read+=1u64;
  }
- if(kept!=code.count){host.resize_root(source.code,kept);}
+ if(kept!=code.count){origin_rows_truncate(source.code,kept,host.selection.inst_stride,host.selection.drop_inst);}
  return changed;
 }
 
@@ -521,12 +526,12 @@ void pipeline_tile_access(Span tiles,address flags,Host ir,Span words) on cpu
  }
 }
 void pipeline_commit_bindings(StageCode source,Span words,PipelineStageHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.selection.block)
+ requires nonzero(host.ir.inspect)
  requires nonzero(host.access) requires nonzero(host.commit_bindings) {
  PipelineAccess info=host.access(host.context);
  ReadStorage access=ReadStorage(address(),0u64);
  address owner=address_of(access);
- pipeline_code_access(host.selection.block(source.code),owner,host.ir);
+ pipeline_code_access(native_list_span(source.code,host.selection.inst_stride),owner,host.ir);
  pipeline_tile_access(source.tiles,owner,host.ir,words);
  if(info.prefix.present!=0){pipeline_mark(owner,info.prefix.binding,u8(1));}
  if(info.selection.present!=0){pipeline_mark(owner,info.selection.binding,u8(1));}

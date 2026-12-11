@@ -239,7 +239,10 @@ struct NativeUnary { u32 tag; usize dst; u8 operation; usize source; };
 struct NativeUniform { u32 tag; usize dst; u32 slot; };
 struct NativeBoundLoad { u32 tag; usize dst; usize binding; usize index; u32 word; };
 struct NativeBoundStore { u32 tag; usize binding; usize index; u32 word; usize value; };
-struct NativeBranch { u32 tag; usize test; };
+struct NativeBranchInst { u32 tag; usize condition; NativeList yes; NativeList no; };
+struct NativeLoopInst { u32 tag; NativeList condition; usize test; NativeList body; };
+struct NativeScopeInst { u32 tag; NativeList body; };
+struct NativeCleanupInst { u32 tag; usize slot; NativeList body; address failure; };
 struct NativeSelect { u32 tag; usize dst; usize condition; usize yes; usize no; };
 
 usize emit_constant(NativeEmitter code,u8 scalar,u64 bits) on cpu
@@ -271,9 +274,14 @@ void write_exit(address output) on cpu {
     unsafe_position<u32>(output)=OP_EXIT_VALUE;
 }
 
-void write_scope(address output,address body,cfn<void,address,address> take) on cpu requires nonzero(take) {
-    unsafe_position<u32>(output)=OP_SCOPE;
-    take(body,unsafe_address(address_bits(output)+8u64));
+NativeList take_native_list(address source) on cpu {
+    NativeList value = unsafe_position<NativeList>(source);
+    unsafe_position<NativeList>(source) = NativeList(address(), 0u64, 0u64);
+    return value;
+}
+
+void write_scope(address output,address body) on cpu {
+    unsafe_position<NativeScopeInst>(output)=NativeScopeInst(OP_SCOPE,take_native_list(body));
 }
 
 void write_local(address output,u32 operation,usize first,usize second) on cpu {
@@ -311,19 +319,11 @@ void write_bound_load(address output,usize dst,usize binding,usize index,u32 wor
 void write_bound_store(address output,usize binding,usize index,u32 word,usize value) on cpu {
     unsafe_position<NativeBoundStore>(output)=NativeBoundStore(OP_STORE,binding,index,word,value);
 }
-extern "C" void write_branch(address output,usize test,NativeBlocks blocks) on cpu requires nonzero(blocks.take) {
-    unsafe_position<NativeBranch>(output)=NativeBranch(OP_BRANCH,test);
-    u64 first=address_bits(output)+16u64;
-    blocks.take(blocks.first,unsafe_address(first));
-    blocks.take(blocks.second,unsafe_address(first+blocks.bytes));
+void write_branch(address output,usize test,address yes,address no) on cpu {
+    unsafe_position<NativeBranchInst>(output)=NativeBranchInst(OP_BRANCH,test,take_native_list(yes),take_native_list(no));
 }
-void write_loop(address output,usize test,NativeBlocks blocks) on cpu requires nonzero(blocks.take) {
-    unsafe_position<u32>(output)=OP_LOOP_VALUE;
-    u64 first=address_bits(output)+8u64;
-    u64 test_at=first+blocks.bytes;
-    blocks.take(blocks.first,unsafe_address(first));
-    unsafe_position<usize>(unsafe_address(test_at))=test;
-    blocks.take(blocks.second,unsafe_address(test_at+8u64));
+void write_loop(address output,usize test,address condition,address body) on cpu {
+    unsafe_position<NativeLoopInst>(output)=NativeLoopInst(OP_LOOP_VALUE,take_native_list(condition),test,take_native_list(body));
 }
 
 struct NativeAppend { u32 tag; usize accepted; usize target; NativeAppendCount count; NativeList values; };
@@ -632,7 +632,45 @@ extern "C" View inspect_c_node(Node node) on cpu {
     return empty_view(0);
 }
 
-extern "C" View inspect_c_instruction(address kind, u8 float_preserve) on cpu {
+extern "C" Span native_list_span(address list, usize stride) on cpu {
+    NativeList rows = unsafe_position<NativeList>(list);
+    return Span(rows.data, rows.count, stride);
+}
+
+extern "C" InstructionStorage instruction_storage(address instruction) on cpu {
+    u32 tag = unsafe_position<u32>(instruction);
+    if (tag == OP_SCOPE) {
+        return InstructionStorage(address_of(unsafe_position<NativeScopeInst>(instruction).body), address());
+    }
+    if (tag == OP_BRANCH) {
+        return InstructionStorage(
+            address_of(unsafe_position<NativeBranchInst>(instruction).yes),
+            address_of(unsafe_position<NativeBranchInst>(instruction).no)
+        );
+    }
+    if (tag == OP_LOOP_VALUE) {
+        return InstructionStorage(
+            address_of(unsafe_position<NativeLoopInst>(instruction).condition),
+            address_of(unsafe_position<NativeLoopInst>(instruction).body)
+        );
+    }
+    return InstructionStorage(address(), address());
+}
+
+void write_division_result(address instruction, u32 retained, usize quotient, usize remainder) on cpu {
+    let first = retained == 2 ? remainder : quotient;
+    unsafe_position<NativeIntegerDivide>(instruction).result = NativeDivision(retained - 1, first, remainder);
+}
+
+address collective_payload(address instruction) on cpu {
+    return address_of(unsafe_position<NativeTileCollectiveInst>(instruction).payload);
+}
+
+address loop_test_slot(address instruction) on cpu {
+    return address_of(unsafe_position<NativeLoopInst>(instruction).test);
+}
+
+extern "C" View inspect_c_instruction(address kind, u8 float_preserve, usize inst_stride) on cpu {
     u32 tag = unsafe_position<u32>(kind);
     View view = empty_view(tag);
     if (tag == OP_TEXTURE_BINDING_ADDRESS || tag == OP_TEXTURE_LEVELS
@@ -809,6 +847,23 @@ extern "C" View inspect_c_instruction(address kind, u8 float_preserve) on cpu {
         view.b = value.condition;
         view.c = value.yes;
         view.d = value.no;
+    } else if (tag == OP_BRANCH) {
+        let value = unsafe_position<NativeBranchInst>(kind);
+        view.a = value.condition;
+        view.first = Span(value.yes.data, value.yes.count, inst_stride);
+        view.second = Span(value.no.data, value.no.count, inst_stride);
+    } else if (tag == OP_LOOP_VALUE) {
+        let value = unsafe_position<NativeLoopInst>(kind);
+        view.a = value.test;
+        view.first = Span(value.condition.data, value.condition.count, inst_stride);
+        view.second = Span(value.body.data, value.body.count, inst_stride);
+    } else if (tag == OP_SCOPE) {
+        let value = unsafe_position<NativeScopeInst>(kind);
+        view.first = Span(value.body.data, value.body.count, inst_stride);
+    } else if (tag == OP_CLEANUP) {
+        let value = unsafe_position<NativeCleanupInst>(kind);
+        view.first = Span(value.body.data, value.body.count, inst_stride);
+        view.a = value.failure != address() ? 1u64 : 0u64;
     }
     return view;
 }

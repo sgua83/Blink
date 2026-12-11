@@ -4,7 +4,6 @@ import bootstrap.ir_rewrite;
 import codec.ir_dataflow;
 
 struct LocalValue { u64 slot; u64 value; };
-struct InstructionStorage { address first_code; address second_code; address payload; };
 
 enum VfRegMap:u32 { Aliases=0; Locals=1; };
 enum VfAction:u32 { Discard=0; Keep=1; Stop=2; };
@@ -27,10 +26,9 @@ struct VfRows { usize data; u64 count; u64 capacity; };
 struct VfRegisters { VfRows aliases; VfRows locals; };
 struct VfHost {
     Host values;
-    cfn<InstructionStorage,address> storage;
     RewriteHost rewrite;
-    cfn<Span,address> instruction_span;
-    cfn<void,address,u64> truncate;
+    usize inst_stride;
+    cfn<void,address> drop_inst;
     cfn<void,address,address,address> pair_origin;
     u64 origin_stride;
     cfn<void,address,u64,address,VfReuse> capture_origin;

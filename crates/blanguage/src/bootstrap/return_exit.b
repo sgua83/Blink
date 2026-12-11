@@ -177,14 +177,14 @@ extern "C" SelectionResultPlan selection_result_plan(u32 truth, u32 uniform,
     return SelectionResultPlan(outcome, out_uniform);
 }
 
-extern "C" void selection_emit_branch(usize condition, NativeEmitter code, NativeBlocks blocks,
+extern "C" void selection_emit_branch(usize condition, NativeEmitter code, address yes, address no,
     Span slots, Span yes_regs, Span no_regs, Span components, address results,
     address append_context, cfn<void,address,u32,address> append) on cpu
-    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(blocks.take)
+    requires nonzero(code.reg) requires nonzero(code.emit)
     requires nonzero(append) {
     selection_stores(append_context, code, append, slots, yes_regs, 0);
     selection_stores(append_context, code, append, slots, no_regs, 1);
-    write_branch(code.output, condition, blocks);
+    write_branch(code.output, condition, yes, no);
     code.emit(code.context, code.output);
     usize count = min(slots.count, components.count);
     usize index = 0u64;

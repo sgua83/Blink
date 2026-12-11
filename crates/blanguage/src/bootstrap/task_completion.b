@@ -32,17 +32,15 @@ struct Code {
  address completed;
  address owner;
  address empty;
- usize bytes;
- cfn<void,address,address> take;
  cfn<usize,address,address> swap;
 };
 
 void close_group(Group group,usize condition,u32 skip_empty,Code code) on cpu
- requires nonzero(code.swap) requires nonzero(code.take) requires nonzero(code.ir.emit) {
+ requires nonzero(code.swap) requires nonzero(code.ir.emit) {
  let block=(group==Group::Completed ? code.completed : code.owner);
  let size=code.swap(code.ir.context,block);
  if(skip_empty==0||size!=0u64){
-  write_branch(code.ir.output,condition,NativeBlocks(block,code.empty,code.bytes,code.take));
+  write_branch(code.ir.output,condition,block,code.empty);
   code.ir.emit(code.ir.context,code.ir.output);
  }
 }
@@ -51,12 +49,12 @@ extern "C" Release resume_release(inout Cursor cursor,
  address result,u32 result_owns,Span outputs,usize out_low,usize out_high,usize completed,usize error_slot,
  address context,Host ir,cfn<usize,address,Packet,u8,u32> load,
  cfn<void,address,usize> initialize_guards,cfn<void,address,usize,usize> guard,
- NativeEmitter emit_ir,address completed_block,address owner_block,address empty_block,usize block_bytes,
- cfn<void,address,address> take,cfn<usize,address,address> swap) on cpu
- requires nonzero(ir.inspect) requires nonzero(swap) requires nonzero(take)
+ NativeEmitter emit_ir,address completed_block,address owner_block,address empty_block,
+ cfn<usize,address,address> swap) on cpu
+ requires nonzero(ir.inspect) requires nonzero(swap)
  requires nonzero(emit_ir.reg) requires nonzero(emit_ir.emit)
  requires nonzero(load) requires nonzero(initialize_guards) requires nonzero(guard) {
- let code=Code(emit_ir,completed_block,owner_block,empty_block,block_bytes,take,swap);
+ let code=Code(emit_ir,completed_block,owner_block,empty_block,swap);
  let boolean=u8(u32(BuiltinScalar::Bool));
  while(true){
   if(cursor.phase==Phase::Begin){

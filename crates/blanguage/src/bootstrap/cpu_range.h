@@ -27,14 +27,11 @@ struct CpuRangeHost {
  cfn<usize,address,CpuRangeType,usize> reg;
  cfn<void,address,CpuRangeType,usize> local;
  address scratch;
- usize block_bytes;
+ usize inst_stride;
  cfn<void,address,address> emit;
- cfn<void,address,address> move_block;
- cfn<void,address,address> take;
- cfn<usize,address> ensures memory(read) size;
 };
 extern "C" CpuRangePlan cpu_range_plan(CpuRangePass pass,u32 value_bytes,u32 has_head,u32 counted,usize buffers) on cpu;
 extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,address context,CpuRangeHost host,address live) on cpu
  requires nonzero(host.ir.inspect)
  requires nonzero(host.reg) requires nonzero(host.local) requires nonzero(host.emit)
- requires nonzero(host.move_block) requires nonzero(host.take) requires nonzero(host.size);
+ requires nonzero(host.inst_stride);

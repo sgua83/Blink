@@ -171,6 +171,21 @@ extern "C" void origin_rows_clone(address rows, usize stride,
 extern "C" void origin_rows_release(address rows, usize stride,
     cfn<void, address> drop_item) on cpu
     requires nonzero(stride) requires nonzero(drop_item);
+extern "C" void origin_rows_append(address dst, address src, usize stride) on cpu
+    requires nonzero(stride);
+extern "C" OriginRows origin_rows_split_off(address rows, usize at, usize stride) on cpu
+    requires nonzero(stride);
+extern "C" void origin_rows_truncate(address rows, usize kept, usize stride,
+    cfn<void, address> drop_item) on cpu
+    requires nonzero(stride) requires nonzero(drop_item);
+extern "C" void origin_rows_discard_prefix(address rows, usize count, usize stride,
+    cfn<void, address> drop_item) on cpu
+    requires nonzero(stride) requires nonzero(drop_item);
+extern "C" OriginRows origin_rows_detach_prefix(address rows, usize prefix, usize stride) on cpu
+    requires nonzero(stride);
+extern "C" void origin_rows_free_buffer(address data) on cpu;
+extern "C" void origin_rows_take_all(address rows, usize stride, address out) on cpu
+    requires nonzero(stride);
 extern "C" void trim_origin_inputs(address origin, usize prefix,
     cfn<address, address, address> inspect,
     cfn<void, address> drop_input,

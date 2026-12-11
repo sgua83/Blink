@@ -77,8 +77,7 @@ extern "C" void release_collective(address state) on cpu;
 extern "C" void prepare_collective_body(address state, CpuRangeInput input, address context,
     CpuRangeHost writer, address live, cfn<Span,address,address> place) on cpu
     requires nonzero(writer.ir.inspect) requires nonzero(writer.reg) requires nonzero(writer.local)
-    requires nonzero(writer.emit) requires nonzero(writer.move_block) requires nonzero(writer.take)
-    requires nonzero(writer.size) requires nonzero(place);
+    requires nonzero(writer.emit) requires nonzero(writer.inst_stride) requires nonzero(place);
 
 extern "C" RangeBodyProduct emit_custom_entry(EntryFrameSource frame, address state, Span summary,
     EntryEmitter host) on cpu

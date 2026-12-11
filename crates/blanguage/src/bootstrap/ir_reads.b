@@ -286,19 +286,18 @@ extern "C" bool place_reads(address input,address pending,Span original,Span wri
 }
 
 extern "C" bool place_read_children(address context,address scratch,ReadChildren children,ReadChildBlocks output) on cpu
- requires nonzero(output.place) requires nonzero(output.materialize) requires nonzero(output.blocks.take) {
-    NativeBlocks blocks=output.blocks;
+ requires nonzero(output.place) requires nonzero(output.materialize) {
     usize first_offset=children.tag==OP_BRANCH ? 16u64 : 8u64;
-    bool first=output.place(context,scratch,first_offset,children.first,blocks.first);
+    bool first=output.place(context,scratch,first_offset,children.first,output.first);
     if(children.tag==OP_SCOPE){
-        if(first){write_scope(output.instruction,blocks.first,blocks.take);}
+        if(first){write_scope(output.instruction,output.first);}
         return first;
     }
-    bool second=output.place(context,scratch,16u64+blocks.bytes,children.second,blocks.second);
+    bool second=output.place(context,scratch,16u64+size_of<NativeList>(),children.second,output.second);
     if(!first&&!second){return false;}
-    if(!first){output.materialize(blocks.first,children.first);}
-    if(!second){output.materialize(blocks.second,children.second);}
-    if(children.tag==OP_BRANCH){write_branch(output.instruction,children.test,blocks);}
-    else{write_loop(output.instruction,children.test,blocks);}
+    if(!first){output.materialize(output.first,children.first);}
+    if(!second){output.materialize(output.second,children.second);}
+    if(children.tag==OP_BRANCH){write_branch(output.instruction,children.test,output.first,output.second);}
+    else{write_loop(output.instruction,children.test,output.first,output.second);}
     return true;
 }

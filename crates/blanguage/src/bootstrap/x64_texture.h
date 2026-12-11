@@ -17,20 +17,16 @@ struct SampleHost {
     address context;
     Span blocks;
     address scratch;
-    usize block_bytes;
+    usize inst_stride;
     usize texture_bytes;
-    usize register_bytes;
     cfn<void,address,u8> register;
     cfn<void,address,address,address> emit;
     cfn<void,address,address> texture;
-    cfn<void,address,address,usize> copy_registers;
-    cfn<void,address,address> append;
-    cfn<void,address,address> take;
 };
 
 u64 lower_texture_sample_ir(Span coordinate, u64 lod, Span result, u64 first_register, SampleHost storage) on cpu
     requires nonzero(storage.register) requires nonzero(storage.emit) requires nonzero(storage.texture)
-    requires nonzero(storage.copy_registers) requires nonzero(storage.append) requires nonzero(storage.take);
+    requires nonzero(storage.inst_stride);
 
 // Borrows the assigned locations and 248 writable bytes from the scalar body.
 u64 emit_texture_access(View access, ScalarBodyHost host, address output) on cpu

@@ -33,9 +33,10 @@ extern "C" bool place_read_block(address input,address pending,Span original,add
 
 struct ReadChildBlocks {
  address instruction;
- NativeBlocks blocks;
+ address first;
+ address second;
  cfn<bool,address,address,usize,Span,address> place;
  cfn<void,address,Span> materialize;
 };
 extern "C" bool place_read_children(address context,address scratch,ReadChildren children,ReadChildBlocks output) on cpu
- requires nonzero(output.place) requires nonzero(output.materialize) requires nonzero(output.blocks.take);
+ requires nonzero(output.place) requires nonzero(output.materialize);

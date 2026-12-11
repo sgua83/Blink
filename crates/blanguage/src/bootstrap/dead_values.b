@@ -5,6 +5,7 @@ import bootstrap.private_liveness;
 import bootstrap.ir_dataflow;
 import bootstrap.stage_fusion_state;
 import bootstrap.ordered_tree;
+import codec.ir_origin_store;
 
 struct DceStack { ReadStorage storage; u64 count; };
 
@@ -67,7 +68,7 @@ address span_item_at(Span code,u64 index) on cpu {
 struct DceDecision { View value; bool retained; };
 
 DceDecision retain_division(address instruction,View value,address needed,address context,DceHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.storage)
+    requires nonzero(host.ir.inspect)
     requires nonzero(host.record) requires nonzero(host.prune_origin) {
     View output=host.ir.inspect(value.right);
     u64 quotient=output.a;
@@ -81,13 +82,13 @@ DceDecision retain_division(address instruction,View value,address needed,addres
         return DceDecision(value,false);
     }
     if(retained==original){return DceDecision(value,true);}
-    write_division_result(host.storage(instruction).payload,retained,quotient,remainder);
+    write_division_result(instruction,retained,quotient,remainder);
     host.prune_origin(instruction,original,retained);
     return DceDecision(host.ir.inspect(Node(instruction,N_INSTRUCTION)),true);
 }
 
 DceDecision retain_instruction(address instruction,address needed,address context,DceHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.record)
+    requires nonzero(host.ir.inspect) requires nonzero(host.record)
     requires nonzero(host.prune_origin) {
     View value=host.ir.inspect(Node(instruction,N_INSTRUCTION));u32 kind=value.tag;
     if(kind==OP_INTEGER_DIVIDE){return retain_division(instruction,value,needed,context,host);}
@@ -95,7 +96,7 @@ DceDecision retain_instruction(address instruction,address needed,address contex
     u64 first=value.a;u64 second=value.b;u64 index=value.c;u64 stored=value.d;u64 byte_offset=0u64;
     if(kind==OP_STORE_LOCAL_INDEXED){byte_offset=u64(unsafe_position<u32>(value.first.data));}
     if(kind==OP_TILE_COLLECTIVE){
-        InstructionStorage storage=host.storage(instruction);retain_collective(storage.payload,needed);
+        retain_collective(collective_payload(instruction),needed);
         value=host.ir.inspect(Node(instruction,N_INSTRUCTION));
     }
     bool exempt=kind==OP_ATOMIC||kind==OP_APPEND||kind==OP_PRINT||kind==OP_INVOKE;
@@ -127,7 +128,7 @@ u32 scope_observation(View value,address after,DceHost host) on cpu requires non
 }
 
 bool scope_observable(Span source,address after,DceHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block) {
+    requires nonzero(host.ir.inspect) {
     DceStack pending=DceStack(ReadStorage(address(),0u64),0u64);
     push_dce(pending,source);
     while(pending.count!=0u64){
@@ -138,11 +139,11 @@ bool scope_observable(Span source,address after,DceHost host) on cpu
             index+=1u64;
             View value=host.ir.inspect(Node(instruction,N_INSTRUCTION));
             if(value.tag==OP_SCOPE||value.tag==OP_BRANCH){
-                InstructionStorage storage=host.storage(instruction);
+                InstructionStorage storage=instruction_storage(instruction);
                 Span tail=Span(span_item_at(code,index),code.count-index,code.stride);
                 push_dce(pending,tail);
-                if(value.tag==OP_BRANCH){push_dce(pending,host.read_block(storage.second_code));}
-                push_dce(pending,host.read_block(storage.first_code));
+                if(value.tag==OP_BRANCH){push_dce(pending,native_list_span(storage.second_code,host.inst_stride));}
+                push_dce(pending,native_list_span(storage.first_code,host.inst_stride));
                 break;
             }
             if(scope_observation(value,after,host)!=0){
@@ -174,9 +175,9 @@ void retain_dce_slot(inout DceCursor cursor) on cpu {
 }
 
 void schedule_elimination(inout DceStack pending,DceCursor cursor,address instruction,View value,address empty,DceHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.storage) {
+    requires nonzero(host.ir.inspect) {
     DceLive live=cursor.block.live;
-    InstructionStorage storage=host.storage(instruction);
+    InstructionStorage storage=instruction_storage(instruction);
     if(value.tag==OP_SCOPE){
         address after=live_clone(live.needed);
         push_dce(pending,DceWork::Scope(DceScope(cursor,storage.first_code,after)));
@@ -195,9 +196,8 @@ void schedule_elimination(inout DceStack pending,DceCursor cursor,address instru
 }
 
 void scan_elimination(inout DceStack pending,DceCursor start,address empty,address context,DceHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block)
-    requires nonzero(host.discard_prefix) requires nonzero(host.record)
-    requires nonzero(host.prune_origin) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.inst_stride) requires nonzero(host.drop_inst)
+    requires nonzero(host.record) requires nonzero(host.prune_origin) {
     DceCursor cursor=start;
     DceLive live=cursor.block.live;
     while(cursor.read!=0u64){
@@ -213,7 +213,9 @@ void scan_elimination(inout DceStack pending,DceCursor start,address empty,addre
         private_instruction(value,live.needed,live.breaks,live.continues,live.exits,empty,host.ir);
         retain_dce_slot(cursor);
     }
-    if(cursor.write!=0u64){host.discard_prefix(cursor.block.source,cursor.write);}
+    if(cursor.write!=0u64){
+        origin_rows_discard_prefix(cursor.block.source,cursor.write,host.inst_stride,host.drop_inst);
+    }
 }
 
 void resume_elimination(inout DceStack pending,DceCursor start,bool retained) on cpu {
@@ -223,17 +225,16 @@ void resume_elimination(inout DceStack pending,DceCursor start,bool retained) on
 }
 
 void finish_scope(inout DceStack pending,DceScope scope,DceHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block) {
-    bool observable=scope_observable(host.read_block(scope.body),scope.after,host);
+    requires nonzero(host.ir.inspect) {
+    bool observable=scope_observable(native_list_span(scope.body,host.inst_stride),scope.after,host);
     if(!observable){live_assign(scope.parent.block.live.needed,scope.after);}
     live_drop(scope.after);
     resume_elimination(pending,scope.parent,observable);
 }
 
-void finish_branch(inout DceStack pending,DceBranch branch,DceHost host) on cpu
-    requires nonzero(host.read_block) {
-    u64 yes_count=host.read_block(branch.first).count;
-    u64 no_count=host.read_block(branch.second).count;
+void finish_branch(inout DceStack pending,DceBranch branch,DceHost host) on cpu {
+    u64 yes_count=native_list_span(branch.first,host.inst_stride).count;
+    u64 no_count=native_list_span(branch.second,host.inst_stride).count;
     bool retained=yes_count!=0u64||no_count!=0u64;
     address needed=branch.parent.block.live.needed;
     if(retained){live_merge(needed,branch.yes);}
@@ -258,12 +259,11 @@ void finish_loop(inout DceStack pending,DceLoop loop) on cpu {
 }
 
 void advance_elimination(inout DceStack pending,DceWork work,address empty,address context,DceHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block)
-    requires nonzero(host.discard_prefix) requires nonzero(host.record)
-    requires nonzero(host.prune_origin) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.inst_stride) requires nonzero(host.drop_inst)
+    requires nonzero(host.record) requires nonzero(host.prune_origin) {
     match(work){
         DceWork::Begin(block){
-            Span code=host.read_block(block.source);
+            Span code=native_list_span(block.source,host.inst_stride);
             scan_elimination(pending,DceCursor(block,code,code.count,code.count),empty,context,host);
         }
         DceWork::Resume(cursor){scan_elimination(pending,cursor,empty,context,host);}
@@ -275,9 +275,8 @@ void advance_elimination(inout DceStack pending,DceWork work,address empty,addre
 }
 
 void eliminate_code(address source,DceLive live,address empty,address context,DceHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block)
-    requires nonzero(host.discard_prefix) requires nonzero(host.record)
-    requires nonzero(host.prune_origin) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.inst_stride) requires nonzero(host.drop_inst)
+    requires nonzero(host.record) requires nonzero(host.prune_origin) {
     DceStack pending=DceStack(ReadStorage(address(),0u64),0u64);
     push_dce(pending,DceWork::Begin(DceBlock(source,live)));
     while(pending.count!=0u64){
@@ -288,8 +287,7 @@ void eliminate_code(address source,DceLive live,address empty,address context,Dc
 }
 
 extern "C" void eliminate_values(address block,Span roots,address context,DceHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block)
-    requires nonzero(host.discard_prefix)
+    requires nonzero(host.ir.inspect) requires nonzero(host.inst_stride) requires nonzero(host.drop_inst)
     requires nonzero(host.record)
     requires nonzero(host.prune_origin) {
     OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);

@@ -1,8 +1,6 @@
 module bootstrap.task_lower;
 import bootstrap.ir_rewrite;
-import bootstrap.ir_pipeline;
 import bootstrap.stage_fusion;
-import bootstrap.stage_fusion_state;
 import codec.ir_dataflow;
 import bootstrap.call_execution;
 
@@ -18,11 +16,7 @@ struct StartRewrite {
 };
 struct RewriteHost {
     Host ir;
-    cfn<Span,address> block;
-    cfn<InstructionStorage,address> storage;
-    cfn<SelectionTail,address,usize> detach;
-    cfn<void,address,address> keep;
-    cfn<void,SelectionTail> release;
+    usize inst_stride;
     cfn<u32,address,address> same_type;
     cfn<CreatedTask,address,TaskKey> create;
     cfn<usize,address,u8> reg;
@@ -37,8 +31,7 @@ extern "C" u32 bind(address context,BindBody root_body,u32 has_root,address bodi
     cfn<void,address,TaskText,usize> publish) on cpu
     requires nonzero(ir.inspect) requires nonzero(rewrite) requires nonzero(publish);
 extern "C" u32 rewrite_block(address block,Span original,address context,AddressBook book,TaskText symbol,address bindings,RewriteHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.block) requires nonzero(host.storage)
-    requires nonzero(host.detach) requires nonzero(host.keep) requires nonzero(host.release)
+    requires nonzero(host.ir.inspect) requires nonzero(host.inst_stride)
     requires nonzero(host.same_type) requires nonzero(host.create)
     requires nonzero(host.reg) requires nonzero(host.entry_address)
     requires nonzero(host.emit) requires nonzero(host.start);

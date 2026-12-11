@@ -12,12 +12,11 @@ struct ReductionHost {
  address context; address entry;
  array<address,3> parts;
  array<address,6> roots;
+ usize inst_stride;
  cfn<ReductionClone,address,address,Node,usize> clone;
- cfn<Span,address> open_part;
  cfn<void,address,usize,address,u32,usize> hoist;
- cfn<void,address,usize> close_part;
 };
 
 extern "C" void reduction_prefix_definitions(Span code,Host ir,address definitions) on cpu
  requires nonzero(ir.inspect);
-extern "C" void reduction_kernel(ReductionInput input,ReductionHost host,Host ir,RewriteHost rewrite) on cpu requires nonzero(ir.inspect) requires nonzero(host.clone) requires nonzero(rewrite.inspect) requires nonzero(host.open_part) requires nonzero(host.hoist) requires nonzero(host.close_part);
+extern "C" void reduction_kernel(ReductionInput input,ReductionHost host,Host ir,RewriteHost rewrite) on cpu requires nonzero(ir.inspect) requires nonzero(host.clone) requires nonzero(rewrite.inspect) requires nonzero(host.hoist);

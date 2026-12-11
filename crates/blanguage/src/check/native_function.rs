@@ -508,9 +508,8 @@ mod task_callbacks {
             ir: ir::dataflow::Host, load: unsafe extern "C" fn(*mut c_void, u32, Scalar, u32) -> Reg,
             initialize_guards: unsafe extern "C" fn(*mut c_void, usize),
             guard: unsafe extern "C" fn(*mut c_void, usize, Reg), emit_ir: NativeEmitter,
-            completed_block: *mut Vec<Inst>, owner_block: *mut Vec<Inst>, empty_block: *mut Vec<Inst>,
-            block_bytes: usize, take: unsafe extern "C" fn(*mut c_void, *mut c_void),
-            swap: unsafe extern "C" fn(*mut c_void, *mut Vec<Inst>) -> usize,
+            completed_block: *mut InstList, owner_block: *mut InstList, empty_block: *mut InstList,
+            swap: unsafe extern "C" fn(*mut c_void, *mut InstList) -> usize,
         ) -> Release;
     }
 
@@ -521,9 +520,9 @@ mod task_callbacks {
         guards: Vec<owned_presence::Presence>,
     }
 
-    unsafe extern "C" fn swap_group(builder: *mut c_void, block: *mut Vec<Inst>) -> usize {
+    unsafe extern "C" fn swap_group(builder: *mut c_void, block: *mut InstList) -> usize {
         unsafe { application::swap_drop_code(builder, block) };
-        unsafe { (*block).len() }
+        unsafe { (&*block).len() }
     }
 
     unsafe extern "C" fn load_word(context: *mut c_void, packet: u32, scalar: Scalar, word: u32) -> Reg {
@@ -568,8 +567,8 @@ mod task_callbacks {
                 let output_span = ir::dataflow::Span::field(outputs, |output| &output.location);
                 let result_owns = u32::from(result.owns_resources());
                 let mut cursor = Cursor::default();
-                let mut groups: [Vec<Inst>; 2] = Default::default();
-                let mut empty = Vec::<Inst>::new();
+                let mut groups: [InstList; 2] = Default::default();
+                let mut empty = InstList::default();
                 let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
                 loop {
                     let next = unsafe {
@@ -577,8 +576,7 @@ mod task_callbacks {
                             &mut cursor, result, result_owns, output_span, out_low, out_high, completed, slot,
                             (&raw mut code).cast(), ir::dataflow::HOST, load_word, initialize_guards, guard,
                             NativeEmitter::new(code.builder, output.as_mut_ptr()),
-                            &raw mut groups[0], &raw mut groups[1], &raw mut empty,
-                            std::mem::size_of::<Vec<Inst>>(), ir::dataflow::take_block, swap_group,
+                            &raw mut groups[0], &raw mut groups[1], &raw mut empty, swap_group,
                         )
                     };
                     let builder = unsafe { &mut *code.builder };
@@ -3585,7 +3583,7 @@ fn lower_dataset_borrows<'a>(
         unsafe { lower_call_dataset_writes(raw, count, code, select_dataset_write, emit_dataset_write) };
         if !output.code.is_empty() {
             let mut before = output.code;
-            before.push(std::mem::replace(&mut instruction.kind, InstKind::Scope(Vec::new())));
+            before.push(std::mem::replace(&mut instruction.kind, InstKind::Scope(InstList::default())));
             instruction.kind = InstKind::Scope(before.into_iter().map(|kind| Inst {
                 source_site: instruction.source_site.clone(),
                 generated_origin: instruction.generated_origin.clone(),
@@ -3674,7 +3672,7 @@ struct FailureContext<'a> {
 async fn failure_scope(
     world:&World,scope:FailureScope,error:Reg,registers:&mut Vec<Scalar>,
     locals:&mut BTreeMap<usize,Ty>,context:&mut FailureContext<'_>,module:&mut Module,existing:Option<usize>,
-)->Result<Vec<Inst>> {
+)->Result<InstList> {
     let mut b=Builder::from_checked(world,&scope.scope,context.program,scope.domain,
         scope.source_definition,scope.source_context,scope.binding_uses);
     b.application=Some(application::Context { frame: scope.frame, range: context.range });
@@ -3747,7 +3745,7 @@ mod failure_ir {
     use super::{FailureContext, FailureContinuation, FailureScope, Module, World, Result};
     use crate::names::Bytes;
     use crate::check::application;
-    use crate::ir::{CallArgument, GeneratedOrigin, Inst, InstKind, Reg, Scalar, SourceSite, Ty, ValueCode};
+    use crate::ir::{CallArgument, GeneratedOrigin, Inst, InstKind, InstList, Reg, Scalar, SourceSite, Ty, ValueCode};
     use crate::ir::dataflow::{self, Host, Span};
     use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, mem::MaybeUninit, ptr, sync::Arc};
 
@@ -3760,7 +3758,7 @@ mod failure_ir {
     #[repr(C)]
     struct LowerNode {
         present: u32, source: *mut Inst, operation: *const InstKind,
-        first: *mut Vec<Inst>, second: *mut Vec<Inst>, body: Span, slot: usize,
+        first: *mut InstList, second: *mut InstList, body: Span, slot: usize,
         error_present: u32, error_value: usize, error_slot: *mut Option<Reg>,
         continuation: u32, payload: *mut c_void, register_count: usize,
     }
@@ -3774,29 +3772,27 @@ mod failure_ir {
         reg: unsafe extern "C-unwind" fn(*mut c_void, Scalar) -> Reg,
         capture: unsafe extern "C-unwind" fn(*mut c_void, *const Inst, *mut c_void, u32),
         set_error: unsafe extern "C-unwind" fn(*mut Option<Reg>, Reg),
-        original: unsafe extern "C-unwind" fn(*mut c_void, *mut Vec<Inst>),
-        emit: unsafe extern "C-unwind" fn(*mut c_void, *mut Vec<Inst>, *mut InstKind),
-        take: unsafe extern "C" fn(*mut c_void, *mut c_void),
-        blocks_bytes: usize,
+        original: unsafe extern "C-unwind" fn(*mut c_void, *mut InstList),
+        emit: unsafe extern "C-unwind" fn(*mut c_void, *mut InstList, *mut InstKind),
         runtime: Bytes,
         replace: unsafe extern "C-unwind" fn(*mut Inst, *mut InstKind),
-        join: unsafe extern "C-unwind" fn(*mut c_void, *mut Vec<Inst>, Reg, Reg, Reg),
+        join: unsafe extern "C-unwind" fn(*mut c_void, *mut InstList, Reg, Reg, Reg),
     }
     #[repr(C)]
     struct FailureBlock {
         owner: *mut c_void,
-        output: *mut Vec<Inst>,
-        yes: *mut Vec<Inst>,
-        no: *mut Vec<Inst>,
-        joined: *mut Vec<Inst>,
-        unjoined: *mut Vec<Inst>,
+        output: *mut InstList,
+        yes: *mut InstList,
+        no: *mut InstList,
+        joined: *mut InstList,
+        unjoined: *mut InstList,
         scratch: *mut InstKind,
     }
 
     #[repr(C)]
     struct FailureAction {
         block: *mut c_void,
-        output: *mut Vec<Inst>,
+        output: *mut InstList,
         flags: u32,
         existing: u32,
         error: Reg,
@@ -3806,9 +3802,9 @@ mod failure_ir {
     unsafe extern "C-unwind" {
         #[link_name = "bootstrap.ir_failure::run_failure_walk"]
         fn run_failure_walk(
-            current: &mut *mut c_void, input: *mut Vec<Inst>, lower: LowerHost,
+            current: &mut *mut c_void, input: *mut InstList, lower: LowerHost,
             state: *mut c_void, bytes: usize, alignment: usize,
-            open: unsafe extern "C-unwind" fn(*mut c_void, *mut c_void, *mut Vec<Inst>) -> FailureBlock,
+            open: unsafe extern "C-unwind" fn(*mut c_void, *mut c_void, *mut InstList) -> FailureBlock,
             close: unsafe extern "C-unwind" fn(*mut c_void, u32),
         ) -> FailureAction;
         #[link_name = "bootstrap.ir_failure::release_failure_walk"]
@@ -3831,24 +3827,24 @@ mod failure_ir {
     struct Block<'b, 'c, 'm> {
         state: *mut State<'b, 'c, 'm>,
         input: std::vec::IntoIter<Inst>,
-        destination: *mut Vec<Inst>,
+        destination: *mut InstList,
         current: Option<Inst>,
         origin: Option<Origin>,
         scope: Option<Box<FailureScope>>,
-        output: Vec<Inst>,
-        arms: [Vec<Inst>; 4],
+        output: InstList,
+        arms: [InstList; 4],
         scratch: MaybeUninit<InstKind>,
     }
 
-    unsafe extern "C-unwind" fn open(slot: *mut c_void, state: *mut c_void, code: *mut Vec<Inst>) -> FailureBlock {
+    unsafe extern "C-unwind" fn open(slot: *mut c_void, state: *mut c_void, code: *mut InstList) -> FailureBlock {
         let block = slot.cast::<Block<'_, '_, '_>>();
         unsafe {
             block.write(Block {
-                state: state.cast(), input: std::mem::take(&mut *code).into_iter(), destination: code,
-                current: None, origin: None, scope: None, output: Vec::new(), arms: Default::default(),
+                state: state.cast(), input: std::mem::take(&mut *code).into_vec().into_iter(), destination: code,
+                current: None, origin: None, scope: None, output: InstList::default(), arms: Default::default(),
                 scratch: MaybeUninit::uninit(),
             });
-            let arms = (&raw mut (*block).arms).cast::<Vec<Inst>>();
+            let arms = (&raw mut (*block).arms).cast::<InstList>();
             FailureBlock {
                 owner: slot, output: &raw mut (*block).output,
                 yes: arms, no: arms.add(1), joined: arms.add(2), unjoined: arms.add(3),
@@ -3872,7 +3868,6 @@ mod failure_ir {
         let lower = LowerHost {
             known, ir: dataflow::HOST, contains: contains_effect,
             next, reg, capture, set_error, original, emit,
-            take: dataflow::take_block, blocks_bytes: size_of::<Vec<Inst>>(),
             runtime: Bytes::new(crate::application::RUNTIME_LIBRARY), replace: replace_read, join,
         };
         let state_ptr: *mut c_void = ptr::from_mut(&mut state).cast();
@@ -3944,7 +3939,7 @@ mod failure_ir {
         unsafe { (*context.cast::<Block<'_, '_, '_>>()).origin=Some(origin);(*context.cast::<Block<'_, '_, '_>>()).scope=scope; }
     }
     unsafe extern "C-unwind" fn set_error(slot: *mut Option<Reg>, value: Reg) { unsafe { *slot=Some(value); } }
-    unsafe extern "C-unwind" fn original(context: *mut c_void, output: *mut Vec<Inst>) {
+    unsafe extern "C-unwind" fn original(context: *mut c_void, output: *mut InstList) {
         let instruction=unsafe { (*context.cast::<Block<'_, '_, '_>>()).current.take().unwrap() };
         unsafe { (&mut *output).push(instruction); }
     }
@@ -3952,12 +3947,12 @@ mod failure_ir {
         let origin=unsafe { (&*context.cast::<Block<'_, '_, '_>>()).origin.as_ref().unwrap() };
         Inst { source_site: origin.site.clone(), generated_origin: origin.generated.clone(), ..Inst::new(kind) }
     }
-    unsafe extern "C-unwind" fn emit(context: *mut c_void, output: *mut Vec<Inst>, kind: *mut InstKind) {
+    unsafe extern "C-unwind" fn emit(context: *mut c_void, output: *mut InstList, kind: *mut InstKind) {
         let instruction = generated(context, unsafe { kind.read() });
         unsafe { (&mut *output).push(instruction) };
     }
 
-    unsafe extern "C-unwind" fn join(context: *mut c_void, output: *mut Vec<Inst>, dst: Reg, previous: Reg, error: Reg) {
+    unsafe extern "C-unwind" fn join(context: *mut c_void, output: *mut InstList, dst: Reg, previous: Reg, error: Reg) {
         let ty=Ty::scalar(Scalar::U64);
         let argument=|value|CallArgument::Value { origin: None, dataset_borrow: None, ty: ty.clone(), values: vec![value] };
         let call=application::runtime_call("error_join",vec![argument(previous),argument(error)],Some(ty),vec![dst],None,None);
@@ -4069,17 +4064,19 @@ async fn bind_range_body(
     calls(&mut body.code,&mut |call|uses|=matches!(&call.target,CallTarget::Defined(name)if framed(name)));
     if uses {
         let offset = offset.unwrap();
-        let frame = match body.code.as_slice() {
+        let frame = match &*body.code {
             [Inst { kind: InstKind::Uniform(low, first), .. },
              Inst { kind: InstKind::Uniform(high, second), .. }, ..]
                 if *first == offset && *second == offset + 4 => vec![*low, *high],
             _ => {
                 let first = body.registers.len();
                 body.registers.extend([Scalar::U32, Scalar::U32]);
-                body.code.splice(0..0, [
+                let mut head: InstList = [
                     Inst::new(InstKind::Uniform(first, offset)),
                     Inst::new(InstKind::Uniform(first + 1, offset + 4)),
-                ]);
+                ].into_iter().collect();
+                head.append(&mut body.code);
+                body.code = head;
                 vec![first, first + 1]
             }
         };
@@ -4915,7 +4912,7 @@ async fn build_domain(
     let mut element_required = Cow::Borrowed(element_requirements.as_slice());
     let DomainEntry { frame, mut registers, parameters, data, textures: texture_values, uniforms: uniform_inputs } = entry;
     let inputs: Vec<_> = (0..registers.len()).collect();
-    let mut code = Vec::new();
+    let mut code = InstList::default();
     let entry_context=match input {
         DomainInput::Declaration { instance, .. }=>match &d.syntax_origin {
             crate::frontend::DefinitionSyntax::Source=>Some(GenerationAnchor::Definition{
@@ -5121,7 +5118,7 @@ fn emit_domain_part(
     uniform_inputs: &[std::ops::Range<Reg>],
     textures: &[CallArgument],
     registers: &mut Vec<Scalar>,
-    code: &mut Vec<Inst>,
+    code: &mut InstList,
 ) -> Result<()> {
     if stages.is_empty() {
         return Ok(());

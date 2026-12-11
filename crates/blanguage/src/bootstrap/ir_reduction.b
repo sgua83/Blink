@@ -27,9 +27,9 @@ ReductionExtract reduction_extract(Node source,address uniform,Host ir) on cpu r
  return ReductionExtract(1,operation,inputs);
 }
 void reduction_extract_part(usize partition,address part,address uniform,ReductionHost host,Host ir) on cpu
- requires nonzero(ir.inspect) requires nonzero(host.open_part) requires nonzero(host.hoist)
- requires nonzero(host.close_part) {
- Span code=host.open_part(part);
+ requires nonzero(ir.inspect) requires nonzero(host.hoist) {
+ Span code=native_list_span(part,host.inst_stride);
+ unsafe_position<OriginRows>(part).count=0u64;
  usize read=0u64;
  usize kept=0u64;
  while(read<code.count){
@@ -43,7 +43,7 @@ void reduction_extract_part(usize partition,address part,address uniform,Reducti
   }
   read+=1u64;
  }
- host.close_part(part,kept);
+ unsafe_position<OriginRows>(part).count=kept;
 }
 void reduction_push_root(address root,usize reg) on cpu {
  usize value=reg;
@@ -66,7 +66,7 @@ extern "C" void reduction_prefix_definitions(Span code,Host ir,address definitio
  }
 }
 
-extern "C" void reduction_kernel(ReductionInput input,ReductionHost host,Host ir,RewriteHost rewrite) on cpu requires nonzero(ir.inspect) requires nonzero(host.clone) requires nonzero(rewrite.inspect) requires nonzero(host.open_part) requires nonzero(host.hoist) requires nonzero(host.close_part) {
+extern "C" void reduction_kernel(ReductionInput input,ReductionHost host,Host ir,RewriteHost rewrite) on cpu requires nonzero(ir.inspect) requires nonzero(host.clone) requires nonzero(rewrite.inspect) requires nonzero(host.hoist) {
  View source=ir.inspect(input.source);
  usize base_registers=0u64;
  usize base_locals=0u64;

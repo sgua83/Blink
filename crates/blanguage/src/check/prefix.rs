@@ -1050,7 +1050,7 @@ unsafe extern "C" {
 }
 
 struct ClearBody<'a> {
-    code: Vec<Inst>,
+    code: InstList,
     origin: &'a Arc<GeneratedOrigin>,
 }
 
@@ -1086,7 +1086,7 @@ pub(super) fn clear_prefix(
     facts.grant(relation);
     let origin = Arc::new(GeneratedOrigin { reason: GenerationReason::ClearPrefix,
         trigger: trigger.map(GenerationAnchor::Syntax) });
-    let mut body = ClearBody { code: Vec::new(), origin: &origin };
+    let mut body = ClearBody { code: InstList::default(), origin: &origin };
     let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
     unsafe {
         emit_clear_prefix_ir(std::ptr::from_mut(&mut body).cast(), output.as_mut_ptr().cast(),

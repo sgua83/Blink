@@ -1,9 +1,9 @@
 module bootstrap.task_lower;
 import bootstrap.ir_dataflow;
 import bootstrap.ir_rewrite;
-import bootstrap.ir_pipeline;
 import bootstrap.stage_fusion;
 import codec.ir_dataflow;
+import codec.ir_origin_store;
 import codec.builtin_type;
 import bootstrap.call_execution;
 import blink.windows.native_rows;
@@ -222,19 +222,54 @@ u32 bind_start(address context,CallSite call,AddressBook book,address bindings,R
     return 0;
 }
 
+struct RewriteFrame {
+    address block;
+    Span original;
+    Span tail;
+    usize index;
+    bool detached;
+    bool visited_children;
+};
+
+void push_rewrite_frame(inout ReadList stack, RewriteFrame frame) on cpu {
+    address slot = append_read(stack, size_of<RewriteFrame>());
+    unsafe_position<RewriteFrame>(slot) = frame;
+}
+
 extern "C" u32 rewrite_block(address block,Span original,address context,AddressBook book,TaskText symbol,address bindings,RewriteHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.block) requires nonzero(host.storage)
-    requires nonzero(host.detach) requires nonzero(host.keep) requires nonzero(host.release)
+    requires nonzero(host.ir.inspect) requires nonzero(host.inst_stride)
     requires nonzero(host.same_type) requires nonzero(host.create)
     requires nonzero(host.reg) requires nonzero(host.entry_address)
     requires nonzero(host.emit) requires nonzero(host.start) {
-    SelectionTail tail=SelectionTail(host.block(block),0u64);
-    bool detached=false;
-    usize index=0u64;
+    ReadList stack=ReadList(ReadStorage(address(),0u64),0u64);
+    push_rewrite_frame(stack,RewriteFrame(block,original,native_list_span(block,host.inst_stride),0u64,false,false));
     u32 status=0;
-    while(index<original.count && status==0){
-        address output=node_at(tail.code,index,N_INSTRUCTION).data;
-        let inst=host.ir.inspect(node_at(original,index,N_INSTRUCTION));
+    while(stack.count!=0u64){
+        address slot=read_row(stack.storage,stack.count-1u64,size_of<RewriteFrame>());
+        RewriteFrame frame=unsafe_position<RewriteFrame>(slot);
+        if(status!=0 || frame.index>=frame.original.count){
+            if(frame.detached){
+                usize rest=frame.index;
+                while(rest<frame.tail.count){
+                    origin_rows_push(frame.block,node_at(frame.tail,rest,N_INSTRUCTION).data,host.inst_stride);
+                    rest+=1u64;
+                }
+                origin_rows_free_buffer(frame.tail.data);
+            }
+            stack.count-=1u64;
+            continue;
+        }
+        address output=node_at(frame.tail,frame.index,N_INSTRUCTION).data;
+        let inst=host.ir.inspect(node_at(frame.original,frame.index,N_INSTRUCTION));
+        if(!frame.visited_children && (inst.tag==OP_SCOPE || inst.tag==OP_BRANCH || inst.tag==OP_LOOP_VALUE)){
+            unsafe_position<RewriteFrame>(slot).visited_children=true;
+            let children=instruction_storage(output);
+            if(inst.tag!=OP_SCOPE){
+                push_rewrite_frame(stack,RewriteFrame(children.second_code,inst.second,native_list_span(children.second_code,host.inst_stride),0u64,false,false));
+            }
+            push_rewrite_frame(stack,RewriteFrame(children.first_code,inst.first,native_list_span(children.first_code,host.inst_stride),0u64,false,false));
+            continue;
+        }
         if(inst.tag==OP_INVOKE){
             let call=host.ir.inspect(inst.left);
             let target=host.ir.inspect(call.left);
@@ -242,40 +277,33 @@ extern "C" u32 rewrite_block(address block,Span original,address context,Address
                 BoundTask destination;
                 let bound=bind_start(context,call_site(call,host.ir),book,bindings,host,destination);
                 if(bound==0){
-                    if(!detached){
-                        tail=host.detach(block,index);
-                        detached=true;
+                    if(!frame.detached){
+                        OriginRows prev=origin_rows_detach_prefix(frame.block,frame.index,host.inst_stride);
+                        frame.tail=Span(prev.data,prev.count,host.inst_stride);
+                        frame.detached=true;
+                        unsafe_position<RewriteFrame>(slot).tail=frame.tail;
+                        unsafe_position<RewriteFrame>(slot).detached=true;
                     }
                     let entry_scalar=u8(u32(BuiltinScalar::U64));
                     let entry=host.reg(context,entry_scalar);
-                    host.entry_address(block,entry,destination.name);
+                    host.entry_address(frame.block,entry,destination.name);
                     let type_register=host.reg(context,NATIVE_U32);
                     write_constant(host.instruction,type_register,NATIVE_U32,destination.type_index);
-                    host.emit(block,host.instruction);
+                    host.emit(frame.block,host.instruction);
                     let patch=StartRewrite(symbol,entry,type_register,WORKER_ARGUMENT,RETAINED_ARGUMENTS,entry_scalar,NATIVE_U32);
-                    host.start(block,node_at(tail.code,index,N_INSTRUCTION).data,patch);
-                    index+=1u64;
+                    host.start(frame.block,node_at(frame.tail,frame.index,N_INSTRUCTION).data,patch);
+                    unsafe_position<RewriteFrame>(slot).index=frame.index+1u64;
+                    unsafe_position<RewriteFrame>(slot).visited_children=false;
                     continue;
                 }
                 status=bound;
             }
-        }else if(inst.tag==OP_SCOPE || inst.tag==OP_BRANCH || inst.tag==OP_LOOP_VALUE){
-            let children=host.storage(output);
-            status=rewrite_block(children.first_code,inst.first,context,book,symbol,bindings,host);
-            if(status==0 && inst.tag!=OP_SCOPE){
-                status=rewrite_block(children.second_code,inst.second,context,book,symbol,bindings,host);
-            }
         }
-        if(detached){host.keep(block,output);}
-        index+=1u64;
+        if(frame.detached){origin_rows_push(frame.block,output,host.inst_stride);}
+        unsafe_position<RewriteFrame>(slot).index=frame.index+1u64;
+        unsafe_position<RewriteFrame>(slot).visited_children=false;
     }
-    if(detached){
-        while(index<tail.code.count){
-            host.keep(block,node_at(tail.code,index,N_INSTRUCTION).data);
-            index+=1u64;
-        }
-        host.release(tail);
-    }
+    release_reads(stack.storage);
     return status;
 }
 

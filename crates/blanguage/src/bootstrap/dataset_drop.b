@@ -15,13 +15,12 @@ extern "C" ElementRelease element_release(address model) on cpu {
 
 extern "C" void resume_drop_loop(inout DropLoop loop,address builder,u32 maximum,usize length,LoopCode code) on cpu
     requires nonzero(code.slot) requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(code.swap)
-    requires nonzero(code.blocks.take)
 {
     if(loop.waiting!=0){
         write_local(code.output,OP_STORE_LOCAL,loop.slot,loop.index);
         code.emit(builder,code.output,code.origins[u32(LoopSite::Advance)]);
-        code.swap(builder,code.blocks.second);
-        write_loop(code.output,loop.test,code.blocks);
+        code.swap(builder,code.body);
+        write_loop(code.output,loop.test,code.condition,code.body);
         code.emit(builder,code.output,code.origins[u32(LoopSite::Loop)]);
         return;
     }
@@ -29,7 +28,7 @@ extern "C" void resume_drop_loop(inout DropLoop loop,address builder,u32 maximum
     let slot=code.slot(builder);
     write_local(code.output,OP_STORE_LOCAL,slot,length);
     code.emit(builder,code.output,code.origins[u32(LoopSite::Cursor)]);
-    code.swap(builder,code.blocks.second);
+    code.swap(builder,code.body);
 
     let cursor=code.reg(builder,NATIVE_U32);
     write_local(code.output,OP_LOAD_LOCAL,cursor,slot);
@@ -40,7 +39,7 @@ extern "C" void resume_drop_loop(inout DropLoop loop,address builder,u32 maximum
     let test=code.reg(builder,NATIVE_BOOL);
     write_binary(code.output,test,NATIVE_COMPARE,u8(COMPARE_GREATER),cursor,zero);
     code.emit(builder,code.output,code.origins[u32(LoopSite::Condition)]);
-    code.swap(builder,code.blocks.first);
+    code.swap(builder,code.condition);
 
     let one=code.reg(builder,NATIVE_U32);
     write_constant(code.output,one,NATIVE_U32,1u64);

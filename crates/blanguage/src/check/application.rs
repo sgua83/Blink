@@ -378,12 +378,13 @@ struct DropLoop { slot: usize, index: usize, test: usize, waiting: u32, maximum:
 #[repr(C)]
 struct LoopCode {
     output: *mut c_void,
-    blocks: dataflow::NativeBlocks,
+    condition: *mut InstList,
+    body: *mut InstList,
     origins: [*const Arc<GeneratedOrigin>; 5],
     slot: unsafe extern "C" fn(*mut c_void) -> usize,
     reg: unsafe extern "C" fn(*mut c_void, Scalar) -> usize,
     emit: unsafe extern "C" fn(*mut c_void, *mut InstKind, *const Arc<GeneratedOrigin>),
-    swap: unsafe extern "C" fn(*mut c_void, *mut Vec<Inst>),
+    swap: unsafe extern "C" fn(*mut c_void, *mut InstList),
 }
 
 unsafe extern "C" {
@@ -408,7 +409,7 @@ pub(super) unsafe extern "C" fn emit_drop(builder: *mut c_void, output: *mut Ins
     builder.code.push(Inst::generated(unsafe { output.read() }, unsafe { (*origin).clone() }));
 }
 
-pub(super) unsafe extern "C" fn swap_drop_code(builder: *mut c_void, other: *mut Vec<Inst>) {
+pub(super) unsafe extern "C" fn swap_drop_code(builder: *mut c_void, other: *mut InstList) {
     let code = &mut unsafe { &mut *builder.cast::<Builder<'_>>() }.code;
     std::mem::swap(code, unsafe { &mut *other });
 }
@@ -501,14 +502,12 @@ impl Builder<'_> {
             GenerationReason::DatasetDropIndex, GenerationReason::DatasetDropAdvance, GenerationReason::DatasetDropLoop,
         ].map(|reason| dataset_drop_origin(reason, &trigger));
         let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
-        let mut condition = Vec::<Inst>::new();
-        let mut outer = Vec::<Inst>::new();
+        let mut condition = InstList::default();
+        let mut outer = InstList::default();
         let emitter = LoopCode {
             output: output.as_mut_ptr().cast(),
-            blocks: dataflow::NativeBlocks {
-                first: (&raw mut condition).cast(), second: (&raw mut outer).cast(),
-                bytes: std::mem::size_of::<Vec<Inst>>(), take: dataflow::take_block,
-            },
+            condition: &raw mut condition,
+            body: &raw mut outer,
             origins: std::array::from_fn(|index| &raw const origins[index]),
             slot: drop_slot, reg: Builder::native_register, emit: emit_drop, swap: swap_drop_code,
         };
@@ -647,7 +646,7 @@ mod sdk_resources {
 
     struct Block<'a> {
         remaining: std::vec::IntoIter<Inst>,
-        code: &'a mut Vec<Inst>,
+        code: &'a mut InstList,
         current: Option<Inst>,
     }
 
@@ -714,7 +713,7 @@ mod sdk_resources {
     }
 
     impl Body {
-        fn new(registers: &mut Vec<Scalar>, locals: &mut BTreeMap<usize, Ty>, code: &mut Vec<Inst>) -> Self {
+        fn new(registers: &mut Vec<Scalar>, locals: &mut BTreeMap<usize, Ty>, code: &mut InstList) -> Self {
             let local = locals.last_key_value().map_or(0, |(&end, _)| end);
             Self {
                 registers: ptr::from_mut(registers).cast(),
@@ -732,8 +731,8 @@ mod sdk_resources {
     unsafe extern "C" fn block(
         code: *mut c_void, state: *mut c_void, input: *const Input, host: ResourceHost,
     ) {
-        let code = unsafe { &mut *code.cast::<Vec<Inst>>() };
-        let remaining = mem::take(code).into_iter();
+        let code = unsafe { &mut *code.cast::<InstList>() };
+        let remaining = mem::take(code).into_vec().into_iter();
         let mut block = Block { remaining, code, current: None };
         let mut output = MaybeUninit::<InstKind>::uninit();
         unsafe { lower_block(state, input, host, ptr::from_mut(&mut block).cast(), output.as_mut_ptr().cast()); }
@@ -2035,7 +2034,7 @@ unsafe extern "C" fn snapshot_writes_load(context: *const c_void, inst: *const c
 
 unsafe extern "C" fn snapshot_block(context: *const c_void, at: usize) -> dataflow::Span {
     let builder = unsafe { &*context.cast::<ApplicationLoads<'_, '_>>() }.0;
-    let code = builder.loop_contexts.get(at).map_or(builder.code.as_slice(), |scope| scope.outer.as_slice());
+    let code = builder.loop_contexts.get(at).map_or(&*builder.code, |scope| &*scope.outer);
     dataflow::Span::slice(code)
 }
 
@@ -2402,7 +2401,7 @@ fn retain_mapped<T>(values: &mut Vec<T>, map: &[usize]) {
 }
 
 fn declarations(
-    codes: &mut [&mut Vec<Inst>],
+    codes: &mut [&mut InstList],
     mut resources: crate::application::Resources,
 ) -> crate::application::Resources {
     let blocks: Vec<dataflow::Span> = codes.iter_mut().map(|code| dataflow::Span::mutable(code)).collect();
@@ -2488,7 +2487,7 @@ fn live_resources(
         None,
         None,
     ).kind, GenerationReason::FrameDestroy));
-    body.code = vec![
+    body.code = [
         generated(InstKind::FunctionAddress(receiver, CallTarget::External(ExternalName {
             library: crate::application::RUNTIME_LIBRARY.into(),
             symbol: "blink_application_error".into(),
@@ -2511,9 +2510,9 @@ fn live_resources(
         Inst::generated(InstKind::If {
             condition: ready,
             yes: code,
-            no: vec![generated(InstKind::Constant(body.outputs[0], body.registers[body.outputs[0]], 1), GenerationReason::FrameFailureExit)],
+            no: [generated(InstKind::Constant(body.outputs[0], body.registers[body.outputs[0]], 1), GenerationReason::FrameFailureExit)].into_iter().collect(),
         }, readiness),
-    ];
+    ].into_iter().collect();
     Some(resources)
 }
 impl Builder<'_> {

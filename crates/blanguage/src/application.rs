@@ -2,8 +2,7 @@
 pub(crate) use crate::resource::RUNTIME_LIBRARY;
 use crate::{
     ast::{Access, Target},
-    ir::{self, CallArgument, CallParameter, CallParameterKind, CallTarget, FunctionBody, Inst, InstKind, Program, Scalar, Ty, ValueCode},
-    optimize::{self, BlockSpan, InstructionStorage, SelectionTail},
+    ir::{self, CallArgument, CallParameter, CallParameterKind, CallTarget, FunctionBody, Inst, InstKind, InstList, Program, Scalar, Ty, ValueCode},
     object::{self, BuildIdentity, Object},
 };
 use std::{borrow::Cow, collections::BTreeMap, ffi::c_void, path::Path, ptr, sync::Arc};
@@ -162,18 +161,14 @@ mod wire{
  #[repr(C)]
  pub(super) struct RewriteHost {
   pub(super) ir: super::ir::dataflow::Host,
-  pub(super) block: unsafe extern "C" fn(*mut Vec<super::Inst>) -> super::BlockSpan,
-  pub(super) storage: unsafe extern "C" fn(*mut super::Inst) -> super::InstructionStorage,
-  pub(super) detach: unsafe extern "C" fn(*mut c_void, usize) -> super::SelectionTail,
-  pub(super) keep: unsafe extern "C" fn(*mut c_void, *mut super::Inst),
-  pub(super) release: unsafe extern "C" fn(super::SelectionTail),
+  pub(super) inst_stride: usize,
   pub(super) same_type: unsafe extern "C" fn(*const super::Ty, *const super::Ty) -> u32,
   pub(super) create: unsafe extern "C" fn(*mut c_void, TaskKey) -> CreatedTask,
   pub(super) reg: unsafe extern "C" fn(*mut c_void, super::Scalar) -> usize,
-  pub(super) entry_address: unsafe extern "C" fn(*mut Vec<super::Inst>, usize, Text),
-  pub(super) emit: unsafe extern "C" fn(*mut Vec<super::Inst>, *mut super::InstKind),
+  pub(super) entry_address: unsafe extern "C" fn(*mut super::InstList, usize, Text),
+  pub(super) emit: unsafe extern "C" fn(*mut super::InstList, *mut super::InstKind),
   pub(super) instruction: *mut super::InstKind,
-  pub(super) start: unsafe extern "C" fn(*mut Vec<super::Inst>, *mut super::Inst, StartRewrite),
+  pub(super) start: unsafe extern "C" fn(*mut super::InstList, *mut super::Inst, StartRewrite),
  }
  #[repr(C)]pub(super)struct EntrySpec {
   pub(super) parameters: *const EntryParameter,
@@ -203,7 +198,7 @@ mod wire{
    rewrite: unsafe extern "C" fn(*mut c_void, usize, super::ir::dataflow::Span, Text, *mut c_void, AddressBook) -> u32,
    publish: unsafe extern "C" fn(*mut c_void, Text, usize)) -> u32;
   #[link_name="bootstrap.task_lower::rewrite_block"]
-  pub(super) fn rewrite_block(block: *mut Vec<super::Inst>, original: super::ir::dataflow::Span, context: *mut c_void, book: AddressBook, symbol: Text, bindings: *mut c_void, host: RewriteHost) -> u32;
+  pub(super) fn rewrite_block(block: *mut super::InstList, original: super::ir::dataflow::Span, context: *mut c_void, book: AddressBook, symbol: Text, bindings: *mut c_void, host: RewriteHost) -> u32;
   #[link_name="bootstrap.task_lower::emit_entry"]
   pub(super) fn emit_entry(context: *mut c_void, spec: EntrySpec, worker: Text, selector: Text, ir: super::ir::dataflow::Host,
    valid: unsafe extern "C" fn(*mut c_void, usize, *const super::Ty, u32) -> u32,
@@ -312,8 +307,7 @@ fn bind_task_entries(
  let mut rewrite = TaskRewrite { registers: &mut body.registers, functions, imports, types, error: None };
  let mut instruction = std::mem::MaybeUninit::uninit();
  let host = w::RewriteHost {
-  ir: ir::dataflow::HOST, block: optimize::instruction_span, storage: optimize::instruction_storage,
-  detach: optimize::selection_start, keep: optimize::selection_keep, release: optimize::selection_release,
+  ir: ir::dataflow::HOST, inst_stride: std::mem::size_of::<Inst>(),
   same_type: same_task_type, create: create_binding,
   reg: binding_register, entry_address, emit: emit_binding,
   instruction: instruction.as_mut_ptr(), start: rewrite_task_start,
@@ -340,17 +334,17 @@ unsafe extern "C" fn binding_register(context: *mut c_void, scalar: Scalar) -> u
  index
 }
 
-unsafe extern "C" fn entry_address(block: *mut Vec<Inst>, register: usize, name: w::Text) {
+unsafe extern "C" fn entry_address(block: *mut InstList, register: usize, name: w::Text) {
  let name = unsafe { name.as_str() }.to_owned();
  unsafe { &mut *block }.push(Inst::new(InstKind::FunctionAddress(register, CallTarget::Defined(name))));
 }
 
-unsafe extern "C" fn emit_binding(block: *mut Vec<Inst>, instruction: *mut InstKind) {
+unsafe extern "C" fn emit_binding(block: *mut InstList, instruction: *mut InstKind) {
  unsafe { &mut *block }.push(Inst::new(unsafe { instruction.read() }));
 }
 
 unsafe extern "C" fn rewrite_task_start(
- block: *mut Vec<Inst>, instruction: *mut Inst, patch: w::StartRewrite,
+ block: *mut InstList, instruction: *mut Inst, patch: w::StartRewrite,
 ) {
  let mut instruction = unsafe { instruction.read() };
  let InstKind::Call(call) = &mut instruction.kind else { unsafe { std::hint::unreachable_unchecked() } };

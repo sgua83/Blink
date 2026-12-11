@@ -15,7 +15,8 @@ enum VariantAction:u32 {Select=0; Drop=1; Rest=2; Complete=3;};
 struct BranchCode {
     address builder;
     address output;
-    NativeBlocks blocks;
+    address yes;
+    address no;
     usize condition;
     address origin;
     cfn<void,address,address> swap;
@@ -26,4 +27,4 @@ extern "C" Entry entry(address owner,u32 pending,u32 stored_words) on cpu;
 extern "C" TreeNext resume_tree(inout Tree tree,address value,u32 placed,PayloadOffsets offsets,FieldHost fields,address presence) on cpu
     requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part);
 extern "C" VariantAction resume_variant(inout VariantPhase phase,usize index,usize count,address constant,BranchCode code) on cpu
-    requires nonzero(code.swap) requires nonzero(code.emit) requires nonzero(code.blocks.take);
+    requires nonzero(code.swap) requires nonzero(code.emit);

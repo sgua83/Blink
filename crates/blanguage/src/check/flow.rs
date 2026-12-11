@@ -202,7 +202,7 @@ pub(super) struct LoopState {
 pub(super) struct LoopContext {
     first_register: Reg,
     first_use: usize,
-    pub outer: Vec<Inst>,
+    pub outer: InstList,
     pub writes: effects::LoopWrites,
     names: BTreeSet<String>,
     pub(super) entry: LoopState,
@@ -571,7 +571,7 @@ impl Builder<'_> {
         self.loop_contexts.push(LoopContext {
             first_register: self.registers.len(),
             first_use: self.view_model.uses.len(),
-            outer: Vec::new(),writes: effects::LoopWrites::default(),
+            outer: InstList::default(),writes: effects::LoopWrites::default(),
             names: environment.keys().cloned().collect(),
             entry:LoopState{env:resources,path:self.path.clone(),initialized:self.application_initialization_state(),control:self.control_uniform,cursor:None},
             exits: Vec::new(),
@@ -608,10 +608,10 @@ impl Builder<'_> {
     }
     pub(super) async fn expand_initial_loop<F>(
         &mut self,
-        mut code: Vec<Inst>,
+        mut code: InstList,
         next: bool,
         mut continuation: F,
-    ) -> Result<(Vec<Inst>, Flow)>
+    ) -> Result<(InstList, Flow)>
     where
         F: std::ops::AsyncFnMut(&mut Self, Option<Value>) -> Result<()>,
     {
@@ -660,13 +660,16 @@ impl Builder<'_> {
                     self.code.push(Inst::new(InstKind::Break));
                 }
                 InitialLoopNeed::Replace => {
-                    let next_code = std::mem::take(&mut self.code);
+                    let mut next_code = std::mem::take(&mut self.code);
                     inserted = next_code.len();
                     let edit = cursor.edit;
-                    let block = unsafe { &mut *edit.block.cast::<Vec<Inst>>() };
-                    drop(block.splice(edit.index..edit.index + 1, next_code));
+                    let block = unsafe { &mut *edit.block.cast::<InstList>() };
+                    let mut tail = block.split_off(edit.index + 1);
+                    block.truncate(edit.index);
+                    block.append(&mut next_code);
+                    block.append(&mut tail);
                 }
-                InitialLoopNeed::Append => code.extend(std::mem::take(&mut self.code)),
+                InitialLoopNeed::Append => code.append(&mut self.code),
                 InitialLoopNeed::Complete => {
                     self.loop_contexts.last_mut().unwrap().exits = state.exits;
                     return Ok((code, Flow(cursor.flow as u8)));
@@ -1570,12 +1573,12 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" fn initial_loop_block(block: *const std::ffi::c_void) -> dataflow::Span {
-    dataflow::Span::slice(unsafe { &*block.cast::<Vec<Inst>>() })
+    dataflow::Span::slice(unsafe { &*block.cast::<InstList>() })
 }
 
 unsafe extern "C" fn initial_loop_bodies(block: *mut std::ffi::c_void, index: usize) -> InitialLoopBodies {
     // B only visits the child containers of the original branch or scope.
-    let body = unsafe { &mut *block.cast::<Vec<Inst>>() };
+    let body = unsafe { &mut *block.cast::<InstList>() };
     match &mut body[index].kind {
         InstKind::If { yes, no, .. } => InitialLoopBodies {
             first: std::ptr::from_mut(yes).cast(),
@@ -1652,7 +1655,7 @@ impl Builder<'_> {
     },
     WhileNeed::Empty=>{
      let outer=std::mem::take(&mut self.loop_contexts.last_mut().unwrap().outer);self.finish_view_condition();
-     let code=std::mem::replace(&mut self.code,outer);self.code.extend(code);return Ok(());
+     let mut code=std::mem::replace(&mut self.code,outer);self.code.append(&mut code);return Ok(());
     },
     WhileNeed::Inspect=>{
      let value=c.as_ref().unwrap();self.require_bool(value,condition.span())?;
@@ -1669,7 +1672,7 @@ impl Builder<'_> {
     WhileNeed::Retain=>{bounds=None;facts.possible=u32::from(unsafe {self.world.call(self.retain_loop_bounds(Some(condition),body,environment.as_ref().unwrap(),condition_env.as_mut().unwrap())).await}?);},
     WhileNeed::Impossible=>{
      self.env=condition_env.take().unwrap();self.path=condition_path.take().unwrap();let outer=std::mem::take(&mut self.loop_contexts.last_mut().unwrap().outer);
-     self.finish_view_condition();self.refine_bounds(partition.as_ref().unwrap(),false);let code=std::mem::replace(&mut self.code,outer);self.code.extend(code);return Ok(());
+     self.finish_view_condition();self.refine_bounds(partition.as_ref().unwrap(),false);let mut code=std::mem::replace(&mut self.code,outer);self.code.append(&mut code);return Ok(());
     },
     WhileNeed::SaveBody=>{body_env=Some(std::mem::replace(&mut self.env,condition_env.take().unwrap()));body_path=Some(std::mem::replace(&mut self.path,condition_path.take().unwrap()));environment=None;},
     WhileNeed::Natural=>{self.refine_bounds(partition.as_ref().unwrap(),false);natural=Some(self.loop_state(None));},

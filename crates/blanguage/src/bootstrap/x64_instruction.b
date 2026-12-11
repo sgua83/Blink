@@ -425,7 +425,7 @@ extern "C" u64 scalar_math_outgoing(ScalarMathOperation operation) on cpu {
 
 extern "C" u64 texture_sample_ir(Span coordinate, u64 lod, Span result, u64 first_register, SampleHost storage) on cpu
     requires nonzero(storage.register) requires nonzero(storage.emit) requires nonzero(storage.texture)
-    requires nonzero(storage.copy_registers) requires nonzero(storage.append) requires nonzero(storage.take) {
+    requires nonzero(storage.inst_stride) {
     return lower_texture_sample_ir(coordinate, lod, result, first_register, storage);
 }
 

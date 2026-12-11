@@ -69,7 +69,7 @@ extern "C" TreeNext resume_tree(inout Tree tree,address value,u32 placed,Payload
 }
 
 extern "C" VariantAction resume_variant(inout VariantPhase phase,usize index,usize count,address constant,BranchCode code) on cpu
-    requires nonzero(code.swap) requires nonzero(code.emit) requires nonzero(code.blocks.take) {
+    requires nonzero(code.swap) requires nonzero(code.emit) {
     if(phase==VariantPhase::Enter){
         if(index+1u64==count){phase=VariantPhase::Done;return VariantAction::Drop;}
         phase=VariantPhase::Select;
@@ -81,17 +81,17 @@ extern "C" VariantAction resume_variant(inout VariantPhase phase,usize index,usi
             return unsafe_position<u64>(constant)==0u64?VariantAction::Rest:VariantAction::Drop;
         }
         phase=VariantPhase::Yes;
-        code.swap(code.builder,code.blocks.second);
+        code.swap(code.builder,code.no);
         return VariantAction::Drop;
     }
     if(phase==VariantPhase::Yes){
         phase=VariantPhase::Emit;
-        code.swap(code.builder,code.blocks.first);
+        code.swap(code.builder,code.yes);
         return VariantAction::Rest;
     }
     if(phase==VariantPhase::Emit){
-        code.swap(code.builder,code.blocks.second);
-        write_branch(code.output,code.condition,code.blocks);
+        code.swap(code.builder,code.no);
+        write_branch(code.output,code.condition,code.yes,code.no);
         code.emit(code.builder,code.output,code.origin);
     }
     return VariantAction::Complete;

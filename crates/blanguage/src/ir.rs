@@ -12,6 +12,16 @@ unsafe extern "C" {
     fn origin_rows_clone(rows: *const c_void, stride: usize, clone_item: unsafe extern "C" fn(*const c_void, *mut c_void), out: *mut c_void);
     #[link_name = "codec.ir_origin_store::origin_rows_release"]
     fn origin_rows_release(rows: *mut c_void, stride: usize, drop_item: unsafe extern "C" fn(*mut c_void));
+    #[link_name = "codec.ir_origin_store::origin_rows_append"]
+    fn origin_rows_append(dst: *mut c_void, src: *mut c_void, stride: usize);
+    #[cfg(feature = "compiler")]
+    #[link_name = "codec.ir_origin_store::origin_rows_split_off"]
+    fn origin_rows_split_off(rows: *mut c_void, at: usize, stride: usize) -> OriginList<u8>;
+    #[link_name = "codec.ir_origin_store::origin_rows_truncate"]
+    fn origin_rows_truncate(rows: *mut c_void, kept: usize, stride: usize, drop_item: unsafe extern "C" fn(*mut c_void));
+    #[cfg(feature = "compiler")]
+    #[link_name = "codec.ir_origin_store::origin_rows_take_all"]
+    fn origin_rows_take_all(rows: *mut c_void, stride: usize, out: *mut c_void);
     #[cfg(feature = "compiler")]
     #[link_name = "codec.ir_origin_store::origin_rows_from_bytes"]
     fn origin_rows_from_bytes(data: *const c_void, count: usize, stride: usize) -> OriginList<u8>;
@@ -25,11 +35,40 @@ unsafe extern "C" {
 impl<T> Default for OriginList<T> {
     fn default() -> Self { Self { data: std::ptr::null_mut(), count: 0, capacity: 0 } }
 }
+pub type InstList = OriginList<Inst>;
+pub(crate) unsafe extern "C" fn drop_slot<T>(slot: *mut c_void) { unsafe { slot.cast::<T>().drop_in_place(); } }
 impl<T> OriginList<T> {
     #[cfg(feature = "compiler")]
     pub(crate) fn push(&mut self, value: T) {
         let value = std::mem::ManuallyDrop::new(value);
         unsafe { origin_rows_push(std::ptr::from_mut(self).cast(), std::ptr::from_ref(&*value).cast(), size_of::<T>()); }
+    }
+    #[cfg(feature = "compiler")]
+    pub(crate) fn append(&mut self, other: &mut Self) {
+        unsafe { origin_rows_append(std::ptr::from_mut(self).cast(), std::ptr::from_mut(other).cast(), size_of::<T>()); }
+    }
+    #[cfg(feature = "compiler")]
+    pub(crate) fn split_off(&mut self, at: usize) -> Self {
+        let raw = unsafe { origin_rows_split_off(std::ptr::from_mut(self).cast(), at, size_of::<T>()) };
+        let raw = std::mem::ManuallyDrop::new(raw);
+        Self { data: raw.data.cast(), count: raw.count, capacity: raw.capacity }
+    }
+    #[cfg(feature = "compiler")]
+    pub(crate) fn truncate(&mut self, len: usize) {
+        unsafe { origin_rows_truncate(std::ptr::from_mut(self).cast(), len, size_of::<T>(), drop_slot::<T>); }
+    }
+    #[cfg(feature = "compiler")]
+    pub(crate) fn into_vec(mut self) -> Vec<T> {
+        let len = self.count;
+        let mut out: Vec<T> = Vec::with_capacity(len);
+        unsafe { origin_rows_take_all(std::ptr::from_mut(&mut self).cast(), size_of::<T>(), out.as_mut_ptr().cast()); out.set_len(len); }
+        out
+    }
+}
+#[cfg(feature = "compiler")]
+impl<T: Clone> OriginList<T> {
+    pub(crate) fn extend_from_slice(&mut self, values: &[T]) {
+        for item in values { self.push(item.clone()); }
     }
 }
 #[cfg(feature = "compiler")]
@@ -85,7 +124,6 @@ impl<T: Clone> Clone for OriginList<T> {
 }
 impl<T> Drop for OriginList<T> {
     fn drop(&mut self) {
-        unsafe extern "C" fn drop_slot<U>(slot: *mut c_void) { unsafe { slot.cast::<U>().drop_in_place(); } }
         unsafe { origin_rows_release(std::ptr::from_mut(self).cast(), size_of::<T>(), drop_slot::<T>); }
     }
 }
@@ -4154,23 +4192,23 @@ pub enum InstKind {
     } = 40,
     If {
         condition: Reg,
-        yes: Vec<Inst>,
-        no: Vec<Inst>,
+        yes: InstList,
+        no: InstList,
     } = 41,
     Loop {
-        condition: Vec<Inst>,
+        condition: InstList,
         test: Reg,
-        body: Vec<Inst>,
+        body: InstList,
     } = 42,
     Break,
     Continue,
     // 当前静态展开函数的退出域；Exit 只离开最近的 Scope，不结束 invocation。
-    Scope(Vec<Inst>),
+    Scope(InstList),
     Exit,
     /// 将唯一拥有错误交回本普通函数的真实调用者，不退出最近的Scope。
     Raise(Reg) = 47,
     #[cfg(feature = "compiler")]
-    Cleanup { slot:usize, body:Vec<Inst>, failure:Option<Box<crate::check::FailureScope>> } = 48,
+    Cleanup { slot:usize, body:InstList, failure:Option<Box<crate::check::FailureScope>> } = 48,
     TextureStore {
         coordinate: [Reg; 2],
         value: [Reg; 4],
@@ -4205,7 +4243,7 @@ pub struct ValueCode {
     pub(crate) generated_origin: Option<std::sync::Arc<GeneratedOrigin>>,
     pub registers: Vec<Scalar>,
     pub locals: BTreeMap<usize, Ty>,
-    pub code: Vec<Inst>,
+    pub code: InstList,
     pub inputs: Vec<Reg>,
     pub outputs: Vec<Reg>,
 }
@@ -4292,14 +4330,14 @@ pub(crate) type PreparedReductionKernel = Kernel<ReductionBody>;
 pub(crate) struct ReductionBody {
     pub(crate) registers: Vec<Scalar>,
     pub(crate) locals: BTreeMap<usize, Ty>,
-    pub(crate) code: Vec<Inst>,
+    pub(crate) code: InstList,
 }
 
 #[cfg(feature = "compiler")]
 #[derive(Default)]
 pub(crate) struct ReductionParts {
     pub(crate) stage: ReductionBody,
-    pub(crate) parts: [Vec<Inst>; 3], // identity, project, combine
+    pub(crate) parts: [InstList; 3], // identity, project, combine
     pub(crate) source: OriginList<Reg>,
     pub(crate) projected: OriginList<Reg>,
     pub(crate) initial: OriginList<Reg>,
@@ -4494,7 +4532,7 @@ pub struct Stage {
     pub registers: Vec<Scalar>,
     // Key is the first logical component after this declaration; padding has no slot.
     pub locals: BTreeMap<usize, Ty>,
-    pub code: Vec<Inst>,
+    pub code: InstList,
     pub reads: Vec<usize>,
     pub writes: Vec<usize>,
     pub write_regions: BTreeMap<usize, BTreeSet<(u32, u32)>>,
@@ -5284,7 +5322,9 @@ pub(crate) mod rewrite {
     // while a projected child is in use. Only genuine structured blocks recurse.
     unsafe extern "C" fn inspect(node: Node) -> View {
         match node.kind {
-            Kind::Instruction => instruction(unsafe { &mut *node.data.cast::<Inst>() }),
+            Kind::Instruction => unsafe {
+                c_mut(Node::of(&mut (*node.data.cast::<Inst>()).kind, Kind::Instruction), size_of::<Inst>())
+            },
             Kind::Call => {
                 let call = unsafe { &mut *node.data.cast::<Call>() };
                 let mut v = View::tag(0);
@@ -5306,27 +5346,14 @@ pub(crate) mod rewrite {
             Kind::Reference | Kind::Indexed | Kind::Texture
             | Kind::DatasetBorrow | Kind::Storage | Kind::Stride
             | Kind::AtomicOp | Kind::Alias | Kind::Effect | Kind::Division | Kind::Divisor | Kind::Ray => {
-                unsafe { c_mut(node) }
+                unsafe { c_mut(node, size_of::<Inst>()) }
             }
         }
     }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.ir_rewrite::inspect_c_mut"]
-        fn c_mut(node: Node) -> View;
-    }
-
-    fn instruction(value: &mut Inst) -> View {
-        let kind = &mut value.kind;
-        let mut v = View::tag(unsafe { ptr::from_mut(kind).cast::<u32>().read() });
-        match kind {
-            InstKind::If { condition, yes, no } => { v.a=condition; v.first=Span::slice(yes); v.second=Span::slice(no); v }
-            InstKind::Loop { condition, test, body } => { v.a=test; v.first=Span::slice(condition); v.second=Span::slice(body); v }
-            InstKind::Scope(body) => { v.first=Span::slice(body); v }
-            InstKind::TileBarrier | InstKind::Break | InstKind::Continue |
-            InstKind::Exit | InstKind::Cleanup { .. } => v,
-            fixed => unsafe { c_mut(Node::of(fixed, Kind::Instruction)) },
-        }
+        fn c_mut(node: Node, inst_stride: usize) -> View;
     }
 
     struct CompactLocals {

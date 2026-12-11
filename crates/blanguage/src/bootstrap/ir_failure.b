@@ -161,7 +161,7 @@ address failure_frame(address parent, address input, address state, u64 bytes, u
 }
 
 void finish_failure(FailureBlock block, Word test, LowerHost host) on cpu
-    requires nonzero(host.reg) requires nonzero(host.emit) requires nonzero(host.take)
+    requires nonzero(host.reg) requires nonzero(host.emit)
 {
     usize condition = test.value;
     if (test.present == 0) {
@@ -172,12 +172,12 @@ void finish_failure(FailureBlock block, Word test, LowerHost host) on cpu
         write_binary(block.scratch, condition, NATIVE_COMPARE, COMPARE_NOT_EQUAL, test.value, zero);
         host.emit(block.owner, block.output, block.scratch);
     }
-    write_branch(block.scratch, condition, NativeBlocks(block.yes, block.no, host.blocks_bytes, host.take));
+    write_branch(block.scratch, condition, block.yes, block.no);
     host.emit(block.owner, block.output, block.scratch);
 }
 
 void merge_failure(FailureBlock block, usize slot, usize error, LowerHost host) on cpu
-    requires nonzero(host.reg) requires nonzero(host.emit) requires nonzero(host.join) requires nonzero(host.take)
+    requires nonzero(host.reg) requires nonzero(host.emit) requires nonzero(host.join)
 {
     usize previous = host.reg(block.owner, NATIVE_U64);
     usize joined = host.reg(block.owner, NATIVE_U64);
@@ -194,14 +194,14 @@ void merge_failure(FailureBlock block, usize slot, usize error, LowerHost host) 
     host.emit(block.owner, block.joined, block.scratch);
     write_local(block.scratch, OP_STORE_LOCAL, slot, error);
     host.emit(block.owner, block.unjoined, block.scratch);
-    write_branch(block.scratch, present, NativeBlocks(block.joined, block.unjoined, host.blocks_bytes, host.take));
+    write_branch(block.scratch, present, block.joined, block.unjoined);
     host.emit(block.owner, block.yes, block.scratch);
 }
 
 struct PreparedCleanup { u64 error; u64 test; };
 
 PreparedCleanup prepare_cleanup(FailureBlock block, LowerNode node, LowerHost host) on cpu
-    requires nonzero(host.capture) requires nonzero(host.reg) requires nonzero(host.emit) requires nonzero(host.take)
+    requires nonzero(host.capture) requires nonzero(host.reg) requires nonzero(host.emit)
 {
     host.capture(block.owner, node.source, node.payload, 1);
     usize zero = host.reg(block.owner, NATIVE_U64);
@@ -211,7 +211,7 @@ PreparedCleanup prepare_cleanup(FailureBlock block, LowerNode node, LowerHost ho
     host.emit(block.owner, block.output, block.scratch);
     write_local(block.scratch, OP_STORE_LOCAL, node.slot, zero);
     host.emit(block.owner, block.output, block.scratch);
-    write_scope(block.scratch, node.first, host.take);
+    write_scope(block.scratch, node.first);
     host.emit(block.owner, block.output, block.scratch);
     write_local(block.scratch, OP_LOAD_LOCAL, error, node.slot);
     host.emit(block.owner, block.output, block.scratch);
@@ -223,7 +223,7 @@ PreparedCleanup prepare_cleanup(FailureBlock block, LowerNode node, LowerHost ho
 FailureAction lower_failure_site(address frame, FailureBlock block, LowerNode node, u32 operation, LowerHost host) on cpu
     requires nonzero(host.reg) requires nonzero(host.capture) requires nonzero(host.set_error)
     requires nonzero(host.original)
-    requires nonzero(host.emit) requires nonzero(host.take)
+    requires nonzero(host.emit)
     requires nonzero(host.replace)
     requires nonzero(host.join)
     requires nonzero(host.ir.inspect) requires nonzero(host.contains)
@@ -236,7 +236,7 @@ FailureAction lower_failure_site(address frame, FailureBlock block, LowerNode no
         if (!effect_body(node.body, host.known, host.ir, host.contains, 1)) {
             fold_empty_status(block, node, host);
             host.capture(block.owner, node.source, node.payload, 1);
-            write_scope(block.scratch, node.first, host.take);
+            write_scope(block.scratch, node.first);
             host.emit(block.owner, block.output, block.scratch);
             unsafe_position<FailureFrame>(frame).flags |= 1;
             return FailureAction(address(), address(), 0, 0, 0u64, 0u64);
@@ -287,7 +287,7 @@ extern "C" FailureAction run_failure_walk(inout address cursor, address input, L
     requires nonzero(open) requires nonzero(close) requires nonzero(lower.next)
     requires nonzero(lower.reg) requires nonzero(lower.capture) requires nonzero(lower.set_error)
     requires nonzero(lower.original)
-    requires nonzero(lower.emit) requires nonzero(lower.take)
+    requires nonzero(lower.emit)
     requires nonzero(lower.replace)
     requires nonzero(lower.join)
     requires nonzero(lower.ir.inspect) requires nonzero(lower.contains)

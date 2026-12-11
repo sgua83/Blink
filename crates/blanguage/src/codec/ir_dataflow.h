@@ -54,7 +54,13 @@ enum AtomicOperation:u32 {
     Min=6; Max=7; And=8; Or=9; Xor=10;
 };
 
-extern "C" View inspect_c_instruction(address kind,u8 float_preserve) on cpu;
+extern "C" View inspect_c_instruction(address kind,u8 float_preserve,usize inst_stride) on cpu;
+struct InstructionStorage { address first_code; address second_code; };
+extern "C" InstructionStorage instruction_storage(address instruction) on cpu;
+extern "C" Span native_list_span(address list,usize stride) on cpu;
+void write_division_result(address instruction,u32 retained,usize quotient,usize remainder) on cpu;
+address collective_payload(address instruction) on cpu;
+address loop_test_slot(address instruction) on cpu;
 extern "C" u32 atomic_effect(address operation) on cpu;
 extern "C" u32 atomic_order_from_name(address bytes,usize length) on cpu;
 
@@ -111,15 +117,9 @@ usize emit_comparison(NativeEmitter code,u8 comparison,usize left,usize right) o
     requires nonzero(code.reg) requires nonzero(code.emit);
 usize emit_select_word(NativeEmitter code,usize condition,usize yes,usize no) on cpu
     requires nonzero(code.reg) requires nonzero(code.emit);
-struct NativeBlocks {
-    address first;
-    address second;
-    usize bytes;
-    cfn<void,address,address> take;
-};
 void write_raise(address output,usize error) on cpu;
 void write_exit(address output) on cpu;
-void write_scope(address output,address body,cfn<void,address,address> take) on cpu requires nonzero(take);
+void write_scope(address output,address body) on cpu;
 void write_local(address output,u32 operation,usize first,usize second) on cpu;
 void write_constant(address output,usize dst,u8 scalar,u64 bits) on cpu;
 void write_cast(address output,usize dst,usize source) on cpu;
@@ -131,8 +131,8 @@ void write_register(address output,u32 tag,usize reg) on cpu;
 void write_uniform(address output,usize dst,u32 slot) on cpu;
 void write_bound_load(address output,usize dst,usize binding,usize index,u32 word) on cpu;
 void write_bound_store(address output,usize binding,usize index,u32 word,usize value) on cpu;
-extern "C" void write_branch(address output,usize test,NativeBlocks blocks) on cpu requires nonzero(blocks.take);
-void write_loop(address output,usize test,NativeBlocks blocks) on cpu requires nonzero(blocks.take);
+void write_branch(address output,usize test,address yes,address no) on cpu;
+void write_loop(address output,usize test,address condition,address body) on cpu;
 
 struct NativeOptionalReg { usize value; u32 present; };
 struct NativeList { address data; usize count; usize capacity; };

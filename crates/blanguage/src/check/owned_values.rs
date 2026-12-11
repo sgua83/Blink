@@ -32,10 +32,11 @@ enum VariantReleaseAction { Select, Drop, Rest, Complete }
 struct BranchCode {
     builder: *mut c_void,
     output: *mut c_void,
-    blocks: ir::dataflow::NativeBlocks,
+    yes: *mut InstList,
+    no: *mut InstList,
     condition: Reg,
     origin: *const Arc<GeneratedOrigin>,
-    swap: unsafe extern "C" fn(*mut c_void, *mut Vec<Inst>),
+    swap: unsafe extern "C" fn(*mut c_void, *mut InstList),
     emit: unsafe extern "C" fn(*mut c_void, *mut InstKind, *const Arc<GeneratedOrigin>),
 }
 
@@ -159,17 +160,14 @@ impl Builder<'_>{
         let mut constant: Option<Vec<Bits>> = None;
         let mut condition = 0;
         let mut origin = None;
-        let mut yes = Vec::<Inst>::new();
-        let mut outer = Vec::<Inst>::new();
+        let mut yes = InstList::default();
+        let mut outer = InstList::default();
         let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
         let world = self.world;
         loop {
             let code = BranchCode {
                 builder: std::ptr::from_mut(&mut *self).cast(), output: output.as_mut_ptr().cast(),
-                blocks: ir::dataflow::NativeBlocks {
-                    first: (&raw mut yes).cast(), second: (&raw mut outer).cast(),
-                    bytes: std::mem::size_of::<Vec<Inst>>(), take: ir::dataflow::take_block,
-                },
+                yes: &raw mut yes, no: &raw mut outer,
                 condition, origin: origin.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
                 swap: application::swap_drop_code, emit: application::emit_drop,
             };

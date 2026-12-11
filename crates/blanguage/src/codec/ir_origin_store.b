@@ -46,6 +46,100 @@ extern "C" void origin_rows_release(address rows, usize stride,
     unsafe_position<OriginRows>(rows) = OriginRows(address(), 0u64, 0u64);
 }
 
+extern "C" void origin_rows_append(address dst, address src, usize stride) on cpu
+    requires nonzero(stride) {
+    OriginRows source = unsafe_position<OriginRows>(src);
+    if (source.count == 0u64) { return; }
+    OriginRows target = unsafe_position<OriginRows>(dst);
+    if (target.count == 0u64) {
+        free_bytes(target.data);
+        unsafe_position<OriginRows>(dst) = source;
+        unsafe_position<OriginRows>(src) = OriginRows(address(), 0u64, 0u64);
+        return;
+    }
+    usize total = target.count + source.count;
+    if (total > target.capacity) {
+        usize next = target.capacity * 2u64;
+        if (next < total) { next = total; }
+        target.data = realloc_bytes(target.data, next * stride);
+        target.capacity = next;
+    }
+    copy_bytes(origin_slot(target.data, target.count * stride), source.data, source.count * stride);
+    target.count = total;
+    unsafe_position<OriginRows>(dst) = target;
+    free_bytes(source.data);
+    unsafe_position<OriginRows>(src) = OriginRows(address(), 0u64, 0u64);
+}
+
+extern "C" OriginRows origin_rows_split_off(address rows, usize at, usize stride) on cpu
+    requires nonzero(stride) {
+    OriginRows list = unsafe_position<OriginRows>(rows);
+    if (at >= list.count) { return OriginRows(address(), 0u64, 0u64); }
+    usize moved = list.count - at;
+    address copy = alloc_bytes(moved * stride);
+    copy_bytes(copy, origin_slot(list.data, at * stride), moved * stride);
+    unsafe_position<OriginRows>(rows).count = at;
+    return OriginRows(copy, moved, moved);
+}
+
+extern "C" void origin_rows_truncate(address rows, usize kept, usize stride,
+    cfn<void, address> drop_item) on cpu
+    requires nonzero(stride) requires nonzero(drop_item) {
+    OriginRows list = unsafe_position<OriginRows>(rows);
+    if (kept >= list.count) { return; }
+    usize index = kept;
+    while (index < list.count) {
+        drop_item(origin_slot(list.data, index * stride));
+        index += 1u64;
+    }
+    unsafe_position<OriginRows>(rows).count = kept;
+}
+
+extern "C" void origin_rows_discard_prefix(address rows, usize count, usize stride,
+    cfn<void, address> drop_item) on cpu
+    requires nonzero(stride) requires nonzero(drop_item) {
+    OriginRows list = unsafe_position<OriginRows>(rows);
+    usize dropped = count < list.count ? count : list.count;
+    if (dropped == 0u64) { return; }
+    usize index = 0u64;
+    while (index < dropped) {
+        drop_item(origin_slot(list.data, index * stride));
+        index += 1u64;
+    }
+    usize remaining = list.count - dropped;
+    if (remaining != 0u64) {
+        copy_bytes(list.data, origin_slot(list.data, dropped * stride), remaining * stride);
+    }
+    unsafe_position<OriginRows>(rows).count = remaining;
+}
+
+extern "C" OriginRows origin_rows_detach_prefix(address rows, usize prefix, usize stride) on cpu
+    requires nonzero(stride) {
+    OriginRows original = unsafe_position<OriginRows>(rows);
+    if (prefix == 0u64) {
+        unsafe_position<OriginRows>(rows) = OriginRows(address(), 0u64, 0u64);
+    } else {
+        address copy = alloc_bytes(prefix * stride);
+        copy_bytes(copy, original.data, prefix * stride);
+        unsafe_position<OriginRows>(rows) = OriginRows(copy, prefix, prefix);
+    }
+    return original;
+}
+
+extern "C" void origin_rows_free_buffer(address data) on cpu {
+    free_bytes(data);
+}
+
+extern "C" void origin_rows_take_all(address rows, usize stride, address out) on cpu
+    requires nonzero(stride) {
+    OriginRows list = unsafe_position<OriginRows>(rows);
+    if (list.count != 0u64) {
+        copy_bytes(out, list.data, list.count * stride);
+    }
+    free_bytes(list.data);
+    unsafe_position<OriginRows>(rows) = OriginRows(address(), 0u64, 0u64);
+}
+
 extern "C" void trim_origin_inputs(address origin, usize prefix,
     cfn<address, address, address> inspect,
     cfn<void, address> drop_input,

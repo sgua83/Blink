@@ -1286,9 +1286,9 @@ mod x64 {
             children: unsafe extern "C" fn(*mut Input<'_, '_>, *mut c_void, ReadChildren) -> Node,
             save: unsafe extern "C" fn(*mut Input<'_, '_>, *mut c_void),
             queued: unsafe extern "C" fn(*const c_void) -> Node,
-            emit: unsafe extern "C" fn(*mut Vec<Inst>, *mut c_void, bool),
-            append: unsafe extern "C" fn(*mut Input<'_, '_>, *mut Vec<Inst>, bool),
-            materialize_prefix: unsafe extern "C" fn(*mut Vec<Inst>, Span, usize),
+            emit: unsafe extern "C" fn(*mut InstList, *mut c_void, bool),
+            append: unsafe extern "C" fn(*mut Input<'_, '_>, *mut InstList, bool),
+            materialize_prefix: unsafe extern "C" fn(*mut InstList, Span, usize),
         }
 
         unsafe extern "C" {
@@ -1300,10 +1300,10 @@ mod x64 {
             fn place_read_children(context: *mut c_void, scratch: *mut c_void, children: ReadChildren,
                 output: ReadChildBlocks) -> bool;
             #[link_name = "bootstrap.ir_reads::place_reads"]
-            fn place_reads(input: *mut c_void, pending: *mut Vec<Inst>, original: Span,
+            fn place_reads(input: *mut c_void, pending: *mut InstList, original: Span,
                 writes: Span, phases: ReadPhases, host: Host) -> bool;
             #[link_name = "bootstrap.ir_reads::place_read_block"]
-            fn place_read_block(input: *mut c_void, pending: *mut Vec<Inst>, original: Span,
+            fn place_read_block(input: *mut c_void, pending: *mut InstList, original: Span,
                 scratch: *mut c_void, writes: Span, host: Host) -> bool;
         }
 
@@ -1320,15 +1320,11 @@ mod x64 {
             context: *mut c_void,
             blocks: Span,
             scratch: *mut InstKind,
-            block_bytes: usize,
+            inst_stride: usize,
             texture_bytes: usize,
-            register_bytes: usize,
             register: unsafe extern "C" fn(*mut c_void, Scalar),
-            emit: unsafe extern "C" fn(*mut c_void, *mut Vec<Inst>, *mut InstKind),
+            emit: unsafe extern "C" fn(*mut c_void, *mut InstList, *mut InstKind),
             texture: unsafe extern "C" fn(*mut c_void, *mut TextureSource),
-            copy_registers: unsafe extern "C" fn(*mut Vec<Reg>, *const Reg, usize),
-            append: unsafe extern "C" fn(*mut Vec<Inst>, *mut Vec<Inst>),
-            take: unsafe extern "C" fn(*mut c_void, *mut c_void),
         }
 
         struct SampleWriter<'a> {
@@ -1341,21 +1337,13 @@ mod x64 {
             unsafe { &mut *context.cast::<SampleWriter<'_>>() }.registers.push(scalar);
         }
 
-        unsafe extern "C" fn sample_emit(context: *mut c_void, output: *mut Vec<Inst>, raw: *mut InstKind) {
+        unsafe extern "C" fn sample_emit(context: *mut c_void, output: *mut InstList, raw: *mut InstKind) {
             let origin = &unsafe { &*context.cast::<SampleWriter<'_>>() }.origin;
             unsafe { &mut *output }.push(Inst::generated(unsafe { raw.read() }, origin.clone()));
         }
 
         unsafe extern "C" fn sample_texture(context: *mut c_void, output: *mut TextureSource) {
             unsafe { output.write((*context.cast::<SampleWriter<'_>>()).texture) };
-        }
-
-        unsafe extern "C" fn copy_registers(output: *mut Vec<Reg>, source: *const Reg, count: usize) {
-            unsafe { output.write(slice::from_raw_parts(source, count).to_vec()) };
-        }
-
-        unsafe extern "C" fn append_block(output: *mut Vec<Inst>, source: *mut Vec<Inst>) {
-            unsafe { &mut *output }.append(unsafe { &mut *source });
         }
 
         unsafe extern "C" fn sample(input: *mut Input<'_, '_>, view: dataflow::View) -> usize {
@@ -1367,7 +1355,7 @@ mod x64 {
                 reason: GenerationReason::CpuTextureSample,
                 trigger: Some(GenerationAnchor::CpuTextureSample { sample }),
             });
-            let mut blocks: [Vec<Inst>; 10] = std::array::from_fn(|_| Vec::new());
+            let mut blocks: [InstList; 10] = std::array::from_fn(|_| InstList::default());
             let registers = input.registers.to_mut();
             let first = registers.len();
             let mut writer = SampleWriter { registers, origin, texture };
@@ -1376,16 +1364,14 @@ mod x64 {
                 context: ptr::from_mut(&mut writer).cast(),
                 blocks: Span::mutable(&mut blocks),
                 scratch: instruction.as_mut_ptr(),
-                block_bytes: std::mem::size_of::<Vec<Inst>>(),
+                inst_stride: size_of::<Inst>(),
                 texture_bytes: std::mem::size_of::<TextureSource>(),
-                register_bytes: std::mem::size_of::<Vec<Reg>>(),
                 register: sample_register, emit: sample_emit, texture: sample_texture,
-                copy_registers, append: append_block, take: dataflow::take_block,
             };
             let count = unsafe { texture_sample_ir(view.second, view.a, view.first, first, host) };
             input.current = None;
             let [output, ..] = blocks;
-            input.expanded = output.into_iter();
+            input.expanded = output.into_vec().into_iter();
             count
         }
 
@@ -1401,12 +1387,10 @@ mod x64 {
         #[repr(C)]
         struct ReadChildBlocks {
             instruction: *mut InstKind,
-            first: *mut Vec<Inst>,
-            second: *mut Vec<Inst>,
-            bytes: usize,
-            take: unsafe extern "C" fn(*mut c_void, *mut c_void),
-            place: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, Span, *mut Vec<Inst>) -> bool,
-            materialize: unsafe extern "C" fn(*mut Vec<Inst>, Span),
+            first: *mut InstList,
+            second: *mut InstList,
+            place: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, Span, *mut InstList) -> bool,
+            materialize: unsafe extern "C" fn(*mut InstList, Span),
         }
 
         struct ReadChildState<'a, 'code> {
@@ -1416,20 +1400,20 @@ mod x64 {
         }
 
         unsafe extern "C" fn place_child(
-            context: *mut c_void, scratch: *mut c_void, offset: usize, original: Span, output: *mut Vec<Inst>,
+            context: *mut c_void, scratch: *mut c_void, offset: usize, original: Span, output: *mut InstList,
         ) -> bool {
             let state = unsafe { &mut *context.cast::<ReadChildState<'_, '_>>() };
             let code = match &mut state.original {
                 Cow::Borrowed(_) => Cow::Borrowed(unsafe { original.as_slice::<Inst>() }),
                 Cow::Owned(inst) => {
-                    let body = unsafe { &mut *ptr::from_mut(&mut inst.kind).byte_add(offset).cast::<Vec<Inst>>() };
-                    Cow::Owned(std::mem::take(body))
+                    let body = unsafe { &mut *ptr::from_mut(&mut inst.kind).byte_add(offset).cast::<InstList>() };
+                    Cow::Owned(std::mem::take(body).into_vec())
                 }
             };
             let placed = place_block(code, state.registers, state.writes, |input, pending, original, writes| unsafe {
                 place_read_block(input.cast(), pending, original, scratch, writes, HOST)
             });
-            if let Cow::Owned(code) = placed {
+            if let Some(code) = placed {
                 unsafe { *output = code };
                 true
             } else {
@@ -1437,7 +1421,7 @@ mod x64 {
             }
         }
 
-        unsafe extern "C" fn materialize_child(output: *mut Vec<Inst>, original: Span) {
+        unsafe extern "C" fn materialize_child(output: *mut InstList, original: Span) {
             unsafe { &mut *output }.extend_from_slice(unsafe { original.as_slice::<Inst>() });
         }
 
@@ -1448,12 +1432,11 @@ mod x64 {
                 registers: input.registers,
                 writes: input.writes,
             };
-            let mut first = Vec::new();
-            let mut second = Vec::new();
+            let mut first = InstList::default();
+            let mut second = InstList::default();
             let mut kind = std::mem::MaybeUninit::<InstKind>::uninit();
             let output = ReadChildBlocks {
                 instruction: kind.as_mut_ptr(), first: &mut first, second: &mut second,
-                bytes: size_of::<Vec<Inst>>(), take: dataflow::take_block,
                 place: place_child, materialize: materialize_child,
             };
             let changed = unsafe { place_read_children(ptr::from_mut(&mut state).cast(), scratch, view, output) };
@@ -1488,17 +1471,17 @@ mod x64 {
             Node::instruction(instruction)
         }
 
-        unsafe extern "C" fn emit(output: *mut Vec<Inst>, row: *mut c_void, owned: bool) {
+        unsafe extern "C" fn emit(output: *mut InstList, row: *mut c_void, owned: bool) {
             let instruction = unsafe { row.cast::<Cow<'_, Inst>>().read() };
             if owned { unsafe { &mut *output }.push(instruction.into_owned()); }
         }
 
-        unsafe extern "C" fn append(input: *mut Input<'_, '_>, output: *mut Vec<Inst>, owned: bool) {
+        unsafe extern "C" fn append(input: *mut Input<'_, '_>, output: *mut InstList, owned: bool) {
             let instruction = unsafe { (&mut *input).current.take().unwrap_unchecked() };
             if owned { unsafe { &mut *output }.push(instruction.into_owned()); }
         }
 
-        unsafe extern "C" fn materialize_prefix(output: *mut Vec<Inst>, original: Span, count: usize) {
+        unsafe extern "C" fn materialize_prefix(output: *mut InstList, original: Span, count: usize) {
             let prefix = &unsafe { original.as_slice::<Inst>() }[..count];
             unsafe { &mut *output }.extend_from_slice(prefix);
         }
@@ -1518,23 +1501,23 @@ mod x64 {
 
         pub(super) fn place<'code>(
             code: &'code [Inst], registers: &'code [Scalar], writes: &[usize],
-        ) -> (Cow<'code, [Inst]>, Cow<'code, [Scalar]>) {
+        ) -> (Option<InstList>, Cow<'code, [Scalar]>) {
             let mut registers = Cow::Borrowed(registers);
             let code = place_outer(Cow::Borrowed(code), &mut registers, writes, &mut []);
             (code, registers)
         }
 
         pub(super) fn place_phases(
-            code: &mut Vec<Inst>, registers: &mut Vec<Scalar>, writes: &[usize], phase_ends: &mut [usize],
+            code: &mut InstList, registers: &mut Vec<Scalar>, writes: &[usize], phase_ends: &mut [usize],
         ) {
             let mut scalars = Cow::Owned(std::mem::take(registers));
-            *code = place_outer(Cow::Owned(std::mem::take(code)), &mut scalars, writes, phase_ends).into_owned();
+            *code = place_outer(Cow::Owned(std::mem::take(code).into_vec()), &mut scalars, writes, phase_ends).unwrap_or_default();
             *registers = scalars.into_owned();
         }
 
         fn place_outer<'code>(
             code: Cow<'code, [Inst]>, registers: &mut Cow<'code, [Scalar]>, writes: &[usize], phase_ends: &mut [usize],
-        ) -> Cow<'code, [Inst]> {
+        ) -> Option<InstList> {
             let phases = ReadPhases {
                 ends: Span::mutable(phase_ends), instructions: code.len(), registers: registers.len(),
             };
@@ -1545,8 +1528,8 @@ mod x64 {
 
         fn place_block<'code>(
             code: Cow<'code, [Inst]>, registers: &mut Cow<'code, [Scalar]>, writes: &[usize],
-            schedule: impl FnOnce(*mut Input<'code, '_>, *mut Vec<Inst>, Span, Span) -> bool,
-        ) -> Cow<'code, [Inst]> {
+            schedule: impl FnOnce(*mut Input<'code, '_>, *mut InstList, Span, Span) -> bool,
+        ) -> Option<InstList> {
             let (remaining, original) = match code {
                 Cow::Borrowed(code) => (Remaining::Borrowed(code.iter()), Some(code)),
                 Cow::Owned(code) => (Remaining::Owned(code.into_iter()), None),
@@ -1554,14 +1537,9 @@ mod x64 {
             let mut input = Input {
                 remaining, current: None, expanded: Vec::new().into_iter(), registers, writes,
             };
-            let mut output = Vec::new();
+            let mut output = InstList::default();
             let source = original.map_or(Span::EMPTY, Span::slice);
-            if schedule(ptr::from_mut(&mut input), &mut output, source, Span::slice(writes)) {
-                Cow::Owned(output)
-            } else {
-                // An unchanged block has the same complete borrowed instruction sequence.
-                Cow::Borrowed(unsafe { original.unwrap_unchecked() })
-            }
+            schedule(ptr::from_mut(&mut input), &mut output, source, Span::slice(writes)).then_some(output)
         }
     }
 
@@ -1746,11 +1724,12 @@ mod x64 {
         retain_observations: bool,
     ) -> Result<NativeCode, &'static str> {
         let stage = &program.stages[index];
-        let (code, registers) = reads::place(&stage.code, &stage.registers, &stage.writes);
-        let tile_width = stage.tile_workgroup_width_for(&code);
+        let (placed, registers) = reads::place(&stage.code, &stage.registers, &stage.writes);
+        let code = placed.as_deref().unwrap_or(&stage.code);
+        let tile_width = stage.tile_workgroup_width_for(code);
         let tile_scope = tile_width.is_some();
         let workgroup = tile_width.unwrap_or(Stage::DEFAULT_WORKGROUP_WIDTH);
-        let phases = if tile_scope { TilePhases::from_code(&code) } else { TilePhases::empty() };
+        let phases = if tile_scope { TilePhases::from_code(code) } else { TilePhases::empty() };
         let mut live = PrivateSlots::default();
         let facts = TileFacts { registers: &registers, locals: &stage.locals, phases: &phases };
         let mut e = Emitter::entry(retain_observations, true, None, None, &program.textures, program.buffers.len());
@@ -1886,8 +1865,9 @@ mod x64 {
         instance: Option<&str>,
         retain_observations: bool,
     ) -> Result<NativeCode, &'static str> {
-        let (code, registers) = reads::place(&body.code, &body.registers, &[]);
-        let source = ValueSource { code: Span::slice(&code), registers: Span::slice(&registers),
+        let (placed, registers) = reads::place(&body.code, &body.registers, &[]);
+        let code = placed.as_deref().unwrap_or(&body.code);
+        let source = ValueSource { code: Span::slice(code), registers: Span::slice(&registers),
             locals: &body.locals, inputs: Span::slice(&body.inputs), outputs: Span::slice(&body.outputs),
             ir: dataflow::HOST, publish: publish_scalar, component_offsets: TUPLE_OFFSETS };
         let param_nodes: Vec<Node> = parameters.iter().map(|parameter| match &parameter.kind {
@@ -2012,11 +1992,11 @@ mod x64 {
 
     #[repr(C)]
     struct RangeBlocks {
-        body: *mut Vec<Inst>,
-        yes: *mut Vec<Inst>,
-        no: *mut Vec<Inst>,
-        project: *mut Vec<Inst>,
-        combine: *mut Vec<Inst>,
+        body: *mut InstList,
+        yes: *mut InstList,
+        no: *mut InstList,
+        project: *mut InstList,
+        combine: *mut InstList,
     }
 
     #[repr(C)]
@@ -2053,15 +2033,12 @@ mod x64 {
         reg: unsafe extern "C" fn(*mut c_void, RangeType, usize) -> Reg,
         local: unsafe extern "C" fn(*mut c_void, RangeType, usize),
         scratch: *mut InstKind,
-        block_bytes: usize,
-        emit: unsafe extern "C" fn(*mut Vec<Inst>, *mut InstKind),
-        move_block: unsafe extern "C" fn(*mut Vec<Inst>, *mut Vec<Inst>),
-        take: unsafe extern "C" fn(*mut c_void, *mut c_void),
-        size: unsafe extern "C" fn(*const Vec<Inst>) -> usize,
+        inst_stride: usize,
+        emit: unsafe extern "C" fn(*mut InstList, *mut InstKind),
     }
 
     struct RangeWriter<'a> {
-        code: *mut Vec<Inst>,
+        code: *mut InstList,
         writes: &'a [usize],
         registers: &'a mut Vec<Scalar>,
         locals: &'a mut std::collections::BTreeMap<usize, Ty>,
@@ -2090,12 +2067,8 @@ mod x64 {
         writer.locals.insert(end, layout);
     }
 
-    unsafe extern "C" fn range_emit(block: *mut Vec<Inst>, instruction: *mut InstKind) {
+    unsafe extern "C" fn range_emit(block: *mut InstList, instruction: *mut InstKind) {
         unsafe { &mut *block }.push(Inst::new(unsafe { instruction.read() }));
-    }
-
-    unsafe extern "C" fn range_size(block: *const Vec<Inst>) -> usize {
-        unsafe { &*block }.len()
     }
 
     unsafe extern "C" fn place_collective_reads(context: *mut c_void, ends: *mut [usize; 2]) -> Span {
@@ -2125,8 +2098,8 @@ mod x64 {
         let mut lowered = kernel.stage;
         let [_, mut project, mut combine] = kernel.parts;
 
-        let mut yes = Vec::new();
-        let mut no = Vec::new();
+        let mut yes = InstList::default();
+        let mut no = InstList::default();
         let mut live = PrivateSlots::default();
         let code = &raw mut lowered.code;
         let input = RangeInput {
@@ -2152,9 +2125,8 @@ mod x64 {
         let mut instruction = std::mem::MaybeUninit::<InstKind>::uninit();
         let host = RangeHost {
             ir: dataflow::HOST, reg: range_reg, local: range_local,
-            scratch: instruction.as_mut_ptr(), block_bytes: std::mem::size_of::<Vec<Inst>>(),
-            emit: range_emit, move_block: crate::optimize::move_code, take: dataflow::take_block,
-            size: range_size,
+            scratch: instruction.as_mut_ptr(), inst_stride: size_of::<Inst>(),
+            emit: range_emit,
         };
         unsafe {
             prepare_collective_body(collective.0.state, input, std::ptr::from_mut(&mut writer).cast(),

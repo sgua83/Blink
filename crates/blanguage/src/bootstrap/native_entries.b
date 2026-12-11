@@ -172,8 +172,7 @@ extern "C" void release_collective(address state) on cpu {
 extern "C" void prepare_collective_body(address state, CpuRangeInput input, address context,
     CpuRangeHost writer, address live, cfn<Span,address,address> place) on cpu
     requires nonzero(writer.ir.inspect) requires nonzero(writer.reg) requires nonzero(writer.local)
-    requires nonzero(writer.emit) requires nonzero(writer.move_block) requires nonzero(writer.take)
-    requires nonzero(writer.size) requires nonzero(place) {
+    requires nonzero(writer.emit) requires nonzero(writer.inst_stride) requires nonzero(place) {
     let plan = unsafe_position<CollectiveState>(state).plan;
     CpuRangeBody body = cpu_range_body(input, plan, context, writer, live);
     let code = place(context, address_of(body.ends[0]));

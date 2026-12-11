@@ -5,7 +5,7 @@ use super::*;
 use crate::ir::layout::ScalarCode;
 use std::{ffi::c_void, mem::size_of, ptr, slice};
 #[cfg(feature = "compiler")]
-use std::{mem::MaybeUninit, ops::Deref};
+use std::ops::Deref;
 
 #[derive(Clone, Copy)]
 #[repr(u32)]
@@ -146,7 +146,7 @@ pub(crate) fn result_origins<F: FnMut(Reg, ResultRole)>(value: &Inst, mut visit:
 
 unsafe extern "C" {
     #[link_name = "codec.ir_dataflow::inspect_c_instruction"]
-    fn inspect_c_instruction(kind: *const c_void, float_preserve: u8) -> View;
+    fn inspect_c_instruction(kind: *const c_void, float_preserve: u8, inst_stride: usize) -> View;
     #[link_name = "codec.ir_dataflow::inspect_c_node"]
     fn inspect_c_node(node: Node) -> View;
     #[link_name = "codec.ir_dataflow::inspect_c_storage_node"]
@@ -420,21 +420,16 @@ fn tile_view(tile: &Tile) -> View {
 }
 
 fn instruction(value: &Inst) -> View {
-    let mut view = View::tag(0);
     match &value.kind {
         InstKind::Call(call) => {
-            view.tag = 20; view.first = Span::slice(&call.values); view.second = Span::slice(call.error.as_slice()); view.left = Node::of(call, Kind::Call);
+            let mut view = View::tag(20);
+            view.first = Span::slice(&call.values); view.second = Span::slice(call.error.as_slice()); view.left = Node::of(call, Kind::Call);
             #[cfg(feature="compiler")]
-            {view.a = usize::from(matches!(&call.failure, Some(crate::check::FailureContinuation::Scope(_))));}
+            { view.a = usize::from(matches!(&call.failure, Some(crate::check::FailureContinuation::Scope(_)))); }
+            view
         }
-        InstKind::If { condition, yes, no } => { view.tag = 41; view.a = *condition; view.first = Span::slice(yes); view.second = Span::slice(no); }
-        InstKind::Loop { test, condition, body } => { view.tag = 42; view.a = *test; view.first = Span::slice(condition); view.second = Span::slice(body); }
-        InstKind::Scope(body) => { view.tag = 45; view.first = Span::slice(body); }
-        #[cfg(feature = "compiler")]
-        InstKind::Cleanup { body, failure, .. } => { view.tag = 48; view.first = Span::slice(body); view.a = usize::from(failure.is_some()); }
-        _ => return unsafe { inspect_c_instruction(ptr::from_ref(&value.kind).cast(), u8::from(value.float_preserve)) },
+        _ => unsafe { inspect_c_instruction(ptr::from_ref(&value.kind).cast(), u8::from(value.float_preserve), size_of::<Inst>()) },
     }
-    view
 }
 
 unsafe extern "C" {
@@ -674,38 +669,3 @@ mod compiler {
 
 #[cfg(feature = "compiler")]
 pub(crate) use compiler::*;
-
-#[cfg(feature = "compiler")]
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(crate) struct NativeBlocks {
-    pub(crate) first: *mut c_void,
-    pub(crate) second: *mut c_void,
-    pub(crate) bytes: usize,
-    pub(crate) take: unsafe extern "C" fn(*mut c_void, *mut c_void),
-}
-
-#[cfg(feature = "compiler")]
-pub(crate) unsafe extern "C" fn take_block(source: *mut c_void, output: *mut c_void) {
-    let code = std::mem::take(unsafe { &mut *source.cast::<Vec<Inst>>() });
-    unsafe { output.cast::<Vec<Inst>>().write(code) };
-}
-
-#[cfg(feature = "compiler")]
-unsafe extern "C" {
-    #[link_name = "codec.ir_dataflow::write_branch"]
-    fn write_branch(output: *mut c_void, condition: Reg, blocks: NativeBlocks);
-}
-
-#[cfg(feature = "compiler")]
-pub(crate) fn native_branch(condition: Reg, mut yes: Vec<Inst>, mut no: Vec<Inst>) -> InstKind {
-    let blocks = NativeBlocks {
-        first: (&raw mut yes).cast(), second: (&raw mut no).cast(),
-        bytes: size_of::<Vec<Inst>>(), take: take_block,
-    };
-    let mut instruction = MaybeUninit::<InstKind>::uninit();
-    unsafe {
-        write_branch(instruction.as_mut_ptr().cast(), condition, blocks);
-        instruction.assume_init()
-    }
-}

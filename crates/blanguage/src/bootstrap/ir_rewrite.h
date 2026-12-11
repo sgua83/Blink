@@ -36,6 +36,5 @@ void visit_addressable_locals(View value,Host host,address context,
 address rewrite_word_at(RewriteSpan span,usize index) on cpu;
 void rewrite_offsets(RewriteSpan code,RewriteHost host,RewriteOffsets offsets) on cpu requires nonzero(host.inspect);
 
-void write_division_result(address output,u32 retained,usize quotient,usize remainder) on cpu;
-extern "C" RewriteView inspect_c_mut(RewriteNode node) on cpu;
+extern "C" RewriteView inspect_c_mut(RewriteNode node,usize inst_stride) on cpu;
 
