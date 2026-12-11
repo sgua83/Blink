@@ -3919,12 +3919,27 @@ pub(crate) mod resources {
 
     pub(crate) mod residency {
         use super::super::NormalizeContract;
-        use super::{Input, OrderedIter, OrderedTree, OutputKind, Part, Requirements, read_requirements, write_requirements};
+        use super::{Input, OrderedIter, OrderedTree, OutputKind, PartRows, Requirements, read_requirements, write_requirements};
         use crate::{
             codec::{Encode, ReadStatus, contracts::{self, Address, Bytes, Native, Read, Slot, Write, read_proof, release_value}},
             compiled_facts::{ValueIdentity, contract::Normalizer, conditions::{Clause, Condition}},
         };
         use std::{cmp::Ordering, collections::BTreeMap, marker::PhantomData, mem::size_of, ptr, sync::Arc};
+
+        #[repr(C)]
+        pub(crate) struct ResidencyName { data: *mut u8, count: u64, capacity: u64 }
+        unsafe impl Send for ResidencyName {}
+        unsafe impl Sync for ResidencyName {}
+        const _: () = assert!(size_of::<ResidencyName>() == 24);
+
+        impl ResidencyName {
+            pub(crate) const fn empty() -> Self { Self { data: ptr::null_mut(), count: 0, capacity: 0 } }
+            pub(crate) fn as_bytes(&self) -> &[u8] {
+                if self.count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.data, self.count as usize) } }
+            }
+            pub(crate) fn as_str(&self) -> &str { unsafe { std::str::from_utf8_unchecked(self.as_bytes()) } }
+        }
+        impl Drop for ResidencyName { fn drop(&mut self) { unsafe { residency_name_drop(contracts::slot(self)) }; } }
 
         #[repr(C)]
         #[derive(Copy, Clone)]
@@ -3938,19 +3953,39 @@ pub(crate) mod resources {
             pub(crate) normalize: Option<unsafe extern "C" fn(Slot, Slot)>,
         }
 
-        unsafe extern "C" fn clone_output<R: Clone>(src: Address, dst: Slot) {
+        pub(crate) type ProofMapOps = OutputOps;
+
+        unsafe extern "C" fn clone_value<R: Clone>(src: Address, dst: Slot) {
             unsafe { dst.cast::<R>().write((&*src.cast::<R>()).clone()) };
         }
-        unsafe extern "C" fn compare_output<R: Ord>(a: Address, b: Address) -> i32 {
+        unsafe extern "C" fn compare_value<R: Ord>(a: Address, b: Address) -> i32 {
             match unsafe { (&*a.cast::<R>()).cmp(&*b.cast::<R>()) } {
                 Ordering::Less => -1, Ordering::Equal => 0, Ordering::Greater => 1,
             }
         }
-        unsafe extern "C" fn normalize_output<P: Clone + Encode + NormalizeContract>(normal: Slot, value: Slot) {
-            let normal = unsafe { &mut *normal.cast::<Normalizer>() };
-            let output = unsafe { &mut *value.cast::<Output<P>>() };
-            Arc::make_mut(&mut output.arguments).normalize_contract(normal);
-            for proof in output.bindings.values_mut() { proof.normalize_contract(normal); }
+        unsafe extern "C" fn compare_proof_bytes<P: Encode>(a: Address, b: Address) -> i32 {
+            match unsafe { (&*a.cast::<P>()).bytes().cmp(&(&*b.cast::<P>()).bytes()) } {
+                Ordering::Less => -1, Ordering::Equal => 0, Ordering::Greater => 1,
+            }
+        }
+        unsafe extern "C" fn normalize_value<T: NormalizeContract>(normal: Slot, value: Slot) {
+            unsafe { (&mut *value.cast::<T>()).normalize_contract(&mut *normal.cast::<Normalizer>()) };
+        }
+
+        pub(crate) unsafe extern "C" fn shared_args_tree<P>(slot: Address) -> Address {
+            ptr::from_ref(&**unsafe { &*slot.cast::<SharedArguments<P>>() }).cast()
+        }
+        pub(crate) unsafe extern "C" fn wrap_shared_args<P>(src: Slot, dst: Slot) {
+            unsafe { dst.cast::<SharedArguments<P>>().write(Arc::new(src.cast::<Arguments<P>>().read())) };
+        }
+        pub(crate) unsafe extern "C" fn clone_shared_args<P>(src: Address, dst: Slot) {
+            unsafe { dst.cast::<SharedArguments<P>>().write(Arc::clone(&*src.cast::<SharedArguments<P>>())) };
+        }
+        pub(crate) unsafe extern "C" fn drop_shared_args<P>(slot: Slot) {
+            unsafe { ptr::drop_in_place(slot.cast::<SharedArguments<P>>()) };
+        }
+        unsafe extern "C" fn make_mut_shared_args<P: Clone + Encode>(slot: Slot) -> Slot {
+            ptr::from_mut(Arc::make_mut(unsafe { &mut *slot.cast::<SharedArguments<P>>() })).cast()
         }
 
         impl OutputOps {
@@ -3958,18 +3993,97 @@ pub(crate) mod resources {
                 Self { size: size_of::<R>() as u64, clone: None, drop: Some(release_value::<R>), compare: None, write: None, read: None, normalize: None }
             }
             pub(crate) const fn for_compare<R: Ord>() -> Self {
-                Self { size: size_of::<R>() as u64, clone: None, drop: Some(release_value::<R>), compare: Some(compare_output::<R>), write: None, read: None, normalize: None }
+                Self { size: size_of::<R>() as u64, clone: None, drop: Some(release_value::<R>), compare: Some(compare_value::<R>), write: None, read: None, normalize: None }
             }
             pub(crate) const fn for_analysis<R: Clone + Ord>() -> Self {
-                Self { size: size_of::<R>() as u64, clone: Some(clone_output::<R>), drop: Some(release_value::<R>), compare: Some(compare_output::<R>), write: None, read: None, normalize: None }
+                Self { size: size_of::<R>() as u64, clone: Some(clone_value::<R>), drop: Some(release_value::<R>), compare: Some(compare_value::<R>), write: None, read: None, normalize: None }
             }
             pub(crate) const fn for_codec<R: Native + Ord>() -> Self {
-                Self { size: size_of::<R>() as u64, clone: None, drop: Some(release_value::<R>), compare: Some(compare_output::<R>), write: Some(contracts::write_value::<R>), read: Some(read_proof::<R>), normalize: None }
+                Self { size: size_of::<R>() as u64, clone: None, drop: Some(release_value::<R>), compare: Some(compare_value::<R>), write: Some(contracts::write_value::<R>), read: Some(read_proof::<R>), normalize: None }
             }
-            pub(crate) const fn for_normalize<P: Clone + Encode + NormalizeContract>() -> Self {
-                Self { size: size_of::<Output<P>>() as u64, clone: None, drop: Some(release_value::<Output<P>>), compare: Some(compare_output::<Output<P>>), write: None, read: None, normalize: Some(normalize_output::<P>) }
+            pub(crate) const fn for_normalize<R: Ord + NormalizeContract>() -> Self {
+                Self { size: size_of::<R>() as u64, clone: None, drop: Some(release_value::<R>), compare: Some(compare_value::<R>), write: None, read: None, normalize: Some(normalize_value::<R>) }
+            }
+            pub(crate) const fn for_clone<P: Clone>() -> Self {
+                Self { size: size_of::<P>() as u64, clone: Some(clone_value::<P>), drop: Some(release_value::<P>), compare: None, write: None, read: None, normalize: None }
+            }
+            pub(crate) const fn for_proof_analysis<P: Clone + Encode>() -> Self {
+                Self { size: size_of::<P>() as u64, clone: Some(clone_value::<P>), drop: Some(release_value::<P>), compare: Some(compare_proof_bytes::<P>), write: None, read: None, normalize: None }
+            }
+            pub(crate) const fn for_proof_compare<P: Encode>() -> Self {
+                Self { size: size_of::<P>() as u64, clone: None, drop: Some(release_value::<P>), compare: Some(compare_proof_bytes::<P>), write: None, read: None, normalize: None }
+            }
+            pub(crate) const fn for_proof_codec<P: Native + Encode>() -> Self {
+                Self { size: size_of::<P>() as u64, clone: None, drop: Some(release_value::<P>), compare: Some(compare_proof_bytes::<P>), write: Some(contracts::write_value::<P>), read: Some(read_proof::<P>), normalize: None }
+            }
+            pub(crate) const fn for_proof_normalize<P: NormalizeContract>() -> Self {
+                Self { size: size_of::<P>() as u64, clone: None, drop: Some(release_value::<P>), compare: None, write: None, read: None, normalize: Some(normalize_value::<P>) }
             }
         }
+
+        #[repr(C)]
+        struct ProofMapRow<P> { key: ValueIdentity, value: *mut P }
+        const _: () = assert!(size_of::<ProofMapRow<()>>() == 40);
+
+        #[repr(transparent)]
+        pub(crate) struct ProofMap<P> { tree: OrderedTree, _marker: PhantomData<P> }
+        unsafe impl<P: Send> Send for ProofMap<P> {}
+        unsafe impl<P: Sync> Sync for ProofMap<P> {}
+
+        impl<P> ProofMap<P> {
+            pub(crate) const fn new() -> Self { Self { tree: OrderedTree::empty(), _marker: PhantomData } }
+            pub(crate) fn get(&self, id: &ValueIdentity) -> Option<&P> {
+                let ptr = unsafe { proof_map_get(contracts::address(&self.tree), contracts::address(id)) };
+                (!ptr.is_null()).then(|| unsafe { &*ptr.cast::<P>() })
+            }
+            pub(crate) fn insert(&mut self, id: ValueIdentity, value: P) {
+                let value = std::mem::ManuallyDrop::new(value);
+                unsafe { proof_map_insert_move(contracts::slot(&mut self.tree), contracts::address(&id), ptr::from_ref(&*value).cast(), OutputOps::for_drop::<P>()) };
+            }
+            pub(crate) fn iter(&self) -> impl Iterator<Item = (&ValueIdentity, &P)> {
+                OrderedIter::<ProofMapRow<P>>::new(&self.tree).map(|row| (&row.key, unsafe { &*row.value }))
+            }
+            pub(crate) fn values(&self) -> impl Iterator<Item = &P> { self.iter().map(|(_, v)| v) }
+            pub(crate) fn from_btree(map: &BTreeMap<ValueIdentity, P>) -> Self where P: Clone {
+                map.iter().map(|(&id, v)| (id, v.clone())).collect()
+            }
+            pub(crate) fn to_btree(&self) -> BTreeMap<ValueIdentity, P> where P: Clone {
+                self.iter().map(|(&id, v)| (id, v.clone())).collect()
+            }
+        }
+        impl<P> Drop for ProofMap<P> {
+            fn drop(&mut self) { unsafe { proof_map_drop(contracts::slot(&mut self.tree), release_value::<P>) }; }
+        }
+        impl<P: Clone> Clone for ProofMap<P> {
+            fn clone(&self) -> Self {
+                let mut out = Self::new();
+                unsafe { proof_map_clone(contracts::address(&self.tree), contracts::slot(&mut out.tree), OutputOps::for_clone::<P>()) };
+                out
+            }
+        }
+        impl<P> FromIterator<(ValueIdentity, P)> for ProofMap<P> {
+            fn from_iter<T: IntoIterator<Item = (ValueIdentity, P)>>(iter: T) -> Self {
+                let mut out = Self::new();
+                for (k, v) in iter { out.insert(k, v); }
+                out
+            }
+        }
+        impl<P: NormalizeContract> NormalizeContract for ProofMap<P> {
+            fn normalize_contract(&mut self, normal: &mut Normalizer) {
+                unsafe { proof_map_normalize(contracts::slot(normal), contracts::slot(&mut self.tree), OutputOps::for_proof_normalize::<P>()) };
+            }
+        }
+        impl<P: Native + Encode> Native for ProofMap<P> {
+            fn empty() -> Self { Self::new() }
+            unsafe fn write(&self, output: Slot) {
+                unsafe { proof_map_write(contracts::address(&self.tree), output, OutputOps::for_proof_codec::<P>(), contracts::append) };
+            }
+            unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+                let (input, position) = unsafe { contracts::input(context) };
+                unsafe { proof_map_read(input, position, context, contracts::slot(&mut output.tree), OutputOps::for_proof_codec::<P>()) }
+            }
+        }
+        crate::codec::contracts::native_codecs!([(P: Native + Encode)], ProofMap<P>);
 
         #[repr(C)]
         struct OriginsNode { tag: u32, _pad: u32, origins: OrderedTree }
@@ -4041,13 +4155,12 @@ pub(crate) mod resources {
                     }
                 }
             }
-
         }
         impl<R> Default for Residency<R> { fn default() -> Self { unsafe { Self::from_raw(residency_unknown()) } } }
         impl<R> Drop for Residency<R> { fn drop(&mut self) { unsafe { residency_drop(self.node, release_value::<R>) }; } }
         impl<R: Clone + Ord> Clone for Residency<R> {
             fn clone(&self) -> Self {
-                unsafe { Self::from_raw(residency_clone(self.raw(), size_of::<R>() as u64, clone_output::<R>, compare_output::<R>)) }
+                unsafe { Self::from_raw(residency_clone(self.raw(), size_of::<R>() as u64, clone_value::<R>, compare_value::<R>)) }
             }
         }
         impl<R: Ord> PartialEq for Residency<R> { fn eq(&self, other: &Self) -> bool { self.cmp(other).is_eq() } }
@@ -4055,16 +4168,13 @@ pub(crate) mod resources {
         impl<R: Ord> PartialOrd for Residency<R> { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
         impl<R: Ord> Ord for Residency<R> {
             fn cmp(&self, other: &Self) -> Ordering {
-                unsafe { residency_compare(self.raw(), other.raw(), compare_output::<R>) }.cmp(&0)
+                unsafe { residency_compare(self.raw(), other.raw(), compare_value::<R>) }.cmp(&0)
             }
         }
 
         #[repr(C)]
         struct ArgumentRow<P> { key: Input, value: Residency<Output<P>> }
         const _: () = assert!(size_of::<ArgumentRow<()>>() == 40);
-
-        #[repr(C)]
-        pub(crate) struct ArgumentPrefix { pub(crate) residency: Address, pub(crate) fields: u64 }
 
         #[repr(transparent)]
         pub(crate) struct Arguments<P> { tree: OrderedTree, _marker: PhantomData<P> }
@@ -4073,21 +4183,14 @@ pub(crate) mod resources {
 
         impl<P> Arguments<P> {
             pub(crate) const fn new() -> Self { Self { tree: OrderedTree::empty(), _marker: PhantomData } }
-            pub(crate) fn len(&self) -> usize { self.tree.count as usize }
-            pub(crate) fn is_empty(&self) -> bool { self.tree.count == 0 }
+            pub(crate) fn is_empty(&self) -> bool { self.tree.is_empty() }
             pub(crate) fn insert(&mut self, input: Input, value: Residency<Output<P>>) {
                 unsafe { residency_arguments_insert(contracts::slot(&mut self.tree), contracts::address(&input), value.into_raw(), OutputOps::for_drop::<Output<P>>()) };
-            }
-
-            pub(crate) fn find_prefix(&self, input: &Input) -> Option<(&Residency<Output<P>>, usize)> {
-                let found = unsafe { residency_arguments_find_prefix(contracts::address(&self.tree), contracts::address(input)) };
-                (!found.residency.is_null()).then(|| (unsafe { &*found.residency.cast::<Residency<Output<P>>>() }, found.fields as usize))
             }
             pub(crate) fn iter(&self) -> impl Iterator<Item = (&Input, &Residency<Output<P>>)> {
                 OrderedIter::<ArgumentRow<P>>::new(&self.tree).map(|row| (&row.key, &row.value))
             }
             pub(crate) fn values(&self) -> impl Iterator<Item = &Residency<Output<P>>> { self.iter().map(|(_, value)| value) }
-
         }
         impl<P> Default for Arguments<P> { fn default() -> Self { Self::new() } }
         impl<P> Drop for Arguments<P> {
@@ -4118,41 +4221,83 @@ pub(crate) mod resources {
 
         pub(crate) type SharedArguments<Proof> = Arc<Arguments<Proof>>;
 
-        #[derive(Clone)]
+        #[repr(C)]
         pub(crate) struct Output<Proof> {
-            pub(crate) function: String,
+            pub(crate) function: ResidencyName,
             pub(crate) kind: OutputKind,
-            pub(crate) fields: Vec<Part>,
+            pub(crate) fields: PartRows,
             pub(crate) arguments: SharedArguments<Proof>,
-            pub(crate) bindings: BTreeMap<ValueIdentity, Proof>,
+            pub(crate) bindings: ProofMap<Proof>,
+        }
+        const _: () = assert!(size_of::<Output<()>>() == 104);
+
+        impl<Proof: Clone> Clone for Output<Proof> {
+            fn clone(&self) -> Self {
+                let mut out = std::mem::MaybeUninit::<Self>::uninit();
+                unsafe {
+                    residency_output_clone(contracts::address(self), out.as_mut_ptr().cast(),
+                        clone_shared_args::<Proof>, OutputOps::for_clone::<Proof>());
+                    out.assume_init()
+                }
+            }
         }
         impl<Proof: Encode> PartialEq for Output<Proof> { fn eq(&self, other: &Self) -> bool { self.cmp(other).is_eq() } }
         impl<Proof: Encode> Eq for Output<Proof> {}
         impl<Proof: Encode> PartialOrd for Output<Proof> { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
         impl<Proof: Encode> Ord for Output<Proof> {
             fn cmp(&self, other: &Self) -> Ordering {
-                (&self.function, &self.kind, &self.fields, &self.arguments)
-                    .cmp(&(&other.function, &other.kind, &other.fields, &other.arguments))
-                    .then_with(|| {
-                        self.bindings.iter().map(|(id, proof)| (*id, proof.bytes()))
-                            .cmp(other.bindings.iter().map(|(id, proof)| (*id, proof.bytes())))
-                    })
+                unsafe {
+                    residency_output_compare(contracts::address(self), contracts::address(other),
+                        shared_args_tree::<Proof>, OutputOps::for_compare::<Self>(), OutputOps::for_proof_compare::<Proof>())
+                }.cmp(&0)
             }
         }
+        impl<Proof: Clone + Encode + NormalizeContract> NormalizeContract for Output<Proof> {
+            fn normalize_contract(&mut self, normal: &mut Normalizer) {
+                unsafe {
+                    residency_output_normalize(contracts::slot(normal), contracts::slot(self),
+                        make_mut_shared_args::<Proof>, OutputOps::for_normalize::<Self>(), OutputOps::for_proof_normalize::<Proof>());
+                }
+            }
+        }
+        impl<Proof: Native + Encode + Clone> Native for Output<Proof> {
+            fn empty() -> Self {
+                Self { function: ResidencyName::empty(), kind: OutputKind::Returned, fields: PartRows::empty(), arguments: SharedArguments::empty(), bindings: ProofMap::new() }
+            }
+            unsafe fn write(&self, output: Slot) {
+                unsafe {
+                    residency_output_write(contracts::address(self), output, shared_args_tree::<Proof>,
+                        OutputOps::for_codec::<Self>(), OutputOps::for_proof_codec::<Proof>(), contracts::append);
+                }
+            }
+            unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+                let (input, position) = unsafe { contracts::input(context) };
+                let mut invalid_reference = 0u32;
+                let status = unsafe {
+                    residency_output_read(input, position, context, contracts::slot(output),
+                        wrap_shared_args::<Proof>, drop_shared_args::<Proof>,
+                        OutputOps::for_codec::<Self>(), OutputOps::for_proof_codec::<Proof>(), &mut invalid_reference)
+                };
+                if invalid_reference != 0 { return unsafe { crate::compiled_facts::conditions::invalid_reference(context) }; }
+                if status == ReadStatus::Success {
+                    if let Err(err) = std::str::from_utf8(output.function.as_bytes()) {
+                        return unsafe { crate::codec::types::reading::fail(context, err.into()) };
+                    }
+                }
+                status
+            }
+        }
+        crate::codec::contracts::native_codecs!([(Proof: Native + Encode + Clone)], Output<Proof>);
 
-        crate::codec::contracts::projected_record!(@ [(Proof: Native + Encode + Clone)], Output<Proof>,
-            "bootstrap.contract_value_codec::contract_write_task_completion", "bootstrap.contract_value_codec::contract_read_task_completion", {
-                function: String, kind: OutputKind, fields: Vec<Part>,
-                arguments: SharedArguments<Proof>, bindings: BTreeMap<ValueIdentity, Proof>,
-            }, {});
-
+        #[repr(C)]
         #[derive(Clone)]
         pub(crate) struct Call<Proof> {
             pub(crate) function: String,
             pub(crate) arguments: SharedArguments<Proof>,
-            pub(crate) bindings: BTreeMap<ValueIdentity, Proof>,
+            pub(crate) bindings: ProofMap<Proof>,
             pub(crate) path: Clause,
         }
+        const _: () = assert!(size_of::<Call<()>>() == 72);
 
         #[derive(Clone)]
         pub(crate) struct Contract<Proof> {
@@ -4165,12 +4310,12 @@ pub(crate) mod resources {
 
         impl<Proof: Clone + Encode + NormalizeContract> NormalizeContract for Arguments<Proof> {
             fn normalize_contract(&mut self, normal: &mut Normalizer) {
-                unsafe { residency_arguments_normalize(contracts::slot(normal), contracts::slot(&mut self.tree), OutputOps::for_normalize::<Proof>()) };
+                unsafe { residency_arguments_normalize(contracts::slot(normal), contracts::slot(&mut self.tree), OutputOps::for_normalize::<Output<Proof>>()) };
             }
         }
         impl<Proof: Clone + Encode + NormalizeContract> NormalizeContract for Residency<Output<Proof>> {
             fn normalize_contract(&mut self, normal: &mut Normalizer) {
-                unsafe { residency_normalize(contracts::slot(normal), &mut self.node, OutputOps::for_normalize::<Proof>()) };
+                unsafe { residency_normalize(contracts::slot(normal), &mut self.node, OutputOps::for_normalize::<Output<Proof>>()) };
             }
         }
         impl<Proof: Clone + Encode + NormalizeContract> NormalizeContract for Contract<Proof> {
@@ -4178,7 +4323,7 @@ pub(crate) mod resources {
                 unsafe { super::residency_requirements_normalize(contracts::slot(normal), contracts::slot(&mut self.required.0)) };
                 for call in &mut self.calls {
                     Arc::make_mut(&mut call.arguments).normalize_contract(normal);
-                    for proof in call.bindings.values_mut() { proof.normalize_contract(normal); }
+                    call.bindings.normalize_contract(normal);
                     unsafe { normalize_clause_slot(contracts::slot(normal), contracts::slot(&mut call.path)) };
                 }
             }
@@ -4238,14 +4383,14 @@ pub(crate) mod resources {
         crate::codec::contracts::native_codecs!([(Proof: Native + Encode + Clone)], Call<Proof>);
         impl<Proof: Native + Encode + Clone> Native for Call<Proof> {
             fn empty() -> Self {
-                Self { function: String::new(), arguments: SharedArguments::<Proof>::empty(), bindings: BTreeMap::new(), path: Clause::default() }
+                Self { function: String::new(), arguments: SharedArguments::<Proof>::empty(), bindings: ProofMap::new(), path: Clause::default() }
             }
             unsafe fn write(&self, output: Slot) {
                 unsafe {
                     write_call(output, contracts::address(&self.function), contracts::address(&self.arguments),
                         contracts::address(&self.bindings), contracts::address(&self.path),
                         contracts::write_value::<String>, contracts::write_value::<SharedArguments<Proof>>,
-                        contracts::write_value::<BTreeMap<ValueIdentity, Proof>>, contracts::append);
+                        contracts::write_value::<ProofMap<Proof>>, contracts::append);
                 }
             }
             unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
@@ -4256,7 +4401,7 @@ pub(crate) mod resources {
                         contracts::slot(&mut decoded.arguments), contracts::slot(&mut decoded.bindings),
                         contracts::slot(&mut decoded.path), contracts::read_value::<String>,
                         contracts::read_value::<SharedArguments<Proof>>,
-                        contracts::read_value::<BTreeMap<ValueIdentity, Proof>>, &mut invalid_reference)
+                        contracts::read_value::<ProofMap<Proof>>, &mut invalid_reference)
                 };
                 if invalid_reference != 0 { return unsafe { crate::compiled_facts::conditions::invalid_reference(context) }; }
                 if status == ReadStatus::Success { *output = decoded; }
@@ -4265,6 +4410,37 @@ pub(crate) mod resources {
         }
 
         unsafe extern "C" {
+            #[link_name = "bootstrap.residency_proof_map::residency_name_drop"]
+            fn residency_name_drop(name: Slot);
+            #[link_name = "bootstrap.residency_proof_map::proof_map_drop"]
+            fn proof_map_drop(tree: Slot, drop_val: unsafe extern "C" fn(Slot));
+            #[link_name = "bootstrap.residency_proof_map::proof_map_clone"]
+            fn proof_map_clone(src: Address, dst: Slot, ops: ProofMapOps);
+            #[link_name = "bootstrap.residency_proof_map::proof_map_get"]
+            fn proof_map_get(tree: Address, key: Address) -> Address;
+            #[link_name = "bootstrap.residency_proof_map::proof_map_insert_move"]
+            fn proof_map_insert_move(tree: Slot, key: Address, val_src: Address, ops: ProofMapOps);
+            #[link_name = "bootstrap.residency_proof_map::proof_map_normalize"]
+            fn proof_map_normalize(normal: Slot, tree: Slot, ops: ProofMapOps);
+            #[link_name = "bootstrap.residency_proof_map::proof_map_write"]
+            fn proof_map_write(tree: Address, output: Slot, ops: ProofMapOps, append: unsafe extern "C" fn(Slot, *const u8, usize));
+            #[link_name = "bootstrap.residency_proof_map::proof_map_read"]
+            fn proof_map_read(input: Bytes, position: *mut usize, context: Slot, tree: Slot, ops: ProofMapOps) -> ReadStatus;
+            #[link_name = "bootstrap.residency_proof_map::residency_output_clone"]
+            fn residency_output_clone(src: Address, dst: Slot, clone_shared_args: unsafe extern "C" fn(Address, Slot), proof_ops: ProofMapOps);
+            #[link_name = "bootstrap.residency_proof_map::residency_output_compare"]
+            fn residency_output_compare(left: Address, right: Address, shared_args_tree: unsafe extern "C" fn(Address) -> Address,
+                output_ops: OutputOps, proof_ops: ProofMapOps) -> i32;
+            #[link_name = "bootstrap.residency_proof_map::residency_output_normalize"]
+            fn residency_output_normalize(normal: Slot, out: Slot, make_mut_shared_args: unsafe extern "C" fn(Slot) -> Slot,
+                output_ops: OutputOps, proof_ops: ProofMapOps);
+            #[link_name = "bootstrap.residency_proof_map::residency_output_write"]
+            fn residency_output_write(out: Address, output: Slot, shared_args_tree: unsafe extern "C" fn(Address) -> Address,
+                output_ops: OutputOps, proof_ops: ProofMapOps, append: unsafe extern "C" fn(Slot, *const u8, usize));
+            #[link_name = "bootstrap.residency_proof_map::residency_output_read"]
+            fn residency_output_read(input: Bytes, position: *mut usize, context: Slot, out: Slot,
+                wrap_shared_args: unsafe extern "C" fn(Slot, Slot), drop_shared_args: unsafe extern "C" fn(Slot),
+                output_ops: OutputOps, proof_ops: ProofMapOps, invalid_reference: *mut u32) -> ReadStatus;
             #[link_name = "bootstrap.residency_store::residency_unknown"]
             fn residency_unknown() -> Slot;
             #[link_name = "bootstrap.residency_store::residency_concrete"]
@@ -4280,7 +4456,6 @@ pub(crate) mod resources {
                 cmp_output: unsafe extern "C" fn(Address, Address) -> i32) -> Slot;
             #[link_name = "bootstrap.residency_store::residency_compare"]
             fn residency_compare(left: Address, right: Address, cmp_output: unsafe extern "C" fn(Address, Address) -> i32) -> i32;
-
             #[link_name = "bootstrap.residency_store::residency_is_unbound"]
             fn residency_is_unbound(root: Address) -> u32;
             #[link_name = "bootstrap.residency_store::residency_write"]
@@ -4297,9 +4472,6 @@ pub(crate) mod resources {
             fn residency_arguments_compare(left: Address, right: Address, ops: OutputOps) -> i32;
             #[link_name = "bootstrap.residency_store::residency_arguments_insert"]
             fn residency_arguments_insert(tree: Slot, input: Address, residency_owned: Slot, ops: OutputOps);
-
-            #[link_name = "bootstrap.residency_store::residency_arguments_find_prefix"]
-            fn residency_arguments_find_prefix(tree: Address, input: Address) -> ArgumentPrefix;
             #[link_name = "bootstrap.residency_store::residency_arguments_write"]
             fn residency_arguments_write(tree: Address, output: Slot, ops: OutputOps, append: unsafe extern "C" fn(Slot, *const u8, usize));
             #[link_name = "bootstrap.residency_store::residency_arguments_read"]
@@ -4389,7 +4561,6 @@ pub(crate) mod resources {
         fn residency_parts_extend(rows: Slot, parts: Address, count: u64);
         #[link_name = "bootstrap.residency_input_store::residency_parts_truncate"]
         fn residency_parts_truncate(rows: Slot, count: u64);
-
         #[link_name = "bootstrap.residency_input_store::residency_parts_project"]
         fn residency_parts_project(parts: Address, count: u64, mode: u32, base: u64, output_rows: Slot) -> u64;
         #[link_name = "bootstrap.residency_input_store::residency_input_clone"]
@@ -4406,7 +4577,6 @@ pub(crate) mod resources {
         fn residency_requirements_drop(tree: Slot);
         #[link_name = "bootstrap.residency_requirements::residency_requirements_clone"]
         fn residency_requirements_clone(source: Address, output: Slot);
-
         #[link_name = "bootstrap.residency_requirements::residency_requirements_normalize"]
         fn residency_requirements_normalize(normal: Slot, tree: Slot);
         #[link_name = "bootstrap.residency_requirements::residency_requirements_write"]

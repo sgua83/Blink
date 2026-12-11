@@ -3,9 +3,6 @@ import bootstrap.residency_input_store;
 import bootstrap.residency_requirements;
 import bootstrap.residency_store;
 
-extern "C" void select_residency_input(address parts, u64 count, address output,
-    cfn<void,address,address,u64> emit) on cpu requires nonzero(emit);
-
 extern "C" address residency_under(address value, address path,
     ResidencyOutputOps ops, cfn<u32,address> possible) on cpu
     requires nonzero(ops.clone) requires nonzero(ops.drop) requires nonzero(ops.compare) requires nonzero(possible);
@@ -54,11 +51,12 @@ extern "C" void collect_residency_dependencies(address names, address cursor,
     usize residency_offset, usize elements_offset, usize output_fn_offset, usize output_args_offset,
     cfn<DependencyItem,address> next,
     cfn<void,address,address> insert,
+    cfn<void,address,address> insert_output,
     cfn<u32,address> maximum,
     cfn<AvailabilityNode,address> owned,
     cfn<address,address,u64> field,
     cfn<address,address> arguments_tree) on cpu
-    requires nonzero(next) requires nonzero(insert) requires nonzero(maximum)
+    requires nonzero(next) requires nonzero(insert) requires nonzero(insert_output) requires nonzero(maximum)
     requires nonzero(owned) requires nonzero(field) requires nonzero(arguments_tree);
 
 extern "C" void walk_resource_paths(address context, address value, u32 is_owned,
@@ -79,26 +77,10 @@ extern "C" u32 resolve_output_availability(address source, address value, usize 
     requires nonzero(owned) requires nonzero(present) requires nonzero(maximum)
     requires nonzero(field) requires nonzero(discard);
 
-extern "C" u32 bind_residency(address arguments, address value, u32 materialize, inout address result,
-    ResidencyOutputOps ops,
-    cfn<u32,address> possible,
-    cfn<u32,address,address,address> bind_input,
-    cfn<void,address,address,address> bind_output) on cpu
+extern "C" u32 residency_check_loop_edge(address local_req_tree, address eval_a, address eval_b, address path,
+    ResidencyOutputOps ops, cfn<u32,address> possible, cfn<u32,address> overlaps) on cpu
     requires nonzero(ops.clone) requires nonzero(ops.drop) requires nonzero(ops.compare)
-    requires nonzero(possible) requires nonzero(bind_input) requires nonzero(bind_output);
-
-extern "C" address check_loop_residency(address context, address outputs, address local_req_tree,
-    address uses, usize count, usize stride, usize payload_offset,
-    usize before_offset, usize after_offset, usize path_offset,
-    ResidencyOutputOps ops,
-    cfn<void,address> begin,
-    cfn<u32,address,address> collect,
-    cfn<u32,address> possible,
-    cfn<u32,address,address,address,address> evaluate,
-    cfn<u32,address> overlaps) on cpu
-    requires nonzero(ops.clone) requires nonzero(ops.drop) requires nonzero(ops.compare)
-    requires nonzero(begin) requires nonzero(collect) requires nonzero(possible)
-    requires nonzero(evaluate) requires nonzero(overlaps);
+    requires nonzero(possible) requires nonzero(overlaps);
 
 extern "C" u32 check_residency_query_value(address required_tree, address value, address path, address wanted,
     ResidencyTarget target, address deferred_slot,

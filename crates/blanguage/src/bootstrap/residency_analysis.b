@@ -44,20 +44,6 @@ void push_addr(inout Rows stack, address item) on cpu {
     stack.count += 1u64;
 }
 
-extern "C" void select_residency_input(address parts, u64 count, address output,
-    cfn<void,address,address,u64> emit) on cpu requires nonzero(emit) {
-    u64 index = count;
-    u64 ordinal = 0u64;
-    while (index != 0u64) {
-        index -= 1u64;
-        address part = unsafe_address(address_bits(parts) + index * size_of<ResidencyPart>());
-        if (unsafe_position<ResidencyInputPart>(part) != ResidencyInputPart::Field) {
-            emit(output, part, ordinal);
-            ordinal += 1u64;
-        }
-    }
-}
-
 void merge_residency_owned(inout address target, address incoming, ResidencyOutputOps ops, cfn<u32,address> possible) on cpu
     requires nonzero(ops.clone) requires nonzero(ops.drop) requires nonzero(ops.compare) requires nonzero(possible) {
     if (target == address()) {
@@ -507,120 +493,7 @@ extern "C" void visit_residency_inputs(address value, address context,
     if (stack.data != address()) { free_bytes(stack.data); }
 }
 
-// --- Bind & Inference & Loop Check ---
-
-extern "C" u32 bind_residency(address arguments, address value, u32 materialize, inout address result,
-    ResidencyOutputOps ops,
-    cfn<u32,address> possible,
-    cfn<u32,address,address,address> bind_input,
-    cfn<void,address,address,address> bind_output) on cpu
-    requires nonzero(ops.clone) requires nonzero(ops.drop) requires nonzero(ops.compare)
-    requires nonzero(possible) requires nonzero(bind_input) requires nonzero(bind_output) {
-    if (value == address()) { return 0; }
-    u64 stride = origin_row_stride();
-    if (!is_selected(value)) {
-        address tree = origins_tree(value);
-        u64 count = unsafe_position<OrderedTree>(tree).count;
-        if (count == 0u64) {
-            if (materialize != 0) {
-                residency_drop(result, ops.drop);
-                result = residency_unknown();
-            }
-            return 1;
-        }
-        FactCursor oc = ordered_tree_cursor(tree, stride);
-        if (materialize == 0 && count == 1u64) {
-            address entry = ordered_tree_step(tree, stride, address_of(oc), 0);
-            if (entry != address() && unsafe_position<ResidencyOriginPayload>(entry).tag == 2) {
-                ResidencyInput inp = unsafe_position<ResidencyOriginPayload>(entry).input;
-                address tmp = address();
-                u32 present = bind_input(arguments, address_of(inp), address_of(tmp));
-                residency_drop(tmp, ops.drop);
-                return present;
-            }
-            return 1;
-        }
-        address out_slot = alloc_bytes(size_of<address>());
-        unsafe_position<address>(out_slot) = result;
-        while (true) {
-            address entry = ordered_tree_step(tree, stride, address_of(oc), 0);
-            if (entry == address()) { break; }
-            let orig = unsafe_position<ResidencyOriginPayload>(entry);
-            if (orig.tag == 2) {
-                ResidencyInput inp = orig.input;
-                bind_input(arguments, address_of(inp), out_slot);
-            } else if (orig.tag == 3) {
-                bind_output(arguments, orig.output, out_slot);
-            } else {
-                ResidencyOriginTag ot = orig.tag == 0 ? ResidencyOriginTag::Cpu
-                    : (orig.tag == 1 ? ResidencyOriginTag::Gpu : ResidencyOriginTag::TaskTransfer);
-                address acc = unsafe_position<address>(out_slot);
-                merge_residency_owned(acc, residency_concrete(ot), ops, possible);
-                unsafe_position<address>(out_slot) = acc;
-            }
-        }
-        result = unsafe_position<address>(out_slot);
-        free_bytes(out_slot);
-        return u32(result != address());
-    }
-    address out_slot = alloc_bytes(size_of<address>());
-    unsafe_position<address>(out_slot) = materialize != 0 ? result : address();
-    Rows stack = empty_rows();
-    push_under(stack, UnderFrame(0, 0, value, address(), out_slot));
-    while (stack.count != 0u64) {
-        stack.count -= 1u64;
-        UnderFrame cur = unsafe_position<UnderFrame>(unsafe_address(address_bits(stack.data) + stack.count * size_of<UnderFrame>()));
-        if (cur.stage == 1) {
-            address box_mem = cur.b;
-            address yes_val = unsafe_position<address>(box_mem);
-            address no_val = unsafe_position<address>(unsafe_address(address_bits(box_mem) + 8u64));
-            unsafe_position<address>(cur.c) = build_residency_conditional(cur.a, yes_val, no_val, ops, possible);
-            residency_drop(no_val, ops.drop);
-            residency_drop(yes_val, ops.drop);
-            free_bytes(box_mem);
-        } else if (is_selected(cur.a)) {
-            let sel = unsafe_position<ResidencySelectedNode>(cur.a);
-            address box_mem = alloc_bytes(2u64 * size_of<address>());
-            unsafe_position<address>(box_mem) = address();
-            unsafe_position<address>(unsafe_address(address_bits(box_mem) + 8u64)) = address();
-            push_under(stack, UnderFrame(1, 0, selected_cond(cur.a), box_mem, cur.c));
-            push_under(stack, UnderFrame(0, 0, sel.no, address(), unsafe_address(address_bits(box_mem) + 8u64)));
-            push_under(stack, UnderFrame(0, 0, sel.yes, address(), box_mem));
-        } else if (is_origins(cur.a)) {
-            address tree = origins_tree(cur.a);
-            if (unsafe_position<OrderedTree>(tree).count == 0u64) {
-                residency_drop(unsafe_position<address>(cur.c), ops.drop);
-                unsafe_position<address>(cur.c) = residency_unknown();
-            } else {
-                FactCursor oc = ordered_tree_cursor(tree, stride);
-                while (true) {
-                    address entry = ordered_tree_step(tree, stride, address_of(oc), 0);
-                    if (entry == address()) { break; }
-                    let orig = unsafe_position<ResidencyOriginPayload>(entry);
-                    if (orig.tag == 2) {
-                        ResidencyInput inp = orig.input;
-                        bind_input(arguments, address_of(inp), cur.c);
-                    } else if (orig.tag == 3) {
-                        bind_output(arguments, orig.output, cur.c);
-                    } else {
-                        ResidencyOriginTag ot = orig.tag == 0 ? ResidencyOriginTag::Cpu
-                            : (orig.tag == 1 ? ResidencyOriginTag::Gpu : ResidencyOriginTag::TaskTransfer);
-                        address acc = unsafe_position<address>(cur.c);
-                        merge_residency_owned(acc, residency_concrete(ot), ops, possible);
-                        unsafe_position<address>(cur.c) = acc;
-                    }
-                }
-            }
-        }
-    }
-    if (stack.data != address()) { free_bytes(stack.data); }
-    address built = unsafe_position<address>(out_slot);
-    free_bytes(out_slot);
-    u32 bound = u32(built != address());
-    if (materialize != 0) { result = built; }
-    else { residency_drop(built, ops.drop); }
-    return bound;
-}
+// --- Inference & Loop Check ---
 
 extern "C" address infer_residency_uses(address outputs, address required_tree,
     address uses, usize count, usize stride,
@@ -765,65 +638,16 @@ address refine_loop_residency(address required_tree, address value, ResidencyOut
     return result;
 }
 
-extern "C" address check_loop_residency(address context, address outputs, address local_req_tree,
-    address uses, usize count, usize stride, usize payload_offset,
-    usize before_offset, usize after_offset, usize path_offset,
-    ResidencyOutputOps ops,
-    cfn<void,address> begin,
-    cfn<u32,address,address> collect,
-    cfn<u32,address> possible,
-    cfn<u32,address,address,address,address> evaluate,
-    cfn<u32,address> overlaps) on cpu
+extern "C" u32 residency_check_loop_edge(address local_req_tree, address eval_a, address eval_b, address path,
+    ResidencyOutputOps ops, cfn<u32,address> possible, cfn<u32,address> overlaps) on cpu
     requires nonzero(ops.clone) requires nonzero(ops.drop) requires nonzero(ops.compare)
-    requires nonzero(begin) requires nonzero(collect) requires nonzero(possible)
-    requires nonzero(evaluate) requires nonzero(overlaps) {
-    usize first = count;
-    usize index = 0u64;
-    while (index < count) {
-        address item = unsafe_address(address_bits(uses) + index * stride);
-        if (unsafe_position<u32>(item) == 1) { first = index; break; }
-        index += 1u64;
-    }
-    if (first == count) { return address(); }
-    begin(context);
-    index = first;
-    while (index < count) {
-        address item = unsafe_address(address_bits(uses) + index * stride);
-        if (unsafe_position<u32>(item) == 1 && collect(context, unsafe_address(address_bits(item) + payload_offset)) == 0) {
-            return address();
-        }
-        index += 1u64;
-    }
-    address eval_a = alloc_bytes(size_of<address>());
-    address eval_b = alloc_bytes(size_of<address>());
-    unsafe_position<address>(eval_a) = address();
-    unsafe_position<address>(eval_b) = address();
-    address failed = address();
-    index = first;
-    while (index < count) {
-        address item = unsafe_address(address_bits(uses) + index * stride);
-        if (unsafe_position<u32>(item) == 1) {
-            address edge = unsafe_address(address_bits(item) + payload_offset);
-            address before = unsafe_address(address_bits(edge) + before_offset);
-            address after = unsafe_address(address_bits(edge) + after_offset);
-            address path = unsafe_address(address_bits(edge) + path_offset);
-            u32 ok = 1;
-            if (evaluate(outputs, before, path, eval_a) != 0 && evaluate(outputs, after, path, eval_b) != 0) {
-                address ra = refine_loop_residency(local_req_tree, unsafe_position<address>(eval_a), ops, possible);
-                address rb = refine_loop_residency(local_req_tree, unsafe_position<address>(eval_b), ops, possible);
-                ok = compare_residency(ra, rb, path, 2, address(), ops, possible, overlaps);
-                residency_drop(rb, ops.drop);
-                residency_drop(ra, ops.drop);
-            }
-            if (ok == 0) { failed = edge; break; }
-        }
-        index += 1u64;
-    }
-    residency_drop(unsafe_position<address>(eval_b), ops.drop);
-    residency_drop(unsafe_position<address>(eval_a), ops.drop);
-    free_bytes(eval_b);
-    free_bytes(eval_a);
-    return failed;
+    requires nonzero(possible) requires nonzero(overlaps) {
+    address ra = refine_loop_residency(local_req_tree, eval_a, ops, possible);
+    address rb = refine_loop_residency(local_req_tree, eval_b, ops, possible);
+    u32 ok = compare_residency(ra, rb, path, 2, address(), ops, possible, overlaps);
+    residency_drop(rb, ops.drop);
+    residency_drop(ra, ops.drop);
+    return ok;
 }
 
 extern "C" u32 check_residency_query_value(address required_tree, address value, address path, address wanted,
@@ -911,11 +735,12 @@ extern "C" void collect_residency_dependencies(address names, address cursor,
     usize residency_offset, usize elements_offset, usize output_fn_offset, usize output_args_offset,
     cfn<DependencyItem,address> next,
     cfn<void,address,address> insert,
+    cfn<void,address,address> insert_output,
     cfn<u32,address> maximum,
     cfn<AvailabilityNode,address> owned,
     cfn<address,address,u64> field,
     cfn<address,address> arguments_tree) on cpu
-    requires nonzero(next) requires nonzero(insert) requires nonzero(maximum)
+    requires nonzero(next) requires nonzero(insert) requires nonzero(insert_output) requires nonzero(maximum)
     requires nonzero(owned) requires nonzero(field) requires nonzero(arguments_tree) {
     Rows res_work = empty_rows();
     Rows model_work = empty_rows();
@@ -957,7 +782,7 @@ extern "C" void collect_residency_dependencies(address names, address cursor,
         }
         item = next(cursor);
     }
-    drain_residency_deps(res_work, names, output_fn_offset, output_args_offset, insert, arguments_tree);
+    drain_residency_deps(res_work, names, output_fn_offset, output_args_offset, insert_output, arguments_tree);
     if (model_work.data != address()) { free_bytes(model_work.data); }
     if (res_work.data != address()) { free_bytes(res_work.data); }
 }
