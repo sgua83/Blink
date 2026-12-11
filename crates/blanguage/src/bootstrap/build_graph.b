@@ -1,6 +1,7 @@
 module bootstrap.build_graph;
 import blink.windows.memory;
 import bootstrap.build_schedule;
+import bootstrap.build_digest;
 import bootstrap.names;
 import bootstrap.ordered_tree;
 import blink.windows.path_core;
@@ -19,13 +20,255 @@ extern "C" BuiltArtifact build_artifact(address context,u32 replace,ArtifactProd
 const u64 OUT_OF_RANGE = 1u64;
 const u64 DEPENDENCY_CYCLE = 2u64;
 const u64 ENTRY_PROVIDER = 3u64;
-const u64 ERROR_NOT_ENOUGH_MEMORY = 8u64;
 const u64 DESTINATION_NAME = 4u64;
 const u64 DESTINATION_CONFLICT = 5u64;
 const u64 SYSTEM_ERROR = 6u64;
-const u64 HOST_ERROR = 7u64;
+const u64 PATH_NUL = 7u64;
+const u64 EMPTY_PATH = 8u64;
+const u64 ERROR_NOT_ENOUGH_MEMORY = 8u64;
 
+enum DestinationKind : u32 { Available=0; MissingName=1; Conflict=2; SystemError=3; };
+struct DestinationRegistration {
+    DestinationKind kind;
+    u32 status;
+    u64 first;
+    u32 exists;
+};
 struct DestinationEntry { UnitSpan directory; UnitSpan name; u32 case_sensitive; u64 unit; };
+
+address offset(address data,u64 bytes) on cpu {
+    return unsafe_address(address_bits(data)+bytes);
+}
+u64 word(address data,u64 index) on cpu {
+    return unsafe_position<u64>(offset(data,index*8u64));
+}
+void put_word(address data,u64 index,u64 value) on cpu {
+    unsafe_position<u64>(offset(data,index*8u64))=value;
+}
+
+struct ByteArena { address data; u64 count; u64 capacity; };
+struct ByteSpan { u64 off; u64 len; };
+
+bool arena_reserve(inout ByteArena buf, handle heap, u64 extra) on cpu {
+    if (extra > 0xffffffffffffffffu64 - buf.count) { return false; }
+    u64 needed = buf.count + extra;
+    if (needed <= buf.capacity) { return true; }
+    u64 cap = buf.capacity == 0u64 ? 512u64 : buf.capacity;
+    while (cap < needed) {
+        if (cap > 0x7fffffffffffffffu64) { return false; }
+        cap = cap * 2u64;
+    }
+    address next = buf.data == address()
+        ? HeapAlloc(heap, 0, cap)
+        : HeapReAlloc(heap, 0, buf.data, cap);
+    if (next == address()) { return false; }
+    buf.data = next;
+    buf.capacity = cap;
+    return true;
+}
+
+bool arena_push_bytes(inout ByteArena buf, handle heap, address src, u64 len) on cpu {
+    if (len == 0u64) { return true; }
+    if (!arena_reserve(buf, heap, len)) { return false; }
+    RtlMoveMemory(offset(buf.data, buf.count), src, len);
+    buf.count += len;
+    return true;
+}
+
+bool arena_push_byte(inout ByteArena buf, handle heap, u8 value) on cpu {
+    if (!arena_reserve(buf, heap, 1u64)) { return false; }
+    unsafe_position<u8>(offset(buf.data, buf.count)) = value;
+    buf.count += 1u64;
+    return true;
+}
+
+bool arena_push_u64(inout ByteArena buf, handle heap, u64 value) on cpu {
+    array<u8,24> digits = array<u8,24>(u8(0));
+    u32 pos = 24;
+    u64 v = value;
+    if (v == 0u64) {
+        pos = 23;
+        digits[23] = u8(48);
+    } else {
+        while (v != 0u64 && pos > 0) {
+            pos -= 1;
+            if (pos < 24) {
+                digits[pos] = u8(48u64 + (v % 10u64));
+            }
+            v = v / 10u64;
+        }
+    }
+    return arena_push_bytes(buf, heap, offset(address_of(digits[0]), u64(pos)), u64(24 - pos));
+}
+
+// Decodes WTF-8 bytes into a newly heap-allocated NUL-terminated UTF-16 buffer.
+// Sets has_nul=1 on embedded NUL; returns address() on error or OOM.
+struct DecodedUtf16 { address data; u64 units; u32 status; };
+const u32 DECODE_OK = 0;
+const u32 DECODE_NUL = 1;
+const u32 DECODE_OOM = 2;
+
+DecodedUtf16 decode_wtf8_to_utf16(NameBytes src, handle heap) on cpu {
+    address out = HeapAlloc(heap, 0, (src.length + 1u64) * 2u64);
+    if (out == address()) { return DecodedUtf16(address(), 0u64, DECODE_OOM); }
+    u64 i = 0u64;
+    u64 n = 0u64;
+    while (i < src.length) {
+        u32 b0 = u32(unsafe_position<u8>(offset(src.bytes, i)));
+        if (b0 == 0) {
+            HeapFree(heap, 0, out);
+            return DecodedUtf16(address(), 0u64, DECODE_NUL);
+        }
+        if (b0 < 128) {
+            unsafe_position<u16>(offset(out, n * 2u64)) = u16(b0);
+            n += 1u64;
+            i += 1u64;
+        } else if ((b0 & 224) == 192 && i + 1u64 < src.length) {
+            u32 b1 = u32(unsafe_position<u8>(offset(src.bytes, i + 1u64)));
+            u32 cp = ((b0 & 31) << 6) | (b1 & 63);
+            unsafe_position<u16>(offset(out, n * 2u64)) = u16(cp);
+            n += 1u64;
+            i += 2u64;
+        } else if ((b0 & 240) == 224 && i + 2u64 < src.length) {
+            u32 b1 = u32(unsafe_position<u8>(offset(src.bytes, i + 1u64)));
+            u32 b2 = u32(unsafe_position<u8>(offset(src.bytes, i + 2u64)));
+            u32 cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63);
+            unsafe_position<u16>(offset(out, n * 2u64)) = u16(cp);
+            n += 1u64;
+            i += 3u64;
+        } else if ((b0 & 248) == 240 && i + 3u64 < src.length) {
+            u32 b1 = u32(unsafe_position<u8>(offset(src.bytes, i + 1u64)));
+            u32 b2 = u32(unsafe_position<u8>(offset(src.bytes, i + 2u64)));
+            u32 b3 = u32(unsafe_position<u8>(offset(src.bytes, i + 3u64)));
+            u32 cp = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63);
+            u32 v = cp - 65536;
+            unsafe_position<u16>(offset(out, n * 2u64)) = u16(55296 | (v >> 10));
+            unsafe_position<u16>(offset(out, (n + 1u64) * 2u64)) = u16(56320 | (v & 1023));
+            n += 2u64;
+            i += 4u64;
+        } else {
+            unsafe_position<u16>(offset(out, n * 2u64)) = u16(65533);
+            n += 1u64;
+            i += 1u64;
+        }
+    }
+    unsafe_position<u16>(offset(out, n * 2u64)) = u16(0);
+    return DecodedUtf16(out, n, DECODE_OK);
+}
+
+bool append_utf16_as_wtf8(inout ByteArena buf, handle heap, address units_ptr, u64 units_len, bool lossy, write ByteSpan out_span) on cpu {
+    u64 start = buf.count;
+    if (!arena_reserve(buf, heap, units_len * 3u64)) {
+        out_span = ByteSpan(start, 0u64);
+        return false;
+    }
+    u64 i = 0u64;
+    while (i < units_len) {
+        u32 u = u32(unsafe_position<u16>(offset(units_ptr, i * 2u64)));
+        if (u < 128) {
+            unsafe_position<u8>(offset(buf.data, buf.count)) = u8(u);
+            buf.count += 1u64;
+            i += 1u64;
+        } else if (u < 2048) {
+            unsafe_position<u8>(offset(buf.data, buf.count)) = u8(192 | (u >> 6));
+            unsafe_position<u8>(offset(buf.data, buf.count + 1u64)) = u8(128 | (u & 63));
+            buf.count += 2u64;
+            i += 1u64;
+        } else if (u >= 55296 && u <= 56319 && i + 1u64 < units_len) {
+            u32 u2 = u32(unsafe_position<u16>(offset(units_ptr, (i + 1u64) * 2u64)));
+            if (u2 >= 56320 && u2 <= 57343) {
+                u32 cp = 65536 + ((u - 55296) << 10) + (u2 - 56320);
+                unsafe_position<u8>(offset(buf.data, buf.count)) = u8(240 | (cp >> 18));
+                unsafe_position<u8>(offset(buf.data, buf.count + 1u64)) = u8(128 | ((cp >> 12) & 63));
+                unsafe_position<u8>(offset(buf.data, buf.count + 2u64)) = u8(128 | ((cp >> 6) & 63));
+                unsafe_position<u8>(offset(buf.data, buf.count + 3u64)) = u8(128 | (cp & 63));
+                buf.count += 4u64;
+                i += 2u64;
+            } else {
+                u32 code = lossy ? 65533 : u;
+                unsafe_position<u8>(offset(buf.data, buf.count)) = u8(224 | (code >> 12));
+                unsafe_position<u8>(offset(buf.data, buf.count + 1u64)) = u8(128 | ((code >> 6) & 63));
+                unsafe_position<u8>(offset(buf.data, buf.count + 2u64)) = u8(128 | (code & 63));
+                buf.count += 3u64;
+                i += 1u64;
+            }
+        } else if (u >= 55296 && u <= 57343) {
+            u32 code = lossy ? 65533 : u;
+            unsafe_position<u8>(offset(buf.data, buf.count)) = u8(224 | (code >> 12));
+            unsafe_position<u8>(offset(buf.data, buf.count + 1u64)) = u8(128 | ((code >> 6) & 63));
+            unsafe_position<u8>(offset(buf.data, buf.count + 2u64)) = u8(128 | (code & 63));
+            buf.count += 3u64;
+            i += 1u64;
+        } else {
+            unsafe_position<u8>(offset(buf.data, buf.count)) = u8(224 | (u >> 12));
+            unsafe_position<u8>(offset(buf.data, buf.count + 1u64)) = u8(128 | ((u >> 6) & 63));
+            unsafe_position<u8>(offset(buf.data, buf.count + 2u64)) = u8(128 | (u & 63));
+            buf.count += 3u64;
+            i += 1u64;
+        }
+    }
+    out_span = ByteSpan(start, buf.count - start);
+    return true;
+}
+
+bool append_wtf8_lossy(inout ByteArena buf, handle heap, NameBytes src) on cpu {
+    u64 i = 0u64;
+    while (i < src.length) {
+        u32 b0 = u32(unsafe_position<u8>(offset(src.bytes, i)));
+        if (b0 < 128) {
+            if (!arena_push_byte(buf, heap, u8(b0))) { return false; }
+            i += 1u64;
+        } else if ((b0 & 224) == 192 && i + 1u64 < src.length) {
+            if (!arena_push_bytes(buf, heap, offset(src.bytes, i), 2u64)) { return false; }
+            i += 2u64;
+        } else if ((b0 & 240) == 224 && i + 2u64 < src.length) {
+            u32 b1 = u32(unsafe_position<u8>(offset(src.bytes, i + 1u64)));
+            u32 b2 = u32(unsafe_position<u8>(offset(src.bytes, i + 2u64)));
+            u32 cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63);
+            if (cp >= 55296 && cp <= 57343) {
+                array<u8,3> repl = array<u8,3>(u8(239), u8(191), u8(189));
+                if (!arena_push_bytes(buf, heap, address_of(repl[0]), 3u64)) { return false; }
+            } else {
+                if (!arena_push_bytes(buf, heap, offset(src.bytes, i), 3u64)) { return false; }
+            }
+            i += 3u64;
+        } else if ((b0 & 248) == 240 && i + 3u64 < src.length) {
+            if (!arena_push_bytes(buf, heap, offset(src.bytes, i), 4u64)) { return false; }
+            i += 4u64;
+        } else {
+            array<u8,3> repl = array<u8,3>(u8(239), u8(191), u8(189));
+            if (!arena_push_bytes(buf, heap, address_of(repl[0]), 3u64)) { return false; }
+            i += 1u64;
+        }
+    }
+    return true;
+}
+
+u16 hex_nibble_u16(u32 v) on cpu {
+    return u16(v < 10 ? 48 + v : 87 + v);
+}
+
+void write_entry_image_u16(NameBytes source, NameBytes root, NameBytes entry, NameBytes target, address out69) on cpu {
+    DigestState state = sha256_start();
+    digest_field(state, DigestField(source.bytes, source.length));
+    digest_field(state, DigestField(root.bytes, root.length));
+    digest_field(state, DigestField(entry.bytes, entry.length));
+    digest_field(state, DigestField(target.bytes, target.length));
+    array<u8,32> digest = array<u8,32>(u8(0));
+    sha256_finish(state, address_of(digest[0]));
+    u32 i = 0;
+    while (i < 32) {
+        u32 b = u32(digest[i]);
+        unsafe_position<u16>(offset(out69, (u64(i) * 2u64) * 2u64)) = hex_nibble_u16(b >> 4);
+        unsafe_position<u16>(offset(out69, (u64(i) * 2u64 + 1u64) * 2u64)) = hex_nibble_u16(b & 15);
+        i += 1;
+    }
+    unsafe_position<u16>(offset(out69, 64u64 * 2u64)) = u16(46);
+    unsafe_position<u16>(offset(out69, 65u64 * 2u64)) = u16(98);
+    unsafe_position<u16>(offset(out69, 66u64 * 2u64)) = u16(108);
+    unsafe_position<u16>(offset(out69, 67u64 * 2u64)) = u16(98);
+    unsafe_position<u16>(offset(out69, 68u64 * 2u64)) = u16(105);
+}
 
 u64 destination_stride() on cpu {
     return size_of<OrderedNode>()+size_of<DestinationEntry>();
@@ -103,9 +346,15 @@ bool separate_preparation(GraphUnitKind kind) on cpu {
 struct GraphRange { u64 start; u64 count; };
 struct GraphSource { address rows; u64 row_count; address edges; u64 edge_count; };
 struct GraphStorage { address providers; address captures; address contracts; address interfaces; address queue; };
+struct PreparedSpan { ByteSpan path; ByteSpan root; ByteSpan artifact; u32 replace_existing; u32 reserved; GraphUnitKind kind; };
+struct PreparedUnit { NameBytes path; NameBytes root; NameBytes artifact; u32 replace_existing; u32 reserved; GraphUnitKind kind; };
 struct GraphPlan {
     address ids; u64 count; GraphStorage storage;
-    u64 units; u64 jobs; u64 entries; u64 externals; u64 status; u64 unit; u64 detail;
+    address arena_data;
+    address prepared_units;
+    address capture_tasks;
+    address capture_providers;
+    u64 units; u64 jobs; u64 entries; u64 externals;
 };
 struct GraphUnit { GraphRange dependencies; GraphUnitKind kind; };
 struct GraphInput { address units; address edges; u64 count; };
@@ -115,15 +364,6 @@ struct Scratch { address states; address order; address visits; address seen; };
 struct Providers { address ids; u64 count; u64 capacity; };
 struct PlanStatus { u64 status; u64 unit; };
 
-address offset(address data,u64 bytes) on cpu {
-    return unsafe_address(address_bits(data)+bytes);
-}
-u64 word(address data,u64 index) on cpu {
-    return unsafe_position<u64>(offset(data,index*8u64));
-}
-void put_word(address data,u64 index,u64 value) on cpu {
-    unsafe_position<u64>(offset(data,index*8u64))=value;
-}
 GraphUnit unit_at(GraphInput input,u64 index) on cpu {
     return unsafe_position<GraphUnit>(offset(input.units,index*size_of<GraphUnit>()));
 }
@@ -139,14 +379,14 @@ GraphRange range_at(address rows,u64 index) on cpu {
 void put_range(address rows,u64 index,GraphRange range) on cpu {
     unsafe_position<GraphRange>(offset(rows,index*size_of<GraphRange>()))=range;
 }
-struct EntryKey { CapturePath location; GraphRange providers; u64 unit; };
+struct EntryKey { NameBytes path; NameBytes root; GraphRange providers; u64 unit; };
 EntryKey entry_key(address entries,u64 index) on cpu {
     return unsafe_position<EntryKey>(offset(entries,index*size_of<EntryKey>()));
 }
 i32 compare_entries(EntryKey first,EntryKey second,address ids) on cpu {
-    i32 path=compare_name(first.location.path,second.location.path);
+    i32 path=compare_name(first.path,second.path);
     if (path!=i32(0)) { return path; }
-    i32 root=compare_name(first.location.root,second.location.root);
+    i32 root=compare_name(first.root,second.root);
     if (root!=i32(0)) { return root; }
     if (first.providers.count!=second.providers.count) {
         return first.providers.count<second.providers.count ? i32(-1) : i32(1);
@@ -169,7 +409,7 @@ extern "C" bool entry_before(address left,address right,address context) on cpu 
     return order==i32(0) ? first.unit<second.unit : order<i32(0);
 }
 
-void capture_owners(GraphPlan graph,address entry_keys,address entries) on cpu {
+void capture_owners(GraphPlan graph,address entries) on cpu {
     address indices=graph.storage.captures;
     u64 index=0u64;
     while (index<graph.units) { put_word(indices,index,graph.units); index+=1u64; }
@@ -177,10 +417,10 @@ void capture_owners(GraphPlan graph,address entry_keys,address entries) on cpu {
     u64 unit=0u64;
     u64 at=0u64;
     while (unit<graph.units && at<graph.entries) {
-        CapturePath loc=unsafe_position<CapturePath>(offset(entry_keys,unit*size_of<CapturePath>()));
-        if (address_bits(loc.path.bytes)!=0u64) {
+        PreparedUnit pu=unsafe_position<PreparedUnit>(offset(graph.prepared_units,unit*size_of<PreparedUnit>()));
+        if (entry_kind(pu.kind)) {
             address row=offset(entries,at*size_of<EntryKey>());
-            unsafe_position<EntryKey>(row)=EntryKey(loc,range_at(graph.storage.providers,unit),unit);
+            unsafe_position<EntryKey>(row)=EntryKey(pu.path,pu.root,range_at(graph.storage.providers,unit),unit);
             put_word(order,at,at);
             at+=1u64;
         }
@@ -226,15 +466,20 @@ void fill_unit_providers(GraphPlan graph,address provider_names,GraphRange provi
     }
 }
 
-extern "C" CapturePlan plan_captures(address plan,address entry_keys,address provider_names) on cpu {
+extern "C" CaptureTasks plan_captures(address plan,address provider_names) on cpu {
     GraphPlan graph=unsafe_position<GraphPlan>(plan);
+    handle heap=GetProcessHeap();
+    if (graph.capture_tasks!=address()) { HeapFree(heap,0,graph.capture_tasks); graph.capture_tasks=address(); }
+    if (graph.capture_providers!=address()) { HeapFree(heap,0,graph.capture_providers); graph.capture_providers=address(); }
     address indices=graph.storage.captures;
     bool grouped=graph.entries>1u64;
-    handle heap=GetProcessHeap();
     if (grouped) {
         address entries=HeapAlloc(heap,0,graph.entries*(size_of<EntryKey>()+8u64));
-        if (address_bits(entries)==0u64) { return CapturePlan(address(),0u64,address(),0u64,i32(ERROR_NOT_ENOUGH_MEMORY)); }
-        capture_owners(graph,entry_keys,entries);
+        if (address_bits(entries)==0u64) {
+            unsafe_position<GraphPlan>(plan)=graph;
+            return CaptureTasks(address(),0u64,i32(ERROR_NOT_ENOUGH_MEMORY));
+        }
+        capture_owners(graph,entries);
         HeapFree(heap,0,entries);
     }
     u64 task_count=0u64;
@@ -250,12 +495,14 @@ extern "C" CapturePlan plan_captures(address plan,address entry_keys,address pro
     }
     address tasks=task_count==0u64 ? address() : HeapAlloc(heap,0,task_count*size_of<CaptureTask>());
     if (task_count!=0u64 && tasks==address()) {
-        return CapturePlan(address(),0u64,address(),0u64,i32(ERROR_NOT_ENOUGH_MEMORY));
+        unsafe_position<GraphPlan>(plan)=graph;
+        return CaptureTasks(address(),0u64,i32(ERROR_NOT_ENOUGH_MEMORY));
     }
     address rows=total_providers==0u64 ? address() : HeapAlloc(heap,0,total_providers*size_of<ProviderName>());
     if (total_providers!=0u64 && rows==address()) {
         if (tasks!=address()) { HeapFree(heap,0,tasks); }
-        return CapturePlan(address(),0u64,address(),0u64,i32(ERROR_NOT_ENOUGH_MEMORY));
+        unsafe_position<GraphPlan>(plan)=graph;
+        return CaptureTasks(address(),0u64,i32(ERROR_NOT_ENOUGH_MEMORY));
     }
     // The earliest original unit fills its snapshot index before borrowers.
     u64 task_cursor=0u64;
@@ -267,25 +514,25 @@ extern "C" CapturePlan plan_captures(address plan,address entry_keys,address pro
             put_word(indices,unit,word(indices,source_unit));
         } else {
             GraphRange providers=range_at(graph.storage.providers,unit);
+            address row_ptr=address();
             if (providers.count!=0u64) {
-                fill_unit_providers(graph,provider_names,providers,offset(rows,row_cursor*size_of<ProviderName>()));
+                row_ptr=offset(rows,row_cursor*size_of<ProviderName>());
+                fill_unit_providers(graph,provider_names,providers,row_ptr);
             }
             unsafe_position<CaptureTask>(offset(tasks,task_cursor*size_of<CaptureTask>()))=
-                CaptureTask(unit,row_cursor,providers.count,u32(source_unit==unit));
+                CaptureTask(unit,GraphProviderNames(row_ptr,providers.count,graph.ids),u32(source_unit==unit));
             put_word(indices,unit,task_cursor);
             row_cursor+=providers.count;
             task_cursor+=1u64;
         }
         unit+=1u64;
     }
-    return CapturePlan(tasks,task_count,rows,total_providers,i32(0));
+    graph.capture_tasks=tasks;
+    graph.capture_providers=rows;
+    unsafe_position<GraphPlan>(plan)=graph;
+    return CaptureTasks(tasks,task_count,i32(0));
 }
 
-extern "C" void release_capture_plan(CapturePlan plan) on cpu {
-    handle heap=GetProcessHeap();
-    if (plan.tasks!=address()) { HeapFree(heap,0,plan.tasks); }
-    if (plan.providers!=address()) { HeapFree(heap,0,plan.providers); }
-}
 Visit visit_at(address visits,u64 index) on cpu {
     return unsafe_position<Visit>(offset(visits,index*size_of<Visit>()));
 }
@@ -293,8 +540,69 @@ void put_visit(address visits,u64 index,Visit visit) on cpu {
     unsafe_position<Visit>(offset(visits,index*size_of<Visit>()))=visit;
 }
 
-GraphPlanHandle failure(u64 status,u64 unit) on cpu {
-    return GraphPlanHandle(address(),address(),0u64,0u64,0u64,status,unit,0u64);
+GraphPlanHandle fail_system(u64 os_code) on cpu {
+    return GraphPlanHandle(address(),address(),0u64,0u64,0u64,SYSTEM_ERROR,os_code,address(),0u64);
+}
+
+GraphPlanHandle fail_message(u64 status, ByteArena msg, handle heap) on cpu {
+    if (msg.data == address() && msg.count != 0u64) { return fail_system(ERROR_NOT_ENOUGH_MEMORY); }
+    return GraphPlanHandle(address(),address(),0u64,0u64,0u64,status,0u64,msg.data,msg.count);
+}
+
+GraphPlanHandle fail_literal(u64 status, address text, u64 len, handle heap) on cpu {
+    ByteArena msg = ByteArena(address(), 0u64, 0u64);
+    if (!arena_push_bytes(msg, heap, text, len)) {
+        if (msg.data != address()) { HeapFree(heap, 0, msg.data); }
+        return fail_system(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    return fail_message(status, msg, heap);
+}
+
+GraphPlanHandle fail_order(PlanStatus order, address raw_units, handle heap) on cpu {
+    ByteArena msg = ByteArena(address(), 0u64, 0u64);
+    bool ok = true;
+    if (order.status == OUT_OF_RANGE) {
+        array<u8,27> p = "构建单元引用越界：";
+        ok = arena_push_bytes(msg, heap, address_of(p[0]), 27u64) && arena_push_u64(msg, heap, order.unit);
+    } else if (order.status == DEPENDENCY_CYCLE) {
+        array<u8,33> p = "构建依赖形成循环：单元";
+        array<u8,1> sp = " ";
+        GraphUnitInput u = unsafe_position<GraphUnitInput>(offset(raw_units, order.unit * size_of<GraphUnitInput>()));
+        ok = arena_push_bytes(msg, heap, address_of(p[0]), 33u64)
+            && arena_push_u64(msg, heap, order.unit)
+            && arena_push_bytes(msg, heap, address_of(sp[0]), 1u64)
+            && append_wtf8_lossy(msg, heap, u.path);
+    } else {
+        array<u8,6> p1 = "单元";
+        array<u8,19> p2 = "不提供COFF对象";
+        ok = arena_push_bytes(msg, heap, address_of(p1[0]), 6u64)
+            && arena_push_u64(msg, heap, order.unit)
+            && arena_push_bytes(msg, heap, address_of(p2[0]), 19u64);
+    }
+    if (!ok) {
+        if (msg.data != address()) { HeapFree(heap, 0, msg.data); }
+        return fail_system(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    return fail_message(order.status, msg, heap);
+}
+
+GraphPlanHandle fail_conflict(u64 first, u64 second, address art_u16, u64 art_len, handle heap) on cpu {
+    ByteArena msg = ByteArena(address(), 0u64, 0u64);
+    array<u8,16> p1 = "构建图单元 ";
+    array<u8,5> p2 = " 与 ";
+    array<u8,28> p3 = " 使用同一产物路径：";
+    ByteSpan unused = ByteSpan(0u64, 0u64);
+    bool ok = arena_push_bytes(msg, heap, address_of(p1[0]), 16u64)
+        && arena_push_u64(msg, heap, first)
+        && arena_push_bytes(msg, heap, address_of(p2[0]), 5u64)
+        && arena_push_u64(msg, heap, second)
+        && arena_push_bytes(msg, heap, address_of(p3[0]), 28u64)
+        && append_utf16_as_wtf8(msg, heap, art_u16, art_len, true, unused);
+    if (!ok) {
+        if (msg.data != address()) { HeapFree(heap, 0, msg.data); }
+        return fail_system(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    return fail_message(DESTINATION_CONFLICT, msg, heap);
 }
 
 void release_allocation(handle heap,address data) on cpu {
@@ -322,7 +630,7 @@ GraphShape read_dependencies(GraphSource source,GraphInput input,GraphStorage ou
     u64 entries=0u64;
     u64 modules=0u64;
     while (unit<source.row_count) {
-        GraphRow row=unsafe_position<GraphRow>(offset(source.rows,unit*size_of<GraphRow>()));
+        GraphUnitInput row=unsafe_position<GraphUnitInput>(offset(source.rows,unit*size_of<GraphUnitInput>()));
         entries+=u64(entry_kind(row.kind));
         BuildWork output_kind=BuildWork::Object;
         u64 contract=unit;
@@ -562,19 +870,169 @@ void release_plan_buffers(address ids,GraphStorage storage) on cpu {
     release_allocation(heap,storage.providers);
 }
 
+// Prepares all unit canonical paths, entry artifact paths, and destination registrations
+// directly into the pure-B arena. Returns status==0 on success or an error handle.
+GraphPlanHandle prepare_all_units(
+    address raw_units, u64 count, handle heap,
+    inout ByteArena arena, write address out_prepared
+) on cpu {
+    out_prepared = address();
+    address spans = HeapAlloc(heap, 0, count * size_of<PreparedSpan>());
+    if (spans == address()) { return fail_system(ERROR_NOT_ENOUGH_MEMORY); }
+    OrderedTree destinations = OrderedTree(address(), 0u64, 0u64, 0u64);
+    array<u8,44> nul_msg = "strings passed to WinAPI cannot contain NULs";
+    array<u8,34> empty_msg = "cannot make an empty path absolute";
+    array<u8,27> missing_msg = "产物路径缺少文件名";
+    u16 h_unit = u16(104);
+    u16 b_unit = u16(98);
+
+    u64 u = 0u64;
+    GraphPlanHandle err = GraphPlanHandle(address(), address(), 0u64, 0u64, 0u64, 0u64, 0u64, address(), 0u64);
+    while (u < count) {
+        GraphUnitInput raw = unsafe_position<GraphUnitInput>(offset(raw_units, u * size_of<GraphUnitInput>()));
+
+        // 1. Canonicalize header path and restore original extension (default .b)
+        DecodedUtf16 p16 = decode_wtf8_to_utf16(raw.path, heap);
+        if (p16.status == DECODE_NUL) { err = fail_literal(PATH_NUL, address_of(nul_msg[0]), 44u64, heap); break; }
+        if (p16.status != DECODE_OK) { err = fail_system(ERROR_NOT_ENOUGH_MEMORY); break; }
+        NativePath h_path = extend_owned_path(UnitSpan(p16.data, p16.units), UnitSpan(address_of(h_unit), 1u64));
+        if (h_path.status != 0) {
+            HeapFree(heap, 0, p16.data);
+            err = fail_system(u64(h_path.status));
+            break;
+        }
+        NativePath canon_h = canonicalize_path(h_path.name, h_path.units, address(), 0);
+        release_native_path(h_path);
+        if (canon_h.status != 0) {
+            HeapFree(heap, 0, p16.data);
+            err = fail_system(u64(canon_h.status));
+            break;
+        }
+        UnitSpan ext = file_extension(UnitSpan(p16.data, p16.units));
+        if (ext.length == 0u64) { ext = UnitSpan(address_of(b_unit), 1u64); }
+        NativePath canon_p = extend_owned_path(UnitSpan(canon_h.name, canon_h.units), ext);
+        release_native_path(canon_h);
+        HeapFree(heap, 0, p16.data);
+        if (canon_p.status != 0) {
+            err = fail_system(u64(canon_p.status));
+            break;
+        }
+        ByteSpan path_span = ByteSpan(0u64, 0u64);
+        bool ok_p = append_utf16_as_wtf8(arena, heap, canon_p.name, canon_p.units, false, path_span);
+        release_native_path(canon_p);
+        if (!ok_p) { err = fail_system(ERROR_NOT_ENOUGH_MEMORY); break; }
+
+        // 2. Canonicalize root
+        DecodedUtf16 r16 = decode_wtf8_to_utf16(raw.root, heap);
+        if (r16.status == DECODE_NUL) { err = fail_literal(PATH_NUL, address_of(nul_msg[0]), 44u64, heap); break; }
+        if (r16.status != DECODE_OK) { err = fail_system(ERROR_NOT_ENOUGH_MEMORY); break; }
+        NativePath canon_r = canonicalize_path(r16.data, r16.units, address(), 0);
+        HeapFree(heap, 0, r16.data);
+        if (canon_r.status != 0) { err = fail_system(u64(canon_r.status)); break; }
+        ByteSpan root_span = ByteSpan(0u64, 0u64);
+        bool ok_r = append_utf16_as_wtf8(arena, heap, canon_r.name, canon_r.units, false, root_span);
+        release_native_path(canon_r);
+        if (!ok_r) { err = fail_system(ERROR_NOT_ENOUGH_MEMORY); break; }
+
+        // 3. Resolve absolute output (and join <sha256>.blbi for entry units)
+        if (raw.output.length == 0u64) { err = fail_literal(EMPTY_PATH, address_of(empty_msg[0]), 34u64, heap); break; }
+        DecodedUtf16 o16 = decode_wtf8_to_utf16(raw.output, heap);
+        if (o16.status == DECODE_NUL) { err = fail_literal(PATH_NUL, address_of(nul_msg[0]), 44u64, heap); break; }
+        if (o16.status != DECODE_OK) { err = fail_system(ERROR_NOT_ENOUGH_MEMORY); break; }
+        NativePath abs_o = absolute_path(o16.data, o16.units);
+        if (abs_o.status != 0) {
+            HeapFree(heap, 0, o16.data);
+            err = fail_system(u64(abs_o.status));
+            break;
+        }
+        NativePath art_np = abs_o;
+        bool hold_o16 = true;
+        if (entry_kind(raw.kind)) {
+            array<u16,69> img_name = array<u16,69>(u16(0));
+            NameBytes cp_view = NameBytes(offset(arena.data, path_span.off), path_span.len);
+            NameBytes cr_view = NameBytes(offset(arena.data, root_span.off), root_span.len);
+            write_entry_image_u16(cp_view, cr_view, raw.entry, raw.target, address_of(img_name[0]));
+            art_np = join_owned_path(UnitSpan(abs_o.name, abs_o.units), UnitSpan(address_of(img_name[0]), 69u64));
+            release_native_path(abs_o);
+            HeapFree(heap, 0, o16.data);
+            hold_o16 = false;
+            if (art_np.status != 0) { err = fail_system(u64(art_np.status)); break; }
+        }
+        ByteSpan art_span = ByteSpan(0u64, 0u64);
+        bool ok_a = append_utf16_as_wtf8(arena, heap, art_np.name, art_np.units, false, art_span);
+        if (!ok_a) {
+            release_native_path(art_np);
+            if (hold_o16) { HeapFree(heap, 0, o16.data); }
+            err = fail_system(ERROR_NOT_ENOUGH_MEMORY);
+            break;
+        }
+
+        // 4. Register destination directly on live UTF-16 NativePath
+        u32 replace = 1;
+        if (count > 1u64) {
+            DestinationRegistration reg = register_destination(address_of(destinations), art_np.name, art_np.units, u);
+            if (reg.kind != DestinationKind::Available) {
+                if (reg.kind == DestinationKind::MissingName) {
+                    err = fail_literal(DESTINATION_NAME, address_of(missing_msg[0]), 27u64, heap);
+                } else if (reg.kind == DestinationKind::Conflict) {
+                    err = fail_conflict(reg.first, u, art_np.name, art_np.units, heap);
+                } else {
+                    err = fail_system(u64(reg.status));
+                }
+                release_native_path(art_np);
+                if (hold_o16) { HeapFree(heap, 0, o16.data); }
+                break;
+            }
+            replace = u32(reg.exists != 0);
+        }
+        release_native_path(art_np);
+        if (hold_o16) { HeapFree(heap, 0, o16.data); }
+
+        unsafe_position<PreparedSpan>(offset(spans, u * size_of<PreparedSpan>())) =
+            PreparedSpan(path_span, root_span, art_span, replace, 0, raw.kind);
+        u += 1u64;
+    }
+    release_destinations(address_of(destinations));
+    if (err.status != 0u64) {
+        HeapFree(heap, 0, spans);
+        return err;
+    }
+
+    // Arena is now frozen; materialize PreparedUnit views.
+    address units_mem = HeapAlloc(heap, 0, count * size_of<PreparedUnit>());
+    if (units_mem == address()) {
+        HeapFree(heap, 0, spans);
+        return fail_system(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    u = 0u64;
+    while (u < count) {
+        PreparedSpan sp = unsafe_position<PreparedSpan>(offset(spans, u * size_of<PreparedSpan>()));
+        unsafe_position<PreparedUnit>(offset(units_mem, u * size_of<PreparedUnit>())) = PreparedUnit(
+            NameBytes(offset(arena.data, sp.path.off), sp.path.len),
+            NameBytes(offset(arena.data, sp.root.off), sp.root.len),
+            NameBytes(offset(arena.data, sp.artifact.off), sp.artifact.len),
+            sp.replace_existing, 0, sp.kind
+        );
+        u += 1u64;
+    }
+    HeapFree(heap, 0, spans);
+    out_prepared = units_mem;
+    return err;
+}
+
 extern "C" GraphPlanHandle plan_graph(address rows,u64 row_count,address edges,u64 edge_count,u32 device) on cpu {
     GraphSource source=GraphSource(rows,row_count,edges,edge_count);
     u64 modules=0u64;
     u64 unit=0u64;
     while (unit<source.row_count) {
-        GraphRow row=unsafe_position<GraphRow>(offset(source.rows,unit*size_of<GraphRow>()));
+        GraphUnitInput row=unsafe_position<GraphUnitInput>(offset(source.rows,unit*size_of<GraphUnitInput>()));
         modules+=u64(separate_preparation(row.kind))+u64(row.kind==GraphUnitKind::Module);
         unit+=1u64;
     }
     handle heap=GetProcessHeap();
     u64 jobs=source.row_count+modules;
     GraphStorage output=allocate_storage(source.row_count,jobs,heap,device);
-    if (output.providers==address()) { return failure(ERROR_NOT_ENOUGH_MEMORY,0u64); }
+    if (output.providers==address()) { return fail_system(ERROR_NOT_ENOUGH_MEMORY); }
 
     u64 stride=source.row_count*8u64;
     u64 unit_bytes=source.row_count*size_of<GraphUnit>();
@@ -583,7 +1041,7 @@ extern "C" GraphPlanHandle plan_graph(address rows,u64 row_count,address edges,u
     address memory=HeapAlloc(heap,8,scratch+unit_bytes+edge_bytes+source.edge_count*8u64);
     if (memory==address()) {
         release_plan_buffers(address(),output);
-        return failure(ERROR_NOT_ENOUGH_MEMORY,0u64);
+        return fail_system(ERROR_NOT_ENOUGH_MEMORY);
     }
     address external_order=offset(memory,scratch+unit_bytes+edge_bytes);
     GraphInput input=GraphInput(offset(memory,scratch),offset(memory,scratch+unit_bytes),source.row_count);
@@ -593,7 +1051,7 @@ extern "C" GraphPlanHandle plan_graph(address rows,u64 row_count,address edges,u
     if (order.status!=0u64) {
         HeapFree(heap,0,memory);
         release_plan_buffers(address(),output);
-        return failure(order.status,order.unit);
+        return fail_order(order,rows,heap);
     }
 
     Providers providers=Providers(address(),0u64,0u64);
@@ -604,63 +1062,61 @@ extern "C" GraphPlanHandle plan_graph(address rows,u64 row_count,address edges,u
             write_schedule(input,output,work,providers,source.edge_count,modules)) {
             HeapFree(heap,0,work.seen);
             HeapFree(heap,0,memory);
+            ByteArena arena=ByteArena(address(),0u64,0u64);
+            address prepared_units=address();
+            GraphPlanHandle prep=prepare_all_units(rows,source.row_count,heap,arena,prepared_units);
+            if (prep.status!=0u64) {
+                release_allocation(heap,arena.data);
+                release_plan_buffers(providers.ids,output);
+                return prep;
+            }
             address boxed=HeapAlloc(heap,0,size_of<GraphPlan>());
             if (boxed!=address()) {
-                unsafe_position<GraphPlan>(boxed)=GraphPlan(providers.ids,providers.count,output,source.row_count,jobs,shape.entries,externals,0u64,0u64,0u64);
-                return GraphPlanHandle(boxed,providers.ids,source.row_count,jobs,externals,0u64,0u64,0u64);
+                unsafe_position<GraphPlan>(boxed)=GraphPlan(
+                    providers.ids,providers.count,output,
+                    arena.data,prepared_units,address(),address(),
+                    source.row_count,jobs,shape.entries,externals
+                );
+                return GraphPlanHandle(boxed,providers.ids,source.row_count,jobs,externals,0u64,0u64,address(),0u64);
             }
+            release_allocation(heap,prepared_units);
+            release_allocation(heap,arena.data);
             release_plan_buffers(providers.ids,output);
-            return failure(ERROR_NOT_ENOUGH_MEMORY,0u64);
+            return fail_system(ERROR_NOT_ENOUGH_MEMORY);
         }
     }
     release_allocation(heap,work.seen);
     release_allocation(heap,providers.ids);
     HeapFree(heap,0,memory);
     release_plan_buffers(address(),output);
-    return failure(ERROR_NOT_ENOUGH_MEMORY,0u64);
+    return fail_system(ERROR_NOT_ENOUGH_MEMORY);
 }
 
-extern "C" GraphUnitSlots graph_unit_slots(address plan,u64 unit) on cpu {
+extern "C" GraphUnitInfo graph_unit_info(address plan,u64 unit) on cpu {
     GraphPlan graph=unsafe_position<GraphPlan>(plan);
+    PreparedUnit pu=unsafe_position<PreparedUnit>(offset(graph.prepared_units,unit*size_of<PreparedUnit>()));
     GraphRange deps=range_at(graph.storage.providers,unit);
     address dep_ptr=deps.count==0u64 ? address() : offset(graph.ids,deps.start*8u64);
-    return GraphUnitSlots(dep_ptr,deps.count,word(graph.storage.contracts,unit),
-        word(graph.storage.interfaces,unit),word(graph.storage.captures,unit));
+    return GraphUnitInfo(
+        pu.path,pu.root,pu.artifact,
+        dep_ptr,deps.count,
+        word(graph.storage.contracts,unit),
+        word(graph.storage.interfaces,unit),
+        word(graph.storage.captures,unit),
+        pu.replace_existing
+    );
 }
 
 extern "C" void release_plan(address plan) on cpu {
     if (plan==address()) { return; }
+    handle heap=GetProcessHeap();
     GraphPlan graph=unsafe_position<GraphPlan>(plan);
+    release_allocation(heap,graph.capture_tasks);
+    release_allocation(heap,graph.capture_providers);
+    release_allocation(heap,graph.prepared_units);
+    release_allocation(heap,graph.arena_data);
     release_plan_buffers(graph.ids,graph.storage);
-    HeapFree(GetProcessHeap(),0,plan);
-}
-
-extern "C" PreparationStatus register_destinations(address paths,u64 count,address replace_out) on cpu {
-    if (count<=1u64) {
-        if (count==1u64) { unsafe_position<u8>(replace_out)=u8(1); }
-        return PreparationStatus(0u64,0u64,0u64);
-    }
-    OrderedTree destinations=OrderedTree(address(),0u64,0u64,0u64);
-    u64 unit=0u64;
-    PreparationStatus status=PreparationStatus(0u64,0u64,0u64);
-    while (unit<count) {
-        DestinationPath path=unsafe_position<DestinationPath>(offset(paths,unit*size_of<DestinationPath>()));
-        DestinationRegistration result=register_destination(address_of(destinations),path.data,path.units,unit);
-        if (result.kind!=DestinationKind::Available) {
-            if (result.kind==DestinationKind::MissingName) {
-                status=PreparationStatus(DESTINATION_NAME,unit,0u64);
-            } else if (result.kind==DestinationKind::Conflict) {
-                status=PreparationStatus(DESTINATION_CONFLICT,unit,result.first);
-            } else {
-                status=PreparationStatus(SYSTEM_ERROR,unit,u64(result.status));
-            }
-            break;
-        }
-        unsafe_position<u8>(offset(replace_out,unit))=u8(result.exists!=0);
-        unit+=1u64;
-    }
-    release_destinations(address_of(destinations));
-    return status;
+    HeapFree(heap,0,plan);
 }
 
 extern "C" u32 run_graph(address plan,address context,u64 capacity,handle done,GraphOutput output,GraphJoin host) on cpu

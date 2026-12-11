@@ -53,21 +53,15 @@ extern "C" bool matches_dependency_reuse(DigestField declarations, u64 count, u3
     requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
     requires nonzero(host.type_set_names.visible);
 
-struct SourceContent { address source; DigestField text; DigestField path; };
-struct ModuleSources { SourceContent interface; SourceContent implementation; };
+struct SourceContent { DigestField text; DigestField path; };
+struct SourceModule { DigestField name; SourceContent interface; SourceContent implementation; };
 
 struct SourceDefinition {
-    address source; DigestField name; u64 start; u64 signature_end; u32 constant; u32 external;
+    DigestField path; DigestField name; u64 start; u64 signature_end; u32 constant; u32 external;
 };
 
 struct SourceRequirement { DigestField name; u32 public; u32 root; u32 execution; };
 enum SourceScope : u32 { Full = 0; Preamble = 1; Signatures = 2; };
-
-struct SourceHost {
-    cfn<ModuleSources,address> ensures memory(read) module_sources;
-    cfn<i32,address,address> path_order;
-    cfn<DigestField,address,u64,u64> ensures memory(read) text_range;
-};
 
 struct SourceManifestRequest {
     DigestField path;
@@ -92,13 +86,11 @@ struct ManifestHostBytes {
 
 extern "C" address capture_source_manifest(
     SourceManifestRequest request,
-    read Catalog modules,
+    address modules, u64 module_count,
     address definitions, u64 definition_count,
     address requirements, u64 requirement_count,
-    SourceHost host, u32 exports
-) on cpu
-    requires nonzero(host.module_sources)
-    requires nonzero(host.path_order) requires nonzero(host.text_range);
+    u32 exports
+) on cpu;
 
 extern "C" void release_source_manifest(address manifest) on cpu;
 extern "C" void match_source_manifest(DigestField input, address manifest, address out_result) on cpu;

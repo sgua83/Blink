@@ -550,17 +550,45 @@ SourceScope interface_scope(NameBytes name, DigestField root) on cpu {
     return compare_name(name, NameBytes(root.bytes, root.length)) == 0 ? SourceScope::Full : SourceScope::Preamble;
 }
 
-bool separate_implementation(ModuleSources files, cfn<i32,address,address> order) on cpu
-    requires nonzero(order) {
-    address interface = files.interface.source;
-    address implementation = files.implementation.source;
-    return order(address_of(interface), address_of(implementation)) != 0;
+bool separate_implementation(SourceModule files) on cpu {
+    return compare_name(
+        NameBytes(files.interface.path.bytes, files.interface.path.length),
+        NameBytes(files.implementation.path.bytes, files.implementation.path.length)
+    ) != i32(0);
+}
+
+DigestField trim_end_utf8(DigestField text, u64 start, u64 end) on cpu {
+    u64 cur = end;
+    while (cur > start) {
+        u32 last = u32(unsafe_position<u8>(at(text.bytes, cur - 1u64)));
+        if (last == 32 || (last >= 9 && last <= 13)) {
+            cur -= 1u64;
+        } else if (cur >= start + 2u64) {
+            u32 prev = u32(unsafe_position<u8>(at(text.bytes, cur - 2u64)));
+            if (prev == 194 && (last == 133 || last == 160)) {
+                cur -= 2u64;
+            } else if (cur >= start + 3u64) {
+                u32 b0 = u32(unsafe_position<u8>(at(text.bytes, cur - 3u64)));
+                bool ws3 = (b0 == 225 && prev == 154 && last == 128)
+                    || (b0 == 226 && prev == 128 && ((last >= 128 && last <= 138) || last == 168 || last == 169 || last == 175))
+                    || (b0 == 226 && prev == 129 && last == 159)
+                    || (b0 == 227 && prev == 128 && last == 128);
+                if (ws3) { cur -= 3u64; } else { break; }
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    return DigestField(cur == start ? text.bytes : at(text.bytes, start), cur - start);
 }
 
 struct SourceSignature { DigestField name; DigestField signature; };
 struct SignatureSpan { address signatures; u64 count; };
 struct SourceRegion {
-    address source;
+    DigestField path;
+    DigestField text;
     u64 preamble_end;
     u32 include_signatures;
     SignatureSpan rows;
@@ -568,9 +596,24 @@ struct SourceRegion {
 };
 struct SourceRegionCell { OrderedNode node; SourceRegion region; };
 
-OrderedPlace source_region(address regions, address source, cfn<i32,address,address> compare) on cpu
-    requires nonzero(compare) {
-    return ordered_tree_seek(regions, size_of<SourceRegionCell>(), address_of(source), compare);
+OrderedPlace source_region(address regions, DigestField path) on cpu {
+    OrderedTree tree = unsafe_position<OrderedTree>(regions);
+    u64 stride = size_of<SourceRegionCell>();
+    NameBytes key = NameBytes(path.bytes, path.length);
+    u64 current = tree.root;
+    u64 parent = 0u64;
+    i32 order = i32(0);
+    while (current != 0u64) {
+        address node_addr = at(tree.records, (current - 1u64) * stride);
+        address slot = at(node_addr, size_of<OrderedNode>());
+        DigestField stored = unsafe_position<SourceRegion>(slot).path;
+        order = compare_name(key, NameBytes(stored.bytes, stored.length));
+        if (order == i32(0)) { return OrderedPlace(slot, parent, i32(0)); }
+        parent = current;
+        OrderedNode node = unsafe_position<OrderedNode>(node_addr);
+        current = order < i32(0) ? node.left : node.right;
+    }
+    return OrderedPlace(address(), parent, order);
 }
 
 void append_source_signature(address slot, SourceSignature signature) on cpu {
@@ -614,13 +657,12 @@ void sha256_source(DigestField prefix, SignatureSpan input, address output) on c
     sha256_finish(state, output);
 }
 
-void plan_source_region(address regions, address source, SourceScope scope, cfn<i32,address,address> order) on cpu
-    requires nonzero(order) {
-    let place = source_region(regions, source, order);
+void plan_source_region(address regions, SourceContent source, SourceScope scope) on cpu {
+    let place = source_region(regions, source.path);
     address slot = place.entry;
     if (slot == address()) {
         slot = ordered_tree_insert_slot(regions, size_of<SourceRegionCell>(), place.parent, place.order);
-        unsafe_position<SourceRegion>(slot) = SourceRegion(source, 0xffffffffffffffffu64, 0,
+        unsafe_position<SourceRegion>(slot) = SourceRegion(source.path, source.text, 0xffffffffffffffffu64, 0,
             SignatureSpan(address(), 0u64), 0u64);
     }
     if (scope == SourceScope::Signatures) { unsafe_position<SourceRegion>(slot).include_signatures = 1; }
@@ -653,15 +695,15 @@ struct SourceManifestStore {
 
 void write_source_digest(
     address regions, SourceContent source, NameBytes name, SourceScope scope,
-    SourceHost host, inout Rows arena, inout Rows pending, inout Rows fingerprints
-) on cpu requires nonzero(host.path_order) requires nonzero(host.text_range) {
+    inout Rows arena, inout Rows pending, inout Rows fingerprints
+) on cpu {
     DigestField prefix = source.text;
     SignatureSpan signatures = SignatureSpan(address(), 0u64);
     if (scope != SourceScope::Full) {
-        let slot = source_region(regions, source.source, host.path_order).entry;
+        let slot = source_region(regions, source.path).entry;
         let region = unsafe_position<SourceRegion>(slot);
         let end = region.preamble_end == 0xffffffffffffffffu64 ? source.text.length : region.preamble_end;
-        prefix = host.text_range(source.source, 0u64, end);
+        prefix = trim_end_utf8(source.text, 0u64, end);
         if (scope == SourceScope::Signatures) { signatures = region.rows; }
     }
     u64 mod_off = bd_append_blob(arena, name.bytes, name.length);
@@ -690,25 +732,23 @@ void write_source_digest(
 
 extern "C" address capture_source_manifest(
     SourceManifestRequest request,
-    read Catalog modules,
+    address modules, u64 module_count,
     address definitions, u64 definition_count,
     address requirements, u64 requirement_count,
-    SourceHost host, u32 exports
-) on cpu
-    requires nonzero(host.module_sources)
-    requires nonzero(host.path_order) requires nonzero(host.text_range) {
+    u32 exports
+) on cpu {
     OrderedTree table = OrderedTree(address(), 0u64, 0u64, 0u64);
     let regions = address_of(table);
     u64 index = 0u64;
-    while (index < modules.count) {
-        Entry entry = ordered_entry(modules.ordered, index);
-        ModuleSources files = host.module_sources(entry.value);
-        SourceScope scope = interface_scope(entry.name, request.module_name);
+    while (index < module_count) {
+        SourceModule files = unsafe_position<SourceModule>(at(modules, index * size_of<SourceModule>()));
+        NameBytes mname = NameBytes(files.name.bytes, files.name.length);
+        SourceScope scope = interface_scope(mname, request.module_name);
         if (scope != SourceScope::Full) {
-            plan_source_region(regions, files.interface.source, scope, host.path_order);
+            plan_source_region(regions, files.interface, scope);
         }
-        if (separate_implementation(files, host.path_order)) {
-            plan_source_region(regions, files.implementation.source, SourceScope::Signatures, host.path_order);
+        if (separate_implementation(files)) {
+            plan_source_region(regions, files.implementation, SourceScope::Signatures);
         }
         index += 1u64;
     }
@@ -717,13 +757,13 @@ extern "C" address capture_source_manifest(
     while (index < definition_count) {
         SourceDefinition definition = unsafe_position<SourceDefinition>(
             at(definitions, index * size_of<SourceDefinition>()));
-        let slot = source_region(regions, definition.source, host.path_order).entry;
+        let slot = source_region(regions, definition.path).entry;
         if (slot != address()) {
             let region = unsafe_position<SourceRegion>(slot);
             unsafe_position<SourceRegion>(slot).preamble_end = min(region.preamble_end, definition.start);
             if (region.include_signatures != 0 && definition.signature_end != 0xffffffffffffffffu64
                 && definition.constant == 0 && definition.external == 0) {
-                let signature = host.text_range(definition.source, definition.start, definition.signature_end);
+                let signature = trim_end_utf8(region.text, definition.start, definition.signature_end);
                 append_source_signature(slot, SourceSignature(definition.name, signature));
             }
         }
@@ -754,15 +794,15 @@ extern "C" address capture_source_manifest(
     Rows fingerprints = empty_rows();
     for (implementation in 0..2) {
         index = 0u64;
-        while (index < modules.count) {
-            Entry entry = ordered_entry(modules.ordered, index);
-            ModuleSources files = host.module_sources(entry.value);
+        while (index < module_count) {
+            SourceModule files = unsafe_position<SourceModule>(at(modules, index * size_of<SourceModule>()));
+            NameBytes mname = NameBytes(files.name.bytes, files.name.length);
             if (implementation == 0) {
-                write_source_digest(regions, files.interface, entry.name, interface_scope(entry.name, request.module_name),
-                    host, arena, pending_sources, fingerprints);
-            } else if (separate_implementation(files, host.path_order)) {
-                write_source_digest(regions, files.implementation, entry.name, SourceScope::Signatures,
-                    host, arena, pending_sources, fingerprints);
+                write_source_digest(regions, files.interface, mname, interface_scope(mname, request.module_name),
+                    arena, pending_sources, fingerprints);
+            } else if (separate_implementation(files)) {
+                write_source_digest(regions, files.implementation, mname, SourceScope::Signatures,
+                    arena, pending_sources, fingerprints);
             }
             index += 1u64;
         }

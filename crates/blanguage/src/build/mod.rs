@@ -767,20 +767,20 @@ mod identity {
 
     #[repr(C)]
     struct SourceContent {
-        source: *const c_void,
         text: ByteField,
         path: ByteField,
     }
 
     #[repr(C)]
-    struct ModuleSources {
+    struct SourceModule {
+        name: ByteField,
         interface: SourceContent,
         implementation: SourceContent,
     }
 
     #[repr(C)]
     struct SourceDefinition {
-        source: *const c_void,
+        path: ByteField,
         name: ByteField,
         start: usize,
         signature_end: usize,
@@ -791,7 +791,7 @@ mod identity {
     impl SourceDefinition {
         fn declaration(source: &crate::ast::Source, start: usize) -> Self {
             Self {
-                source: ptr::from_ref(source).cast(), name: ABSENT,
+                path: source.path.as_os_str().as_encoded_bytes().into(), name: ABSENT,
                 start, signature_end: usize::MAX, constant: 0, external: 0,
             }
         }
@@ -803,13 +803,6 @@ mod identity {
         public: u32,
         root: u32,
         execution: u32,
-    }
-
-    #[repr(C)]
-    struct SourceHost {
-        module_sources: unsafe extern "C" fn(*const c_void) -> ModuleSources,
-        path_order: unsafe extern "C" fn(*const *const crate::ast::Source, *const *const crate::ast::Source) -> i32,
-        text_range: unsafe extern "C" fn(*const c_void, usize, usize) -> ByteField,
     }
 
     #[repr(C)]
@@ -843,10 +836,10 @@ mod identity {
         #[link_name = "bootstrap.build_dependencies::capture_source_manifest"]
         fn capture_source_manifest(
             request: SourceManifestRequest,
-            modules: *const crate::frontend::declarations::Catalog,
+            modules: *const SourceModule, module_count: usize,
             definitions: *const SourceDefinition, definition_count: usize,
             requirements: *const SourceRequirement, requirement_count: usize,
-            host: SourceHost, exports: u32,
+            exports: u32,
         ) -> *mut c_void;
         #[link_name = "bootstrap.build_dependencies::release_source_manifest"]
         fn release_source_manifest(manifest: *mut c_void);
@@ -859,41 +852,21 @@ mod identity {
         ) -> crate::file_bytes::FileBytes;
     }
 
-    unsafe extern "C" fn module_sources(module: *const c_void) -> ModuleSources {
-        let module = unsafe { &*module.cast::<crate::ModuleDeclaration>() };
-        let content = |source: &crate::ast::Source| SourceContent {
-            source: ptr::from_ref(source).cast(),
-            text: source.text.as_bytes().into(),
-            path: source.path.as_os_str().as_encoded_bytes().into(),
-        };
-        ModuleSources { interface: content(&module.interface.source), implementation: content(module.source()) }
-    }
-
-    unsafe extern "C" fn source_path_order(left: *const *const crate::ast::Source, right: *const *const crate::ast::Source) -> i32 {
-        let (left, right) = unsafe { (&**left, &**right) };
-        left.path.cmp(&right.path) as i32
-    }
-
-    unsafe extern "C" fn source_text_range(source: *const c_void, start: usize, end: usize) -> ByteField {
-        let source = unsafe { &*source.cast::<crate::ast::Source>() };
-        source.text[start..end].trim_end().as_bytes().into()
-    }
-
-    const SOURCE_HOST: SourceHost = SourceHost {
-        module_sources,
-        path_order: source_path_order,
-        text_range: source_text_range,
-    };
-
     pub(super) fn sources(path: &std::path::Path, root: &std::path::Path,
         selection: Selection, max_parameter_bytes: u32, world: &crate::World,
         module: &str, exports: bool,
     ) -> Result<SourceManifest> {
         let working_directory = std::env::current_dir()?;
+        let content = |s: &crate::ast::Source| SourceContent {
+            text: s.text.as_bytes().into(), path: s.path.as_os_str().as_encoded_bytes().into(),
+        };
+        let modules: Vec<SourceModule> = world.modules.iter().map(|(name, m)| SourceModule {
+            name: name.as_bytes().into(), interface: content(&m.interface.source), implementation: content(m.source()),
+        }).collect();
         let definitions: Vec<SourceDefinition> = world.declarations.functions.iter().map(|(name, definition)| {
             let function = &definition.function;
             SourceDefinition {
-                source: ptr::from_ref(&definition.source).cast(),
+                path: definition.source.path.as_os_str().as_encoded_bytes().into(),
                 name: name.as_bytes().into(),
                 start: function.span().start,
                 signature_end: function.signature_end(),
@@ -935,10 +908,10 @@ mod identity {
         };
         let handle = unsafe {
             capture_source_manifest(
-                request, world.modules.catalog(),
+                request, modules.as_ptr(), modules.len(),
                 definitions.as_ptr(), definitions.len(),
                 raw_requirements.as_ptr(), raw_requirements.len(),
-                SOURCE_HOST, u32::from(exports),
+                u32::from(exports),
             )
         };
         Ok(SourceManifest(NonNull::new(handle).expect("source manifest allocation")))
@@ -1183,7 +1156,7 @@ mod inputs {
         borrow::Cow, ffi::{OsStr, c_void}, path::{Path, PathBuf}, ptr::{self, NonNull}, sync::Arc,
     };
     pub(super) enum ProviderInterface<'a> {
-        Unit(&'a PathBuf),
+        Unit(&'a Path),
         Object(&'a Object),
         Interface(&'a Arc<str>),
     }
@@ -1334,7 +1307,7 @@ mod inputs {
         }
 
         pub(super) fn capture(
-            &mut self, path: &PathBuf, root: &Path, providers: ProviderBindings<'_, '_>,
+            &mut self, path: &Path, root: &Path, providers: ProviderBindings<'_, '_>,
             requests: &[String], share_checks: bool,
         ) -> Result<CapturedUnit, i32> {
             let mut state = CaptureState {
@@ -1608,7 +1581,6 @@ use std::{
     io::{self, ErrorKind},
     marker::PhantomData,
     mem::{MaybeUninit, size_of},
-    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr,
     sync::Arc,
@@ -2190,18 +2162,6 @@ impl Output {
         }
     }
 }
-struct PreparedSource<'a> {
-    path: PathBuf,
-    root: PathBuf,
-    kind: UnitKind<'a>,
-}
-
-struct Prepared<'a> {
-    source: PreparedSource<'a>,
-    artifact: PathBuf,
-    replace_existing: bool,
-}
-
 #[derive(Clone, Copy)]
 struct GraphRequests<'a, 'source> {
     units: &'a [Unit<'source>],
@@ -2216,8 +2176,6 @@ enum GraphProvider<'source> {
 }
 
 #[repr(C)]
-struct CapturePath { path: ByteField, root: ByteField }
-#[repr(C)]
 #[derive(Clone, Copy)]
 struct ProviderNames {
     rows: *const c_void,
@@ -2229,7 +2187,12 @@ struct ProviderNames {
 enum GraphUnitKind { Entry, Object, Module, LinkedEntry = 4 }
 
 #[repr(C)]
-struct GraphRow {
+struct GraphUnitInput {
+    path: ByteField,
+    root: ByteField,
+    output: ByteField,
+    entry: ByteField,
+    target: ByteField,
     edge_start: usize,
     edge_count: usize,
     kind: GraphUnitKind,
@@ -2241,10 +2204,6 @@ struct GraphEdge {
     external: usize,
 }
 
-const OUT_OF_RANGE: u64 = 1;
-const DEPENDENCY_CYCLE: u64 = 2;
-const ENTRY_PROVIDER: u64 = 3;
-
 #[repr(C)]
 struct GraphPlan<'object> {
     plan: *mut c_void,
@@ -2253,70 +2212,56 @@ struct GraphPlan<'object> {
     jobs: usize,
     externals: usize,
     status: u64,
-    unit: usize,
     detail: usize,
+    error_data: *mut u8,
+    error_length: usize,
     objects: PhantomData<&'object Object>,
 }
 
 #[repr(C)]
-struct GraphUnitSlots {
+struct GraphUnitInfo {
+    path: ByteField,
+    root: ByteField,
+    artifact: ByteField,
     dependencies: *const usize,
     dependency_count: usize,
     contract: usize,
     interface_slot: usize,
     capture: usize,
+    replace_existing: u32,
 }
 
-#[repr(C)]
-struct DestinationPath {
-    data: *const u16,
-    units: usize,
-}
-
-#[repr(C)]
-struct PreparationStatus {
-    kind: u64,
-    unit: usize,
-    detail: usize,
+impl GraphUnitInfo {
+    unsafe fn as_path<'a>(field: &ByteField) -> &'a Path {
+        let bytes = unsafe { std::slice::from_raw_parts(field.bytes, field.length) };
+        Path::new(unsafe { OsStr::from_encoded_bytes_unchecked(bytes) })
+    }
+    fn path(&self) -> &Path { unsafe { Self::as_path(&self.path) } }
+    fn root(&self) -> &Path { unsafe { Self::as_path(&self.root) } }
+    fn artifact(&self) -> &Path { unsafe { Self::as_path(&self.artifact) } }
 }
 
 #[repr(C)]
 struct CaptureTask {
     unit: usize,
-    provider_start: usize,
-    provider_count: usize,
+    providers: ProviderNames,
     shared: u32,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct CapturePlan {
+struct CaptureTasks {
     tasks: *const CaptureTask,
-    task_count: usize,
-    providers: *const c_void,
-    provider_count: usize,
+    count: usize,
     status: i32,
-}
-
-struct OwnedCapturePlan(CapturePlan);
-
-impl Drop for OwnedCapturePlan {
-    fn drop(&mut self) {
-        unsafe { release_capture_plan(self.0); }
-    }
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.build_graph::plan_graph"]
-    fn plan_graph<'object>(rows: *const GraphRow, row_count: usize, edges: *const GraphEdge, edge_count: usize, device: u32) -> GraphPlan<'object>;
-    #[link_name = "bootstrap.build_graph::graph_unit_slots"]
-    fn graph_unit_slots(plan: *mut c_void, unit: usize) -> GraphUnitSlots;
-    #[link_name = "bootstrap.build_graph::register_destinations"]
-    fn register_destinations(paths: *const DestinationPath, count: usize, replace_out: *mut bool) -> PreparationStatus;
+    fn plan_graph<'object>(units: *const GraphUnitInput, unit_count: usize, edges: *const GraphEdge, edge_count: usize, device: u32) -> GraphPlan<'object>;
+    #[link_name = "bootstrap.build_graph::graph_unit_info"]
+    fn graph_unit_info(plan: *mut c_void, unit: usize) -> GraphUnitInfo;
     #[link_name = "bootstrap.build_graph::plan_captures"]
-    fn plan_captures(plan: *mut c_void, entry_keys: *const CapturePath, provider_names: *const ByteField) -> CapturePlan;
-    #[link_name = "bootstrap.build_graph::release_capture_plan"]
-    fn release_capture_plan(plan: CapturePlan);
+    fn plan_captures(plan: *mut c_void, provider_names: *const ByteField) -> CaptureTasks;
     #[link_name = "bootstrap.build_graph::release_plan"]
     fn release_dependency_plan(plan: *mut c_void);
     #[link_name = "bootstrap.build_schedule::run_worker"]
@@ -2331,68 +2276,56 @@ unsafe extern "C" {
         output: GraphOutput, host: GraphJoin) -> u32;
 }
 
-// The allocation moves into the graph state. Workers access its mutable
-// scheduling rows under the state lock, and only the original Object
-// references remain borrowed from the input.
+// Pure-B owned GraphPlan holds frozen prepared unit paths, schedule, and capture plan.
 unsafe impl Send for GraphPlan<'_> {}
 
 impl<'object> GraphPlan<'object> {
-    fn slots(&self, unit: usize) -> GraphUnitSlots {
-        unsafe { graph_unit_slots(self.plan, unit) }
+    fn check(mut self) -> Result<Self> {
+        let status = self.status;
+        if status == 0 { return Ok(self); }
+        let detail = self.detail;
+        let err_bytes = (!self.error_data.is_null()).then(|| unsafe {
+            FileBytes::from_heap(std::mem::replace(&mut self.error_data, ptr::null_mut()), self.error_length)
+        });
+        if status == 6 { return Err(io::Error::from_raw_os_error(detail as i32).into()); }
+        let text = err_bytes.as_deref().map_or("", |b| unsafe { std::str::from_utf8_unchecked(b) });
+        if matches!(status, 4 | 7 | 8) {
+            return Err(io::Error::new(ErrorKind::InvalidInput, text).into());
+        }
+        Err(io::Error::other(text).into())
     }
 
+    fn unit(&self, unit: usize) -> GraphUnitInfo { unsafe { graph_unit_info(self.plan, unit) } }
+    fn unit_path(&self, unit: usize) -> &Path { unsafe { GraphUnitInfo::as_path(&self.unit(unit).path) } }
+
     fn provider(&self, id: usize, interfaces: Option<&'object crate::module::Imports>) -> GraphProvider<'object> {
-        if id < self.units {
-            return GraphProvider::Unit(id);
-        }
+        if id < self.units { return GraphProvider::Unit(id); }
         let external = unsafe { *self.ids.add(id - self.units) };
         match interfaces {
             Some(interfaces) => {
-                // The graph's external index is in the original published catalog.
                 let (name, provider) = unsafe { interfaces.ordered(external as u64) };
                 GraphProvider::Interface(name, provider)
             }
-            None => {
-                let object = ptr::with_exposed_provenance::<Object>(external);
-                GraphProvider::Object(unsafe { &*object })
-            }
+            None => GraphProvider::Object(unsafe { &*ptr::with_exposed_provenance::<Object>(external) }),
         }
     }
 
     fn dependency_ids(&self, unit: usize) -> &[usize] {
-        let slots = self.slots(unit);
-        if slots.dependency_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(slots.dependencies, slots.dependency_count) } }
+        let info = self.unit(unit);
+        if info.dependency_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(info.dependencies, info.dependency_count) } }
     }
 
-    fn contract(&self, unit: usize) -> usize { self.slots(unit).contract }
-    fn interface(&self, unit: usize) -> usize { self.slots(unit).interface_slot }
-    fn capture_index(&self, unit: usize) -> usize { self.slots(unit).capture }
+    fn contract(&self, unit: usize) -> usize { self.unit(unit).contract }
+    fn interface(&self, unit: usize) -> usize { self.unit(unit).interface_slot }
 }
 
 impl Drop for GraphPlan<'_> {
     fn drop(&mut self) {
+        if !self.error_data.is_null() {
+            drop(unsafe { FileBytes::from_heap(self.error_data, self.error_length) });
+        }
         unsafe { release_dependency_plan(self.plan); }
     }
-}
-
-
-const DESTINATION_NAME: u64 = 4;
-const DESTINATION_CONFLICT: u64 = 5;
-const GRAPH_SYSTEM_ERROR: u64 = 6;
-
-fn check_graph_status(status: u64, index: usize, detail: usize, units: &[Unit<'_>], prepared: &[Prepared<'_>]) -> Result<()> {
-    match status {
-        0 => {}
-        OUT_OF_RANGE => return Err(std::io::Error::other(format!("构建单元引用越界：{index}")).into()),
-        DEPENDENCY_CYCLE => return Err(format!("构建依赖形成循环：单元{index} {}", units[index].path.display()).into()),
-        ENTRY_PROVIDER => return Err(format!("单元{index}不提供COFF对象").into()),
-        DESTINATION_NAME => return Err(io::Error::new(ErrorKind::InvalidInput, "产物路径缺少文件名").into()),
-        DESTINATION_CONFLICT => return Err(format!("构建图单元 {detail} 与 {index} 使用同一产物路径：{}",
-            prepared[index].artifact.display()).into()),
-        GRAPH_SYSTEM_ERROR => return Err(io::Error::from_raw_os_error(detail as i32).into()),
-        other => return Err(io::Error::from_raw_os_error(other as i32).into()),
-    }
-    Ok(())
 }
 
 type GraphError = Box<dyn std::error::Error + Send + Sync>;
@@ -2497,7 +2430,7 @@ impl std::task::Wake for DeviceViewWake {
 
 struct GraphExecution<'graph, 'source> {
     compiler: &'graph Compiler,
-    prepared: &'graph [Prepared<'source>],
+    units: &'graph [Unit<'source>],
     inputs: &'graph [Inputs],
     interfaces: Option<&'source crate::module::Imports>,
     plan: GraphPlan<'source>,
@@ -2630,8 +2563,7 @@ impl<'source> GraphExecution<'_, 'source> {
     }
 
     fn module_contract(&self, worker: &crate::compiler::Worker, index: usize, published: &Published) -> Result<WorkProduct> {
-        let unit = &self.prepared[index];
-        let UnitKind::Object(ObjectKind::Module(instances)) = unit.source.kind else { unreachable!() };
+        let UnitKind::Object(ObjectKind::Module(instances)) = self.units[index].kind else { unreachable!() };
         let declared = published.module(self.plan.interface(index));
         // The B contract job owns preparation. The object job takes the finished emission after all its dependencies.
         // The scheduler only resumes this job after all borrowings of its input have ended.
@@ -2670,19 +2602,19 @@ impl<'source> GraphExecution<'_, 'source> {
 
     fn compile(&self, worker: &crate::compiler::Worker, job: usize, node: BuildNode, published: &Published) -> Result<GraphValue> {
         let index = node.source;
-        let unit = &self.prepared[index];
-        let source = &unit.source;
-        let inputs = &self.inputs[self.plan.capture_index(index)];
-        let artifact = Artifact { path: &unit.artifact, replace_existing: unit.replace_existing };
+        let info = self.plan.unit(index);
+        let replace_existing = info.replace_existing != 0;
+        let inputs = &self.inputs[info.capture];
+        let artifact = Artifact { path: info.artifact(), replace_existing };
         let import = || published.imports(self, index);
-        match (node.work, source.kind) {
+        match (node.work, self.units[index].kind) {
             (BuildWork::SourceDeclarations, UnitKind::Object(kind @ ObjectKind::Module(instances))) => {
                 let mut checks = Vec::new();
-                let declared = object::declare_importing(worker, &source.path, &source.root, kind,
+                let declared = object::declare_importing(worker, info.path(), info.root(), kind,
                     artifact, inputs, import, Some(&mut checks))?;
                 let name = declared.module.clone();
                 let interface = declared.interface();
-                let module = if unit.replace_existing {
+                let module = if replace_existing {
                     ModuleInput::Declared(Box::new(declared))
                 } else {
                     // Destination registration found no object to restore.
@@ -2712,7 +2644,7 @@ impl<'source> GraphExecution<'_, 'source> {
                 Ok(GraphValue::Output(Output::Object(object)))
             }
             (BuildWork::Object, UnitKind::Object(kind)) => {
-                let value = object::prepare_importing(worker, &source.path, &source.root, kind, artifact,
+                let value = object::prepare_importing(worker, info.path(), info.root(), kind, artifact,
                     inputs, import, self.retain_observations)?;
                 Ok(GraphValue::Output(Output::Object(Arc::new(value))))
             }
@@ -2721,7 +2653,7 @@ impl<'source> GraphExecution<'_, 'source> {
                     if self.plan.dependency_ids(index).is_empty() { return Ok(None); }
                     import().map(Some)
                 };
-                let prepared = prepare_entry(worker, &source.path, &source.root, entry, target,
+                let prepared = prepare_entry(worker, info.path(), info.root(), entry, target,
                     EntryOutput::Artifact(artifact), imports, Some(inputs), inputs.entry_checks(), self.retain_observations)?;
                 if job != index {
                     return Ok(GraphValue::Entry(std::cell::UnsafeCell::new(Some(Box::new(prepared)))));
@@ -2888,31 +2820,16 @@ unsafe extern "C" fn drop_output(output: *mut c_void) {
     unsafe { ptr::drop_in_place(output.cast::<GraphValue>()) };
 }
 
-fn prepare_unit<'source>(unit: &Unit<'source>) -> Result<Prepared<'source>> {
-    let header = source_path::canonicalize(&source_path::with_extension(unit.path, u16::from(b'h')))?;
-    let extension: Vec<_> = unit.path.extension().unwrap_or_else(|| OsStr::new("b")).encode_wide().collect();
-    let path = source_path::with_extension_units(&header, &extension);
-    let root = source_path::canonicalize(unit.root)?;
-    let output = source_path::absolute(unit.output)?;
-    let artifact = match unit.kind {
-        UnitKind::Object(_) => output,
-        UnitKind::Entry { entry, target } =>
-            entry_artifact(&path, &root, entry, entry_backend(target)?, &output),
-    };
-    Ok(Prepared { source: PreparedSource { path, root, kind: unit.kind }, artifact, replace_existing: false })
-}
-
-pub(super) struct ProviderBindings<'graph, 'source> {
-    pub(super) names: ProviderNames,
+struct ProviderBindings<'graph, 'source> {
+    names: ProviderNames,
     plan: &'graph GraphPlan<'source>,
-    prepared: &'graph [Prepared<'source>],
     interfaces: Option<&'source crate::module::Imports>,
 }
 
 impl ProviderBindings<'_, '_> {
-    pub(super) fn interface(&self, id: usize) -> ProviderInterface<'_> {
+    fn interface(&self, id: usize) -> ProviderInterface<'_> {
         match self.plan.provider(id, self.interfaces) {
-            GraphProvider::Unit(index) => ProviderInterface::Unit(&self.prepared[index].source.path),
+            GraphProvider::Unit(index) => ProviderInterface::Unit(self.plan.unit_path(index)),
             GraphProvider::Object(object) => ProviderInterface::Object(object),
             GraphProvider::Interface(_, provider) => ProviderInterface::Interface(&provider.interface.header),
         }
@@ -2986,7 +2903,7 @@ impl Compiler {
     fn build_graph_requests(&self, requests: GraphRequests<'_, '_>, retain_observations: bool) -> Result<Vec<GraphValue>> {
         let count = requests.units.len();
         if count == 0 { return Ok(Vec::new()); }
-        let (prepared, inputs, plan) = self.execute(|_| {
+        let (inputs, plan) = self.execute(|_| {
             let mut edges = Vec::new();
             let mut rows = Vec::with_capacity(count);
             for unit in requests.units {
@@ -2998,78 +2915,51 @@ impl Compiler {
                         Dependency::Object(object) => GraphEdge { index: ptr::from_ref(object).expose_provenance(), external: 1 },
                     })),
                 }
-                let kind = match unit.kind {
-                    UnitKind::Entry { target: Target::Cpu, .. } if !unit.dependencies.is_empty() => GraphUnitKind::LinkedEntry,
-                    UnitKind::Entry { .. } => GraphUnitKind::Entry,
-                    UnitKind::Object(ObjectKind::Module(_)) => GraphUnitKind::Module,
-                    UnitKind::Object(_) => GraphUnitKind::Object,
+                let (kind, entry, target) = match unit.kind {
+                    UnitKind::Entry { entry, target } => (
+                        if target == Target::Cpu && !unit.dependencies.is_empty() { GraphUnitKind::LinkedEntry } else { GraphUnitKind::Entry },
+                        entry.as_bytes().into(), entry_backend(target)?.as_bytes().into(),
+                    ),
+                    UnitKind::Object(ObjectKind::Module(_)) => (GraphUnitKind::Module, identity::ABSENT, identity::ABSENT),
+                    UnitKind::Object(_) => (GraphUnitKind::Object, identity::ABSENT, identity::ABSENT),
                 };
-                rows.push(GraphRow { edge_start, edge_count: edges.len() - edge_start, kind });
+                rows.push(GraphUnitInput {
+                    path: unit.path.as_os_str().as_encoded_bytes().into(),
+                    root: unit.root.as_os_str().as_encoded_bytes().into(),
+                    output: unit.output.as_os_str().as_encoded_bytes().into(),
+                    entry, target, edge_start, edge_count: edges.len() - edge_start, kind,
+                });
             }
             let plan = unsafe {
                 plan_graph(rows.as_ptr(), rows.len(), edges.as_ptr(), edges.len(), u32::from(self.graph_device().is_some()))
-            };
-            check_graph_status(plan.status, plan.unit, plan.detail, requests.units, &[])?;
-
-            let mut prepared: Vec<Prepared<'_>> = requests.units.iter().map(prepare_unit).collect::<Result<_>>()?;
-            let mut replace_flags = vec![false; count];
-            let dest_units: Vec<Vec<u16>> = if count > 1 {
-                prepared.iter().map(|p| source_path::path_units(p.artifact.as_os_str())).collect::<std::io::Result<_>>()?
-            } else { Vec::new() };
-            let dest_paths: Vec<DestinationPath> = dest_units.iter()
-                .map(|u| DestinationPath { data: u.as_ptr(), units: u.len() - 1 }).collect();
-            let reg = unsafe { register_destinations(dest_paths.as_ptr(), count, replace_flags.as_mut_ptr()) };
-            check_graph_status(reg.kind, reg.unit, reg.detail, requests.units, &prepared)?;
-            for (unit, replace) in prepared.iter_mut().zip(replace_flags) { unit.replace_existing = replace; }
+            }.check()?;
 
             let mut capture = Capture::new(requests.library);
-            let headers: Vec<Arc<crate::syntax::Module>> = prepared.iter()
-                .map(|u| capture.header(&u.source.path, requests.library.is_some()).map_err(GraphError::from))
+            let headers: Vec<Arc<crate::syntax::Module>> = (0..count)
+                .map(|i| capture.header(plan.unit(i).path(), requests.library.is_some()).map_err(GraphError::from))
                 .collect::<Result<_>>()?;
-            let entry_keys: Vec<CapturePath> = prepared.iter().map(|u| match u.source.kind {
-                UnitKind::Entry { .. } => CapturePath {
-                    path: u.source.path.as_os_str().as_encoded_bytes().into(),
-                    root: u.source.root.as_os_str().as_encoded_bytes().into(),
-                },
-                UnitKind::Object(_) => CapturePath { path: identity::ABSENT, root: identity::ABSENT },
-            }).collect();
             let provider_names: Vec<ByteField> = (0..plan.units + plan.externals).map(|id| match plan.provider(id, requests.interfaces) {
                 GraphProvider::Unit(index) => headers[index].name().as_bytes().into(),
                 GraphProvider::Object(object) => object.name().as_bytes().into(),
                 GraphProvider::Interface(name, _) => name.as_bytes().into(),
             }).collect();
-            let cap_plan = OwnedCapturePlan(unsafe {
-                plan_captures(plan.plan, entry_keys.as_ptr(), provider_names.as_ptr())
-            });
-            if cap_plan.0.status != 0 {
-                return Err(io::Error::from_raw_os_error(cap_plan.0.status).into());
-            }
-            let tasks = if cap_plan.0.task_count == 0 { &[] } else {
-                unsafe { std::slice::from_raw_parts(cap_plan.0.tasks, cap_plan.0.task_count) }
-            };
+            let cap = unsafe { plan_captures(plan.plan, provider_names.as_ptr()) };
+            if cap.status != 0 { return Err(io::Error::from_raw_os_error(cap.status).into()); }
+            let tasks = if cap.count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(cap.tasks, cap.count) } };
             let mut captured = Vec::with_capacity(tasks.len());
             for task in tasks {
-                let unit = &prepared[task.unit].source;
-                let rows_ptr = if task.provider_count == 0 {
-                    ptr::null()
-                } else {
-                    unsafe { cap_plan.0.providers.cast::<[usize; 3]>().add(task.provider_start).cast() }
-                };
-                let providers = ProviderBindings {
-                    names: ProviderNames { rows: rows_ptr, count: task.provider_count, ids: plan.ids },
-                    plan: &plan, prepared: &prepared, interfaces: requests.interfaces,
-                };
-                let unit_reqs = match unit.kind {
+                let info = plan.unit(task.unit);
+                let providers = ProviderBindings { names: task.providers, plan: &plan, interfaces: requests.interfaces };
+                let unit_reqs = match requests.units[task.unit].kind {
                     UnitKind::Object(ObjectKind::Module(reqs)) => reqs,
                     _ => &[],
                 };
-                match capture.capture(&unit.path, &unit.root, providers, unit_reqs, task.shared != 0) {
+                match capture.capture(info.path(), info.root(), providers, unit_reqs, task.shared != 0) {
                     Ok(item) => captured.push(item),
                     Err(status) => return Err(io::Error::from_raw_os_error(status).into()),
                 }
             }
-            let inputs = capture.finish(captured);
-            Ok::<_, GraphError>((prepared, inputs, plan))
+            Ok::<_, GraphError>((capture.finish(captured), plan))
         }).map_err(|error| match error {
             crate::parallel::Error::Work(error) => error,
             crate::parallel::Error::Resource(error) => Box::new(error) as GraphError,
@@ -3084,7 +2974,7 @@ impl Compiler {
             }
             None => (self.workers(), ptr::null_mut(), ptr::null_mut()),
         };
-        let graph = GraphExecution { compiler: self, prepared: &prepared, inputs: &inputs,
+        let graph = GraphExecution { compiler: self, units: requests.units, inputs: &inputs,
             interfaces: requests.interfaces, plan, retain_observations, semaphore, device_views: Default::default() };
         let output = GraphOutput {
             slots: outputs.as_mut_ptr().cast(), stride: size_of::<GraphValue>(), error: error.as_mut_ptr().cast(),
