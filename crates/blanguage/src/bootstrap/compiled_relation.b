@@ -203,10 +203,10 @@ void push_visit_fast(inout ReachWork work, address local_buf, inout usize local_
     }
 }
 
-u32 run_traverse_reachable(address graph,address context,inout ReachWork work,address local_buf,usize root,u32 feedback,
-    RelationSource source,cfn<u32,address,address,usize> accept) on cpu
+u32 run_traverse_reachable(address graph,inout ReachWork work,address local_buf,usize root,u32 feedback,
+    RelationSource source) on cpu
     requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field) requires nonzero(accept)
+    requires nonzero(source.write) requires nonzero(source.field)
 {
     unsafe_position<WalkVisit>(local_buf) = WalkVisit(root, 0);
     usize local_len = 1u64;
@@ -232,7 +232,6 @@ u32 run_traverse_reachable(address graph,address context,inout ReachWork work,ad
         if ((nflags & nbit) != u8(0)) { continue; }
         unsafe_position<u8>(nslot) = nflags | nbit;
         work.nodes.count += 1u64;
-        if (accept(graph, context, visit.node) != 0) { return 1; }
 
         WalkSlice edges = source.edges(graph, visit.node);
         u32 reads = 0;
@@ -283,13 +282,13 @@ u32 run_traverse_reachable(address graph,address context,inout ReachWork work,ad
     }
 }
 
-u32 traverse_reachable(address graph,address context,inout ReachWork work,usize root,u32 feedback,
-    RelationSource source,cfn<u32,address,address,usize> accept) on cpu
+u32 traverse_reachable(address graph,inout ReachWork work,usize root,u32 feedback,
+    RelationSource source) on cpu
     requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field) requires nonzero(accept)
+    requires nonzero(source.write) requires nonzero(source.field)
 {
     array<WalkVisit, 128> local_buf = array<WalkVisit, 128>(WalkVisit(0u64, 0));
-    return run_traverse_reachable(graph, context, work, address_of(local_buf[0]), root, feedback, source, accept);
+    return run_traverse_reachable(graph, work, address_of(local_buf[0]), root, feedback, source);
 }
 
 void free_reach_work(ReachWork work) on cpu {
@@ -316,26 +315,22 @@ WalkSlice reachable_ids(ReachMarks marks, address indices) on cpu {
     return WalkSlice(data,count);
 }
 
-extern "C" u32 ignore_reachable(address graph,address context,usize node) on cpu { return 0; }
-
-extern "C" u32 match_relation(address graph,address context,WalkLimits limits,usize root,u32 feedback,
-    RelationSource source,cfn<u32,address,address,usize> accept) on cpu
+extern "C" u32 has_read_feedback(address graph,WalkLimits limits,usize root,RelationSource source) on cpu
     requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field) requires nonzero(accept)
+    requires nonzero(source.write) requires nonzero(source.field)
 {
-    if (accept(graph,context,root) != 0) { return 1; }
     if (source.edges(graph,root).count == 0u64) { return 0; }
     if (limits.nodes <= 1024u64 && limits.frames <= 1024u64) {
         array<u8,1024> node_buf = array<u8,1024>(u8(0));
         array<u8,1024> frame_buf = array<u8,1024>(u8(0));
         ReachWork work = ReachWork(ReachMarks(address_of(node_buf[0]),limits.nodes,0u64),
             ReachMarks(address_of(frame_buf[0]),limits.frames,0u64),address(),0u64,0u64);
-        u32 found = traverse_reachable(graph,context,work,root,feedback,source,accept);
+        u32 found = traverse_reachable(graph,work,root,1,source);
         free_bytes(work.pending);
         return found;
     }
     ReachWork work = reach_work(limits);
-    u32 found = traverse_reachable(graph,context,work,root,feedback,source,accept);
+    u32 found = traverse_reachable(graph,work,root,1,source);
     free_reach_work(work);
     return found;
 }
@@ -349,7 +344,7 @@ RelationSelection select_reachable(address graph,WalkLimits limits,usize root,Re
         array<u8,1024> frame_buf = array<u8,1024>(u8(0));
         ReachWork work = ReachWork(ReachMarks(address_of(node_buf[0]),limits.nodes,0u64),
             ReachMarks(address_of(frame_buf[0]),limits.frames,0u64),address(),0u64,0u64);
-        traverse_reachable(graph,address(),work,root,0,source,c_function(ignore_reachable));
+        traverse_reachable(graph,work,root,0,source);
         let node_indices = with_frames != 0 ? plan_cells(limits.nodes,size_of<usize>()) : address();
         let frame_indices = with_frames != 0 ? plan_cells(limits.frames,size_of<usize>()) : address();
         let nodes = reachable_ids(work.nodes,node_indices);
@@ -358,7 +353,7 @@ RelationSelection select_reachable(address graph,WalkLimits limits,usize root,Re
         return RelationSelection(nodes,frames,root,WalkSlice(node_indices,limits.nodes),frame_indices);
     }
     ReachWork work = reach_work(limits);
-    traverse_reachable(graph,address(),work,root,0,source,c_function(ignore_reachable));
+    traverse_reachable(graph,work,root,0,source);
     let node_indices = with_frames != 0 ? plan_cells(limits.nodes,size_of<usize>()) : address();
     let frame_indices = with_frames != 0 ? plan_cells(limits.frames,size_of<usize>()) : address();
     let nodes = reachable_ids(work.nodes,node_indices);
@@ -826,24 +821,24 @@ bool collect_round_paths(RoundEdges edges,inout RoundPaths paths,cfn<u32,address
     return true;
 }
 
-extern "C" PathEquivalence compare_relation_paths(address context,
-    cfn<RoundEdges,address> next, cfn<u32,address,address> same_source,
-    cfn<PathEquivalence,address,WalkSlice> prove) on cpu
-    requires nonzero(next) requires nonzero(same_source) requires nonzero(prove)
+extern "C" PathCollection collect_relation_paths(WalkSlice edges,
+    cfn<u32,address,address> same_source) on cpu requires nonzero(same_source)
 {
     RoundPaths paths = RoundPaths(address(),0u64,0u64);
-    RoundEdges edges = next(context);
-    while (edges.before != address()) {
-        if (!collect_round_paths(edges,paths,same_source)) {
+    usize index = 0u64;
+    while (index < edges.count) {
+        RoundEdges item = unsafe_position<RoundEdges>(relation_cell(edges.data, index, size_of<RoundEdges>()));
+        if (!collect_round_paths(item, paths, same_source)) {
             free_bytes(paths.pairs);
-            return PathEquivalence::Different;
+            return PathCollection(WalkSlice(address(), 0u64), 0);
         }
-        edges = next(context);
+        index += 1u64;
     }
-    let result = paths.count == 0u64 ? PathEquivalence::Equivalent
-        : prove(context,WalkSlice(paths.pairs,paths.count));
-    free_bytes(paths.pairs);
-    return result;
+    return PathCollection(WalkSlice(paths.pairs, paths.count), 1);
+}
+
+extern "C" void drop_relation_paths(WalkSlice pairs) on cpu {
+    if (pairs.data != address()) { free_bytes(pairs.data); }
 }
 
 

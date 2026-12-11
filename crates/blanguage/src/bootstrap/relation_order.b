@@ -59,34 +59,42 @@ bool edge_is_initial(WalkSlice edges, usize index, usize stride, usize op_offset
     return read_u32(relation_cell(edges.data, index, stride), op_offset) == OP_INITIAL_TAG;
 }
 
-extern "C" u32 expand_initial_definition(WalkSlice edges, usize edge_stride, usize edge_op, address context,
-    cfn<void,address,usize> begin, cfn<void,address,usize> edge) on cpu
-    requires nonzero(begin) requires nonzero(edge)
-{
-    usize index = 0u64;
-    while (index < edges.count && !edge_is_initial(edges, index, edge_stride, edge_op)) {
-        index += 1u64;
-    }
-    if (index == edges.count) { return 0; }
-    begin(context, index);
-    while (index < edges.count) {
-        edge(context, index);
-        index += 1u64;
-    }
-    return 1;
+extern "C" void drop_relation_slice(WalkSlice slice) on cpu {
+    if (slice.data != address()) { free_bytes(slice.data); }
 }
 
-extern "C" void collect_initial_bindings(WalkSlice edges, usize edge_stride, usize edge_op, address context,
-    cfn<void,address,usize> visit) on cpu
-    requires nonzero(visit)
-{
+void push_usize_slice(inout address data, inout usize count, inout usize capacity, usize value) on cpu {
+    if (count == capacity) {
+        usize next_cap = capacity == 0u64 ? 16u64 : capacity * 2u64;
+        u64 bytes = u64(next_cap) * size_of<usize>();
+        data = data == address() ? alloc_bytes(bytes) : realloc_bytes(data, bytes);
+        capacity = next_cap;
+    }
+    unsafe_position<usize>(relation_cell(data, count, size_of<usize>())) = value;
+    count += 1u64;
+}
+
+extern "C" usize first_initial_edge(WalkSlice edges, usize edge_stride, usize edge_op) on cpu {
+    usize index = 0u64;
+    while (index < edges.count) {
+        if (edge_is_initial(edges, index, edge_stride, edge_op)) { return index; }
+        index += 1u64;
+    }
+    return WALK_END;
+}
+
+extern "C" WalkSlice initial_edge_indices(WalkSlice edges, usize edge_stride, usize edge_op) on cpu {
+    address items = address();
+    usize count = 0u64;
+    usize capacity = 0u64;
     usize index = 0u64;
     while (index < edges.count) {
         if (edge_is_initial(edges, index, edge_stride, edge_op)) {
-            visit(context, index);
+            push_usize_slice(items, count, capacity, index);
         }
         index += 1u64;
     }
+    return WalkSlice(items, count);
 }
 
 extern "C" address select_read_path(address left, address right, u32 left_proven,
@@ -384,12 +392,13 @@ const u32 HAS_WRITTEN_VALUE = 2;
 const u32 HAS_ADDRESS_FIELDS = 4;
 
 extern "C" u32 has_carried_writes(address function, WalkSlice uses, usize use_stride, usize use_path,
-    address scopes, cfn<usize,address> next_scope, cfn<CarriedScope,address,usize> history_at,
+    WalkSlice scopes, cfn<CarriedScope,address,usize> history_at,
     cfn<u32,address,usize> memory_facts, cfn<u32,address> query) on cpu
-    requires nonzero(next_scope) requires nonzero(history_at) requires nonzero(memory_facts) requires nonzero(query)
+    requires nonzero(history_at) requires nonzero(memory_facts) requires nonzero(query)
 {
-    usize scope = next_scope(scopes);
-    while (scope != WALK_END) {
+    usize si = 0u64;
+    while (si < scopes.count) {
+        usize scope = unsafe_position<usize>(relation_cell(scopes.data, si, size_of<usize>()));
         CarriedScope history = history_at(function, scope);
         usize at = history.first;
         while (at < history.end) {
@@ -403,7 +412,7 @@ extern "C" u32 has_carried_writes(address function, WalkSlice uses, usize use_st
             }
             at += 1u64;
         }
-        scope = next_scope(scopes);
+        si += 1u64;
     }
     return 0;
 }
@@ -426,20 +435,21 @@ void write_history_scope(address function, address output, usize scope,
     }
 }
 
-extern "C" void write_history_bindings(address function, address output, address source, address active,
-    usize prior, cfn<usize,address> next_scope, cfn<HistoryRegisters,address,usize> registers) on cpu
-    requires nonzero(next_scope) requires nonzero(registers)
+extern "C" void write_history_bindings(address function, address output, WalkSlice source, WalkSlice active,
+    usize prior, cfn<HistoryRegisters,address,usize> registers) on cpu
+    requires nonzero(registers)
 {
-    usize current = next_scope(active);
-    usize scope = next_scope(source);
-    while (scope != WALK_END) {
-        while (current < scope) {
-            current = next_scope(active);
+    usize ai = 0u64;
+    usize si = 0u64;
+    while (si < source.count) {
+        usize scope = unsafe_position<usize>(relation_cell(source.data, si, size_of<usize>()));
+        while (ai < active.count && unsafe_position<usize>(relation_cell(active.data, ai, size_of<usize>())) < scope) {
+            ai += 1u64;
         }
-        if (scope != current) {
+        if (ai == active.count || unsafe_position<usize>(relation_cell(active.data, ai, size_of<usize>())) != scope) {
             write_history_scope(function, output, scope, registers);
         }
-        scope = next_scope(source);
+        si += 1u64;
     }
     if (prior != WALK_END) {
         write_history_scope(function, output, prior, registers);
@@ -480,20 +490,16 @@ bool belongs_to_memory_call(MemoryUseFacts use, usize target) on cpu {
     return use.kind == CALL_MEMORY_USE && use.target == target;
 }
 
-extern "C" u32 any_call_memory_write(
-    WalkSlice uses, usize first, u32 related, address test,
-    cfn<MemoryUseFacts,address,usize> usage, cfn<u32,address,usize> overlaps
-) on cpu requires nonzero(usage) requires nonzero(overlaps)
+extern "C" usize call_memory_write_end(
+    WalkSlice uses, usize first, u32 related, cfn<MemoryUseFacts,address,usize> usage
+) on cpu requires nonzero(usage)
 {
-    if (overlaps(test,first) != 0) { return 1; }
-    if (related == 0) { return 0; }
     usize index = first + 1u64;
-    while (index < uses.count) {
-        if (!belongs_to_memory_call(usage(uses.data,index),first)) { break; }
-        if (overlaps(test,index) != 0) { return 1; }
+    if (related == 0) { return index; }
+    while (index < uses.count && belongs_to_memory_call(usage(uses.data, index), first)) {
         index += 1u64;
     }
-    return 0;
+    return index;
 }
 
 extern "C" usize next_memory_event(WalkSlice uses, WalkSlice calls, usize call_stride, usize call_memory,
@@ -531,10 +537,12 @@ extern "C" usize next_memory_event(WalkSlice uses, WalkSlice calls, usize call_s
     return call;
 }
 
-extern "C" void visit_stored_locations(WalkSlice uses, WalkSlice calls, usize call_stride, usize call_memory,
-    address context, cfn<StoredUse,address,usize> usage, cfn<void,address,StoredUse,usize> project) on cpu
-    requires nonzero(usage) requires nonzero(project)
+extern "C" WalkSlice prepare_stored_locations(WalkSlice uses, WalkSlice calls, usize call_stride, usize call_memory,
+    cfn<StoredUse,address,usize> usage) on cpu requires nonzero(usage)
 {
+    address sites = address();
+    usize count = 0u64;
+    usize capacity = 0u64;
     usize call = 0u64;
     usize call_mem = WALK_END;
     usize memory = 0u64;
@@ -549,14 +557,29 @@ extern "C" void visit_stored_locations(WalkSlice uses, WalkSlice calls, usize ca
                 call += 1u64;
                 call_mem = WALK_END;
             }
+            usize matched_call = WALK_END;
+            bool emit = false;
             if (call_mem == memory) {
-                project(context, event, call);
+                matched_call = call;
+                emit = true;
             } else if (address_bits(event.direct) != 0u64) {
-                project(context, event, WALK_END);
+                emit = true;
+            }
+            if (emit) {
+                if (count == capacity) {
+                    usize next_cap = capacity == 0u64 ? 16u64 : capacity * 2u64;
+                    u64 bytes = u64(next_cap) * size_of<StoredLocationSite>();
+                    sites = sites == address() ? alloc_bytes(bytes) : realloc_bytes(sites, bytes);
+                    capacity = next_cap;
+                }
+                unsafe_position<StoredLocationSite>(relation_cell(sites, count, size_of<StoredLocationSite>())) =
+                    StoredLocationSite(event, matched_call);
+                count += 1u64;
             }
         }
         memory += 1u64;
     }
+    return WalkSlice(sites, count);
 }
 
 extern "C" WalkSlice prepare_content_history(WalkSlice uses, WalkSlice calls, usize call_stride, usize call_memory,
@@ -602,10 +625,6 @@ extern "C" WalkSlice prepare_content_history(WalkSlice uses, WalkSlice calls, us
     return WalkSlice(sites, count);
 }
 
-extern "C" void drop_content_history(WalkSlice history) on cpu {
-    if (history.data != address()) { free_bytes(history.data); }
-}
-
 ContentWriteSite write_site(WalkSlice history,usize index) on cpu {
     return unsafe_position<ContentWriteSite>(relation_cell(history.data,index,size_of<ContentWriteSite>()));
 }
@@ -624,15 +643,20 @@ extern "C" usize content_history_prefix(WalkSlice history, usize limit) on cpu {
     return first;
 }
 
-extern "C" void collect_stored_returns(WalkSlice uses, address context,
-    cfn<u32,address,usize> marked, cfn<void,address,usize> accept) on cpu
-    requires nonzero(marked) requires nonzero(accept)
+extern "C" WalkSlice collect_stored_returns(WalkSlice uses,
+    cfn<u32,address,usize> marked) on cpu requires nonzero(marked)
 {
+    address items = address();
+    usize count = 0u64;
+    usize capacity = 0u64;
     usize at = 0u64;
     while (at < uses.count) {
-        if (marked(uses.data,at) != 0) { accept(context,at); }
+        if (marked(uses.data,at) != 0) {
+            push_usize_slice(items, count, capacity, at);
+        }
         at += 1u64;
     }
+    return WalkSlice(items, count);
 }
 
 extern "C" usize latest_multiple_stored_return(WalkSlice uses,
@@ -670,30 +694,34 @@ extern "C" ExitWriteRange exit_write_range(WalkSlice events, usize memory) on cp
     return ExitWriteRange(first, start);
 }
 
-extern "C" void collect_address_captures(WalkSlice snapshots, usize snapshot_stride, usize scalar_offset,
+extern "C" WalkSlice collect_address_captures(WalkSlice snapshots, usize snapshot_stride, usize scalar_offset,
     address index, address path, address context, cfn<u32,address,usize,address> candidate,
-    cfn<void,address,usize> accept, cfn<u32,address> query) on cpu
-    requires nonzero(candidate) requires nonzero(accept) requires nonzero(query)
+    cfn<u32,address> query) on cpu
+    requires nonzero(candidate) requires nonzero(query)
 {
+    address items = address();
+    usize count = 0u64;
+    usize capacity = 0u64;
     usize at = 0u64;
     while (at < snapshots.count) {
         if (read_byte(relation_cell(snapshots.data, at, snapshot_stride), scalar_offset) == SCALAR_U64_TAG) {
             address selected = address();
             u32 kind = candidate(context, at, address_of(selected));
             if (kind == 1) {
-                accept(context, at);
+                push_usize_slice(items, count, capacity, at);
             } else if (kind == 2 && index != address()) {
                 ComparisonCases equal = compare_index_equal(selected, index);
                 PathTruth truth = condition_truth_in(address_of(equal), path, query);
                 clause_release(equal.no);
                 clause_release(equal.yes);
                 if (truth == PathTruth::True) {
-                    accept(context, at);
+                    push_usize_slice(items, count, capacity, at);
                 }
             }
         }
         at += 1u64;
     }
+    return WalkSlice(items, count);
 }
 
 const usize BOUND_IMPOSSIBLE = 18446744073709551614u64;

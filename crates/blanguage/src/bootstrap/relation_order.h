@@ -1,13 +1,11 @@
 module bootstrap.relation_order;
 import bootstrap.compiled_relation;
 
-extern "C" u32 expand_initial_definition(WalkSlice edges, usize edge_stride, usize edge_op, address context,
-    cfn<void,address,usize> begin, cfn<void,address,usize> edge) on cpu
-    requires nonzero(begin) requires nonzero(edge);
+extern "C" void drop_relation_slice(WalkSlice slice) on cpu;
 
-extern "C" void collect_initial_bindings(WalkSlice edges, usize edge_stride, usize edge_op, address context,
-    cfn<void,address,usize> visit) on cpu
-    requires nonzero(visit);
+extern "C" usize first_initial_edge(WalkSlice edges, usize edge_stride, usize edge_op) on cpu;
+
+extern "C" WalkSlice initial_edge_indices(WalkSlice edges, usize edge_stride, usize edge_op) on cpu;
 
 extern "C" u32 replay_writes(address graph, address context, usize frame,
     cfn<WalkFrame,address,usize> frame_at, cfn<u32,address,address,usize> write) on cpu
@@ -44,18 +42,18 @@ struct CarriedScope {
 };
 
 extern "C" u32 has_carried_writes(address function, WalkSlice uses, usize use_stride, usize use_path,
-    address scopes, cfn<usize,address> next_scope, cfn<CarriedScope,address,usize> history_at,
+    WalkSlice scopes, cfn<CarriedScope,address,usize> history_at,
     cfn<u32,address,usize> memory_facts, cfn<u32,address> query) on cpu
-    requires nonzero(next_scope) requires nonzero(history_at) requires nonzero(memory_facts) requires nonzero(query);
+    requires nonzero(history_at) requires nonzero(memory_facts) requires nonzero(query);
 
 struct HistoryRegisters {
     usize first;
     usize end;
 };
 
-extern "C" void write_history_bindings(address function, address output, address source, address active,
-    usize prior, cfn<usize,address> next_scope, cfn<HistoryRegisters,address,usize> registers) on cpu
-    requires nonzero(next_scope) requires nonzero(registers);
+extern "C" void write_history_bindings(address function, address output, WalkSlice source, WalkSlice active,
+    usize prior, cfn<HistoryRegisters,address,usize> registers) on cpu
+    requires nonzero(registers);
 
 extern "C" usize find_memory_call(WalkSlice calls, usize call_stride, usize call_memory, usize call_deferred,
     usize memory, u32 immediate) on cpu;
@@ -72,10 +70,9 @@ struct MemoryUseFacts {
     u32 writes_contents;
 };
 
-extern "C" u32 any_call_memory_write(
-    WalkSlice uses, usize first, u32 related, address test,
-    cfn<MemoryUseFacts,address,usize> usage, cfn<u32,address,usize> overlaps
-) on cpu requires nonzero(usage) requires nonzero(overlaps);
+extern "C" usize call_memory_write_end(
+    WalkSlice uses, usize first, u32 related, cfn<MemoryUseFacts,address,usize> usage
+) on cpu requires nonzero(usage);
 
 extern "C" usize next_memory_event(WalkSlice uses, WalkSlice calls, usize call_stride, usize call_memory,
     usize call_deferred, address cursor, cfn<MemoryUseFacts,address,usize> usage) on cpu
@@ -87,9 +84,13 @@ struct StoredUse {
     address fields;
 };
 
-extern "C" void visit_stored_locations(WalkSlice uses, WalkSlice calls, usize call_stride, usize call_memory,
-    address context, cfn<StoredUse,address,usize> usage, cfn<void,address,StoredUse,usize> project) on cpu
-    requires nonzero(usage) requires nonzero(project);
+struct StoredLocationSite {
+    StoredUse event;
+    usize call;
+};
+
+extern "C" WalkSlice prepare_stored_locations(WalkSlice uses, WalkSlice calls, usize call_stride, usize call_memory,
+    cfn<StoredUse,address,usize> usage) on cpu requires nonzero(usage);
 
 struct ContentWriteSite {
     usize memory;
@@ -100,13 +101,10 @@ extern "C" WalkSlice prepare_content_history(WalkSlice uses, WalkSlice calls, us
     usize call_deferred, cfn<MemoryUseFacts,address,usize> usage) on cpu
     requires nonzero(usage);
 
-extern "C" void drop_content_history(WalkSlice history) on cpu;
-
 extern "C" usize content_history_prefix(WalkSlice history, usize limit) on cpu;
 
-extern "C" void collect_stored_returns(WalkSlice uses, address context,
-    cfn<u32,address,usize> marked, cfn<void,address,usize> accept) on cpu
-    requires nonzero(marked) requires nonzero(accept);
+extern "C" WalkSlice collect_stored_returns(WalkSlice uses,
+    cfn<u32,address,usize> marked) on cpu requires nonzero(marked);
 
 extern "C" usize latest_multiple_stored_return(WalkSlice uses,
     cfn<u32,address,usize> marked) on cpu requires nonzero(marked);
@@ -123,10 +121,10 @@ struct ExitWriteRange {
 
 extern "C" ExitWriteRange exit_write_range(WalkSlice events, usize memory) on cpu;
 
-extern "C" void collect_address_captures(WalkSlice snapshots, usize snapshot_stride, usize scalar_offset,
+extern "C" WalkSlice collect_address_captures(WalkSlice snapshots, usize snapshot_stride, usize scalar_offset,
     address index, address path, address context, cfn<u32,address,usize,address> candidate,
-    cfn<void,address,usize> accept, cfn<u32,address> query) on cpu
-    requires nonzero(candidate) requires nonzero(accept) requires nonzero(query);
+    cfn<u32,address> query) on cpu
+    requires nonzero(candidate) requires nonzero(query);
 
 struct ReadFrameResult {
     usize parent;

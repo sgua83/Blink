@@ -52,10 +52,9 @@ struct WalkEdges {
 
 struct WalkLimits { usize nodes; usize frames; };
 
-extern "C" u32 match_relation(address graph,address context,WalkLimits limits,usize root,u32 feedback,
-    RelationSource source,cfn<u32,address,address,usize> accept) on cpu
+extern "C" u32 has_read_feedback(address graph,WalkLimits limits,usize root,RelationSource source) on cpu
     requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field) requires nonzero(accept);
+    requires nonzero(source.write) requires nonzero(source.field);
 
 struct EvaluationPlan {
     Input graph;
@@ -85,11 +84,10 @@ extern "C" usize resolve_identity_binding(address context, usize root, cfn<usize
     requires nonzero(next);
 
 struct RoundEdges { address before; address after; usize stride; usize condition; };
-enum PathEquivalence : u32 { Different=0; Equivalent=1; ResourceError=2; };
-extern "C" PathEquivalence compare_relation_paths(address context,
-    cfn<RoundEdges,address> next, cfn<u32,address,address> same_source,
-    cfn<PathEquivalence,address,WalkSlice> prove) on cpu
-    requires nonzero(next) requires nonzero(same_source) requires nonzero(prove);
+struct PathCollection { WalkSlice pairs; u32 matched; };
+extern "C" PathCollection collect_relation_paths(WalkSlice edges,
+    cfn<u32,address,address> same_source) on cpu requires nonzero(same_source);
+extern "C" void drop_relation_paths(WalkSlice pairs) on cpu;
 
 extern "C" void solve_relation(address context, EvaluationPlan plan, usize source_stride, usize source_condition,
     cfn<void,address,usize,u32,address> evaluate, cfn<void,address,usize,usize,usize> observe,

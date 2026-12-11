@@ -114,11 +114,8 @@ impl RelationSource {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.compiled_relation::match_relation"]
-    fn match_relation(
-        graph: Borrowed, context: Slot, limits: WalkLimits, root: usize, feedback: u32,
-        source: RelationSource, accept: unsafe extern "C" fn(Borrowed, Slot, usize) -> u32,
-    ) -> u32;
+    #[link_name = "bootstrap.compiled_relation::has_read_feedback"]
+    fn has_read_feedback(graph: Borrowed, limits: WalkLimits, root: usize, source: RelationSource) -> u32;
     #[link_name = "bootstrap.compiled_relation::reachable_relation"]
     fn reachable_relation(
         graph: Borrowed, limits: WalkLimits, root: usize, source: RelationSource, with_frames: u32,
@@ -178,20 +175,6 @@ impl<'g> RelationView<'g> {
         Reachable(unsafe {
             reachable_relation(ptr::from_ref(&self).cast(), self.limits(), root, RelationSource::GRAPH, u32::from(with_frames))
         })
-    }
-
-    fn matches<F: FnMut(RelationNode<'g>) -> bool>(self, root: usize, feedback: bool, mut accepts: F) -> bool {
-        unsafe extern "C" fn accept<'g, F: FnMut(RelationNode<'g>) -> bool>(
-            graph: Borrowed, context: Slot, id: usize,
-        ) -> u32 {
-            let graph = unsafe { *graph.cast::<RelationView<'g>>() };
-            let accepts = unsafe { &mut *context.cast::<F>() };
-            u32::from(accepts(graph.node(id)))
-        }
-        unsafe {
-            match_relation(ptr::from_ref(&self).cast(), ptr::from_mut(&mut accepts).cast(),
-                self.limits(), root, u32::from(feedback), RelationSource::GRAPH, accept::<F>) != 0
-        }
     }
 
     fn selected(self, root: usize, values: RelationValues<'_>) -> (Graph, usize) {
@@ -670,11 +653,6 @@ impl RelationValues<'_> {
     }
 }
 
-unsafe extern "C" fn next_relation_root<I: Iterator<Item = usize>>(roots: Slot) -> usize {
-    unsafe { &mut *roots.cast::<I>() }.next().unwrap_or(usize::MAX)
-}
-
-
 unsafe extern "C" fn plan_variable(graph: Borrowed, id: usize) -> u32 {
     let graph = unsafe { &*graph.cast::<RelationView<'_>>() };
     u32::from(graph.base.variables.contains(&id))
@@ -776,17 +754,17 @@ struct CarriedScope {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.relation_order::drop_relation_slice"]
+    fn drop_relation_slice(slice: WalkSlice);
+
     #[link_name = "bootstrap.relation_order::has_carried_writes"]
     fn has_carried_writes(
-        function: Borrowed, uses: WalkSlice, use_stride: usize, use_path: usize, scopes: Slot,
-        next_scope: unsafe extern "C" fn(Slot) -> usize,
+        function: Borrowed, uses: WalkSlice, use_stride: usize, use_path: usize, scopes: WalkSlice,
         history: unsafe extern "C" fn(Borrowed, usize) -> CarriedScope,
         memory_facts: unsafe extern "C" fn(Borrowed, usize) -> u32,
         query: unsafe extern "C" fn(&bounds::Clause) -> u32,
     ) -> u32;
 }
-
-type ActiveScopes<'a> = std::iter::Copied<std::collections::btree_set::Iter<'a, usize>>;
 
 #[repr(C)]
 struct HistoryRegisters {
@@ -797,8 +775,7 @@ struct HistoryRegisters {
 unsafe extern "C" {
     #[link_name = "bootstrap.relation_order::write_history_bindings"]
     fn write_history_bindings(
-        function: Borrowed, output: Slot, source: Slot, active: Slot, prior: usize,
-        next_scope: unsafe extern "C" fn(Slot) -> usize,
+        function: Borrowed, output: Slot, source: WalkSlice, active: WalkSlice, prior: usize,
         registers: unsafe extern "C" fn(Borrowed, usize) -> HistoryRegisters,
     );
 }
@@ -813,13 +790,12 @@ unsafe extern "C" {
 
 impl Function {
     pub(super) fn has_carried_writes(&self, memory: usize) -> bool {
-        let mut scopes = self.uses[memory].active_loops.iter().copied();
+        let scopes: Vec<usize> = self.uses[memory].active_loops.iter().copied().collect();
         unsafe {
             has_carried_writes(
                 ptr::from_ref(self).cast(), WalkSlice::of(&self.uses), size_of::<Use>(),
-                std::mem::offset_of!(Use, path), ptr::from_mut(&mut scopes).cast(),
-                next_relation_root::<ActiveScopes<'_>>, Self::carried_scope,
-                Self::carried_memory_facts, bounds::condition_query,
+                std::mem::offset_of!(Use, path), WalkSlice::of(&scopes),
+                Self::carried_scope, Self::carried_memory_facts, bounds::condition_query,
             ) != 0
         }
     }
@@ -846,15 +822,14 @@ impl Function {
     pub(super) fn history_names(&self, at: usize, memory: usize, prior: Option<usize>)
         -> bounds::OutputBindings
     {
-        let mut source = self.uses[at].active_loops.iter().copied();
-        let mut active = self.uses[memory].active_loops.iter().copied();
+        let source: Vec<usize> = self.uses[at].active_loops.iter().copied().collect();
+        let active: Vec<usize> = self.uses[memory].active_loops.iter().copied().collect();
         let mut names = bounds::OutputBindings::new();
         unsafe {
             write_history_bindings(
                 ptr::from_ref(self).cast(), ptr::from_mut(&mut names).cast(),
-                ptr::from_mut(&mut source).cast(), ptr::from_mut(&mut active).cast(),
-                prior.unwrap_or(usize::MAX), next_relation_root::<ActiveScopes<'_>>,
-                Self::history_registers,
+                WalkSlice::of(&source), WalkSlice::of(&active),
+                prior.unwrap_or(usize::MAX), Self::history_registers,
             );
         }
         names
@@ -899,39 +874,22 @@ unsafe extern "C" {
         call_deferred: usize, cursor: Slot, usage: unsafe extern "C" fn(Borrowed, usize) -> MemoryUseFacts,
     ) -> usize;
 
-    #[link_name = "bootstrap.relation_order::any_call_memory_write"]
-    fn any_call_memory_write(
-        uses: WalkSlice, first: usize, related: u32, test: Slot,
+    #[link_name = "bootstrap.relation_order::call_memory_write_end"]
+    fn call_memory_write_end(
+        uses: WalkSlice, first: usize, related: u32,
         usage: unsafe extern "C" fn(Borrowed, usize) -> MemoryUseFacts,
-        overlaps: unsafe extern "C" fn(Slot, usize) -> u32,
-    ) -> u32;
+    ) -> usize;
 }
 
 impl Function {
-    pub(in crate::check) fn call_memory_writes<F>(&self, first: usize, related: bool, overlaps: F) -> bool
-    where
-        F: FnMut(&Borrow) -> bool,
-    {
-        struct Query<'a, F> {
-            uses: &'a [Use],
-            overlaps: F,
-        }
-
-        unsafe extern "C" fn overlaps_at<F: FnMut(&Borrow) -> bool>(query: Slot, index: usize) -> u32 {
-            let query = unsafe { &mut *query.cast::<Query<'_, F>>() };
-            let writes = match &query.uses[index].requirement {
-                Requirement::Memory { borrow, access: Some(access), .. } if access.writes() =>
-                    (query.overlaps)(borrow),
-                _ => false,
-            };
-            u32::from(writes)
-        }
-
-        let mut query = Query { uses: &self.uses, overlaps };
-        unsafe {
-            any_call_memory_write(WalkSlice::of(&self.uses), first, u32::from(related),
-                ptr::from_mut(&mut query).cast(), memory_use_facts, overlaps_at::<F>) != 0
-        }
+    pub(in crate::check) fn call_memory_writes<F: FnMut(&Borrow) -> bool>(
+        &self, first: usize, related: bool, mut overlaps: F,
+    ) -> bool {
+        let end = unsafe {
+            call_memory_write_end(WalkSlice::of(&self.uses), first, u32::from(related), memory_use_facts)
+        };
+        self.uses[first..end].iter().any(|usage| matches!(&usage.requirement,
+            Requirement::Memory { borrow, access: Some(access), .. } if access.writes() && overlaps(borrow)))
     }
 }
 
@@ -974,13 +932,18 @@ struct StoredUse {
     fields: Borrowed,
 }
 
+#[repr(C)]
+struct StoredLocationSite {
+    event: StoredUse,
+    call: usize,
+}
+
 unsafe extern "C" {
-    #[link_name = "bootstrap.relation_order::visit_stored_locations"]
-    fn visit_stored_locations(
-        uses: WalkSlice, calls: WalkSlice, call_stride: usize, call_memory: usize, context: Slot,
+    #[link_name = "bootstrap.relation_order::prepare_stored_locations"]
+    fn prepare_stored_locations(
+        uses: WalkSlice, calls: WalkSlice, call_stride: usize, call_memory: usize,
         usage: unsafe extern "C" fn(Borrowed, usize) -> StoredUse,
-        project: unsafe extern "C" fn(Slot, StoredUse, usize),
-    );
+    ) -> WalkSlice;
 }
 
 pub(super) enum StoredLocation<'a> {
@@ -989,39 +952,26 @@ pub(super) enum StoredLocation<'a> {
 }
 
 impl Function {
-    pub(super) fn visit_stored_locations<F>(&self, project: F)
-    where
-        F: FnMut(&bounds::Clause, StoredLocation<'_>),
-    {
-        struct Projection<'a, F> {
-            calls: &'a [Call],
-            apply: F,
-        }
-        unsafe extern "C" fn project_at<F: FnMut(&bounds::Clause, StoredLocation<'_>)>(
-            context: Slot, event: StoredUse, index: usize,
-        ) {
-            let context = unsafe { &mut *context.cast::<Projection<'_, F>>() };
-            let path = unsafe { &*event.path.cast::<bounds::Clause>() };
-            let site = match context.calls.get(index) {
-                Some(call) => StoredLocation::Call(index, call),
-                None => {
-                    // B reports an unassociated event only with an actual direct write.
-                    let borrow = unsafe { &*event.direct.cast::<Borrow>() };
-                    let fields = unsafe { &*event.fields.cast::<Arc<[(u32, usize)]>>() };
-                    StoredLocation::Direct(borrow, fields)
-                }
-            };
-            (context.apply)(path, site);
-        }
-
-        let mut context = Projection { calls: &self.calls, apply: project };
-        unsafe {
-            visit_stored_locations(
+    pub(super) fn visit_stored_locations<F: FnMut(&bounds::Clause, StoredLocation<'_>)>(&self, mut project: F) {
+        let raw = unsafe {
+            prepare_stored_locations(
                 WalkSlice::of(&self.uses), WalkSlice::of(&self.calls), size_of::<Call>(),
-                std::mem::offset_of!(Call, memory), ptr::from_mut(&mut context).cast(),
-                stored_use, project_at::<F>,
-            );
+                std::mem::offset_of!(Call, memory), stored_use,
+            )
+        };
+        if raw.count == 0 { return; }
+        for site in unsafe { std::slice::from_raw_parts(raw.data.cast::<StoredLocationSite>(), raw.count) } {
+            let path = unsafe { &*site.event.path.cast::<bounds::Clause>() };
+            let location = match self.calls.get(site.call) {
+                Some(call) => StoredLocation::Call(site.call, call),
+                None => StoredLocation::Direct(
+                    unsafe { &*site.event.direct.cast::<Borrow>() },
+                    unsafe { &*site.event.fields.cast::<Arc<[(u32, usize)]>>() },
+                ),
+            };
+            project(path, location);
         }
+        unsafe { drop_relation_slice(raw) };
     }
 }
 
@@ -1052,9 +1002,6 @@ unsafe extern "C" {
         call_deferred: usize, usage: unsafe extern "C" fn(Borrowed, usize) -> MemoryUseFacts,
     ) -> WalkSlice;
 
-    #[link_name = "bootstrap.relation_order::drop_content_history"]
-    fn drop_content_history(history: WalkSlice);
-
     #[link_name = "bootstrap.relation_order::content_history_prefix"]
     fn content_history_prefix(history: WalkSlice, limit: usize) -> usize;
 }
@@ -1073,7 +1020,7 @@ impl ContentHistory {
         };
         let sites = if raw.count == 0 { Vec::new() }
             else { unsafe { std::slice::from_raw_parts(raw.data.cast::<ContentWriteSite>(), raw.count) }.to_vec() };
-        unsafe { drop_content_history(raw) };
+        unsafe { drop_relation_slice(raw) };
         Self(sites)
     }
 
@@ -1087,9 +1034,8 @@ impl ContentHistory {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.relation_order::collect_stored_returns"]
-    fn collect_stored_returns(uses: WalkSlice, context: Slot,
-        marked: unsafe extern "C" fn(Borrowed, usize) -> u32,
-        accept: unsafe extern "C" fn(Slot, usize));
+    fn collect_stored_returns(uses: WalkSlice,
+        marked: unsafe extern "C" fn(Borrowed, usize) -> u32) -> WalkSlice;
     #[link_name = "bootstrap.relation_order::latest_multiple_stored_return"]
     fn latest_multiple_stored_return(uses: WalkSlice,
         marked: unsafe extern "C" fn(Borrowed, usize) -> u32) -> usize;
@@ -1105,15 +1051,10 @@ unsafe extern "C" fn stored_return_marked(uses: Borrowed, at: usize) -> u32 {
 
 impl Function {
     pub(super) fn stored_return_sites(&self) -> Vec<usize> {
-        unsafe extern "C" fn accept(context: Slot, at: usize) {
-            let exits = unsafe { &mut *context.cast::<Vec<usize>>() };
-            exits.push(at);
-        }
-        let mut exits = Vec::new();
-        unsafe {
-            collect_stored_returns(WalkSlice::of(&self.uses), ptr::from_mut(&mut exits).cast(),
-                stored_return_marked, accept);
-        }
+        let raw = unsafe { collect_stored_returns(WalkSlice::of(&self.uses), stored_return_marked) };
+        let exits = if raw.count == 0 { Vec::new() }
+            else { unsafe { std::slice::from_raw_parts(raw.data.cast::<usize>(), raw.count) }.to_vec() };
+        unsafe { drop_relation_slice(raw) };
         exits
     }
 
@@ -1152,9 +1093,8 @@ unsafe extern "C" {
         snapshots: WalkSlice, snapshot_stride: usize, scalar_offset: usize, index: Borrowed,
         path: &bounds::Clause, context: Slot,
         candidate: unsafe extern "C" fn(Slot, usize, *mut Borrowed) -> u32,
-        accept: unsafe extern "C" fn(Slot, usize),
         query: unsafe extern "C" fn(&bounds::Clause) -> u32,
-    );
+    ) -> WalkSlice;
 }
 
 enum CaptureLookup<'a, 'env> {
@@ -1166,8 +1106,6 @@ struct AddressCaptures<'a, 'env> {
     lookup: CaptureLookup<'a, 'env>,
     snapshots: &'a [ValueSnapshot],
     position: &'a Position,
-    index: Option<bounds::Operand>,
-    value: Option<Borrow>,
 }
 
 impl AddressCaptures<'_, '_> {
@@ -1216,26 +1154,6 @@ impl AddressCaptures<'_, '_> {
         value
     }
 
-    unsafe extern "C" fn accept(context: Slot, at: usize) {
-        let read = unsafe { &mut *context.cast::<Self>() };
-        let snapshot = &read.snapshots[at];
-        let value = match &mut read.lookup {
-            CaptureLookup::Direct(evaluation) => evaluation.evaluate(&snapshot.proof.view_borrow(0)),
-            CaptureLookup::Plan(query, slots) => query.node(slots[at].value).clone(),
-        };
-        let value = if let Some(bounds::Operand::Value(id @ ValueIdentity::ElementIndex(_))) = snapshot.index {
-            let proof = read.index.map_or_else(bounds::Proof::default,
-                |index| bounds::Proof::element_operand(index, (0, u32::MAX)));
-            value.substitute_values(&BTreeMap::from([(id, proof)]))
-        } else {
-            value
-        };
-        if let Some(captured) = &mut read.value {
-            captured.union(&value);
-        } else {
-            read.value = Some(value);
-        }
-    }
 }
 
 impl<'a,'env> AddressCaptures<'a,'env> {
@@ -1251,16 +1169,34 @@ impl<'a,'env> AddressCaptures<'a,'env> {
             }
             _ => (Cow::Borrowed(position?), None),
         };
-        let mut read = AddressCaptures { lookup, snapshots, position: &position, index, value: None };
+        let mut read = AddressCaptures { lookup, snapshots, position: &position };
         let index_operand = index.as_ref().map_or(ptr::null(), ptr::from_ref).cast();
-        unsafe {
+        let matched = unsafe {
             collect_address_captures(
                 WalkSlice::of(snapshots), size_of::<ValueSnapshot>(),
                 std::mem::offset_of!(ValueSnapshot, scalar), index_operand, path,
-                ptr::from_mut(&mut read).cast(), Self::candidate, Self::accept, bounds::condition_query,
-            );
+                ptr::from_mut(&mut read).cast(), Self::candidate, bounds::condition_query,
+            )
+        };
+        if matched.count == 0 { return None; }
+        let mut result: Option<Borrow> = None;
+        for &at in unsafe { std::slice::from_raw_parts(matched.data.cast::<usize>(), matched.count) } {
+            let snapshot = &snapshots[at];
+            let value = match &mut read.lookup {
+                CaptureLookup::Direct(evaluation) => evaluation.evaluate(&snapshot.proof.view_borrow(0)),
+                CaptureLookup::Plan(query, slots) => query.node(slots[at].value).clone(),
+            };
+            let value = if let Some(bounds::Operand::Value(id @ ValueIdentity::ElementIndex(_))) = snapshot.index {
+                let proof = index.map_or_else(bounds::Proof::default,
+                    |index| bounds::Proof::element_operand(index, (0, u32::MAX)));
+                value.substitute_values(&BTreeMap::from([(id, proof)]))
+            } else {
+                value
+            };
+            if let Some(captured) = &mut result { captured.union(&value); } else { result = Some(value); }
         }
-        read.value
+        unsafe { drop_relation_slice(matched) };
+        result
     }
 }
 
@@ -1900,15 +1836,17 @@ impl Graph {
     }
 
     fn read_feedback(&self, root: usize) -> bool {
-        RelationView { base: self, tail: &[], residual: None }.matches(root, true, |_| false)
+        let view = RelationView { base: self, tail: &[], residual: None };
+        unsafe { has_read_feedback(ptr::from_ref(&view).cast(), view.limits(), root, RelationSource::GRAPH) != 0 }
     }
 
     fn reachable(&self, root: usize) -> Reachable {
         RelationView { base: self, tail: &[], residual: None }.reachable(root, false)
     }
 
-    fn any_reachable<'g>(&'g self, root: usize, accepts: impl FnMut(RelationNode<'g>) -> bool) -> bool {
-        RelationView { base: self, tail: &[], residual: None }.matches(root, false, accepts)
+    fn any_reachable<'g>(&'g self, root: usize, mut accepts: impl FnMut(RelationNode<'g>) -> bool) -> bool {
+        let view = RelationView { base: self, tail: &[], residual: None };
+        view.reachable(root, false).nodes().iter().any(|&id| accepts(view.node(id)))
     }
 
 
@@ -2072,8 +2010,6 @@ struct RoundEdges {
 }
 
 impl RoundEdges {
-    const END: Self = Self { before: ptr::null(), after: ptr::null(), stride: 0, condition: 0 };
-
     fn borrow(before: &Edges<Origin>, after: &Edges<Origin>) -> Self {
         let before = BorrowEdgeGroup::from(before);
         let after = BorrowEdgeGroup::from(after);
@@ -2092,66 +2028,39 @@ struct RoundPathPair<'a> {
     after: &'a bounds::Clause,
 }
 
-#[repr(u32)]
-enum PathEquivalence { Different, Equivalent, ResourceError }
-
-struct OutputPathComparison<'worker, 'outputs> {
-    worker: &'worker crate::compiler::Worker,
-    before: &'outputs Outputs,
-    after: std::collections::btree_map::Iter<'outputs, Output, Borrow>,
-    error: std::mem::MaybeUninit<std::io::Error>,
-}
-
-impl OutputPathComparison<'_, '_> {
-    unsafe extern "C" fn next(context: Slot) -> RoundEdges {
-        let current = unsafe { &mut *context.cast::<Self>() };
-        match current.after.next() {
-            Some((output, value)) => RoundEdges::borrow(&current.before[output].sources, &value.sources),
-            None => RoundEdges::END,
-        }
-    }
-
-    unsafe extern "C" fn prove(context: Slot, work: WalkSlice) -> PathEquivalence {
-        let current = unsafe { &mut *context.cast::<Self>() };
-        // The B scan lends the pairs through the join, and both output maps are immutable.
-        let work = unsafe { std::slice::from_raw_parts(work.data.cast::<RoundPathPair>(), work.count) };
-        match crate::parallel::try_map(current.worker, work, |_| (), |_, pair| {
-            pair.after.equivalent(pair.before).then_some(()).ok_or(())
-        }) {
-            Ok(_) => PathEquivalence::Equivalent,
-            Err(crate::parallel::Error::Work(())) => PathEquivalence::Different,
-            Err(crate::parallel::Error::Resource(error)) => {
-                current.error.write(error);
-                PathEquivalence::ResourceError
-            }
-        }
-    }
+#[repr(C)]
+struct PathCollection {
+    pairs: WalkSlice,
+    matched: u32,
 }
 
 pub(super) fn equivalent_output_paths(
     worker: &crate::compiler::Worker, before: &Outputs, after: &Outputs,
 ) -> std::io::Result<bool> {
-    let mut current = OutputPathComparison {
-        worker, before, after: after.iter(), error: std::mem::MaybeUninit::uninit(),
+    let edges: Vec<_> = after.iter()
+        .map(|(output, value)| RoundEdges::borrow(&before[output].sources, &value.sources)).collect();
+    let collected = unsafe { collect_relation_paths(WalkSlice::of(&edges), RoundEdges::same_source) };
+    if collected.matched == 0 { return Ok(false); }
+    let work = if collected.pairs.count == 0 { &[] }
+        else { unsafe { std::slice::from_raw_parts(collected.pairs.data.cast::<RoundPathPair>(), collected.pairs.count) } };
+    let result = match crate::parallel::try_map(worker, work, |_| (), |_, pair| {
+        pair.after.equivalent(pair.before).then_some(()).ok_or(())
+    }) {
+        Ok(_) => Ok(true),
+        Err(crate::parallel::Error::Work(())) => Ok(false),
+        Err(crate::parallel::Error::Resource(error)) => Err(error),
     };
-    match unsafe {
-        compare_relation_paths(ptr::from_mut(&mut current).cast(),
-            OutputPathComparison::next, RoundEdges::same_source, OutputPathComparison::prove)
-    } {
-        PathEquivalence::Different => Ok(false),
-        PathEquivalence::Equivalent => Ok(true),
-        PathEquivalence::ResourceError => Err(unsafe { current.error.assume_init() }),
-    }
+    unsafe { drop_relation_paths(collected.pairs) };
+    result
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.compiled_relation::compare_relation_paths"]
-    fn compare_relation_paths(
-        context: Slot,
-        next: unsafe extern "C" fn(Slot) -> RoundEdges,
-        same_source: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
-        prove: unsafe extern "C" fn(Slot, WalkSlice) -> PathEquivalence,
-    ) -> PathEquivalence;
+    #[link_name = "bootstrap.compiled_relation::collect_relation_paths"]
+    fn collect_relation_paths(
+        edges: WalkSlice, same_source: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
+    ) -> PathCollection;
+    #[link_name = "bootstrap.compiled_relation::drop_relation_paths"]
+    fn drop_relation_paths(pairs: WalkSlice);
     #[link_name = "bootstrap.condition_topology::equivalent"]
     fn equivalent_path(left: &bounds::Clause, right: &bounds::Clause) -> u32;
     #[link_name = "bootstrap.compiled_relation::solve_relation"]
@@ -2363,68 +2272,11 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.relation_order::expand_initial_definition"]
-    fn expand_initial_definition(
-        edges: WalkSlice, edge_stride: usize, edge_op: usize, context: Slot,
-        begin: unsafe extern "C" fn(Slot, usize), edge: unsafe extern "C" fn(Slot, usize),
-    ) -> u32;
+    #[link_name = "bootstrap.relation_order::first_initial_edge"]
+    fn first_initial_edge(edges: WalkSlice, edge_stride: usize, edge_op: usize) -> usize;
 
-    #[link_name = "bootstrap.relation_order::collect_initial_bindings"]
-    fn collect_initial_bindings(
-        edges: WalkSlice, edge_stride: usize, edge_op: usize, context: Slot,
-        visit: unsafe extern "C" fn(Slot, usize),
-    );
-}
-
-struct InitialDefinition<'q, 'g> {
-    query: &'q Query<'g>,
-    original: &'g Node,
-    result: Node,
-}
-
-impl InitialDefinition<'_, '_> {
-    unsafe extern "C" fn begin(context: Slot, first: usize) {
-        let definition = unsafe { &mut *context.cast::<Self>() };
-        let original = definition.original;
-        definition.result.seeds = original.seeds.clone();
-        definition.result.edges.reserve(original.edges.len());
-        definition.result.edges.extend_from_slice(&original.edges[..first]);
-    }
-
-    unsafe extern "C" fn edge(context: Slot, index: usize) {
-        let definition = unsafe { &mut *context.cast::<Self>() };
-        let edge = &definition.original.edges[index];
-        match &edge.op {
-            Op::Initial { origin, frame } => {
-                let output = InitialOutput {
-                    sources: &mut definition.result.seeds.sources,
-                    edges: InitialEdges::Relation(&mut definition.result.edges),
-                };
-                definition.query.replay_initial(edge, origin, *frame, Some(output));
-            }
-            _ => definition.result.edges.push(edge.clone()),
-        }
-    }
-}
-
-struct InitialBindings<'a, 'g> {
-    query: &'a Query<'g>,
-    node: &'g Node,
-    sources: &'a mut view::Edges<Origin>,
-    spans: Vec<BorrowExpansion>,
-    values: Vec<(usize, bounds::Clause)>,
-}
-
-impl InitialBindings<'_, '_> {
-    unsafe extern "C" fn collect(context: Slot, index: usize) {
-        let bindings = unsafe { &mut *context.cast::<Self>() };
-        let edge = &bindings.node.edges[index];
-        if let Op::Initial { origin, frame } = &edge.op {
-            let output = InitialOutput { sources: bindings.sources, edges: InitialEdges::Values(&mut bindings.values) };
-            bindings.query.replay_initial(edge, origin, *frame, Some(output));
-            bindings.spans.push(BorrowExpansion { edge: index, end: bindings.values.len() });
-        }
-    }
+    #[link_name = "bootstrap.relation_order::initial_edge_indices"]
+    fn initial_edge_indices(edges: WalkSlice, edge_stride: usize, edge_op: usize) -> WalkSlice;
 }
 
 enum InitialEdges<'a> {
@@ -2710,14 +2562,21 @@ impl<'g> Query<'g> {
     fn definition(&self, id: usize, function: &Function) -> Borrow {
         let node = &self.graph.nodes[id];
         let mut sources = node.seeds.sources.clone();
-        let mut bindings = InitialBindings { query: self, node, sources: &mut sources, spans: Vec::new(), values: Vec::new() };
-        unsafe {
-            collect_initial_bindings(
-                WalkSlice::of(&node.edges), size_of::<Edge>(), std::mem::offset_of!(Edge, op),
-                ptr::from_mut(&mut bindings).cast(), InitialBindings::collect,
-            );
+        let initial = unsafe {
+            initial_edge_indices(WalkSlice::of(&node.edges), size_of::<Edge>(), std::mem::offset_of!(Edge, op))
+        };
+        let (mut spans, mut values) = (Vec::new(), Vec::new());
+        if initial.count != 0 {
+            for &index in unsafe { std::slice::from_raw_parts(initial.data.cast::<usize>(), initial.count) } {
+                let edge = &node.edges[index];
+                if let Op::Initial { origin, frame } = &edge.op {
+                    let output = InitialOutput { sources: &mut sources, edges: InitialEdges::Values(&mut values) };
+                    self.replay_initial(edge, origin, *frame, Some(output));
+                    spans.push(BorrowExpansion { edge: index, end: values.len() });
+                }
+            }
+            unsafe { drop_relation_slice(initial) };
         }
-        let InitialBindings { spans, values, .. } = bindings;
         sources.merge_evaluated(node.edges.len(), &spans, |index, expanded| {
             if expanded {
                 let (from, path) = &values[index];
@@ -2773,14 +2632,25 @@ impl<'g> Query<'g> {
 
     fn local_definition(&self, id: usize) -> Cow<'g, Node> {
         let original = &self.graph.nodes[id];
-        let mut definition = InitialDefinition { query: self, original, result: Node::default() };
-        let expanded = unsafe {
-            expand_initial_definition(
-                WalkSlice::of(&original.edges), size_of::<Edge>(), std::mem::offset_of!(Edge, op),
-                ptr::from_mut(&mut definition).cast(), InitialDefinition::begin, InitialDefinition::edge,
-            )
+        let first = unsafe {
+            first_initial_edge(WalkSlice::of(&original.edges), size_of::<Edge>(), std::mem::offset_of!(Edge, op))
         };
-        if expanded != 0 { Cow::Owned(definition.result) } else { Cow::Borrowed(original) }
+        if first == usize::MAX { return Cow::Borrowed(original); }
+        let mut result = Node { seeds: original.seeds.clone(), edges: Vec::with_capacity(original.edges.len()) };
+        result.edges.extend_from_slice(&original.edges[..first]);
+        for edge in &original.edges[first..] {
+            match &edge.op {
+                Op::Initial { origin, frame } => {
+                    let output = InitialOutput {
+                        sources: &mut result.seeds.sources,
+                        edges: InitialEdges::Relation(&mut result.edges),
+                    };
+                    self.replay_initial(edge, origin, *frame, Some(output));
+                }
+                _ => result.edges.push(edge.clone()),
+            }
+        }
+        Cow::Owned(result)
     }
 
     fn replay_initial(
