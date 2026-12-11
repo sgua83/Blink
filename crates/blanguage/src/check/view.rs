@@ -3,7 +3,7 @@ use super::*;
 use std::ops::ControlFlow;
 use crate::codec::contracts::NormalizeContract;
 use crate::codec::contracts::borrow::{self as borrow_wire, PublishedRelation, Source as CompiledSource, TaskCompletion};
-use borrow_wire::{BorrowEdgeClauses, BorrowEdgeMerge, BorrowEdgeMode,
+use borrow_wire::{BorrowEdgeMerge, BorrowEdgeMode,
     merge_borrow_edge, union_borrow_edges};
 use borrow_wire::EdgeArgument;
 use crate::codec::contracts::borrow::storage::{CompareEdgeKey, DropEdgeKey, EdgeEntries, EdgeKey,
@@ -215,7 +215,6 @@ impl BorrowOutputKey {
 
 #[repr(C)]
 struct BorrowOutputMerge {
-    clauses: BorrowEdgeClauses,
     sources: BorrowOutputKey,
     inputs: BorrowOutputKey,
     calls: BorrowOutputKey,
@@ -224,14 +223,12 @@ struct BorrowOutputMerge {
 
 impl BorrowOutputMerge {
     const OPERATIONS: Self = Self {
-        clauses: BorrowEdgeClauses::OPERATIONS,
         sources: BorrowOutputKey::for_key::<Source>(clone_edge_key::<Source>),
         inputs: BorrowOutputKey::for_key::<LoopInput>(LoopInput::CLONE),
         calls: BorrowOutputKey::for_key::<view_contracts::CallResult>(view_contracts::CallResult::CLONE),
         reads: BorrowOutputKey::for_key::<view_contracts::ContentRead>(clone_edge_key::<view_contracts::ContentRead>),
     };
     const MOVE: Self = Self {
-        clauses: BorrowEdgeClauses::OPERATIONS,
         sources: BorrowOutputKey::for_key::<Source>(move_edge_key::<Source>),
         inputs: BorrowOutputKey::for_key::<LoopInput>(LoopInput::MOVE),
         calls: BorrowOutputKey::for_key::<view_contracts::CallResult>(view_contracts::CallResult::MOVE),

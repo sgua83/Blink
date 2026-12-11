@@ -758,23 +758,6 @@ extern "C" address described_contract_length(address owner,address identity) on 
     if(place.entry==address()){return address();}
     return address_of(unsafe_position<DescribedLength>(place.entry).length);
 }
-extern "C" void normalize_public_initialization(PublicInitializationSpan values,address normal,
-    PublicInitializationHost host) on cpu
-    requires nonzero(host.origin)
-    requires nonzero(host.borrow) requires nonzero(host.condition) {
-    usize index=0u64;
-    while(index<values.count){
-        address entry=unsafe_address(address_bits(values.data)+index*values.stride);
-        address payload=unsafe_address(address_bits(entry)+values.payload);
-        if(unsafe_position<u32>(entry)==0){
-            host.origin(normal,payload);
-        }else{
-            host.borrow(normal,payload);
-        }
-        host.condition(normal,unsafe_address(address_bits(entry)+values.when));
-        index+=1u64;
-    }
-}
 extern "C" void write_origin_list(address list,address output,cfn<void,address,address,u64> append) on cpu
     requires nonzero(append) {
     let row=unsafe_position<OrderedTree>(list);

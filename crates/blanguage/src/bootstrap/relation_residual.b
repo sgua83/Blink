@@ -105,9 +105,7 @@ void publish_residual_sources_b(address store, address plan_ptr, address res_ptr
     cfn<i32,address,address> cmp = merge.compare;
     if (src_stride == 0u64 || vis == cfn<u32,address,address>()
         || cmp == cfn<i32,address,address>()
-        || merge.key == cfn<void,address,address>()
-        || merge.clauses.canonical == cfn<address,address>()
-        || merge.clauses.normalized == cfn<address,address,address>())
+        || merge.key == cfn<void,address,address>())
     {
         return;
     }

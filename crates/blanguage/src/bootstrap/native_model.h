@@ -1,5 +1,6 @@
 module bootstrap.native_model;
 import bootstrap.contract_codec;
+import bootstrap.condition_contract;
 import bootstrap.element_proofs;
 
 import codec.type_layout;
@@ -93,7 +94,6 @@ struct PublicProjectionHost {
     cfn<void,address,address> value;
     cfn<void,address,address,address> dataset;
     cfn<void,address,address> residency;
-    cfn<void,address,address> condition;
 };
 struct PublicContractFields {
     address residency;
@@ -115,9 +115,8 @@ extern "C" void project_public_contract(address roots,u64 parameters,u64 count,a
     requires nonzero(host.models.root) requires nonzero(host.models.owned_model) requires nonzero(host.models.dataset_model)
     requires nonzero(host.models.value) requires nonzero(host.models.dataset)
     requires nonzero(host.models.parameter) requires nonzero(host.models.registers)
-    requires nonzero(host.models.residency) requires nonzero(host.models.condition)
-    requires nonzero(host.initialization.origin)
-    requires nonzero(host.initialization.borrow) requires nonzero(host.initialization.condition)
+    requires nonzero(host.models.residency)
+    requires nonzero(host.initialization.origin) requires nonzero(host.initialization.borrow)
     requires nonzero(host.residency) requires nonzero(host.accesses) requires nonzero(host.element_proof);
 
 struct ResidencyCallLayout { u64 stride; u64 arguments; u64 bindings; u64 path; };
@@ -125,24 +124,23 @@ struct ResidencyCallLayout { u64 stride; u64 arguments; u64 bindings; u64 path; 
 struct ResidencyNormalizationHost {
     usize origin_arguments;
     usize origin_bindings;
-    cfn<void,address,address> condition;
     cfn<void,address,address> origins;
     cfn<void,address,address> arguments;
     cfn<void,address,address> bindings;
 };
 
 extern "C" void normalize_residency_value(address normal,address residency,ResidencyNormalizationHost host) on cpu
-    requires nonzero(host.condition) requires nonzero(host.origins);
+    requires nonzero(host.origins);
 extern "C" void normalize_residency_arguments(address normal,address cursor,
     cfn<address,address> next,ResidencyNormalizationHost host) on cpu
-    requires nonzero(next) requires nonzero(host.condition) requires nonzero(host.origins);
+    requires nonzero(next) requires nonzero(host.origins);
 extern "C" void normalize_residency_origins(address normal,address cursor,
     cfn<address,address> next,cfn<void,address> publish,
     ResidencyNormalizationHost host) on cpu
     requires nonzero(next) requires nonzero(publish) requires nonzero(host.arguments) requires nonzero(host.bindings);
 extern "C" void normalize_residency_calls(address normal,address calls,u64 count,ResidencyCallLayout layout,
-    cfn<void,address,address> clause,ResidencyNormalizationHost host) on cpu
-    requires nonzero(clause) requires nonzero(host.arguments) requires nonzero(host.bindings);
+    ResidencyNormalizationHost host) on cpu
+    requires nonzero(host.arguments) requires nonzero(host.bindings);
 
 enum CleanupInput:u32 {Dataset=0; Owned=1; Value=2;};
 extern "C" CleanupInput prepare_cleanup_input(address context,u32 dataset,u32 owns,usize count,

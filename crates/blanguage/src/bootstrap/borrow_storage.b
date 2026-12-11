@@ -2,6 +2,8 @@ module bootstrap.borrow_storage;
 import blink.windows.native_rows;
 import bootstrap.ordered_tree;
 import bootstrap.clause_storage;
+import bootstrap.canonical_terms;
+import bootstrap.condition_contract;
 
 struct BorrowEdgeClone { usize condition; cfn<void,address,address> key; };
 
@@ -62,9 +64,7 @@ bool clause_is_impossible(address clause) on cpu {
 
 u32 write_borrow_edge(BorrowEdgeGroup group,OrderedPlace place,address key,address incoming,BorrowEdgeMode mode,
     BorrowEdgeMerge host) on cpu requires nonzero(group.stride)
-    requires nonzero(host.key)
-    requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized) {
+    requires nonzero(host.key) {
     if (mode == BorrowEdgeMode::Union && place.entry != address()) {
         address current = borrow_edge_condition(group,place.entry);
         address existing = unsafe_position<address>(current);
@@ -86,12 +86,12 @@ u32 write_borrow_edge(BorrowEdgeGroup group,OrderedPlace place,address key,addre
         value = combined;
     }
     if (mode == BorrowEdgeMode::Canonical && place.entry != address()) {
-        address result = host.clauses.canonical(value);
+        address result = canonical_clause(address_of(value));
         clause_release(value);
         value = result;
     }
     if (mode == BorrowEdgeMode::Normalized) {
-        address result = host.clauses.normalized(host.normal,value);
+        address result = contract_normalize_clause(host.normal,address_of(value));
         clause_release(value);
         value = result;
     }
@@ -109,9 +109,7 @@ u32 write_borrow_edge(BorrowEdgeGroup group,OrderedPlace place,address key,addre
 
 extern "C" u32 merge_borrow_edge(BorrowEdgeGroup group,address key,address when,BorrowEdgeMode mode,BorrowEdgeMerge host) on cpu
     requires nonzero(group.stride)
-    requires nonzero(host.compare) requires nonzero(host.key)
-    requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized) {
+    requires nonzero(host.compare) requires nonzero(host.key) {
     address incoming = unsafe_position<address>(when);
     clause_retain(incoming);
     let place = ordered_tree_seek(group.tree,group.stride,key,host.compare);
@@ -147,9 +145,7 @@ extern "C" void normalize_borrow_contract(address owner,usize stride,usize condi
     requires nonzero(stride)
     requires nonzero(host.project)
     requires nonzero(host.origin) requires nonzero(host.relation) requires nonzero(host.release_key)
-    requires nonzero(merge.compare) requires nonzero(merge.key)
-    requires nonzero(merge.clauses.canonical)
-    requires nonzero(merge.clauses.normalized) {
+    requires nonzero(merge.compare) requires nonzero(merge.key) {
     Rows stack = empty_rows();
     push_borrow_contract_frame(stack, owner);
     while (stack.count != 0u64) {
@@ -211,9 +207,7 @@ extern "C" void clone_union_borrow_edge_payload(address context,address source,a
 
 extern "C" void union_borrow_edges(BorrowEdgeGroup group,BorrowEdgeGroup source,address path,BorrowEdgeMerge host) on cpu
     requires nonzero(group.stride)
-    requires nonzero(host.compare) requires nonzero(host.key)
-    requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized) {
+    requires nonzero(host.compare) requires nonzero(host.key) {
     if (unsafe_position<OrderedTree>(source.tree).count == 0u64) { return; }
     address condition = address();
     if (path != address()) {

@@ -1,5 +1,6 @@
 module bootstrap.compiled_task_inputs;
 import blink.windows.native_rows;
+import codec.value_wire;
 import bootstrap.names;
 import bootstrap.ordered_tree;
 
@@ -115,6 +116,29 @@ extern "C" FactCursor task_snapshot_cursor(address snapshots) on cpu {
 
 extern "C" address next_task_snapshot(address snapshots,address cursor) on cpu {
     return ordered_tree_step(snapshots,size_of<TaskSnapshotRecord>(),cursor,0);
+}
+
+extern "C" void write_task_snapshots(address snapshots,address output,
+    cfn<void,address,address> write_ty,cfn<void,address,address> write_operand,
+    cfn<void,address,address,u64> append) on cpu
+    requires nonzero(write_ty) requires nonzero(write_operand) requires nonzero(append) {
+    let count=unsafe_position<OrderedTree>(snapshots).count;
+    wide(count,output,append);
+    FactCursor cursor=task_snapshot_cursor(snapshots);
+    address row_ptr=next_task_snapshot(snapshots,address_of(cursor));
+    while(row_ptr!=address()) {
+        let row=unsafe_position<TaskSnapshotRow>(row_ptr);
+        wide(row.name.length,output,append);
+        if(row.name.length!=0u64) { append(output,row.name.bytes,row.name.length); }
+        write_ty(row.type,output);
+        wide(row.count,output,append);
+        usize part=0u64;
+        while(part<row.count) {
+            write_operand(task_snapshot_word(row.words,part),output);
+            part+=1u64;
+        }
+        row_ptr=next_task_snapshot(snapshots,address_of(cursor));
+    }
 }
 
 extern "C" void clone_task_snapshots(address snapshots,address copy,cfn<address,address> retain_type) on cpu

@@ -90,7 +90,6 @@ extern "C" void join_borrow_components(address left, usize width, address right,
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
-    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(equal);
 extern "C" void project_loop_borrow(BorrowOutputShape output, usize scope, BorrowOutputMerge host,
     address context, cfn<address,address,usize> source) on cpu
@@ -100,7 +99,6 @@ extern "C" void project_loop_borrow(BorrowOutputShape output, usize scope, Borro
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
-    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(source);
 extern "C" void map_call_borrows(BorrowOutputShape output, BorrowOutputShape input,
     BorrowOutputMerge copy, BorrowOutputMerge move_host, BorrowOutputDrop drop,
@@ -112,13 +110,11 @@ extern "C" void map_call_borrows(BorrowOutputShape output, BorrowOutputShape inp
     requires nonzero(input.calls.stride) requires nonzero(input.reads.stride)
     requires nonzero(copy.inputs.compare) requires nonzero(copy.inputs.key)
     requires nonzero(copy.calls.compare) requires nonzero(copy.calls.key)
-    requires nonzero(copy.reads.compare) requires nonzero(copy.reads.key) requires nonzero(copy.clauses.canonical)
-    requires nonzero(copy.clauses.normalized)
+    requires nonzero(copy.reads.compare) requires nonzero(copy.reads.key)
     requires nonzero(move_host.sources.compare) requires nonzero(move_host.sources.key)
     requires nonzero(move_host.inputs.compare) requires nonzero(move_host.inputs.key)
     requires nonzero(move_host.calls.compare) requires nonzero(move_host.calls.key)
     requires nonzero(move_host.reads.compare) requires nonzero(move_host.reads.key)
-    requires nonzero(move_host.clauses.canonical) requires nonzero(move_host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads)
     requires nonzero(project) requires nonzero(map_source);
@@ -136,7 +132,6 @@ extern "C" void project_task_borrows(
     requires nonzero(move_host.inputs.compare) requires nonzero(move_host.inputs.key)
     requires nonzero(move_host.calls.compare) requires nonzero(move_host.calls.key)
     requires nonzero(move_host.reads.compare) requires nonzero(move_host.reads.key)
-    requires nonzero(move_host.clauses.canonical) requires nonzero(move_host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads)
     requires nonzero(classify) requires nonzero(emit) requires nonzero(emit_pending);
@@ -155,7 +150,6 @@ extern "C" void project_borrow_fields(
     requires nonzero(move_host.inputs.compare) requires nonzero(move_host.inputs.key)
     requires nonzero(move_host.calls.compare) requires nonzero(move_host.calls.key)
     requires nonzero(move_host.reads.compare) requires nonzero(move_host.reads.key)
-    requires nonzero(move_host.clauses.canonical) requires nonzero(move_host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads)
     requires nonzero(take_source) requires nonzero(reserve)
@@ -165,8 +159,7 @@ extern "C" void copy_loop_borrow_key(address source,address output) on cpu;
 extern "C" void union_selected_borrow_sources(BorrowEdgeGroup source,BorrowEdgeMerge host,
     address context,cfn<u32,address,address> accept,cfn<address,address> destination) on cpu
     requires nonzero(source.stride)
-    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized)
+    requires nonzero(host.compare) requires nonzero(host.key)
     requires nonzero(accept) requires nonzero(destination);
 extern "C" void merge_borrow_output(inout address remaining, ReadWritePaths paths,
     BorrowOutputShape output, BorrowOutputShape input, BorrowOutputMerge host) on cpu
@@ -175,14 +168,12 @@ extern "C" void merge_borrow_output(inout address remaining, ReadWritePaths path
     requires nonzero(host.sources.compare) requires nonzero(host.sources.key)
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
-    requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
-    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized);
+    requires nonzero(host.reads.compare) requires nonzero(host.reads.key);
 extern "C" void merge_evaluated_borrow_edges(BorrowEdgeGroup output,usize count,address expansions,usize expanded_count,
     address context,BorrowEdgeMerge host,cfn<EvaluatedBorrowEdge,address,usize,u32> evaluate,cfn<void,address,address> move_key,
     cfn<void,address> release_key) on cpu
     requires nonzero(output.stride)
-    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized)
+    requires nonzero(host.compare) requires nonzero(host.key)
     requires nonzero(evaluate) requires nonzero(move_key) requires nonzero(release_key);
 extern "C" void restrict_borrow_output(BorrowOutputShape output,address path) on cpu;
 extern "C" void move_borrow_write(inout address remaining, ReadWritePaths paths,
@@ -193,7 +184,6 @@ extern "C" void move_borrow_write(inout address remaining, ReadWritePaths paths,
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
-    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads);
 extern "C" void project_borrow_sources(BorrowOutputShape output,BorrowEdgeGroup source,address context,
@@ -204,24 +194,20 @@ extern "C" void project_borrow_sources(BorrowOutputShape output,BorrowEdgeGroup 
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
-    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads) requires nonzero(map);
 extern "C" void replay_borrow_sources(BorrowEdgeGroup output,BorrowEdgeGroup source,address context,
     BorrowEdgeMerge host,cfn<void,address> drop,cfn<void,address,address,address,inout<OrderedTree>> read) on cpu
     requires nonzero(output.stride)
-    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized) requires nonzero(drop) requires nonzero(read);
+    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(drop) requires nonzero(read);
 extern "C" void move_replayed_source_write(inout address remaining,ReadWritePaths paths,
     BorrowEdgeGroup output,address incoming,BorrowEdgeMerge host,cfn<void,address> drop) on cpu
     requires nonzero(output.stride)
-    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized) requires nonzero(drop);
+    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(drop);
 extern "C" void finish_replayed_source_history(inout address earlier,
     BorrowEdgeGroup initial,address writes,BorrowEdgeMerge host,cfn<void,address> drop) on cpu
     requires nonzero(initial.stride)
-    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized) requires nonzero(drop);
+    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(drop);
 extern "C" void finish_borrow_history(inout address earlier,
     BorrowOutputShape output, BorrowOutputShape input, BorrowOutputMerge host, BorrowOutputDrop drop) on cpu
     requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)
@@ -230,7 +216,6 @@ extern "C" void finish_borrow_history(inout address earlier,
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
-    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads);
 extern "C" u32 query_borrow_reach(
@@ -251,8 +236,7 @@ extern "C" void bind_borrow_output(BorrowOutputShape output, BorrowOutputShape i
     requires nonzero(host.sources.compare) requires nonzero(host.sources.key)
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
-    requires nonzero(host.reads.compare) requires nonzero(host.reads.key) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized)
+    requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
     requires nonzero(project) requires nonzero(rename_source);
 extern "C" AddressViolation validate_address_requirements(
     BorrowEdgeGroup sources, u32 req_writable, u32 req_initialized, u32 req_atomic,

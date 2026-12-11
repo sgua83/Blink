@@ -42,9 +42,7 @@ address clause_always_handle() on cpu {
 
 bool valid_merge(BorrowEdgeMerge m) on cpu {
     return m.compare != cfn<i32,address,address>()
-        && m.key != cfn<void,address,address>()
-        && m.clauses.canonical != cfn<address,address>()
-        && m.clauses.normalized != cfn<address,address,address>();
+        && m.key != cfn<void,address,address>();
 }
 
 address select_read_path_query(address left, address right, u32 left_proven,

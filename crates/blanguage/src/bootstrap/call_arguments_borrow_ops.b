@@ -29,7 +29,6 @@ void impl_join_borrow_components(address left, usize width, address right, usize
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
-    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(equal)
 {
     usize component = 0u64;
@@ -72,7 +71,6 @@ void impl_project_loop_borrow(BorrowOutputShape output, usize scope, BorrowOutpu
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
-    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(source)
 {
     if (unsafe_position<OrderedTree>(output.inputs.tree).count == 0u64) { return; }
@@ -80,7 +78,7 @@ void impl_project_loop_borrow(BorrowOutputShape output, usize scope, BorrowOutpu
     unsafe_position<OrderedTree>(output.inputs.tree) = OrderedTree(address(), 0u64, 0u64, 0u64);
     address old_tree = address_of(previous);
     FactCursor cursor = ordered_tree_cursor(old_tree, output.inputs.stride);
-    BorrowEdgeMerge input_merge = BorrowEdgeMerge(host.clauses, host.inputs.compare, host.inputs.key, address());
+    BorrowEdgeMerge input_merge = BorrowEdgeMerge(host.inputs.compare, host.inputs.key, address());
     while (true) {
         address edge = ordered_tree_step(old_tree, output.inputs.stride, address_of(cursor), 0);
         if (edge == address()) { break; }
@@ -136,8 +134,7 @@ address project_borrow_clauses(BorrowOutputShape input, usize total, address con
 void restore_borrow_group_clauses(BorrowEdgeGroup output, BorrowEdgeGroup input, address projected,
     inout usize cursor, BorrowEdgeMerge host) on cpu
     requires nonzero(output.stride) requires nonzero(input.stride)
-    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized)
+    requires nonzero(host.compare) requires nonzero(host.key)
 {
     FactCursor rows = ordered_tree_cursor(input.tree, input.stride);
     u64 position = 0u64;
@@ -162,8 +159,7 @@ void impl_bind_borrow_output(BorrowOutputShape output, BorrowOutputShape input, 
     requires nonzero(host.sources.compare) requires nonzero(host.sources.key)
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
-    requires nonzero(host.reads.compare) requires nonzero(host.reads.key) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized)
+    requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
     requires nonzero(project) requires nonzero(rename_source)
 {
     usize total = unsafe_position<OrderedTree>(input.inputs.tree).count
@@ -174,14 +170,14 @@ void impl_bind_borrow_output(BorrowOutputShape output, BorrowOutputShape input, 
     address projected = project_borrow_clauses(input, total, context, project);
     usize cursor = 0u64;
     restore_borrow_group_clauses(output.inputs, input.inputs, projected, cursor,
-        BorrowEdgeMerge(host.clauses, host.inputs.compare, host.inputs.key, address()));
+        BorrowEdgeMerge(host.inputs.compare, host.inputs.key, address()));
     restore_borrow_group_clauses(output.calls, input.calls, projected, cursor,
-        BorrowEdgeMerge(host.clauses, host.calls.compare, host.calls.key, address()));
+        BorrowEdgeMerge(host.calls.compare, host.calls.key, address()));
     restore_borrow_group_clauses(output.reads, input.reads, projected, cursor,
-        BorrowEdgeMerge(host.clauses, host.reads.compare, host.reads.key, address()));
+        BorrowEdgeMerge(host.reads.compare, host.reads.key, address()));
     if (rename_sources == 0) {
         restore_borrow_group_clauses(output.sources, input.sources, projected, cursor,
-            BorrowEdgeMerge(host.clauses, host.sources.compare, host.sources.key, address()));
+            BorrowEdgeMerge(host.sources.compare, host.sources.key, address()));
     } else {
         FactCursor rows = ordered_tree_cursor(input.sources.tree, input.sources.stride);
         while (true) {
@@ -205,13 +201,11 @@ void impl_map_call_borrows(BorrowOutputShape output, BorrowOutputShape input,
     requires nonzero(input.calls.stride) requires nonzero(input.reads.stride)
     requires nonzero(copy.inputs.compare) requires nonzero(copy.inputs.key)
     requires nonzero(copy.calls.compare) requires nonzero(copy.calls.key)
-    requires nonzero(copy.reads.compare) requires nonzero(copy.reads.key) requires nonzero(copy.clauses.canonical)
-    requires nonzero(copy.clauses.normalized)
+    requires nonzero(copy.reads.compare) requires nonzero(copy.reads.key)
     requires nonzero(move_host.sources.compare) requires nonzero(move_host.sources.key)
     requires nonzero(move_host.inputs.compare) requires nonzero(move_host.inputs.key)
     requires nonzero(move_host.calls.compare) requires nonzero(move_host.calls.key)
     requires nonzero(move_host.reads.compare) requires nonzero(move_host.reads.key)
-    requires nonzero(move_host.clauses.canonical) requires nonzero(move_host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads)
     requires nonzero(project) requires nonzero(map_source)
@@ -224,11 +218,11 @@ void impl_map_call_borrows(BorrowOutputShape output, BorrowOutputShape input,
     address projected = project_borrow_clauses(input, total, bindings, project);
     usize cursor = 0u64;
     restore_borrow_group_clauses(output.inputs, input.inputs, projected, cursor,
-        BorrowEdgeMerge(copy.clauses, copy.inputs.compare, copy.inputs.key, address()));
+        BorrowEdgeMerge(copy.inputs.compare, copy.inputs.key, address()));
     restore_borrow_group_clauses(output.calls, input.calls, projected, cursor,
-        BorrowEdgeMerge(copy.clauses, copy.calls.compare, copy.calls.key, address()));
+        BorrowEdgeMerge(copy.calls.compare, copy.calls.key, address()));
     restore_borrow_group_clauses(output.reads, input.reads, projected, cursor,
-        BorrowEdgeMerge(copy.clauses, copy.reads.compare, copy.reads.key, address()));
+        BorrowEdgeMerge(copy.reads.compare, copy.reads.key, address()));
     FactCursor rows = ordered_tree_cursor(input.sources.tree, input.sources.stride);
     let empty_tree = OrderedTree(address(), 0u64, 0u64, 0u64);
     ProjectedBorrowTrees mapped = ProjectedBorrowTrees(empty_tree, empty_tree, empty_tree, empty_tree);

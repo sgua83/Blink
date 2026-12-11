@@ -1,4 +1,5 @@
 module bootstrap.contract_ordinary_codec;
+import blink.windows.native_rows;
 import codec.builtin_type;
 import codec.value_format;
 import bootstrap.ordered_tree;
@@ -7,12 +8,13 @@ import bootstrap.proof_columns;
 import bootstrap.proof_origins;
 import bootstrap.proof_ranges;
 import bootstrap.clause_storage;
+import bootstrap.condition_codec;
 import bootstrap.condition_evaluation;
 
-extern "C" void contract_write_requirement(address key,address guards,address output,
-    cfn<address,address> next,cfn<void,address,address> key_write,
-    cfn<void,address,address> condition_write,cfn<void,address,address,u64> append) on cpu
-    requires nonzero(next) requires nonzero(key_write) requires nonzero(condition_write) requires nonzero(append) {
+extern "C" void contract_write_requirement(address input,address target,address guards,address output,
+    cfn<address,address> next,cfn<void,address,address> write_input,
+    cfn<void,address,address> write_target,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(next) requires nonzero(write_input) requires nonzero(write_target) requires nonzero(append) {
     OrderedTree empty = OrderedTree(address(),0u64,0u64,0u64);
     EvaluatedCondition condition = EvaluatedCondition(checked_clause_facts(address_of(empty)),clause_impossible());
     address current = next(guards);
@@ -25,9 +27,10 @@ extern "C" void contract_write_requirement(address key,address guards,address ou
         condition = combined;
         current = next(guards);
     }
-    key_write(key,output);
+    write_input(input,output);
+    write_target(target,output);
     wide(1u64,output,append);
-    condition_write(address_of(condition),output);
+    write_proof_condition(address_of(condition),output,append);
     clause_release(condition.no);
     clause_release(condition.yes);
 }
@@ -96,16 +99,16 @@ extern "C" void contract_write_residency_origin(address source,address output,
     else if (tag == 3) { write_output(payload,output); }
 }
 extern "C" void contract_write_residency(address source,address output,
-    cfn<void,address,address> write_origins,cfn<void,address,address> write_when,
+    cfn<void,address,address> write_origins,
     cfn<void,address,address> write_branch,cfn<void,address,address,u64> append) on cpu
-    requires nonzero(write_origins) requires nonzero(write_when) requires nonzero(write_branch) requires nonzero(append) {
+    requires nonzero(write_origins) requires nonzero(write_branch) requires nonzero(append) {
     let tag = unsafe_position<u32>(source);
     word(tag,output,append);
     if (tag == 1) {
         write_origins(unsafe_address(address_bits(source) + size_of<ContractOrdinaryInline>()),output);
     } else if (tag == 2) {
         let sel = unsafe_position<ContractResidencySelected>(source);
-        write_when(sel.when,output);
+        write_proof_condition(sel.when,output,append);
         write_branch(sel.yes,output);
         write_branch(sel.no,output);
     }
@@ -537,16 +540,15 @@ extern "C" ReadStatus contract_read_residency(Bytes input,inout u64 position,add
     return ReadStatus::Success;
 }
 extern "C" void group_public_access_conditions(usize stride,PublicAccessGroupHost host) on cpu
-    requires nonzero(stride) requires nonzero(host.next) requires nonzero(host.compare)
+    requires nonzero(stride) requires nonzero(host.group_size)
+    requires nonzero(host.next) requires nonzero(host.compare)
     requires nonzero(host.project) requires nonzero(host.proof)
-    requires nonzero(host.initialization.origin)
-    requires nonzero(host.initialization.borrow) requires nonzero(host.initialization.condition)
-    requires nonzero(host.seed) requires nonzero(host.merge) requires nonzero(host.emit) {
+    requires nonzero(host.initialization.origin) requires nonzero(host.initialization.borrow)
+    requires nonzero(host.drop_key) requires nonzero(host.emit) {
     OrderedTree groups=OrderedTree(address(),0u64,0u64,0u64);
-    while(true){
-        let access=host.next(host.context);
-        if(access==address()){break;}
-        PublicAccessFields fields=host.project(access);
+    address scratch=alloc_bytes(u64(host.group_size));
+    while(host.next(host.context,scratch)!=0){
+        PublicAccessFields fields=host.project(scratch);
         if(fields.resources!=address()){host.initialization.borrow(host.normal,fields.resources);}
         host.initialization.borrow(host.normal,fields.borrow);
         if(fields.proof!=address()){
@@ -560,14 +562,19 @@ extern "C" void group_public_access_conditions(usize stride,PublicAccessGroupHos
         }
         if(fields.initialized.count!=0u64){normalize_public_initialization(fields.initialized,host.normal,host.initialization);}
         if(fields.stored!=address()){host.initialization.borrow(host.normal,fields.stored);}
-        let place=ordered_tree_seek(address_of(groups),stride,access,host.compare);
+        let place=ordered_tree_seek(address_of(groups),stride,scratch,host.compare);
         if(place.entry!=address()){
-            host.merge(host.context,host.normal,place.entry);
+            normalize_condition_union(host.normal,
+                unsafe_address(address_bits(place.entry)+host.cond_offset),
+                unsafe_address(address_bits(scratch)+host.cond_offset));
+            host.drop_key(scratch);
         }else{
             let slot=ordered_tree_insert_slot(address_of(groups),stride,place.parent,place.order);
-            host.seed(host.context,host.normal,slot);
+            copy_bytes(slot,scratch,u64(host.group_size));
+            normalize_condition_slot(host.normal,unsafe_address(address_bits(slot)+host.cond_offset));
         }
     }
+    free_bytes(scratch);
     FactCursor cursor=ordered_tree_cursor(address_of(groups),stride);
     while(true){
         let slot=ordered_tree_step(address_of(groups),stride,address_of(cursor),0);

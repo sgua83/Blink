@@ -298,7 +298,7 @@ void run_public_model(address root_model,address normal,PublicProjectionPhase ph
     requires nonzero(host.owned_model) requires nonzero(host.dataset_model)
     requires nonzero(host.value) requires nonzero(host.dataset)
     requires nonzero(host.registers) requires nonzero(host.residency)
-    requires nonzero(host.condition) requires nonzero(borrow) {
+    requires nonzero(borrow) {
     Rows work = empty_rows();
     push_public_work(work, PublicWorkItem(PublicWorkKind::Model, root_model, address(), address()));
     while (work.count != 0u64) {
@@ -321,12 +321,12 @@ void run_public_model(address root_model,address normal,PublicProjectionPhase ph
             if (tag == 1) {
                 push_public_work(work, PublicWorkItem(PublicWorkKind::Model, unsafe_position<address>(unsafe_address(base+8u64)), address(), address()));
             } else if (tag == 2 || tag == 5) {
-                if (phase == PublicProjectionPhase::Normalize) { host.condition(normal, unsafe_address(base+8u64)); }
+                if (phase == PublicProjectionPhase::Normalize) { normalize_condition_slot(normal, unsafe_address(base+8u64)); }
             } else if (tag == 3) {
                 push_public_work(work, PublicWorkItem(PublicWorkKind::Elements, unsafe_position<address>(unsafe_address(base+16u64)), address(), address()));
                 push_public_work(work, PublicWorkItem(PublicWorkKind::Elements, unsafe_position<address>(unsafe_address(base+8u64)), address(), address()));
             } else if (tag == 4) {
-                if (phase == PublicProjectionPhase::Normalize) { host.condition(normal, unsafe_position<address>(unsafe_address(base+8u64))); }
+                if (phase == PublicProjectionPhase::Normalize) { normalize_condition_slot(normal, unsafe_position<address>(unsafe_address(base+8u64))); }
                 push_public_work(work, PublicWorkItem(PublicWorkKind::Elements, unsafe_position<address>(unsafe_address(base+24u64)), address(), address()));
                 push_public_work(work, PublicWorkItem(PublicWorkKind::Elements, unsafe_position<address>(unsafe_address(base+16u64)), address(), address()));
             }
@@ -368,7 +368,7 @@ void project_public_models(address roots,u64 parameters,u64 count,address normal
     requires nonzero(host.root) requires nonzero(host.owned_model) requires nonzero(host.dataset_model)
     requires nonzero(host.parameter) requires nonzero(host.value) requires nonzero(host.dataset)
     requires nonzero(host.registers) requires nonzero(host.residency)
-    requires nonzero(host.condition) requires nonzero(borrow) {
+    requires nonzero(borrow) {
     describe_public_inputs(roots,parameters,host);
     for(pass in 0..2){
         PublicProjectionPhase phase=pass==0 ? PublicProjectionPhase::Describe : PublicProjectionPhase::Normalize;
@@ -386,9 +386,8 @@ extern "C" void project_public_contract(address roots,u64 parameters,u64 count,a
     requires nonzero(host.models.root) requires nonzero(host.models.owned_model) requires nonzero(host.models.dataset_model)
     requires nonzero(host.models.value) requires nonzero(host.models.dataset)
     requires nonzero(host.models.parameter) requires nonzero(host.models.registers)
-    requires nonzero(host.models.residency) requires nonzero(host.models.condition)
-    requires nonzero(host.initialization.origin)
-    requires nonzero(host.initialization.borrow) requires nonzero(host.initialization.condition)
+    requires nonzero(host.models.residency)
+    requires nonzero(host.initialization.origin) requires nonzero(host.initialization.borrow)
     requires nonzero(host.residency) requires nonzero(host.accesses) requires nonzero(host.element_proof) {
     project_public_models(roots,parameters,count,normal,host.models,host.initialization.borrow);
     host.residency(normal,fields.residency);
@@ -398,13 +397,13 @@ extern "C" void project_public_contract(address roots,u64 parameters,u64 count,a
 }
 
 extern "C" void normalize_residency_value(address normal,address residency,ResidencyNormalizationHost host) on cpu
-    requires nonzero(host.condition) requires nonzero(host.origins) {
+    requires nonzero(host.origins) {
     let tag = unsafe_position<u32>(residency);
     let base = address_bits(residency);
     if (tag == 1) {
         host.origins(normal,unsafe_address(base+8u64));
     } else if (tag == 2) {
-        host.condition(normal,unsafe_position<address>(unsafe_address(base+8u64)));
+        normalize_condition_slot(normal,unsafe_position<address>(unsafe_address(base+8u64)));
         normalize_residency_value(normal,unsafe_position<address>(unsafe_address(base+16u64)),host);
         normalize_residency_value(normal,unsafe_position<address>(unsafe_address(base+24u64)),host);
     }
@@ -412,7 +411,7 @@ extern "C" void normalize_residency_value(address normal,address residency,Resid
 
 extern "C" void normalize_residency_arguments(address normal,address cursor,
     cfn<address,address> next,ResidencyNormalizationHost host) on cpu
-    requires nonzero(next) requires nonzero(host.condition) requires nonzero(host.origins) {
+    requires nonzero(next) requires nonzero(host.origins) {
     address value = next(cursor);
     while (value != address()) {
         normalize_residency_value(normal,value,host);
@@ -436,14 +435,14 @@ extern "C" void normalize_residency_origins(address normal,address cursor,
 }
 
 extern "C" void normalize_residency_calls(address normal,address calls,u64 count,ResidencyCallLayout layout,
-    cfn<void,address,address> clause,ResidencyNormalizationHost host) on cpu
-    requires nonzero(clause) requires nonzero(host.arguments) requires nonzero(host.bindings) {
+    ResidencyNormalizationHost host) on cpu
+    requires nonzero(host.arguments) requires nonzero(host.bindings) {
     u64 index = 0u64;
     while (index < count) {
         let call = address_bits(calls)+index*layout.stride;
         host.arguments(normal,unsafe_address(call+layout.arguments));
         host.bindings(normal,unsafe_address(call+layout.bindings));
-        clause(normal,unsafe_address(call+layout.path));
+        normalize_clause_slot(normal,unsafe_address(call+layout.path));
         index += 1u64;
     }
 }

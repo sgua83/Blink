@@ -27,7 +27,6 @@ void impl_project_task_borrows(
     requires nonzero(move_host.inputs.compare) requires nonzero(move_host.inputs.key)
     requires nonzero(move_host.calls.compare) requires nonzero(move_host.calls.key)
     requires nonzero(move_host.reads.compare) requires nonzero(move_host.reads.key)
-    requires nonzero(move_host.clauses.canonical) requires nonzero(move_host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads)
     requires nonzero(classify) requires nonzero(emit) requires nonzero(emit_pending);
@@ -50,7 +49,6 @@ void impl_project_borrow_fields(
     requires nonzero(move_host.inputs.compare) requires nonzero(move_host.inputs.key)
     requires nonzero(move_host.calls.compare) requires nonzero(move_host.calls.key)
     requires nonzero(move_host.reads.compare) requires nonzero(move_host.reads.key)
-    requires nonzero(move_host.clauses.canonical) requires nonzero(move_host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads)
     requires nonzero(take_source) requires nonzero(reserve)

@@ -76,6 +76,20 @@ extern "C" void write_element_proofs(PrefixFieldTree fields, address output,
     }
 }
 
+extern "C" void write_prefix_fields(PrefixFieldTree fields, address output,
+    cfn<void,address,address> write_value, cfn<void,address,address,u64> append) on cpu
+    requires nonzero(write_value) requires nonzero(append) {
+    let tree = unsafe_position<OrderedTree>(fields.owner);
+    wide(tree.count, output, append);
+    FactCursor cursor = ordered_tree_cursor(fields.owner, fields.stride);
+    address row = ordered_tree_step(fields.owner, fields.stride, address_of(cursor), 0);
+    while (row != address()) {
+        word(unsafe_position<u32>(row), output, append);
+        write_value(prefix_field_value(fields, row), output);
+        row = ordered_tree_step(fields.owner, fields.stride, address_of(cursor), 0);
+    }
+}
+
 extern "C" ReadStatus read_element_proofs(PrefixFieldTree fields, Bytes input, address position,
     address context, address scratch, u64 proof_size, cfn<ReadStatus,address,address> read_proof,
     cfn<void,address> drop_proof) on cpu

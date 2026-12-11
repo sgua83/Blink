@@ -122,7 +122,6 @@ void merge_owned_sources(BorrowEdgeGroup output, address incoming_tree, address 
     BorrowEdgeMerge move_merge, cfn<void,address> drop_source) on cpu
     requires nonzero(output.stride)
     requires nonzero(move_merge.compare) requires nonzero(move_merge.key)
-    requires nonzero(move_merge.clauses.canonical) requires nonzero(move_merge.clauses.normalized)
     requires nonzero(drop_source)
 {
     if (unsafe_position<OrderedTree>(incoming_tree).count == 0u64) {
@@ -172,9 +171,7 @@ void record_read_write_b(address rem_ptr, address written, address unwritten,
     cfn<void,address> drop_src = unsafe_position<RelationQueryHost>(host_ptr).drop_source;
     if (src_stride == 0u64 || drop_src == cfn<void,address>()
         || merge.compare == cfn<i32,address,address>()
-        || merge.key == cfn<void,address,address>()
-        || merge.clauses.canonical == cfn<address,address>()
-        || merge.clauses.normalized == cfn<address,address,address>())
+        || merge.key == cfn<void,address,address>())
     {
         return;
     }
@@ -210,9 +207,7 @@ u32 add_incoming_source(address plan_ptr, usize value, address path_ptr,
     address ext_origin = unsafe_position<RelationQueryHost>(host_ptr).external_origin;
     if (src_stride == 0u64
         || merge.compare == cfn<i32,address,address>()
-        || merge.key == cfn<void,address,address>()
-        || merge.clauses.canonical == cfn<address,address>()
-        || merge.clauses.normalized == cfn<address,address,address>())
+        || merge.key == cfn<void,address,address>())
     {
         return 0;
     }

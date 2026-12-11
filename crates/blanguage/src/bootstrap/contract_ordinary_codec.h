@@ -1,6 +1,7 @@
 module bootstrap.contract_ordinary_codec;
 import codec.value_wire;
 import bootstrap.contract_codec;
+import bootstrap.condition_contract;
 
 struct ContractResidencyOutputKind { u32 tag; u64 parameter; };
 struct ContractDomainInterfaceFields {address instance;address target;address buffers;address textures;address write_regions;address uniforms;address length_requirements;address element_requirements;address prefix_guarantees;address outputs;address elements;};
@@ -39,10 +40,10 @@ struct ContractOrdinaryContractReader {
     cfn<ReadStatus,address,address> initialization;
     cfn<address,address,u64> reserve_inputs;
 };
-extern "C" void contract_write_requirement(address key,address guards,address output,
-    cfn<address,address> next,cfn<void,address,address> key_write,
-    cfn<void,address,address> condition_write,cfn<void,address,address,u64> append) on cpu
-    requires nonzero(next) requires nonzero(key_write) requires nonzero(condition_write) requires nonzero(append);
+extern "C" void contract_write_requirement(address input,address target,address guards,address output,
+    cfn<address,address> next,cfn<void,address,address> write_input,
+    cfn<void,address,address> write_target,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(next) requires nonzero(write_input) requires nonzero(write_target) requires nonzero(append);
 extern "C" void contract_write_residency_part(address source,u64 payload_offset,address output,
     cfn<void,address,address> write_selected,cfn<void,address,address,u64> append) on cpu
     requires nonzero(write_selected) requires nonzero(append);
@@ -57,9 +58,9 @@ extern "C" void contract_write_residency_origin(address source,address output,
     cfn<void,address,address,u64> append) on cpu
     requires nonzero(write_input) requires nonzero(write_output) requires nonzero(append);
 extern "C" void contract_write_residency(address source,address output,
-    cfn<void,address,address> write_origins,cfn<void,address,address> write_when,
+    cfn<void,address,address> write_origins,
     cfn<void,address,address> write_branch,cfn<void,address,address,u64> append) on cpu
-    requires nonzero(write_origins) requires nonzero(write_when) requires nonzero(write_branch) requires nonzero(append);
+    requires nonzero(write_origins) requires nonzero(write_branch) requires nonzero(append);
 extern "C" void contract_write_domain_interface(address output,ContractDomainInterfaceFields fields,ContractDomainInterfaceWriter host) on cpu requires nonzero(host.instance) requires nonzero(host.target) requires nonzero(host.buffers) requires nonzero(host.textures) requires nonzero(host.write_regions) requires nonzero(host.uniforms) requires nonzero(host.length_requirements) requires nonzero(host.element_requirements) requires nonzero(host.prefix_guarantees) requires nonzero(host.outputs) requires nonzero(host.elements);
 extern "C" ReadStatus contract_read_domain_interface(address context,ContractDomainInterfaceFields fields,ContractDomainInterfaceReader host) on cpu requires nonzero(host.instance) requires nonzero(host.target) requires nonzero(host.buffers) requires nonzero(host.textures) requires nonzero(host.write_regions) requires nonzero(host.uniforms) requires nonzero(host.length_requirements) requires nonzero(host.element_requirements) requires nonzero(host.prefix_guarantees) requires nonzero(host.outputs) requires nonzero(host.elements);
 extern "C" void contract_write_ordinary_contract(address output, ContractOrdinaryContractFields fields,
@@ -95,17 +96,18 @@ struct PublicAccessGroupHost {
     address context;
     address normal;
     PublicInitializationHost initialization;
-    cfn<address,address> next;
+    usize group_size;
+    usize cond_offset;
+    cfn<u32,address,address> next;
     cfn<PublicAccessFields,address> project;
     cfn<void,address,address> proof;
     cfn<i32,address,address> compare;
-    cfn<void,address,address,address> seed;
-    cfn<void,address,address,address> merge;
+    cfn<void,address> drop_key;
     cfn<void,address,address> emit;
 };
 extern "C" void group_public_access_conditions(usize stride,PublicAccessGroupHost host) on cpu
-    requires nonzero(stride) requires nonzero(host.next) requires nonzero(host.compare)
+    requires nonzero(stride) requires nonzero(host.group_size)
+    requires nonzero(host.next) requires nonzero(host.compare)
     requires nonzero(host.project) requires nonzero(host.proof)
-    requires nonzero(host.initialization.origin)
-    requires nonzero(host.initialization.borrow) requires nonzero(host.initialization.condition)
-    requires nonzero(host.seed) requires nonzero(host.merge) requires nonzero(host.emit);
+    requires nonzero(host.initialization.origin) requires nonzero(host.initialization.borrow)
+    requires nonzero(host.drop_key) requires nonzero(host.emit);

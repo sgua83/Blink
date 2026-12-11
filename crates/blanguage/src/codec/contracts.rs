@@ -1022,6 +1022,9 @@ pub(crate) mod element_proofs {
         #[link_name = "bootstrap.element_proofs::invalidate_prefix_fields"]
         fn invalidate_prefix_fields(tree: ElementProofTree, written: *const usize, count: usize,
             layout: Address, word: unsafe extern "C" fn(Address, usize) -> u32, drop: Release);
+        #[link_name = "bootstrap.element_proofs::write_prefix_fields"]
+        fn write_prefix_fields(tree: ElementProofTree, output: Slot, write_value: Write,
+            append: unsafe extern "C" fn(Slot, *const u8, usize));
     }
 
     pub(crate) struct PrefixFields<Value> {
@@ -1132,15 +1135,7 @@ pub(crate) mod element_proofs {
         fn empty() -> Self { Self::default() }
 
         unsafe fn write(&self, output: Slot) {
-            use crate::codec::contracts;
-            unsafe extern "C" fn write_row<Value: Native>(source: Address, output: Slot) {
-                let (word, value) = unsafe { *source.cast::<(&u32, &Value)>() };
-                unsafe {
-                    contracts::write_pair_with(contracts::address(word), contracts::address(value), output,
-                        write_value::<u32>, write_value::<Value>);
-                }
-            }
-            unsafe { contracts::write_entries(self.rows.count, self.iter(), output, write_row::<Value>) };
+            unsafe { write_prefix_fields(self.tree(), output, write_value::<Value>, append) };
         }
 
         unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
@@ -1162,34 +1157,20 @@ pub(crate) trait NormalizeContract {
 
 #[cfg(feature = "linker")]
 pub(crate) mod borrow {
-    use super::{Address, Bytes, Native, Read, Slot, TaskProjection, Write, append, input, slot, write_value, read_value};
-    use crate::{codec::ReadStatus, compiled_facts::{Selector, ValueIdentity, conditions::Condition}, ir::Ty};
+    use super::{Address, Bytes, Native, NormalizeContract, Read, Slot, TaskProjection, Write, append, input, slot, write_value, read_value};
+    use crate::{codec::ReadStatus, compiled_facts::{Selector, ValueIdentity, conditions::{self, Clause}, contract::Normalizer}, ir::Ty};
     use std::sync::Arc;
-    use super::NormalizeContract;
-    use crate::compiled_facts::{conditions::Clause, contract::Normalizer};
     use storage::{BorrowEdgeGroup, BorrowEdgeKey, EdgeKey, EdgePayload, EdgeTree};
 
     #[repr(u32)]
     pub(crate) enum BorrowEdgeMode { Union, Canonical }
 
     // B owns the retained handles. Typed callbacks borrow them for the duration
-    // of the call and return one owned handle under the Clause pointer ABI.
+    // of the call under the Clause pointer ABI.
     pub(crate) type EdgeArgument = std::mem::ManuallyDrop<Clause>;
-    #[repr(C)]
-    pub(crate) struct BorrowEdgeClauses {
-        canonical: extern "C" fn(EdgeArgument) -> Clause,
-        normalized: unsafe extern "C" fn(*mut Normalizer, EdgeArgument) -> Clause,
-    }
-
-    impl BorrowEdgeClauses {
-        pub(crate) const OPERATIONS: Self = Self {
-            canonical: canonical_edge_clause, normalized: Normalizer::normalize_borrowed_clause,
-        };
-    }
 
     #[repr(C)]
     pub(crate) struct BorrowEdgeMerge {
-        clauses: BorrowEdgeClauses,
         compare: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> i32,
         key: EdgeKey,
         normal: *mut Normalizer,
@@ -1197,14 +1178,9 @@ pub(crate) mod borrow {
 
     impl BorrowEdgeMerge {
         pub(crate) fn new<K: BorrowEdgeKey>(key: EdgeKey, normal: *mut Normalizer) -> Self {
-            Self {
-                clauses: BorrowEdgeClauses::OPERATIONS,
-                compare: K::COMPARE, key, normal,
-            }
+            Self { compare: K::COMPARE, key, normal }
         }
     }
-
-    pub(crate) extern "C" fn canonical_edge_clause(clause: EdgeArgument) -> Clause { clause.canonical() }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.borrow_storage::merge_borrow_edge"]
@@ -1834,37 +1810,16 @@ pub(crate) mod borrow {
     }
 
 
-    #[repr(C)]
-    struct Writer {
-        source: unsafe extern "C" fn(Address, Slot) -> u32,
-        condition: Write,
-        append: unsafe extern "C" fn(Slot, *const u8, usize),
-    }
-
-    type PublishSource = unsafe extern "C" fn(Slot, Slot, Address);
-
-    #[repr(C)]
-    struct Reader {
-        source: Read,
-        condition: Read,
-        publish: PublishSource,
-    }
-
-    #[repr(C)]
-    struct Fields { source: Slot, condition: Slot, output: Slot }
+    type PublishSource = unsafe extern "C" fn(Slot, Slot, Clause);
 
     unsafe extern "C" {
         #[link_name = "bootstrap.condition_codec::encode_borrow_sources"]
-        fn encode(tree: Address, stride: usize, path: usize, output: Slot, host: Writer);
+        fn encode(tree: Address, stride: usize, path: usize, output: Slot,
+            write_source: Write, append: unsafe extern "C" fn(Slot, *const u8, usize));
         #[link_name = "bootstrap.condition_codec::decode_borrow_sources"]
-        fn decode(input: Bytes, position: *mut usize, context: Slot, fields: Fields, host: Reader) -> ReadStatus;
-    }
-
-    impl<Borrow: Native, Origin: Native + Clone, Relation: PublishedRelation, Guard: Native, Completion: Native> Source<Borrow, Origin, Relation, Guard, Completion> {
-        pub(crate) unsafe extern "C" fn write_borrow_source(source: Address, output: Slot) -> u32 {
-            unsafe { write_value::<Self>(source, output) };
-            u32::from(matches!(unsafe { &*source.cast::<Self>() }, Self::Inactive))
-        }
+        fn decode(input: Bytes, position: *mut usize, context: Slot,
+            source: Slot, output: Slot, invalid_reference: &mut u32,
+            read_source: Read, publish: PublishSource) -> ReadStatus;
     }
 
     impl<Borrow, Origin, Relation, Guard, Completion> Native
@@ -1878,45 +1833,43 @@ pub(crate) mod borrow {
         unsafe fn write(&self, output: Slot) {
             let group = self.group();
             let (tree, stride) = group.traversal();
-            let host = Writer {
-                source: Source::<Borrow, Origin, Relation, Guard, Completion>::write_borrow_source,
-                condition: write_value::<Condition>, append,
-            };
-            unsafe { encode(tree, stride, group.condition_offset(), output, host) };
+            unsafe {
+                encode(tree, stride, group.condition_offset(), output,
+                    write_value::<Source<Borrow, Origin, Relation, Guard, Completion>>, append);
+            }
         }
 
         unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
             type Compiled<B, O, R, G, C> = Source<B, O, R, G, C>;
-            let (mut sources, mut source, mut condition) =
-                (Self::new(), Compiled::<Borrow, Origin, Relation, Guard, Completion>::empty(), Condition::empty());
+            let (mut sources, mut source, mut invalid_reference) =
+                (Self::new(), Compiled::<Borrow, Origin, Relation, Guard, Completion>::empty(), 0u32);
             let (bytes, position) = unsafe { input(context) };
-            let fields = Fields { source: slot(&mut source), condition: slot(&mut condition), output: slot(&mut sources) };
-            let host = Reader {
-                source: read_value::<Compiled<Borrow, Origin, Relation, Guard, Completion>>,
-                condition: read_value::<Condition>,
-                publish: publish_source::<Borrow, Origin, Relation, Guard, Completion>,
+            let status = unsafe {
+                decode(bytes, position, context, slot(&mut source), slot(&mut sources), &mut invalid_reference,
+                    read_value::<Compiled<Borrow, Origin, Relation, Guard, Completion>>,
+                    publish_source::<Borrow, Origin, Relation, Guard, Completion>)
             };
-            let status = unsafe { decode(bytes, position, context, fields, host) };
+            if invalid_reference != 0 {
+                return unsafe { conditions::invalid_reference(context) };
+            }
             if status == ReadStatus::Success { *output = sources; }
             status
         }
     }
 
     unsafe extern "C" fn publish_source<Borrow, Origin, Relation, Guard, Completion>(
-        output: Slot, source: Slot, path: Address,
+        output: Slot, source: Slot, path: Clause,
     )
     where
         Source<Borrow, Origin, Relation, Guard, Completion>: storage::BorrowEdgeKey,
     {
-        use crate::compiled_facts::conditions::Clause;
         type Compiled<B, O, R, G, C> = Source<B, O, R, G, C>;
         let output = unsafe { &mut *output.cast::<storage::EdgeTree<Compiled<Borrow, Origin, Relation, Guard, Completion>>>() };
         let source = std::mem::replace(
             unsafe { &mut *source.cast::<Compiled<Borrow, Origin, Relation, Guard, Completion>>() },
             Source::Unresolved,
         );
-        let path = unsafe { &*path.cast::<Clause>() };
-        output.insert_with(source, |_| path.clone());
+        output.insert_with(source, |_| path);
     }
 
 }
@@ -2255,9 +2208,6 @@ pub(crate) mod task_guard {
         count: usize,
     }
 
-    #[repr(C)]
-    struct Cursor { front: usize, back: usize }
-
     #[derive(Default)]
     #[repr(C)]
     pub(crate) struct TaskSnapshots {
@@ -2280,12 +2230,10 @@ pub(crate) mod task_guard {
             retain_type: unsafe extern "C" fn(*const Ty) -> *const Ty);
         #[link_name = "bootstrap.compiled_task_inputs::clear_task_snapshots"]
         fn clear_snapshots(output: &mut TaskSnapshots, drop_type: unsafe extern "C" fn(*const Ty));
-        #[link_name = "bootstrap.compiled_task_inputs::task_snapshot_cursor"]
-        fn snapshot_cursor(source: &TaskSnapshots) -> Cursor;
-        #[link_name = "bootstrap.compiled_task_inputs::next_task_snapshot"]
-        fn next_snapshot(source: &TaskSnapshots, cursor: &mut Cursor) -> *const SnapshotRow;
-        #[link_name = "codec.value_format::contract_write_text"]
-        fn write_text(value: Bytes, output: Slot, append: unsafe extern "C" fn(Slot, *const u8, usize));
+        #[link_name = "bootstrap.compiled_task_inputs::write_task_snapshots"]
+        fn write_snapshots(source: &TaskSnapshots, output: Slot,
+            write_ty: contracts::Write, write_operand: contracts::Write,
+            append: unsafe extern "C" fn(Slot, *const u8, usize));
     }
 
     pub(crate) unsafe extern "C" fn keep_type(ty: *const Ty) -> *const Ty {
@@ -2319,27 +2267,10 @@ pub(crate) mod task_guard {
         fn empty() -> Self { Self::default() }
 
         unsafe fn write(&self, output: Slot) {
-            unsafe extern "C" fn name(name: contracts::Address, output: Slot) {
-                unsafe { write_text(*name.cast::<Bytes>(), output, contracts::append) };
+            unsafe {
+                write_snapshots(self, output, contracts::write_value::<Ty>,
+                    contracts::write_value::<SnapshotOperand>, contracts::append);
             }
-
-            unsafe extern "C" fn fields(source: contracts::Address, output: Slot) {
-                let row = unsafe { &*source.cast::<SnapshotRow>() };
-                let words = unsafe { std::slice::from_raw_parts(row.words, row.count) };
-                unsafe {
-                    contracts::write_pair_with(row.ty.cast(), contracts::address(&words), output,
-                        contracts::write_value::<Ty>, contracts::write_slice_value::<SnapshotOperand>);
-                }
-            }
-
-            unsafe extern "C" fn row(source: contracts::Address, output: Slot) {
-                let row = unsafe { *source.cast::<&SnapshotRow>() };
-                unsafe { contracts::write_pair_with(contracts::address(&row.name), contracts::address(row), output, name, fields) };
-            }
-
-            let mut cursor = unsafe { snapshot_cursor(self) };
-            let rows = std::iter::from_fn(|| unsafe { next_snapshot(self, &mut cursor).as_ref() });
-            unsafe { contracts::write_entries(self.count, rows, output, row) };
         }
 
         unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
@@ -2476,7 +2407,6 @@ pub(crate) mod function {
         value: unsafe extern "C" fn(Slot, Slot),
         dataset: unsafe extern "C" fn(Slot, Borrowed, Borrowed),
         residency: unsafe extern "C" fn(Slot, Slot),
-        condition: unsafe extern "C" fn(Slot, Slot),
     }
 
     #[repr(C)]
@@ -2576,12 +2506,6 @@ pub(crate) mod function {
         unsafe { describe_length(context, &root.identity(), &length.identity()) };
     }
 
-    pub(super) unsafe extern "C" fn public_condition(context: Slot, condition: Slot) {
-        let normal = unsafe { &mut *context.cast::<Normalizer>() };
-        let condition = unsafe { &mut *condition.cast::<Condition>() };
-        *condition = normal.condition(condition);
-    }
-
     type Slot = *mut std::ffi::c_void;
     type Borrowed = *const std::ffi::c_void;
 
@@ -2610,12 +2534,11 @@ pub(crate) mod function {
     struct PublicInitializationHost {
         origin: unsafe extern "C" fn(Slot, Slot),
         borrow: unsafe extern "C" fn(Slot, Slot),
-        condition: unsafe extern "C" fn(Slot, Slot),
     }
 
     impl PublicInitializationHost {
         fn for_model<M: Model>() -> Self { Self {
-            origin: normalize_origin::<M>, borrow: normalize_contract::<M::Borrow>, condition: public_condition,
+            origin: normalize_origin::<M>, borrow: normalize_contract::<M::Borrow>,
         } }
     }
 
@@ -2679,12 +2602,13 @@ pub(crate) mod function {
         context: Slot,
         normal: Slot,
         initialization: PublicInitializationHost,
-        next: unsafe extern "C" fn(Slot) -> Slot,
+        group_size: usize,
+        cond_offset: usize,
+        next: unsafe extern "C" fn(Slot, Slot) -> u32,
         project: unsafe extern "C" fn(Slot) -> PublicAccessFields,
         proof: unsafe extern "C" fn(Slot, Slot),
         compare: unsafe extern "C" fn(Borrowed, Borrowed) -> i32,
-        seed: unsafe extern "C" fn(Slot, Slot, Slot),
-        merge: unsafe extern "C" fn(Slot, Slot, Slot),
+        drop_key: unsafe extern "C" fn(Slot),
         emit: unsafe extern "C" fn(Slot, Slot),
     }
 
@@ -2696,35 +2620,19 @@ pub(crate) mod function {
     struct AccessGrouping<'a, M: Model> {
         input: std::collections::btree_set::IntoIter<PublicAccess<M>>,
         output: &'a mut BTreeSet<PublicAccess<M>>,
-        current: Option<AccessGroup<M>>,
     }
 
     impl<M: Model> AccessGrouping<'_, M> {
-        unsafe extern "C" fn next(context: Slot) -> Slot {
+        unsafe extern "C" fn next(context: Slot, destination: Slot) -> u32 {
             let state = unsafe { &mut *context.cast::<Self>() };
-            let Some(access) = state.input.next() else { return std::ptr::null_mut(); };
+            let Some(access) = state.input.next() else { return 0; };
             let (key, condition) = access.replace_when(());
-            slot(&mut state.current.insert(AccessGroup { key, condition }).key)
+            unsafe { destination.cast::<AccessGroup<M>>().write(AccessGroup { key, condition }) };
+            1
         }
 
         unsafe extern "C" fn compare(access: Borrowed, entry: Borrowed) -> i32 {
             unsafe { (&*access.cast::<AccessKey<M>>()).cmp(&(*entry.cast::<AccessGroup<M>>()).key) as i32 }
-        }
-
-        unsafe extern "C" fn seed(context: Slot, normal: Slot, entry: Slot) {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            let normal = unsafe { &mut *normal.cast::<Normalizer>() };
-            let mut group = state.current.take().unwrap();
-            group.condition = normal.condition(&group.condition);
-            unsafe { entry.cast::<AccessGroup<M>>().write(group) };
-        }
-
-        unsafe extern "C" fn merge(context: Slot, normal: Slot, entry: Slot) {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            let normal = unsafe { &mut *normal.cast::<Normalizer>() };
-            let AccessGroup { condition, .. } = state.current.take().unwrap();
-            let group = unsafe { &mut *entry.cast::<AccessGroup<M>>() };
-            group.condition = normal.union(&group.condition, &condition);
         }
 
         unsafe extern "C" fn emit(context: Slot, entry: Slot) {
@@ -2741,12 +2649,14 @@ pub(crate) mod function {
             assert!(std::mem::offset_of!(AccessGroupRow<M>, group) == 32);
             size_of::<AccessGroupRow<M>>()
         };
-        let mut grouping = AccessGrouping::<M> { input: std::mem::take(values).into_iter(), output: values, current: None };
+        let mut grouping = AccessGrouping::<M> { input: std::mem::take(values).into_iter(), output: values };
         let host = AccessGroupHost {
             context: slot(&mut grouping), normal, initialization: PublicInitializationHost::for_model::<M>(),
+            group_size: size_of::<AccessGroup<M>>(),
+            cond_offset: std::mem::offset_of!(AccessGroup<M>, condition),
             next: AccessGrouping::<M>::next, project: access_fields::<M>, proof: normalize_proof::<M>,
-            compare: AccessGrouping::<M>::compare, seed: AccessGrouping::<M>::seed,
-            merge: AccessGrouping::<M>::merge, emit: AccessGrouping::<M>::emit,
+            compare: AccessGrouping::<M>::compare, drop_key: super::release_value::<AccessKey<M>>,
+            emit: AccessGrouping::<M>::emit,
         };
         unsafe { group_public_access_conditions(stride, host) };
     }
@@ -2785,7 +2695,6 @@ pub(crate) mod function {
             root: public_root::<M>, owned_model: public_owned_model::<M>, dataset_model: public_dataset_model::<M>,
             parameter: public_parameter::<M>, registers: public_registers::<M>, value: public_value::<M>,
             dataset: public_dataset::<M>, residency: normalize_contract::<ResidencyFor<M>>,
-            condition: public_condition,
         };
         let fields = PublicContractFields {
             residency: slot(&mut residency),
@@ -3807,7 +3716,7 @@ pub(crate) mod resources {
                 unsafe {
                     normalize_residency_calls(
                         ptr::from_mut(normal).cast(), self.calls.as_mut_ptr().cast(), self.calls.len(),
-                        ResidencyCallLayout::for_proof::<Proof>(), normalize_residency_clause, residency_normalization::<Proof>(),
+                        ResidencyCallLayout::for_proof::<Proof>(), residency_normalization::<Proof>(),
                     );
                 }
             }
@@ -3845,7 +3754,6 @@ pub(crate) mod resources {
         struct ResidencyNormalizationHost {
             origin_arguments: usize,
             origin_bindings: usize,
-            condition: unsafe extern "C" fn(Context, Context),
             origins: unsafe extern "C" fn(Context, Context),
             arguments: unsafe extern "C" fn(Context, Context),
             bindings: unsafe extern "C" fn(Context, Context),
@@ -3863,7 +3771,7 @@ pub(crate) mod resources {
                 publish: unsafe extern "C" fn(Context), host: ResidencyNormalizationHost);
             #[link_name = "bootstrap.native_model::normalize_residency_calls"]
             fn normalize_residency_calls(normal: Context, calls: Context, count: usize, layout: ResidencyCallLayout,
-                clause: unsafe extern "C" fn(Context, Context), host: ResidencyNormalizationHost);
+                host: ResidencyNormalizationHost);
         }
 
         fn residency_normalization<Proof: Clone + Encode + NormalizeContract>() -> ResidencyNormalizationHost {
@@ -3871,7 +3779,6 @@ pub(crate) mod resources {
             ResidencyNormalizationHost {
                 origin_arguments: payload + std::mem::offset_of!(Output<Proof>, arguments),
                 origin_bindings: payload + std::mem::offset_of!(Output<Proof>, bindings),
-                condition: super::super::function::public_condition,
                 origins: normalize_residency_origin_set::<Proof>,
                 arguments: normalize_residency_argument_map::<Proof>,
                 bindings: normalize_residency_binding_map::<Proof>,
@@ -3924,12 +3831,6 @@ pub(crate) mod resources {
             let normal = unsafe { &mut *normal.cast::<Normalizer>() };
             let bindings = unsafe { &mut *bindings.cast::<BTreeMap<ValueIdentity, Proof>>() };
             for proof in bindings.values_mut() { proof.normalize_contract(normal); }
-        }
-
-        unsafe extern "C" fn normalize_residency_clause(normal: Context, clause: Context) {
-            let normal = unsafe { &mut *normal.cast::<Normalizer>() };
-            let clause = unsafe { &mut *clause.cast::<Clause>() };
-            *clause = normal.clause(clause);
         }
 
         use super::{Input, OutputKind, Part, Requirements, read_requirements, write_requirements};
@@ -4025,7 +3926,7 @@ pub(crate) mod resources {
             fn read_origin(input: Bytes, position: *mut usize, context: Slot, output: Slot,
                 read_input: Read, read_output: Read) -> ReadStatus;
             #[link_name = "bootstrap.contract_ordinary_codec::contract_write_residency"]
-            fn write_residency(source: Address, output: Slot, write_origins: Write, write_when: Write,
+            fn write_residency(source: Address, output: Slot, write_origins: Write,
                 write_branch: Write, append: unsafe extern "C" fn(Slot, *const u8, usize));
             #[link_name = "bootstrap.contract_ordinary_codec::contract_read_residency"]
             fn read_residency(input: Bytes, position: *mut usize, context: Slot, output: Slot,
@@ -4063,7 +3964,7 @@ pub(crate) mod resources {
             unsafe fn write(&self, output: Slot) {
                 unsafe {
                     write_residency(contracts::address(self), output,
-                        contracts::write_value::<BTreeSet<Origin<Result>>>, contracts::write_value::<Condition>,
+                        contracts::write_value::<BTreeSet<Origin<Result>>>,
                         contracts::write_value::<Self>, contracts::append);
                 }
             }
@@ -4156,8 +4057,8 @@ pub(crate) mod resources {
 
     unsafe extern "C" {
         #[link_name = "bootstrap.contract_ordinary_codec::contract_write_requirement"]
-        fn write_requirement_wire(key: Address, guards: Slot, output: Slot,
-            next: unsafe extern "C" fn(Slot) -> Address, key_write: WriteCallback, condition_write: WriteCallback,
+        fn write_requirement_wire(input: Address, target: Address, guards: Slot, output: Slot,
+            next: unsafe extern "C" fn(Slot) -> Address, write_input: WriteCallback, write_target: WriteCallback,
             append: unsafe extern "C" fn(Slot, *const u8, usize));
         #[link_name = "bootstrap.contract_ordinary_codec::contract_write_residency_part"]
         fn write_part(source: Address, payload_offset: usize, output: Slot, write_selected: WriteCallback,
@@ -4172,19 +4073,12 @@ pub(crate) mod resources {
     }
 
     unsafe extern "C" fn write_requirement(value: Address, output: Slot) {
-        let (key, guards) = unsafe { &*value.cast::<(RequirementKey<'_>, &BTreeSet<Condition>)>() };
+        let ((input, target), guards) = unsafe { &*value.cast::<(RequirementKey<'_>, &BTreeSet<Condition>)>() };
         unsafe {
-            write_requirement_wire(contracts::address(key), contracts::slot(&mut guards.iter()), output,
-                contracts::next::<Condition, GuardCursor<'_>>, write_requirement_key,
-                contracts::write_value::<Condition>, contracts::append);
-        }
-    }
-
-    unsafe extern "C" fn write_requirement_key(value: Address, output: Slot) {
-        let (input, target) = unsafe { *value.cast::<RequirementKey<'_>>() };
-        unsafe {
-            contracts::write_pair_with(contracts::address(input), contracts::address(target), output,
-                contracts::write_value::<Input>, contracts::write_value::<Target>);
+            write_requirement_wire(contracts::address(*input), contracts::address(*target),
+                contracts::slot(&mut guards.iter()), output,
+                contracts::next::<Condition, GuardCursor<'_>>,
+                contracts::write_value::<Input>, contracts::write_value::<Target>, contracts::append);
         }
     }
 

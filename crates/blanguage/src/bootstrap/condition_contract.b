@@ -664,3 +664,49 @@ extern "C" address contract_normalize_pair(address normal,address left,address r
     usize b=importer(normal,unsafe_position<address>(right));
     return emitter(normal,contract_operation(normal,a,b,either));
 }
+
+extern "C" void normalize_clause_slot(address normal,address clause_slot) on cpu {
+    address old=unsafe_position<address>(clause_slot);
+    address normalized=contract_normalize_clause(normal,clause_slot);
+    clause_release(old);
+    unsafe_position<address>(clause_slot)=normalized;
+}
+
+extern "C" void normalize_condition_slot(address normal,address cond_slot) on cpu {
+    normalize_clause_slot(normal,cond_slot);
+    normalize_clause_slot(normal,unsafe_address(address_bits(cond_slot)+size_of<address>()));
+}
+
+extern "C" void normalize_condition_union(address normal,address dst_cond,address incoming_cond) on cpu {
+    address dst_yes=unsafe_address(address_bits(dst_cond)+size_of<address>());
+    address inc_yes=unsafe_address(address_bits(incoming_cond)+size_of<address>());
+    address old_no=unsafe_position<address>(dst_cond);
+    address old_yes=unsafe_position<address>(dst_yes);
+    address inc_no=unsafe_position<address>(incoming_cond);
+    address inc_yes_val=unsafe_position<address>(inc_yes);
+    address no=contract_normalize_pair(normal,dst_cond,incoming_cond,0);
+    address yes=contract_normalize_pair(normal,dst_yes,inc_yes,1);
+    clause_release(old_no);
+    clause_release(old_yes);
+    clause_release(inc_no);
+    clause_release(inc_yes_val);
+    unsafe_position<address>(dst_cond)=no;
+    unsafe_position<address>(dst_yes)=yes;
+}
+
+extern "C" void normalize_public_initialization(PublicInitializationSpan values,address normal,
+    PublicInitializationHost host) on cpu
+    requires nonzero(host.origin) requires nonzero(host.borrow) {
+    usize index=0u64;
+    while(index<values.count){
+        address entry=unsafe_address(address_bits(values.data)+index*values.stride);
+        address payload=unsafe_address(address_bits(entry)+values.payload);
+        if(unsafe_position<u32>(entry)==0){
+            host.origin(normal,payload);
+        }else{
+            host.borrow(normal,payload);
+        }
+        normalize_condition_slot(normal,unsafe_address(address_bits(entry)+values.when));
+        index+=1u64;
+    }
+}

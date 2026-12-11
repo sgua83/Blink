@@ -55,7 +55,7 @@ s	s	module_code_store	codec/module_code_store.b	native_rows;value_wire;unicode_s
 s	s	native_code_store	codec/native_code_store.b	native_rows;value_wire;unicode_scalar	
 s	s	resource_pod_wire	codec/resource_pod_wire.b	value_wire	
 l	l	process_core	blink/windows/process_core.b	unicode_scalar	
-l	s	compiled_task_inputs	bootstrap/compiled_task_inputs.b	native_rows;names;ordered_tree	
+l	s	compiled_task_inputs	bootstrap/compiled_task_inputs.b	native_rows;names;ordered_tree;value_wire	
 l	s	archive	bootstrap/archive.b		
 l	s	coff_format	bootstrap/coff_format.b	bindings	
 l	s	coff	bootstrap/coff.b	bindings;coff_format	
@@ -83,7 +83,7 @@ l	s	proof_range_storage	bootstrap/proof_range_storage.b	native_rows;scalar_range
 l	s	proof_columns	bootstrap/proof_columns.b	native_rows;proof_facts;ordered_tree	
 l	s	proof_ranges	bootstrap/proof_ranges.b	scalar_ranges;proof_columns;proof_range_storage	
 l	s	float_ranges	bootstrap/float_ranges.b	scalar_values;scalar_ranges;builtin_type;fact_key	
-l	s	native_model	bootstrap/native_model.b	contract_codec;element_proofs;native_rows;builtin_type	
+l	s	native_model	bootstrap/native_model.b	contract_codec;element_proofs;native_rows;builtin_type;condition_contract	
 l	s	fact_key	bootstrap/fact_key.b	native_rows;builtin_type;scalar_values	order_fact<0>;order_fact<1>
 l	s	proof_facts	bootstrap/proof_facts.b	native_rows;ordered_tree;fact_key	
 l	s	proof_origins	bootstrap/proof_origins.b	fact_key;ordered_tree	
@@ -93,14 +93,14 @@ l	s	clause_storage	bootstrap/clause_storage.b	native_rows;proof_facts;fact_key;n
 l	s	contract_codec	bootstrap/contract_codec.b	proof_origins;value_wire;fact_key;proof_facts;ordered_tree;proof_range_storage;clause_storage;condition_evaluation	
 l	s	contract_borrow_codec	bootstrap/contract_borrow_codec.b	value_wire;ordered_tree;proof_facts	
 l	s	contract_value_codec	bootstrap/contract_value_codec.b	value_wire;contract_codec	
-l	s	contract_ordinary_codec	bootstrap/contract_ordinary_codec.b	builtin_type;value_wire;value_format;contract_codec;ordered_tree;proof_facts;proof_columns;proof_origins;proof_ranges;clause_storage;condition_evaluation	
+l	s	contract_ordinary_codec	bootstrap/contract_ordinary_codec.b	builtin_type;value_wire;value_format;contract_codec;ordered_tree;proof_facts;proof_columns;proof_origins;proof_ranges;clause_storage;condition_evaluation;native_rows;condition_contract;condition_codec	
 l	s	condition_codec	bootstrap/condition_codec.b	value_wire;contract_codec;condition_index;clause_storage;proof_facts;ordered_tree	
 l	s	condition_order	bootstrap/condition_order.b	condition_index;condition_evaluation;contract_codec;clause_storage;fact_key;proof_facts;ordered_tree	
 l	s	canonical_terms	bootstrap/canonical_terms.b	native_rows;condition_index;clause_storage;proof_facts;fact_key;numeric_bounds;ordered_tree	
 l	s	numeric_bounds	bootstrap/numeric_bounds.b	fact_key;proof_facts;output_bindings;ordered_tree;scalar_values;float_ranges	
 l	s	condition_evaluation	bootstrap/condition_evaluation.b	clause_storage;proof_facts;fact_key;ordered_tree	
 l	s	condition_contract	bootstrap/condition_contract.b	builtin_type;ordered_tree;proof_facts;clause_storage;fact_key;scalar_values;condition_index;contract_apply;contract_codec;condition_evaluation	
-l	s	borrow_storage	bootstrap/borrow_storage.b	native_rows;ordered_tree;clause_storage	
+l	s	borrow_storage	bootstrap/borrow_storage.b	native_rows;ordered_tree;clause_storage;canonical_terms;condition_contract	
 l	s	relation_graph	bootstrap/relation_graph.b	native_rows;value_wire;ordered_tree;clause_storage;condition_order;condition_codec;condition_evaluation;condition_contract	
 l	s	compiled_relation	bootstrap/compiled_relation.b	ordered_tree;native_rows;clause_storage;relation_graph	
 l	s	relation_minimize	bootstrap/relation_minimize.b	compiled_relation;relation_graph;clause_storage;ordered_tree;native_rows;condition_index	

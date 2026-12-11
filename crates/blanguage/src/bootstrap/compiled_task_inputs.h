@@ -20,6 +20,10 @@ extern "C" void clear_task_snapshots(address snapshots,cfn<void,address> drop_ty
     requires nonzero(drop_type);
 extern "C" FactCursor task_snapshot_cursor(address snapshots) on cpu;
 extern "C" address next_task_snapshot(address snapshots,address cursor) on cpu;
+extern "C" void write_task_snapshots(address snapshots,address output,
+    cfn<void,address,address> write_ty,cfn<void,address,address> write_operand,
+    cfn<void,address,address,u64> append) on cpu
+    requires nonzero(write_ty) requires nonzero(write_operand) requires nonzero(append);
 
 address task_snapshot_word(address row,usize index) on cpu;
 

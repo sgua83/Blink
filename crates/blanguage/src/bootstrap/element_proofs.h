@@ -19,6 +19,9 @@ void visit_prefix_values(PrefixFieldTree fields,address context,cfn<void,address
 extern "C" void write_element_proofs(PrefixFieldTree fields, address output,
     cfn<void,address,address> write_proof, cfn<void,address,address,u64> append) on cpu
     requires nonzero(write_proof) requires nonzero(append);
+extern "C" void write_prefix_fields(PrefixFieldTree fields, address output,
+    cfn<void,address,address> write_value, cfn<void,address,address,u64> append) on cpu
+    requires nonzero(write_value) requires nonzero(append);
 
 extern "C" ReadStatus read_element_proofs(PrefixFieldTree fields, Bytes input, address position,
     address context, address scratch, u64 proof_size, cfn<ReadStatus,address,address> read_proof,

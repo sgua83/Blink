@@ -108,8 +108,7 @@ void impl_copy_loop_borrow_key(address source,address output) on cpu {
 void impl_union_selected_borrow_sources(BorrowEdgeGroup source,BorrowEdgeMerge host,
     address context,cfn<u32,address,address> accept,cfn<address,address> destination) on cpu
     requires nonzero(source.stride)
-    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized)
+    requires nonzero(host.compare) requires nonzero(host.key)
     requires nonzero(accept) requires nonzero(destination)
 {
     FactCursor cursor = ordered_tree_cursor(source.tree,source.stride);
@@ -157,18 +156,17 @@ void impl_merge_borrow_output(inout address remaining, ReadWritePaths paths,
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
-    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
 {
     address visible = read_write_visibility(remaining,paths);
     address path = visible == address() ? address() : address_of(visible);
     union_borrow_edges(output.sources,input.sources,path,
-        BorrowEdgeMerge(host.clauses,host.sources.compare,host.sources.key,address()));
+        BorrowEdgeMerge(host.sources.compare,host.sources.key,address()));
     union_borrow_edges(output.inputs,input.inputs,path,
-        BorrowEdgeMerge(host.clauses,host.inputs.compare,host.inputs.key,address()));
+        BorrowEdgeMerge(host.inputs.compare,host.inputs.key,address()));
     union_borrow_edges(output.calls,input.calls,path,
-        BorrowEdgeMerge(host.clauses,host.calls.compare,host.calls.key,address()));
+        BorrowEdgeMerge(host.calls.compare,host.calls.key,address()));
     union_borrow_edges(output.reads,input.reads,path,
-        BorrowEdgeMerge(host.clauses,host.reads.compare,host.reads.key,address()));
+        BorrowEdgeMerge(host.reads.compare,host.reads.key,address()));
     finish_read_write(remaining,paths,visible);
 }
 bool borrow_clause_is_always(address clause) on cpu {
@@ -178,8 +176,7 @@ bool borrow_clause_is_always(address clause) on cpu {
 void merge_owned_borrow_edges(BorrowEdgeGroup output,address owner,address path,
     BorrowEdgeMerge host,cfn<void,address> release_key) on cpu
     requires nonzero(output.stride)
-    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized) requires nonzero(release_key)
+    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(release_key)
 {
     if (unsafe_position<OrderedTree>(owner).count == 0u64) {
         fact_tree_clear(owner);
@@ -223,11 +220,10 @@ void impl_merge_evaluated_borrow_edges(BorrowEdgeGroup output,usize count,addres
     address context,BorrowEdgeMerge host,cfn<EvaluatedBorrowEdge,address,usize,u32> evaluate,cfn<void,address,address> move_key,
     cfn<void,address> release_key) on cpu
     requires nonzero(output.stride)
-    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized)
+    requires nonzero(host.compare) requires nonzero(host.key)
     requires nonzero(evaluate) requires nonzero(move_key) requires nonzero(release_key)
 {
-    BorrowEdgeMerge move_sources = BorrowEdgeMerge(host.clauses,host.compare,move_key,host.normal);
+    BorrowEdgeMerge move_sources = BorrowEdgeMerge(host.compare,move_key,host.normal);
     usize index = 0u64;
     usize expansion = 0u64;
     usize binding = 0u64;
@@ -288,18 +284,17 @@ void move_borrow_output(BorrowOutputShape output,BorrowOutputShape input,address
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
-    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads)
 {
     merge_owned_borrow_edges(output.sources,input.sources.tree,path,
-        BorrowEdgeMerge(host.clauses,host.sources.compare,host.sources.key,address()),drop.sources);
+        BorrowEdgeMerge(host.sources.compare,host.sources.key,address()),drop.sources);
     merge_owned_borrow_edges(output.inputs,input.inputs.tree,path,
-        BorrowEdgeMerge(host.clauses,host.inputs.compare,host.inputs.key,address()),drop.inputs);
+        BorrowEdgeMerge(host.inputs.compare,host.inputs.key,address()),drop.inputs);
     merge_owned_borrow_edges(output.calls,input.calls.tree,path,
-        BorrowEdgeMerge(host.clauses,host.calls.compare,host.calls.key,address()),drop.calls);
+        BorrowEdgeMerge(host.calls.compare,host.calls.key,address()),drop.calls);
     merge_owned_borrow_edges(output.reads,input.reads.tree,path,
-        BorrowEdgeMerge(host.clauses,host.reads.compare,host.reads.key,address()),drop.reads);
+        BorrowEdgeMerge(host.reads.compare,host.reads.key,address()),drop.reads);
 }
 void impl_move_borrow_write(inout address remaining, ReadWritePaths paths,
     BorrowOutputShape output, BorrowOutputShape input, BorrowOutputMerge host, BorrowOutputDrop drop) on cpu
@@ -309,7 +304,6 @@ void impl_move_borrow_write(inout address remaining, ReadWritePaths paths,
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
-    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads)
 {
@@ -326,7 +320,6 @@ void impl_project_borrow_sources(BorrowOutputShape output,BorrowEdgeGroup source
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
-    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads) requires nonzero(map)
 {
@@ -349,8 +342,7 @@ void impl_project_borrow_sources(BorrowOutputShape output,BorrowEdgeGroup source
 void impl_replay_borrow_sources(BorrowEdgeGroup output,BorrowEdgeGroup source,address context,
     BorrowEdgeMerge host,cfn<void,address> drop,cfn<void,address,address,address,inout<OrderedTree>> read) on cpu
     requires nonzero(output.stride)
-    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized) requires nonzero(drop) requires nonzero(read)
+    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(drop) requires nonzero(read)
 {
     FactCursor input = ordered_tree_cursor(source.tree,source.stride);
     OrderedTree value = OrderedTree(address(),0u64,0u64,0u64);
@@ -365,8 +357,7 @@ void impl_replay_borrow_sources(BorrowEdgeGroup output,BorrowEdgeGroup source,ad
 void impl_move_replayed_source_write(inout address remaining,ReadWritePaths paths,
     BorrowEdgeGroup output,address incoming,BorrowEdgeMerge host,cfn<void,address> drop) on cpu
     requires nonzero(output.stride)
-    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized) requires nonzero(drop)
+    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(drop)
 {
     address visible = read_write_visibility(remaining,paths);
     address path = visible == address() ? address() : address_of(visible);
@@ -376,8 +367,7 @@ void impl_move_replayed_source_write(inout address remaining,ReadWritePaths path
 void impl_finish_replayed_source_history(inout address earlier,
     BorrowEdgeGroup initial,address writes,BorrowEdgeMerge host,cfn<void,address> drop) on cpu
     requires nonzero(initial.stride)
-    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized) requires nonzero(drop)
+    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(drop)
 {
     if (earlier != address()) {
         restrict_borrow_edges(initial,earlier);
@@ -396,7 +386,6 @@ void impl_finish_borrow_history(inout address earlier,
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
-    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads)
 {

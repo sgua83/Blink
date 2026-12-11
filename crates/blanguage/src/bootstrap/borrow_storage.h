@@ -10,12 +10,7 @@ extern "C" void release_borrow_edge_tree(BorrowEdgeGroup group,cfn<void,address>
 extern "C" void release_borrow_edge_tail(BorrowEdgeGroup group,address cursor,cfn<void,address> key) on cpu;
 
 enum BorrowEdgeMode : u32 { Union=0; Canonical=1; Normalized=2; };
-struct BorrowEdgeClauses {
-    cfn<address,address> canonical;
-    cfn<address,address,address> normalized;
-};
 struct BorrowEdgeMerge {
-    BorrowEdgeClauses clauses;
     cfn<i32,address,address> compare;
     cfn<void,address,address> key;
     address normal;
@@ -23,9 +18,7 @@ struct BorrowEdgeMerge {
 
 extern "C" u32 merge_borrow_edge(BorrowEdgeGroup group,address key,address when,BorrowEdgeMode mode,BorrowEdgeMerge host) on cpu
     requires nonzero(group.stride)
-    requires nonzero(host.compare) requires nonzero(host.key)
-    requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized);
+    requires nonzero(host.compare) requires nonzero(host.key);
 struct BorrowContractSpan { address data; usize stride; usize count; };
 struct BorrowContractSource {
     address origin;
@@ -45,18 +38,12 @@ extern "C" void normalize_borrow_contract(address owner,usize stride,usize condi
     requires nonzero(stride)
     requires nonzero(host.project)
     requires nonzero(host.origin) requires nonzero(host.relation) requires nonzero(host.release_key)
-    requires nonzero(merge.compare) requires nonzero(merge.key)
-    requires nonzero(merge.clauses.canonical)
-    requires nonzero(merge.clauses.normalized);
+    requires nonzero(merge.compare) requires nonzero(merge.key);
 
 extern "C" void union_borrow_edges(BorrowEdgeGroup group,BorrowEdgeGroup source,address path,BorrowEdgeMerge host) on cpu
     requires nonzero(group.stride)
-    requires nonzero(host.compare) requires nonzero(host.key)
-    requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized);
+    requires nonzero(host.compare) requires nonzero(host.key);
 
 address borrow_edge_condition(BorrowEdgeGroup group,address edge) on cpu;
 u32 write_borrow_edge(BorrowEdgeGroup group,OrderedPlace place,address key,address incoming,BorrowEdgeMode mode,
-    BorrowEdgeMerge host) on cpu requires nonzero(group.stride) requires nonzero(host.key)
-    requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized);
+    BorrowEdgeMerge host) on cpu requires nonzero(group.stride) requires nonzero(host.key);
