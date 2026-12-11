@@ -17,16 +17,12 @@ struct PrefixRow {
 struct ContractBuffer { address value; u64 binding; u32 single; u32 readable; };
 enum BindProblem:u32 { None=0; Domain=1; Counter=2; CounterField=3; CounterType=4; CounterShape=5; CounterAccess=6; UnsupportedContract=7; Unproved=8; };
 struct BoundPrefix { PrefixRow row; BindProblem problem; };
-struct BindHost {
-    PathHost paths;
-    cfn<ContractBuffer,address,Text> ensures memory(read) buffer;
-    cfn<u32,address> ensures memory(read) counter_type;
-};
-BoundPrefix impl_bind_prefix(Text data, Text count, Text counter_path, u32 requires_access,
-    address context, BindHost host) on cpu
-    requires nonzero(host.buffer) requires nonzero(host.counter_type)
-    requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.fields.part)
-    requires nonzero(host.paths.entry);
+extern "C" BoundPrefix impl_bind_prefix(Text data, Text count, Text counter_path, u32 requires_access,
+    address context, PathHost paths, cfn<ContractBuffer,address,Text> ensures memory(read) buffer,
+    cfn<u32,address> ensures memory(read) counter_type) on cpu
+    requires nonzero(buffer) requires nonzero(counter_type)
+    requires nonzero(paths.fields.types.inspect) requires nonzero(paths.fields.part)
+    requires nonzero(paths.entry);
 enum CallBindingKind:u32 { Missing=0; Domain=1; Application=2; };
 struct CallLayout {
     CallBindingKind kind;
@@ -77,18 +73,13 @@ struct CoverageBorrow {
 };
 enum CoverageKind:u32 { Excluded=0; Root=1; Projection=2; };
 struct CoverageSource { address parent; address fields; usize count; CoverageKind kind; };
-struct CoverageHost {
-    cfn<CoverageBorrow,address> borrow_edges;
-    cfn<CoverageSource,address> source;
-    cfn<u32,address,address> same_source;
-    cfn<i32,address,address> input_order;
-    cfn<i32,address,address> call_order;
-    cfn<u32,address,address,address> implied;
-};
-u32 impl_covers_application(address known, address required, address path, CoverageHost host) on cpu
-    requires nonzero(host.borrow_edges) requires nonzero(host.source) requires nonzero(host.same_source)
-    requires nonzero(host.input_order) requires nonzero(host.call_order)
-    requires nonzero(host.implied);
+extern "C" u32 impl_covers_application(address known, address required, address path,
+    cfn<CoverageBorrow,address> borrow_edges, cfn<CoverageSource,address> source,
+    cfn<u32,address,address> same_source, cfn<i32,address,address> input_order,
+    cfn<i32,address,address> call_order, cfn<u32,address,address,address> implied) on cpu
+    requires nonzero(borrow_edges) requires nonzero(source) requires nonzero(same_source)
+    requires nonzero(input_order) requires nonzero(call_order)
+    requires nonzero(implied);
 u32 impl_proves_domain(address scope, address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
     PrefixRow required, u32 domain_bytes, address writes, usize write_count) on cpu
     requires nonzero(read_row);
@@ -105,23 +96,22 @@ struct CapturedType { usize fields; u32 bytes; };
 struct CapturedField { address ty; u32 offset; };
 struct CapturedRegion { u64 domain; address ty; u32 start; u32 projected; };
 struct CapturedVisit { CapturedRegion region; address counters; usize count; address rows; };
-struct CapturedHost {
-    cfn<CapturedLayout,address,usize> capture;
-    cfn<CapturedType,address> type_layout;
-    cfn<CapturedField,address,usize> field;
-    cfn<u32,address> counter_type;
-    cfn<void,address,address,usize,CapturedVisit> project;
-};
-void impl_collect_captured_prefixes(address context, usize count, address output,
-    cfn<void,address,PrefixRow> emit, CapturedHost host) on cpu
-    requires nonzero(emit) requires nonzero(host.capture) requires nonzero(host.type_layout)
-    requires nonzero(host.field) requires nonzero(host.counter_type) requires nonzero(host.project);
-void impl_collect_captured_region(address context, address resource, address path, CapturedVisit visit,
-    CapturedHost host, CoverageHost coverage) on cpu
-    requires nonzero(host.type_layout) requires nonzero(host.field) requires nonzero(host.project)
-    requires nonzero(coverage.borrow_edges) requires nonzero(coverage.source) requires nonzero(coverage.same_source)
-    requires nonzero(coverage.input_order) requires nonzero(coverage.call_order)
-    requires nonzero(coverage.implied);
+extern "C" void impl_collect_captured_prefixes(address context, usize count, address output,
+    cfn<void,address,PrefixRow> emit, cfn<CapturedLayout,address,usize> capture,
+    cfn<CapturedType,address> type_layout, cfn<CapturedField,address,usize> field_of,
+    cfn<u32,address> counter_type, cfn<void,address,address,usize,CapturedVisit> project) on cpu
+    requires nonzero(emit) requires nonzero(capture) requires nonzero(type_layout)
+    requires nonzero(field_of) requires nonzero(counter_type) requires nonzero(project);
+extern "C" void impl_collect_captured_region(address context, address resource, address path, CapturedVisit visit,
+    cfn<CapturedType,address> type_layout, cfn<CapturedField,address,usize> field_of,
+    cfn<void,address,address,usize,CapturedVisit> project,
+    cfn<CoverageBorrow,address> borrow_edges, cfn<CoverageSource,address> source,
+    cfn<u32,address,address> same_source, cfn<i32,address,address> input_order,
+    cfn<i32,address,address> call_order, cfn<u32,address,address,address> implied) on cpu
+    requires nonzero(type_layout) requires nonzero(field_of) requires nonzero(project)
+    requires nonzero(borrow_edges) requires nonzero(source) requires nonzero(same_source)
+    requires nonzero(input_order) requires nonzero(call_order)
+    requires nonzero(implied);
 struct PrefixPublicationBatch { address output; u32 base; };
 void impl_group_prefix_publications(address rows, usize count, usize bindings,
     cfn<PrefixRow,address,u64> read_row, address context,
@@ -129,19 +119,16 @@ void impl_group_prefix_publications(address rows, usize count, usize bindings,
     requires nonzero(read_row) requires nonzero(begin) requires nonzero(emit);
 enum PrefixDeclarationMode:u32 { Require=0; BindEnsure=1; ProveInline=2; };
 struct PrefixDeclarationProblem { u64 index; BindProblem problem; };
-struct PrefixDeclarationHost {
-    BindHost bind;
-    cfn<PrefixDeclaration,address,u64> read;
-    cfn<u32,address,u64> bytes;
-    cfn<void,address,PrefixRow> emit;
-    cfn<void,address,address,PrefixRow,u64> emit_bound;
-};
-PrefixDeclarationProblem impl_select_prefix_declarations(address rows, u64 count, PrefixDeclarationMode mode,
-    address binding, address layouts, address scope, address relations, address bound, PrefixDeclarationHost host) on cpu
-    requires nonzero(host.bind.buffer) requires nonzero(host.bind.counter_type)
-    requires nonzero(host.bind.paths.fields.types.inspect) requires nonzero(host.bind.paths.fields.part)
-    requires nonzero(host.bind.paths.entry)
-    requires nonzero(host.read) requires nonzero(host.bytes) requires nonzero(host.emit) requires nonzero(host.emit_bound);
+extern "C" PrefixDeclarationProblem impl_select_prefix_declarations(address rows, u64 count, PrefixDeclarationMode mode,
+    address binding, address layouts, address scope, address relations, address bound,
+    PathHost paths, cfn<ContractBuffer,address,Text> ensures memory(read) buffer,
+    cfn<u32,address> ensures memory(read) counter_type,
+    cfn<PrefixDeclaration,address,u64> read, cfn<u32,address,u64> bytes,
+    cfn<void,address,PrefixRow> emit, cfn<void,address,address,PrefixRow,u64> emit_bound) on cpu
+    requires nonzero(buffer) requires nonzero(counter_type)
+    requires nonzero(paths.fields.types.inspect) requires nonzero(paths.fields.part)
+    requires nonzero(paths.entry)
+    requires nonzero(read) requires nonzero(bytes) requires nonzero(emit) requires nonzero(emit_bound);
 PrefixDeclarationProblem impl_prove_bound_prefixes(address rows, u64 count, address layouts, address scope,
     address output, cfn<PrefixRow,address,u64> read_row, cfn<u32,address,u64> bytes,
     cfn<void,address,PrefixRow> emit) on cpu

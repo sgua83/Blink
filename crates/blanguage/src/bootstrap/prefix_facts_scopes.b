@@ -7,19 +7,20 @@ import bootstrap.clause_storage;
 BoundPrefix bind_problem(BindProblem problem) on cpu {
     return BoundPrefix(PrefixRow(0u64, 0u64, 0, 0, 0, 0), problem);
 }
-BoundPrefix impl_bind_prefix(Text data, Text count, Text counter_path, u32 requires_access,
-    address context, BindHost host) on cpu
-    requires nonzero(host.buffer) requires nonzero(host.counter_type)
-    requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.fields.part)
-    requires nonzero(host.paths.entry) {
-    ContractBuffer domain = host.buffer(context, data);
+extern "C" BoundPrefix impl_bind_prefix(Text data, Text count, Text counter_path, u32 requires_access,
+    address context, PathHost paths, cfn<ContractBuffer,address,Text> ensures memory(read) buffer,
+    cfn<u32,address> ensures memory(read) counter_type) on cpu
+    requires nonzero(buffer) requires nonzero(counter_type)
+    requires nonzero(paths.fields.types.inspect) requires nonzero(paths.fields.part)
+    requires nonzero(paths.entry) {
+    ContractBuffer domain = buffer(context, data);
     if (domain.value == address()) { return bind_problem(BindProblem::Domain); }
 
-    ContractBuffer counter = host.buffer(context, count);
+    ContractBuffer counter = buffer(context, count);
     if (counter.value == address()) { return bind_problem(BindProblem::Counter); }
-    TypePart selected = field(counter.value, counter_path, address(), 0u64, 0, host.paths);
+    TypePart selected = field(counter.value, counter_path, address(), 0u64, 0, paths);
     if (selected.value == address()) { return bind_problem(BindProblem::CounterField); }
-    if (host.counter_type(selected.value) == 0) { return bind_problem(BindProblem::CounterType); }
+    if (counter_type(selected.value) == 0) { return bind_problem(BindProblem::CounterType); }
     if (domain.binding == counter.binding || counter.single == 0) { return bind_problem(BindProblem::CounterShape); }
     if (requires_access != 0 && counter.readable == 0) { return bind_problem(BindProblem::CounterAccess); }
 
@@ -242,7 +243,15 @@ bool field_prefix(CoverageSource known, CoverageSource required) on cpu {
     }
     return true;
 }
-bool source_covers(address known, address required, address path, CoverageHost host) on cpu
+struct CoverageCallbacks {
+    cfn<CoverageBorrow,address> borrow_edges;
+    cfn<CoverageSource,address> source;
+    cfn<u32,address,address> same_source;
+    cfn<i32,address,address> input_order;
+    cfn<i32,address,address> call_order;
+    cfn<u32,address,address,address> implied;
+};
+bool source_covers(address known, address required, address path, CoverageCallbacks host) on cpu
     requires nonzero(host.borrow_edges) requires nonzero(host.source) requires nonzero(host.same_source)
     requires nonzero(host.input_order) requires nonzero(host.call_order)
     requires nonzero(host.implied) {
@@ -256,7 +265,7 @@ bool source_covers(address known, address required, address path, CoverageHost h
     }
     return cover_borrow(known, 1, right.parent, path, host);
 }
-address covering_sources(BorrowEdgeGroup group, address required, address path, CoverageHost host) on cpu
+address covering_sources(BorrowEdgeGroup group, address required, address path, CoverageCallbacks host) on cpu
     requires nonzero(host.borrow_edges) requires nonzero(host.source) requires nonzero(host.same_source)
     requires nonzero(host.input_order) requires nonzero(host.call_order)
     requires nonzero(host.implied) {
@@ -296,7 +305,7 @@ bool cover_keys(BorrowEdgeGroup known, BorrowEdgeGroup required, address path,
     }
     return true;
 }
-bool cover_borrow(address known, u32 single, address required, address path, CoverageHost host) on cpu
+bool cover_borrow(address known, u32 single, address required, address path, CoverageCallbacks host) on cpu
     requires nonzero(host.borrow_edges) requires nonzero(host.source) requires nonzero(host.same_source)
     requires nonzero(host.input_order) requires nonzero(host.call_order)
     requires nonzero(host.implied) {
@@ -324,11 +333,15 @@ bool cover_borrow(address known, u32 single, address required, address path, Cov
     return cover_keys(left.inputs, right.inputs, path, host.input_order, host.implied)
         && cover_keys(left.calls, right.calls, path, host.call_order, host.implied);
 }
-u32 impl_covers_application(address known, address required, address path, CoverageHost host) on cpu
-    requires nonzero(host.borrow_edges) requires nonzero(host.source) requires nonzero(host.same_source)
-    requires nonzero(host.input_order) requires nonzero(host.call_order)
-    requires nonzero(host.implied) {
-    return u32(cover_borrow(known, 0, required, path, host));
+extern "C" u32 impl_covers_application(address known, address required, address path,
+    cfn<CoverageBorrow,address> borrow_edges, cfn<CoverageSource,address> source,
+    cfn<u32,address,address> same_source, cfn<i32,address,address> input_order,
+    cfn<i32,address,address> call_order, cfn<u32,address,address,address> implied) on cpu
+    requires nonzero(borrow_edges) requires nonzero(source) requires nonzero(same_source)
+    requires nonzero(input_order) requires nonzero(call_order)
+    requires nonzero(implied) {
+    return u32(cover_borrow(known, 0, required, path,
+        CoverageCallbacks(borrow_edges, source, same_source, input_order, call_order, implied)));
 }
 u32 impl_proves_domain(address scope, address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
     PrefixRow required, u32 domain_bytes, address writes, usize write_count) on cpu
@@ -435,20 +448,21 @@ void add_captured_counter(inout Rows counters, CapturedCounter counter) on cpu {
     counters.count += 1u64;
 }
 void capture_counter_fields(usize binding, address ty, PrefixFieldTree facts, u32 base, u32 start,
-    inout Rows counters, CapturedHost host) on cpu
-    requires nonzero(host.type_layout) requires nonzero(host.field) requires nonzero(host.counter_type)
+    inout Rows counters, cfn<CapturedType,address> type_layout,
+    cfn<CapturedField,address,usize> field_of, cfn<u32,address> counter_type) on cpu
+    requires nonzero(type_layout) requires nonzero(field_of) requires nonzero(counter_type)
     {
-    let shape = host.type_layout(ty);
+    let shape = type_layout(ty);
     if (shape.fields == 0u64 || !prefix_field_range(facts, start, start + shape.bytes)) { return; }
     usize field_index = 0u64;
     while (field_index < shape.fields) {
-        let field = host.field(ty, field_index);
-        let word = start + field.offset;
+        let member = field_of(ty, field_index);
+        let word = start + member.offset;
         let fact = prefix_field_value(facts, seek_prefix_field(facts, word).entry);
-        if (fact != address() && host.counter_type(field.ty) != 0) {
+        if (fact != address() && counter_type(member.ty) != 0) {
             add_captured_counter(counters, CapturedCounter(binding, fact, word - base));
         } else {
-            capture_counter_fields(binding, field.ty, facts, base, word, counters, host);
+            capture_counter_fields(binding, member.ty, facts, base, word, counters, type_layout, field_of, counter_type);
         }
         field_index += 1u64;
     }
@@ -461,16 +475,19 @@ void finish_captured_counter(address entries, usize index, inout usize active) o
     unsafe_position<CapturedCounter>(current) = unsafe_position<CapturedCounter>(last);
     unsafe_position<CapturedCounter>(last) = finished;
 }
-void impl_collect_captured_prefixes(address context, usize count, address output,
-    cfn<void,address,PrefixRow> emit, CapturedHost host) on cpu
-    requires nonzero(emit) requires nonzero(host.capture) requires nonzero(host.type_layout)
-    requires nonzero(host.field) requires nonzero(host.counter_type) requires nonzero(host.project) {
+extern "C" void impl_collect_captured_prefixes(address context, usize count, address output,
+    cfn<void,address,PrefixRow> emit, cfn<CapturedLayout,address,usize> capture,
+    cfn<CapturedType,address> type_layout, cfn<CapturedField,address,usize> field_of,
+    cfn<u32,address> counter_type, cfn<void,address,address,usize,CapturedVisit> project) on cpu
+    requires nonzero(emit) requires nonzero(capture) requires nonzero(type_layout)
+    requires nonzero(field_of) requires nonzero(counter_type) requires nonzero(project) {
     Rows counters = empty_rows();
     usize binding = 0u64;
     while (binding < count) {
-        let parameter = host.capture(context, binding);
+        let parameter = capture(context, binding);
         if (parameter.readable_single != 0) {
-            capture_counter_fields(binding, parameter.ty, parameter.facts, parameter.base, parameter.base, counters, host);
+            capture_counter_fields(binding, parameter.ty, parameter.facts, parameter.base, parameter.base,
+                counters, type_layout, field_of, counter_type);
         }
         binding += 1u64;
     }
@@ -489,9 +506,9 @@ void impl_collect_captured_prefixes(address context, usize count, address output
             }
         }
         if (active != 0u64) {
-            let layout = host.capture(context, domain);
+            let layout = capture(context, domain);
             let region = CapturedRegion(domain, layout.ty, 0, 0);
-            host.project(context, address(), 0u64, CapturedVisit(region, counters.data, active, address_of(rows)));
+            project(context, address(), 0u64, CapturedVisit(region, counters.data, active, address_of(rows)));
         }
         domain += 1u64;
     }
@@ -499,19 +516,24 @@ void impl_collect_captured_prefixes(address context, usize count, address output
     emit_relation_rows(address_of(rows), output, emit);
     fact_tree_clear(address_of(rows));
 }
-void impl_collect_captured_region(address context, address resource, address path, CapturedVisit visit,
-    CapturedHost host, CoverageHost coverage) on cpu
-    requires nonzero(host.type_layout) requires nonzero(host.field) requires nonzero(host.project)
-    requires nonzero(coverage.borrow_edges) requires nonzero(coverage.source) requires nonzero(coverage.same_source)
-    requires nonzero(coverage.input_order) requires nonzero(coverage.call_order)
-    requires nonzero(coverage.implied) {
+extern "C" void impl_collect_captured_region(address context, address resource, address path, CapturedVisit visit,
+    cfn<CapturedType,address> type_layout, cfn<CapturedField,address,usize> field_of,
+    cfn<void,address,address,usize,CapturedVisit> project,
+    cfn<CoverageBorrow,address> borrow_edges, cfn<CoverageSource,address> source,
+    cfn<u32,address,address> same_source, cfn<i32,address,address> input_order,
+    cfn<i32,address,address> call_order, cfn<u32,address,address,address> implied) on cpu
+    requires nonzero(type_layout) requires nonzero(field_of) requires nonzero(project)
+    requires nonzero(borrow_edges) requires nonzero(source) requires nonzero(same_source)
+    requires nonzero(input_order) requires nonzero(call_order)
+    requires nonzero(implied) {
     let region = visit.region;
-    let shape = host.type_layout(region.ty);
+    let shape = type_layout(region.ty);
+    let coverage = CoverageCallbacks(borrow_edges, source, same_source, input_order, call_order, implied);
     usize active = visit.count;
     usize index = 0u64;
     while (index < active) {
         let item = unsafe_position<CapturedCounter>(captured_counter_at(visit.counters, index));
-        if (impl_covers_application(item.fact, resource, path, coverage) != 0) {
+        if (cover_borrow(item.fact, 0, resource, path, coverage)) {
             insert_relation(visit.rows, PrefixRow(region.domain, item.binding, region.start, shape.bytes, item.word, region.projected));
             finish_captured_counter(visit.counters, index, active);
         } else {
@@ -521,9 +543,9 @@ void impl_collect_captured_region(address context, address resource, address pat
     if (active == 0u64) { return; }
     usize field_index = 0u64;
     while (field_index < shape.fields) {
-        let field = host.field(region.ty, field_index);
-        let child = CapturedRegion(region.domain, field.ty, region.start + field.offset, 1);
-        host.project(context, resource, field_index, CapturedVisit(child, visit.counters, active, visit.rows));
+        let member = field_of(region.ty, field_index);
+        let child = CapturedRegion(region.domain, member.ty, region.start + member.offset, 1);
+        project(context, resource, field_index, CapturedVisit(child, visit.counters, active, visit.rows));
         field_index += 1u64;
     }
 }
@@ -577,19 +599,23 @@ void impl_group_prefix_publications(address rows, usize count, usize bindings,
     }
     free_bytes(heads);
 }
-PrefixDeclarationProblem impl_select_prefix_declarations(address rows, u64 count, PrefixDeclarationMode mode,
-    address binding, address layouts, address scope, address relations, address bound, PrefixDeclarationHost host) on cpu
-    requires nonzero(host.bind.buffer) requires nonzero(host.bind.counter_type)
-    requires nonzero(host.bind.paths.fields.types.inspect) requires nonzero(host.bind.paths.fields.part)
-    requires nonzero(host.bind.paths.entry)
-    requires nonzero(host.read) requires nonzero(host.bytes) requires nonzero(host.emit) requires nonzero(host.emit_bound) {
+extern "C" PrefixDeclarationProblem impl_select_prefix_declarations(address rows, u64 count, PrefixDeclarationMode mode,
+    address binding, address layouts, address scope, address relations, address bound,
+    PathHost paths, cfn<ContractBuffer,address,Text> ensures memory(read) buffer,
+    cfn<u32,address> ensures memory(read) counter_type,
+    cfn<PrefixDeclaration,address,u64> read, cfn<u32,address,u64> bytes,
+    cfn<void,address,PrefixRow> emit, cfn<void,address,address,PrefixRow,u64> emit_bound) on cpu
+    requires nonzero(buffer) requires nonzero(counter_type)
+    requires nonzero(paths.fields.types.inspect) requires nonzero(paths.fields.part)
+    requires nonzero(paths.entry)
+    requires nonzero(read) requires nonzero(bytes) requires nonzero(emit) requires nonzero(emit_bound) {
     let required = mode == PrefixDeclarationMode::Require;
     let kind = required ? 0 : 1;
     OrderedTree canonical = OrderedTree(address(),0u64,0u64,0u64);
     PrefixDeclarationProblem failure = PrefixDeclarationProblem(0u64, BindProblem::None);
     u64 index = 0u64;
     while (index < count) {
-        let item = host.read(rows, index);
+        let item = read(rows, index);
         if (item.kind != kind || item.predicate == PrefixPredicate::SameLength
             || item.predicate == PrefixPredicate::Index || item.predicate == PrefixPredicate::Range
             || item.predicate == PrefixPredicate::Nonzero) {
@@ -600,7 +626,8 @@ PrefixDeclarationProblem impl_select_prefix_declarations(address rows, u64 count
             failure = PrefixDeclarationProblem(index, BindProblem::UnsupportedContract);
             break;
         }
-        let resolved = impl_bind_prefix(item.data, item.count, item.field, u32(required), binding, host.bind);
+        let resolved = impl_bind_prefix(item.data, item.count, item.field, u32(required), binding,
+            paths, buffer, counter_type);
         if (resolved.problem != BindProblem::None) {
             failure = PrefixDeclarationProblem(index, resolved.problem);
             break;
@@ -609,18 +636,18 @@ PrefixDeclarationProblem impl_select_prefix_declarations(address rows, u64 count
         if (required) {
             insert_relation(address_of(canonical), relation);
         } else if (mode == PrefixDeclarationMode::BindEnsure) {
-            host.emit_bound(bound, rows, relation, index);
+            emit_bound(bound, rows, relation, index);
         } else {
-            if (impl_holds(scope, relation, host.bytes(layouts, relation.domain)) == 0) {
+            if (impl_holds(scope, relation, bytes(layouts, relation.domain)) == 0) {
                 failure = PrefixDeclarationProblem(index, BindProblem::Unproved);
                 break;
             }
-            host.emit(relations, relation);
+            emit(relations, relation);
         }
         index += 1u64;
     }
     if (required && failure.problem == BindProblem::None) {
-        emit_relation_rows(address_of(canonical), relations, host.emit);
+        emit_relation_rows(address_of(canonical), relations, emit);
     }
     fact_tree_clear(address_of(canonical));
     return failure;

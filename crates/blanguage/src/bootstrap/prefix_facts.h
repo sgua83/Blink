@@ -16,11 +16,6 @@ import bootstrap.prefix_facts_elements;
 import bootstrap.prefix_facts_fields;
 import bootstrap.prefix_facts_capture;
 
-extern "C" BoundPrefix bind_prefix(Text data, Text count, Text counter_path, u32 requires_access,
-    address context, BindHost host) on cpu
-    requires nonzero(host.buffer) requires nonzero(host.counter_type)
-    requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.fields.part)
-    requires nonzero(host.paths.entry);
 extern "C" CallPrefix bind_call_prefix(Text domain, Text count, Text field, address context, CallPrefixHost host) on cpu
     requires nonzero(host.layout) requires nonzero(host.component_offset)
     requires nonzero(host.materialize) requires nonzero(host.counter_type)
@@ -35,10 +30,6 @@ extern "C" u64 outputs_start(address scope) on cpu;
 extern "C" u32 holds(address scope, PrefixRow required, u32 domain_bytes) on cpu;
 extern "C" void collect_relations(address scope, address output, cfn<void,address,PrefixRow> emit) on cpu
     requires nonzero(emit);
-extern "C" u32 covers_application(address known, address required, address path, CoverageHost host) on cpu
-    requires nonzero(host.borrow_edges) requires nonzero(host.source) requires nonzero(host.same_source)
-    requires nonzero(host.input_order) requires nonzero(host.call_order)
-    requires nonzero(host.implied);
 extern "C" u32 proves_domain(address scope, address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
     PrefixRow required, u32 domain_bytes, address writes, usize write_count) on cpu
     requires nonzero(read_row);
@@ -50,45 +41,17 @@ extern "C" void common_prefix_borrow(BorrowOutputShape output, BorrowOutputShape
     requires nonzero(sources.compare) requires nonzero(inputs.compare) requires nonzero(calls.compare)
     requires nonzero(sources.key) requires nonzero(inputs.key) requires nonzero(calls.key)
     requires nonzero(possible);
-extern "C" void collect_captured_prefixes(address context, usize count, address output,
-    cfn<void,address,PrefixRow> emit, CapturedHost host) on cpu
-    requires nonzero(emit) requires nonzero(host.capture) requires nonzero(host.type_layout)
-    requires nonzero(host.field) requires nonzero(host.counter_type) requires nonzero(host.project);
-extern "C" void collect_captured_region(address context, address resource, address path, CapturedVisit visit,
-    CapturedHost host, CoverageHost coverage) on cpu
-    requires nonzero(host.type_layout) requires nonzero(host.field) requires nonzero(host.project)
-    requires nonzero(coverage.borrow_edges) requires nonzero(coverage.source) requires nonzero(coverage.same_source)
-    requires nonzero(coverage.input_order) requires nonzero(coverage.call_order)
-    requires nonzero(coverage.implied);
 extern "C" void group_prefix_publications(address rows, usize count, usize bindings,
     cfn<PrefixRow,address,u64> read_row, address context,
     cfn<PrefixPublicationBatch,address,u64> begin, cfn<void,address,u64,u32> emit) on cpu
     requires nonzero(read_row) requires nonzero(begin) requires nonzero(emit);
-extern "C" PrefixDeclarationProblem select_prefix_declarations(address rows, u64 count, PrefixDeclarationMode mode,
-    address binding, address layouts, address scope, address relations, address bound, PrefixDeclarationHost host) on cpu
-    requires nonzero(host.bind.buffer) requires nonzero(host.bind.counter_type)
-    requires nonzero(host.bind.paths.fields.types.inspect) requires nonzero(host.bind.paths.fields.part)
-    requires nonzero(host.bind.paths.entry)
-    requires nonzero(host.read) requires nonzero(host.bytes) requires nonzero(host.emit) requires nonzero(host.emit_bound);
 extern "C" PrefixDeclarationProblem prove_bound_prefixes(address rows, u64 count, address layouts, address scope,
     address output, cfn<PrefixRow,address,u64> read_row, cfn<u32,address,u64> bytes,
     cfn<void,address,PrefixRow> emit) on cpu
     requires nonzero(read_row) requires nonzero(bytes) requires nonzero(emit);
-extern "C" ElementDeclaration bind_element_declaration(address rows, u64 count, u64 first,
-    address context, ElementDeclarationHost host) on cpu
-    requires nonzero(host.read) requires nonzero(host.dataset) requires nonzero(host.member)
-    requires nonzero(host.selected) requires nonzero(host.component_u32);
 extern "C" u64 order_element_requirements(address facts,u64 count,
     cfn<bool,address,address,address> before,cfn<void,address,u64,u64> swap) on cpu
     requires nonzero(before) requires nonzero(swap);
-extern "C" void assume_element_contracts(PrefixFieldTree proofs,address required,usize count,
-    ElementContractInput input) on cpu
-    requires nonzero(proofs.stride) requires nonzero(input.requirement) requires nonzero(input.buffer)
-    requires nonzero(input.field) requires nonzero(input.range);
-extern "C" u32 prove_element_contracts(PrefixFieldTree proofs,address required,usize count,
-    ElementContractInput input,cfn<u32,address,usize,usize> same_length) on cpu
-    requires nonzero(proofs.stride) requires nonzero(input.requirement) requires nonzero(input.buffer)
-    requires nonzero(input.field) requires nonzero(input.range) requires nonzero(same_length);
 extern "C" void emit_element_contracts(address proof,usize binding,ElementContractBuffer layout,u32 indices,
     cfn<ElementContractField,address,usize> field,u32 filtered,address writes,usize write_count,
     address output,cfn<void,address,ElementContractFact> emit) on cpu

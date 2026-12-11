@@ -19,36 +19,28 @@ struct ElementDeclaration {
 };
 struct ElementDataset { u64 binding; u32 found; u32 readable; };
 struct ElementType { u64 components; u32 numeric; };
-struct ElementDeclarationHost {
-    cfn<PrefixDeclaration,address,u64> read;
-    cfn<ElementDataset,address,Text,u32> dataset;
-    cfn<u32,address,Text,u64> member;
-    cfn<ElementType,address> selected;
-    cfn<u32,address,u64> component_u32;
-};
-ElementDeclaration impl_bind_element_declaration(address rows, u64 count, u64 first,
-    address context, ElementDeclarationHost host) on cpu
-    requires nonzero(host.read) requires nonzero(host.dataset) requires nonzero(host.member)
-    requires nonzero(host.selected) requires nonzero(host.component_u32);
+extern "C" ElementDeclaration impl_bind_element_declaration(address rows, u64 count, u64 first,
+    address context, cfn<PrefixDeclaration,address,u64> read,
+    cfn<ElementDataset,address,Text,u32> dataset_of, cfn<u32,address,Text,u64> member,
+    cfn<ElementType,address> selected, cfn<u32,address,u64> component_u32) on cpu
+    requires nonzero(read) requires nonzero(dataset_of) requires nonzero(member)
+    requires nonzero(selected) requires nonzero(component_u32);
 u64 impl_order_element_requirements(address facts,u64 count,
     cfn<bool,address,address,address> before,cfn<void,address,u64,u64> swap) on cpu
     requires nonzero(before) requires nonzero(swap);
 struct ElementContractBuffer { address layout; usize width; u32 empty; u32 count; };
-struct ElementContractInput {
-    address environment;
-    cfn<ElementContractFact,address,usize> requirement;
-    cfn<ElementContractBuffer,address,usize> buffer;
-    cfn<ElementContractField,address,usize> field;
-    cfn<BitRange,address,usize> range;
-};
-void impl_assume_element_contracts(PrefixFieldTree proofs,address required,usize count,
-    ElementContractInput input) on cpu
-    requires nonzero(proofs.stride) requires nonzero(input.requirement) requires nonzero(input.buffer)
-    requires nonzero(input.field) requires nonzero(input.range);
-u32 impl_prove_element_contracts(PrefixFieldTree proofs,address required,usize count,
-    ElementContractInput input,cfn<u32,address,usize,usize> same_length) on cpu
-    requires nonzero(proofs.stride) requires nonzero(input.requirement) requires nonzero(input.buffer)
-    requires nonzero(input.field) requires nonzero(input.range) requires nonzero(same_length);
+extern "C" void impl_assume_element_contracts(PrefixFieldTree proofs,address required,usize count,
+    address environment,cfn<ElementContractFact,address,usize> requirement,
+    cfn<ElementContractBuffer,address,usize> buffer_of,cfn<ElementContractField,address,usize> field,
+    cfn<BitRange,address,usize> range_of) on cpu
+    requires nonzero(proofs.stride) requires nonzero(requirement) requires nonzero(buffer_of)
+    requires nonzero(field) requires nonzero(range_of);
+extern "C" u32 impl_prove_element_contracts(PrefixFieldTree proofs,address required,usize count,
+    address environment,cfn<ElementContractFact,address,usize> requirement,
+    cfn<ElementContractBuffer,address,usize> buffer_of,cfn<ElementContractField,address,usize> field,
+    cfn<BitRange,address,usize> range_of,cfn<u32,address,usize,usize> same_length) on cpu
+    requires nonzero(proofs.stride) requires nonzero(requirement) requires nonzero(buffer_of)
+    requires nonzero(field) requires nonzero(range_of) requires nonzero(same_length);
 void impl_emit_element_contracts(address proof,usize binding,ElementContractBuffer layout,u32 indices,
     cfn<ElementContractField,address,usize> field,u32 filtered,address writes,usize write_count,
     address output,cfn<void,address,ElementContractFact> emit) on cpu

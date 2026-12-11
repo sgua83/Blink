@@ -312,17 +312,12 @@ enum BindProblem { None, Domain, Counter, CounterField, CounterType, CounterShap
 #[repr(C)]
 struct BoundPrefix { row: PrefixRow, problem: BindProblem }
 
-#[repr(C)]
-struct BindHost {
-    paths: crate::ir::PathHost,
-    buffer: unsafe extern "C" fn(*const c_void, ContractText) -> ContractBuffer,
-    counter_type: unsafe extern "C" fn(*const Ty) -> u32,
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::bind_prefix"]
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_bind_prefix"]
     fn bind_prefix(data: ContractText, count: ContractText, field: ContractText,
-        requires_access: u32, context: *const c_void, host: BindHost) -> BoundPrefix;
+        requires_access: u32, context: *const c_void, paths: crate::ir::PathHost,
+        buffer: unsafe extern "C" fn(*const c_void, ContractText) -> ContractBuffer,
+        counter_type: unsafe extern "C" fn(*const Ty) -> u32) -> BoundPrefix;
 }
 
 struct BindContext<'a, F> { program: &'a Program, binding: F }
@@ -357,10 +352,9 @@ fn bind_relation<F>(
 ) -> Result<PrefixRelation>
 where F: Fn(&str) -> Option<(usize, Access)> {
     let context = BindContext { program, binding: buffer };
-    let host = BindHost { paths: crate::ir::path_host(), buffer: contract_buffer::<F>, counter_type };
     let result = unsafe {
         bind_prefix(data.into(), count.into(), field.into(), u32::from(kind == ContractKind::Requires),
-            std::ptr::from_ref(&context).cast(), host)
+            std::ptr::from_ref(&context).cast(), crate::ir::path_host(), contract_buffer::<F>, counter_type)
     };
     if let Some((code, message)) = bind_diagnostic(result.problem) {
         return d.source.fail(span, code, message);
@@ -402,15 +396,6 @@ struct PrefixDeclaration {
 #[repr(C)]
 struct PrefixDeclarationProblem { index: u64, problem: BindProblem }
 
-#[repr(C)]
-struct PrefixDeclarationHost {
-    bind: BindHost,
-    read: unsafe extern "C" fn(*const c_void, u64) -> PrefixDeclaration,
-    bytes: unsafe extern "C" fn(*const c_void, u64) -> u32,
-    emit: unsafe extern "C" fn(*mut c_void, PrefixRow),
-    emit_bound: unsafe extern "C" fn(*mut c_void, *const c_void, PrefixRow, u64),
-}
-
 unsafe extern "C" fn read_prefix_declaration(rows: *const c_void, index: u64) -> PrefixDeclaration {
     let row = unsafe { &*rows.cast::<FunctionContract>().add(index as usize) };
     let (predicate, data, count, field) = match &row.predicate {
@@ -439,11 +424,17 @@ unsafe extern "C" fn read_bound_prefix(rows: *const c_void, index: u64) -> Prefi
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::select_prefix_declarations"]
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_select_prefix_declarations"]
     fn select_prefix_declarations(
         rows: *const c_void, count: u64, mode: PrefixDeclarationMode, binding: *const c_void,
         program: *const c_void, scope: *const c_void, relations: *mut c_void, bound: *mut c_void,
-        host: PrefixDeclarationHost,
+        paths: crate::ir::PathHost,
+        buffer: unsafe extern "C" fn(*const c_void, ContractText) -> ContractBuffer,
+        counter_type: unsafe extern "C" fn(*const Ty) -> u32,
+        read: unsafe extern "C" fn(*const c_void, u64) -> PrefixDeclaration,
+        bytes: unsafe extern "C" fn(*const c_void, u64) -> u32,
+        emit: unsafe extern "C" fn(*mut c_void, PrefixRow),
+        emit_bound: unsafe extern "C" fn(*mut c_void, *const c_void, PrefixRow, u64),
     ) -> PrefixDeclarationProblem;
     #[link_name = "bootstrap.prefix_facts::prove_bound_prefixes"]
     fn prove_bound_prefixes(
@@ -462,14 +453,11 @@ fn declare_prefixes(
         binding: BindContext<'_, F>, contracts: &[FunctionContract], mode: PrefixDeclarationMode,
         scope: *const c_void, output: &mut Vec<PrefixRelation>, bound: &mut Vec<(PrefixRelation, Span)>,
     ) -> PrefixDeclarationProblem {
-        let host = PrefixDeclarationHost {
-            bind: BindHost { paths: crate::ir::path_host(), buffer: contract_buffer::<F>, counter_type },
-            read: read_prefix_declaration, bytes: prefix_domain_bytes,
-            emit: emit_prefix_row, emit_bound: emit_bound_prefix,
-        };
         unsafe { select_prefix_declarations(contracts.as_ptr().cast(), contracts.len() as u64, mode,
             std::ptr::from_ref(&binding).cast(), std::ptr::from_ref(binding.program).cast(), scope,
-            std::ptr::from_mut(output).cast(), std::ptr::from_mut(bound).cast(), host) }
+            std::ptr::from_mut(output).cast(), std::ptr::from_mut(bound).cast(),
+            crate::ir::path_host(), contract_buffer::<F>, counter_type,
+            read_prefix_declaration, prefix_domain_bytes, emit_prefix_row, emit_bound_prefix) }
     }
 
     let binding = BindContext { program, binding: |name: &str| match env.get(name) {
@@ -536,19 +524,14 @@ struct ElementDataset { binding: u64, found: u32, readable: u32 }
 #[repr(C)]
 struct ElementType { components: u64, numeric: u32 }
 
-#[repr(C)]
-struct ElementDeclarationHost {
-    read: unsafe extern "C" fn(*const c_void, u64) -> PrefixDeclaration,
-    dataset: unsafe extern "C" fn(*mut c_void, ContractText, u32) -> ElementDataset,
-    member: unsafe extern "C" fn(*mut c_void, ContractText, u64) -> u32,
-    selected: unsafe extern "C" fn(*const c_void) -> ElementType,
-    component_u32: unsafe extern "C" fn(*const c_void, u64) -> u32,
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::bind_element_declaration"]
-    fn bind_element_declaration(rows: *const c_void, count: u64, index: u64,
-        context: *mut c_void, host: ElementDeclarationHost) -> ElementDeclaration;
+    #[link_name = "bootstrap.prefix_facts_elements::impl_bind_element_declaration"]
+    fn bind_element_declaration(rows: *const c_void, count: u64, index: u64, context: *mut c_void,
+        read: unsafe extern "C" fn(*const c_void, u64) -> PrefixDeclaration,
+        dataset: unsafe extern "C" fn(*mut c_void, ContractText, u32) -> ElementDataset,
+        member: unsafe extern "C" fn(*mut c_void, ContractText, u64) -> u32,
+        selected: unsafe extern "C" fn(*const c_void) -> ElementType,
+        component_u32: unsafe extern "C" fn(*const c_void, u64) -> u32) -> ElementDeclaration;
 }
 
 struct ElementBinding<'a> {
@@ -635,10 +618,8 @@ pub(super) async fn element_requirements(world: &World, buffers: &[Buffer], env:
     let mut index = 0;
     loop {
         let declaration = unsafe { bind_element_declaration(contracts.as_ptr().cast(), contracts.len() as u64, index,
-            std::ptr::from_mut(&mut context).cast(), ElementDeclarationHost {
-                read: read_prefix_declaration, dataset: element_dataset, member: element_member,
-                selected: element_selected, component_u32: element_component_u32,
-            }) };
+            std::ptr::from_mut(&mut context).cast(), read_prefix_declaration, element_dataset,
+            element_member, element_selected, element_component_u32) };
         use ElementDeclarationState as State;
         let error = match declaration.state {
             State::End => break,
@@ -732,34 +713,21 @@ pub(super) struct ElementProjectionHost {
     pub(super) target: unsafe extern "C" fn(*mut c_void, usize) -> *const bounds::Proof,
 }
 
-#[repr(C)]
-struct ElementContractInput {
-    environment: *const Program,
-    requirement: unsafe extern "C" fn(*const ElementFact, usize) -> ElementContractFact,
-    buffer: unsafe extern "C" fn(*const Program, usize) -> ElementContractBuffer,
-    field: unsafe extern "C" fn(*const Ty, usize) -> ElementContractField,
-    range: unsafe extern "C" fn(*const c_void, usize) -> crate::ir::scalar_ranges::BitRange,
-}
-
-impl ElementContractInput {
-    fn new(environment: &Program) -> Self {
-        Self {
-            environment,
-            requirement: element_contract_fact,
-            buffer: element_contract_buffer,
-            field: element_contract_field,
-            range: read_element_requirement_range,
-        }
-    }
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::assume_element_contracts"]
+    #[link_name = "bootstrap.prefix_facts_elements::impl_assume_element_contracts"]
     fn assume_element_contracts(proofs: ElementProofTree, required: *const ElementFact, count: usize,
-        input: ElementContractInput);
-    #[link_name = "bootstrap.prefix_facts::prove_element_contracts"]
+        environment: *const Program,
+        requirement: unsafe extern "C" fn(*const ElementFact, usize) -> ElementContractFact,
+        buffer: unsafe extern "C" fn(*const Program, usize) -> ElementContractBuffer,
+        field: unsafe extern "C" fn(*const Ty, usize) -> ElementContractField,
+        range: unsafe extern "C" fn(*const c_void, usize) -> crate::ir::scalar_ranges::BitRange);
+    #[link_name = "bootstrap.prefix_facts_elements::impl_prove_element_contracts"]
     fn prove_element_contracts(proofs: ElementProofTree, required: *const ElementFact, count: usize,
-        input: ElementContractInput,
+        environment: *const Program,
+        requirement: unsafe extern "C" fn(*const ElementFact, usize) -> ElementContractFact,
+        buffer: unsafe extern "C" fn(*const Program, usize) -> ElementContractBuffer,
+        field: unsafe extern "C" fn(*const Ty, usize) -> ElementContractField,
+        range: unsafe extern "C" fn(*const c_void, usize) -> crate::ir::scalar_ranges::BitRange,
         same_length: unsafe extern "C" fn(*const Program, usize, usize) -> u32) -> u32;
     #[link_name = "bootstrap.prefix_facts::emit_element_contracts"]
     fn emit_element_contracts(proof: *const bounds::Proof, binding: usize, layout: ElementContractBuffer,
@@ -1006,7 +974,8 @@ impl Facts {
         let tree = ElementProofTree::borrowed_mut(&mut self.elements);
         let required = &program.element_requirements;
         unsafe {
-            assume_element_contracts(tree, required.as_ptr(), required.len(), ElementContractInput::new(program));
+            assume_element_contracts(tree, required.as_ptr(), required.len(), program,
+                element_contract_fact, element_contract_buffer, element_contract_field, read_element_requirement_range);
         }
     }
     pub fn element_facts(
@@ -1019,7 +988,8 @@ impl Facts {
     pub fn prove_elements(&self, program: &Program, required: &[ElementFact], source: &Source, span: Span) -> Result<()> {
         let tree = ElementProofTree::borrowed(&self.elements);
         let accepted = unsafe {
-            prove_element_contracts(tree, required.as_ptr(), required.len(), ElementContractInput::new(program),
+            prove_element_contracts(tree, required.as_ptr(), required.len(), program,
+                element_contract_fact, element_contract_buffer, element_contract_field, read_element_requirement_range,
                 element_same_length)
         };
         if accepted == 0 { return source.fail(span, "B226", "整域调用前尚未证明共同字段的数值／目标索引前提"); }
@@ -1297,16 +1267,6 @@ struct CoverageSource {
 
 type CoverageClause = std::mem::ManuallyDrop<bounds::Clause>;
 
-#[repr(C)]
-struct CoverageHost {
-    borrow_edges: extern "C" fn(&view::Borrow) -> CoverageBorrow,
-    source: extern "C" fn(&view::Source) -> CoverageSource,
-    same_source: extern "C" fn(&view::Source, &view::Source) -> u32,
-    input_order: extern "C" fn(&view::LoopInput, &view::LoopInput) -> i32,
-    call_order: extern "C" fn(&view_contracts::CallResult, &view_contracts::CallResult) -> i32,
-    implied: extern "C" fn(CoverageClause, CoverageClause, &bounds::Clause) -> u32,
-}
-
 extern "C" fn coverage_edges(borrow: &view::Borrow) -> CoverageBorrow {
     CoverageBorrow {
         sources: (&borrow.sources).into(),
@@ -1343,8 +1303,14 @@ extern "C" fn coverage_implied(available: CoverageClause, when: CoverageClause, 
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::covers_application"]
-    fn covers_application(known: &view::Borrow, required: &view::Borrow, path: &bounds::Clause, host: CoverageHost) -> u32;
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_covers_application"]
+    fn covers_application(known: &view::Borrow, required: &view::Borrow, path: &bounds::Clause,
+        borrow_edges: extern "C" fn(&view::Borrow) -> CoverageBorrow,
+        source: extern "C" fn(&view::Source) -> CoverageSource,
+        same_source: extern "C" fn(&view::Source, &view::Source) -> u32,
+        input_order: extern "C" fn(&view::LoopInput, &view::LoopInput) -> i32,
+        call_order: extern "C" fn(&view_contracts::CallResult, &view_contracts::CallResult) -> i32,
+        implied: extern "C" fn(CoverageClause, CoverageClause, &bounds::Clause) -> u32) -> u32;
 
     #[link_name = "bootstrap.prefix_facts::proves_domain"]
     fn proves_domain(
@@ -1354,17 +1320,9 @@ unsafe extern "C" {
     ) -> u32;
 }
 
-const COVERAGE_HOST: CoverageHost = CoverageHost {
-    borrow_edges: coverage_edges,
-    source: coverage_source,
-    same_source: coverage_equal,
-    input_order: coverage_order,
-    call_order: coverage_order,
-    implied: coverage_implied,
-};
-
 pub(super) fn covers(known: &view::Borrow, required: &view::Borrow, path: &bounds::Clause) -> bool {
-    unsafe { covers_application(known, required, path, COVERAGE_HOST) != 0 }
+    unsafe { covers_application(known, required, path, coverage_edges, coverage_source, coverage_equal,
+        coverage_order, coverage_order, coverage_implied) != 0 }
 }
 
 pub(super) fn holds_domain(builder: &Builder<'_>, required: PrefixRelation) -> bool {
@@ -1431,29 +1389,12 @@ struct CapturedRegion { domain: usize, ty: *const Ty, start: u32, projected: u32
 #[repr(C)]
 struct CapturedVisit { region: CapturedRegion, counters: *mut c_void, count: usize, rows: *mut c_void }
 
-#[repr(C)]
-struct CapturedHost {
-    capture: unsafe extern "C" fn(*const c_void, usize) -> CapturedLayout,
-    type_layout: extern "C" fn(&Ty) -> CapturedType,
-    field: extern "C" fn(&Ty, usize) -> CapturedField,
-    counter_type: unsafe extern "C" fn(*const Ty) -> u32,
-    project: unsafe extern "C" fn(*const c_void, *const view::Borrow, usize, CapturedVisit),
-}
-
 struct CapturedPrefixes<'a> {
     parameters: &'a [(Access, &'a application::DataReference)],
     path: &'a bounds::Clause,
 }
 
 impl CapturedPrefixes<'_> {
-    const HOST: CapturedHost = CapturedHost {
-        capture: Self::capture,
-        type_layout: Self::type_layout,
-        field: Self::field,
-        counter_type,
-        project: Self::project,
-    };
-
     unsafe extern "C" fn capture(context: *const c_void, binding: usize) -> CapturedLayout {
         let context = unsafe { &*context.cast::<Self>() };
         let (access, data) = context.parameters[binding];
@@ -1480,21 +1421,36 @@ impl CapturedPrefixes<'_> {
             if data.projection.is_empty() { root }
             else { Cow::Owned(view::Borrow::projection(root.into_owned(), data.projection.clone())) }
         };
-        unsafe { collect_captured_region(context, &resource, input.path, visit, Self::HOST, COVERAGE_HOST) };
+        unsafe { collect_captured_region(context, &resource, input.path, visit,
+            Self::type_layout, Self::field, Self::project,
+            coverage_edges, coverage_source, coverage_equal, coverage_order, coverage_order, coverage_implied) };
     }
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::collect_captured_prefixes"]
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_collect_captured_prefixes"]
     fn collect_captured_prefixes(
         context: *const c_void, count: usize, output: *mut c_void,
-        emit: unsafe extern "C" fn(*mut c_void, PrefixRow), host: CapturedHost,
+        emit: unsafe extern "C" fn(*mut c_void, PrefixRow),
+        capture: unsafe extern "C" fn(*const c_void, usize) -> CapturedLayout,
+        type_layout: extern "C" fn(&Ty) -> CapturedType,
+        field: extern "C" fn(&Ty, usize) -> CapturedField,
+        counter_type: unsafe extern "C" fn(*const Ty) -> u32,
+        project: unsafe extern "C" fn(*const c_void, *const view::Borrow, usize, CapturedVisit),
     );
 
-    #[link_name = "bootstrap.prefix_facts::collect_captured_region"]
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_collect_captured_region"]
     fn collect_captured_region(
-        context: *const c_void, resource: &view::Borrow, path: &bounds::Clause,
-        visit: CapturedVisit, host: CapturedHost, coverage: CoverageHost,
+        context: *const c_void, resource: &view::Borrow, path: &bounds::Clause, visit: CapturedVisit,
+        type_layout: extern "C" fn(&Ty) -> CapturedType,
+        field: extern "C" fn(&Ty, usize) -> CapturedField,
+        project: unsafe extern "C" fn(*const c_void, *const view::Borrow, usize, CapturedVisit),
+        borrow_edges: extern "C" fn(&view::Borrow) -> CoverageBorrow,
+        source: extern "C" fn(&view::Source) -> CoverageSource,
+        same_source: extern "C" fn(&view::Source, &view::Source) -> u32,
+        input_order: extern "C" fn(&view::LoopInput, &view::LoopInput) -> i32,
+        call_order: extern "C" fn(&view_contracts::CallResult, &view_contracts::CallResult) -> i32,
+        implied: extern "C" fn(CoverageClause, CoverageClause, &bounds::Clause) -> u32,
     );
 }
 
@@ -1503,7 +1459,9 @@ pub(super) fn captured_requirements(parameters: &[(Access, &application::DataRef
     let context = CapturedPrefixes { parameters, path };
     unsafe {
         collect_captured_prefixes(std::ptr::from_ref(&context).cast(), parameters.len(),
-            std::ptr::from_mut(&mut result).cast(), emit_prefix_row, CapturedPrefixes::HOST);
+            std::ptr::from_mut(&mut result).cast(), emit_prefix_row,
+            CapturedPrefixes::capture, CapturedPrefixes::type_layout, CapturedPrefixes::field,
+            counter_type, CapturedPrefixes::project);
     }
     result
 }

@@ -17,13 +17,15 @@ u8 element_path_byte(Text path,u64 at) on cpu {
 Text element_path_slice(Text path,u64 at,u64 end) on cpu {
     return Text(unsafe_address(address_bits(path.bytes)+at),end-at);
 }
-ElementDeclaration impl_bind_element_declaration(address rows, u64 count, u64 first,
-    address context, ElementDeclarationHost host) on cpu
-    requires nonzero(host.read) requires nonzero(host.dataset) requires nonzero(host.member)
-    requires nonzero(host.selected) requires nonzero(host.component_u32) {
+extern "C" ElementDeclaration impl_bind_element_declaration(address rows, u64 count, u64 first,
+    address context, cfn<PrefixDeclaration,address,u64> read,
+    cfn<ElementDataset,address,Text,u32> dataset_of, cfn<u32,address,Text,u64> member,
+    cfn<ElementType,address> selected, cfn<u32,address,u64> component_u32) on cpu
+    requires nonzero(read) requires nonzero(dataset_of) requires nonzero(member)
+    requires nonzero(selected) requires nonzero(component_u32) {
     u64 index = first;
     while (index < count) {
-        let declaration = host.read(rows,index);
+        let declaration = read(rows,index);
         if (declaration.predicate != PrefixPredicate::Index
             && declaration.predicate != PrefixPredicate::Range
             && declaration.predicate != PrefixPredicate::Nonzero) {
@@ -46,7 +48,7 @@ ElementDeclaration impl_bind_element_declaration(address rows, u64 count, u64 fi
             return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::Path);
         }
 
-        let dataset = host.dataset(context,element_path_slice(path,0u64,root_end),1);
+        let dataset = dataset_of(context,element_path_slice(path,0u64,root_end),1);
         if (dataset.found == 0) {
             return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::Resource);
         }
@@ -58,31 +60,31 @@ ElementDeclaration impl_bind_element_declaration(address rows, u64 count, u64 fi
         u64 end = start;
         while (end < path.length) {
             if (element_path_byte(path,end) == 46) {
-                if (end != start && host.member(context,element_path_slice(path,start,end),index) == 0) {
+                if (end != start && member(context,element_path_slice(path,start,end),index) == 0) {
                     return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::Member);
                 }
                 start = end + 1u64;
             }
             end += 1u64;
         }
-        if (end != start && host.member(context,element_path_slice(path,start,end),index) == 0) {
+        if (end != start && member(context,element_path_slice(path,start,end),index) == 0) {
             return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::Member);
         }
 
         u64 target = 0u64;
         if (declaration.predicate == PrefixPredicate::Index) {
-            let layout = host.selected(context);
+            let layout = selected(context);
             if (layout.numeric == 0) {
                 return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::IndexType);
             }
             u64 component = 0u64;
             while (component < layout.components) {
-                if (host.component_u32(context,component) == 0) {
+                if (component_u32(context,component) == 0) {
                     return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::IndexType);
                 }
                 component += 1u64;
             }
-            let resource = host.dataset(context,declaration.count,0);
+            let resource = dataset_of(context,declaration.count,0);
             if (resource.found == 0) {
                 return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::IndexTarget);
             }
@@ -173,15 +175,17 @@ void impl_restrict_element_proof(address proof,usize component,RangeInput requir
     requires nonzero(requirement.get) {
     restrict_element_range_slot(element_range_slot(proof_record_columns(proof).ranges,component),requirement);
 }
-void impl_assume_element_contracts(PrefixFieldTree proofs,address required,usize count,
-    ElementContractInput input) on cpu
-    requires nonzero(proofs.stride) requires nonzero(input.requirement) requires nonzero(input.buffer)
-    requires nonzero(input.field) requires nonzero(input.range) {
+extern "C" void impl_assume_element_contracts(PrefixFieldTree proofs,address required,usize count,
+    address environment,cfn<ElementContractFact,address,usize> requirement,
+    cfn<ElementContractBuffer,address,usize> buffer_of,cfn<ElementContractField,address,usize> field,
+    cfn<BitRange,address,usize> range_of) on cpu
+    requires nonzero(proofs.stride) requires nonzero(requirement) requires nonzero(buffer_of)
+    requires nonzero(field) requires nonzero(range_of) {
     usize at=0u64;
     while(at<count){
-        let fact=input.requirement(required,at);
-        let buffer=input.buffer(input.environment,fact.binding);
-        let component=element_contract_component(input.field,buffer.layout,fact.word);
+        let fact=requirement(required,at);
+        let buffer=buffer_of(environment,fact.binding);
+        let component=element_contract_component(field,buffer.layout,fact.word);
         let place=element_proof_slot(proofs,fact.binding,1);
         let proof=prefix_field_value(proofs,place.row);
         if(place.inserted!=0){initialize_proof_record(proof);}
@@ -195,7 +199,7 @@ void impl_assume_element_contracts(PrefixFieldTree proofs,address required,usize
             constrain_proof_range(range,4294967295u64);
             domain_tree_insert(element_domain_slot(fields.domains,component),raw);
         }else{
-            restrict_element_range_slot(range,RangeInput(fact.ranges,fact.count,input.range));
+            restrict_element_range_slot(range,RangeInput(fact.ranges,fact.count,range_of));
             if(fact.known.mask!=0u64){
                 IndexDomainKey key;
                 let raw=unsafe_address(address_bits(address_of(key)));
@@ -230,8 +234,9 @@ u32 impl_proof_element_covers(address proof,usize component,address scalar,BitPa
     let value=impl_proof_record_element(proof,component,address_of(full));
     return element_view_covers(value,scalar,known,required);
 }
-bool element_index_accepted(ElementProofView proof,usize target,ElementContractInput input,cfn<u32,address,usize,usize> same_length) on cpu
-    requires nonzero(input.buffer) requires nonzero(same_length) {
+bool element_index_accepted(ElementProofView proof,usize target,address environment,
+    cfn<ElementContractBuffer,address,usize> buffer_of,cfn<u32,address,usize,usize> same_length) on cpu
+    requires nonzero(buffer_of) requires nonzero(same_length) {
     if(proof.domains!=address()){
         FactCursor cursor=domain_tree_cursor(proof.domains);
         while(true){
@@ -239,32 +244,34 @@ bool element_index_accepted(ElementProofView proof,usize target,ElementContractI
             if(key==address()){break;}
             if(unsafe_position<DomainKind>(key)==DomainKind::Data){
                 let binding=unsafe_position<u64>(unsafe_address(address_bits(key)+8u64));
-                if(same_length(input.environment,binding,target)!=0){return true;}
+                if(same_length(environment,binding,target)!=0){return true;}
             }
         }
     }
     let records=proof.ranges;
     let bounds=range_set_projected_hull(address_of(records),proof.count,c_function(proof_range_side),
         RangeSetProjection(0u64,4294967295u64,0u64,proof.nonzero));
-    return bounds.lower>bounds.upper || bounds.upper<u64(input.buffer(input.environment,target).count);
+    return bounds.lower>bounds.upper || bounds.upper<u64(buffer_of(environment,target).count);
 }
-u32 impl_prove_element_contracts(PrefixFieldTree proofs,address required,usize count,
-    ElementContractInput input,cfn<u32,address,usize,usize> same_length) on cpu
-    requires nonzero(proofs.stride) requires nonzero(input.requirement) requires nonzero(input.buffer)
-    requires nonzero(input.field) requires nonzero(input.range) requires nonzero(same_length) {
+extern "C" u32 impl_prove_element_contracts(PrefixFieldTree proofs,address required,usize count,
+    address environment,cfn<ElementContractFact,address,usize> requirement,
+    cfn<ElementContractBuffer,address,usize> buffer_of,cfn<ElementContractField,address,usize> field,
+    cfn<BitRange,address,usize> range_of,cfn<u32,address,usize,usize> same_length) on cpu
+    requires nonzero(proofs.stride) requires nonzero(requirement) requires nonzero(buffer_of)
+    requires nonzero(field) requires nonzero(range_of) requires nonzero(same_length) {
     let full=BitRange(0u64,18446744073709551615u64);
     usize at=0u64;
     while(at<count){
-        let fact=input.requirement(required,at);
-        let buffer=input.buffer(input.environment,fact.binding);
+        let fact=requirement(required,at);
+        let buffer=buffer_of(environment,fact.binding);
         if(buffer.empty==0){
             let place=element_proof_slot(proofs,fact.binding,0);
             if(place.row==address()){return 0;}
-            let component=element_contract_component(input.field,buffer.layout,fact.word);
+            let component=element_contract_component(field,buffer.layout,fact.word);
             let proof=impl_proof_record_element(prefix_field_value(proofs,place.row),component,address_of(full));
             if(fact.index!=0){
-                if(!element_index_accepted(proof,fact.target,input,same_length)){return 0;}
-            }else if(element_view_covers(proof,fact.scalar,fact.known,RangeInput(fact.ranges,fact.count,input.range))==0){return 0;}
+                if(!element_index_accepted(proof,fact.target,environment,buffer_of,same_length)){return 0;}
+            }else if(element_view_covers(proof,fact.scalar,fact.known,RangeInput(fact.ranges,fact.count,range_of))==0){return 0;}
         }
         at+=1u64;
     }
