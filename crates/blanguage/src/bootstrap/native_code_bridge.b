@@ -215,45 +215,85 @@ extern "C" ModuleImageResult module_code_write_report(
     return res;
 }
 
-extern "C" NativeCodeView native_code_artifact_view(address owner) on cpu {
+void fill_owner_calls(address handle, u64 count, address out) on cpu {
+    u64 i = 0u64;
+    while (i < count) {
+        NcCallView c = native_code_call(handle, i);
+        unsafe_position<NativeOffset>(ptr_add(out, i * size_of<NativeOffset>())) = NativeOffset(c.offset, c.direct);
+        i += 1u64;
+    }
+}
+
+void fill_owner_relocs(address handle, u64 count, address out) on cpu {
+    u64 i = 0u64;
+    while (i < count) {
+        NcRelocView r = native_code_reloc(handle, i);
+        RelocationKind k = r.kind == 0 ? RelocationKind::Print
+            : (r.kind == 1 ? RelocationKind::External : RelocationKind::Function);
+        unsafe_position<RelocationRow>(ptr_add(out, i * size_of<RelocationRow>())) = RelocationRow(
+            EncodedBytes(r.first.data, r.first.length),
+            EncodedBytes(r.second.data, r.second.length),
+            r.offset, k, r.scalar
+        );
+        i += 1u64;
+    }
+}
+
+void fill_owner_refs(address handle, u64 count, address out) on cpu {
+    u64 i = 0u64;
+    while (i < count) {
+        NcRefView r = native_code_ref(handle, i);
+        unsafe_position<NativeTailReference>(ptr_add(out, i * size_of<NativeTailReference>())) = NativeTailReference(
+            r.target, EncodedBytes(r.fields.data, r.fields.length)
+        );
+        i += 1u64;
+    }
+}
+
+extern "C" EncodedBytes native_code_owner_bytes(address owner) on cpu {
     address handle = unsafe_position<NativeCodeOwner>(owner).handle;
     NcSummary s = native_code_summary(handle);
-    return NativeCodeView(
+    return EncodedBytes(s.bytes.data, s.bytes.length);
+}
+
+extern "C" NativeEncoding write_native_code_owner(address owner, NativeCodeSource source, u64 ip, ArtifactSink sink) on cpu
+    requires nonzero(sink.append) requires nonzero(source.decode) requires nonzero(source.origin) {
+    address handle = unsafe_position<NativeCodeOwner>(owner).handle;
+    NcSummary s = native_code_summary(handle);
+    address calls = alloc_array(s.call_count, size_of<NativeOffset>());
+    address relocs = alloc_array(s.reloc_count, size_of<RelocationRow>());
+    address refs = alloc_array(s.ref_count, size_of<NativeTailReference>());
+    fill_owner_calls(handle, s.call_count, calls);
+    fill_owner_relocs(handle, s.reloc_count, relocs);
+    fill_owner_refs(handle, s.ref_count, refs);
+    NativeCodeView view = NativeCodeView(
         EncodedBytes(s.bytes.data, s.bytes.length),
         EncodedBytes(s.unwind.data, s.unwind.length),
         EncodedBytes(s.tails.data, s.tails.length),
-        EncodedBytes(handle, s.reloc_count),
+        EncodedBytes(calls, s.call_count),
+        EncodedBytes(relocs, s.reloc_count),
+        EncodedBytes(refs, s.ref_count),
         s.function_end,
         u64(s.stack_bytes),
-        s.call_count,
-        s.ref_count,
         s.has_refs,
         s.has_tails,
         owner
     );
+    NativeEncoding result = write_native_code(view, source, ip, sink);
+    free_bytes(refs);
+    free_bytes(relocs);
+    free_bytes(calls);
+    return result;
 }
 
-extern "C" NativeOffset native_code_owner_call_site(address owner, u64 index) on cpu {
+extern "C" RelocationText encode_owner_relocations(address owner) on cpu {
     address handle = unsafe_position<NativeCodeOwner>(owner).handle;
-    NcCallView c = native_code_call(handle, index);
-    return NativeOffset(c.offset, c.direct);
-}
-
-extern "C" RelocationRow native_code_reloc_row(address handle, u64 index) on cpu {
-    NcRelocView r = native_code_reloc(handle, index);
-    RelocationKind k = r.kind == 0 ? RelocationKind::Print
-        : (r.kind == 1 ? RelocationKind::External : RelocationKind::Function);
-    return RelocationRow(
-        EncodedBytes(r.first.data, r.first.length),
-        EncodedBytes(r.second.data, r.second.length),
-        r.offset, k, r.scalar
-    );
-}
-
-extern "C" NativeTailReference native_code_owner_reference(address owner, u64 index) on cpu {
-    address handle = unsafe_position<NativeCodeOwner>(owner).handle;
-    NcRefView r = native_code_ref(handle, index);
-    return NativeTailReference(r.target, EncodedBytes(r.fields.data, r.fields.length));
+    NcSummary s = native_code_summary(handle);
+    address relocs = alloc_array(s.reloc_count, size_of<RelocationRow>());
+    fill_owner_relocs(handle, s.reloc_count, relocs);
+    RelocationText text = encode_relocations(EncodedBytes(relocs, s.reloc_count));
+    free_bytes(relocs);
+    return text;
 }
 
 extern "C" EncodedBytes native_code_coff_tail_ref(address handle, u64 index, inout u64 target) on cpu {

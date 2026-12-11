@@ -37,13 +37,8 @@ extern "C" FramePrologue function_frame_prologue(u32 frame, bool scratch, u64 st
 // Committed prefix length, probe displacement and initialized unwind rows.
 struct FrameEntry { u64 length; u64 probe_field; u64 operations; u8 prolog; };
 
-struct RangeFrameHost {
-    cfn<FrameOutput,address,u64,u64> reserve;
-    cfn<void,address,FrameEntry> publish;
-};
-struct RangePrologue { u64 end; u32 stack_bytes; };
-extern "C" RangePrologue range_prologue(u32 frame, FrameSaveLayout storage, address context, RangeFrameHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.publish);
+struct RangePrologue { u64 end; u32 stack_bytes; u64 probe_field; u64 operations; u8 prolog; };
+extern "C" RangePrologue range_prologue(u32 frame, FrameSaveLayout storage, address code, address operations) on cpu;
 
 // The caller lends 20 + 9 * storage.count bytes at end. Exit rel32 fields point to
 // restoration after the success status write. The result is the final image end.

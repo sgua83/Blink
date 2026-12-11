@@ -72,13 +72,13 @@ void print_scalar(ArtifactSink sink,u32 scalar) on cpu requires nonzero(sink.app
     else { ascii(sink,"I16"); }
 }
 
-extern "C" RelocationText encode_relocations(address source,u64 count,cfn<RelocationRow,address,u64> row) on cpu
-    requires nonzero(row) {
+extern "C" RelocationText encode_relocations(EncodedBytes rows) on cpu {
     ArtifactBuffer output = ArtifactBuffer(address(),0u64,0u64,false);
     ArtifactSink sink = ArtifactSink(address_of(output),c_function(append_encoded));
     u64 index = 0u64;
-    while (index < count && !output.failed) {
-        RelocationRow value = row(source,index);
+    while (index < rows.length && !output.failed) {
+        RelocationRow value = unsafe_position<RelocationRow>(
+            unsafe_address(address_bits(rows.data) + index * size_of<RelocationRow>()));
         decimal(sink,value.offset);
         if (value.kind == RelocationKind::Print) {
             ascii(sink," Print(");
@@ -185,14 +185,15 @@ void json_relocation(ArtifactSink sink,RelocationRow row) on cpu requires nonzer
     ascii(sink,"}");
 }
 
-void json_references(NativeCodeView code,NativeCodeSource source,ArtifactSink sink) on cpu
-    requires nonzero(source.reference_at) requires nonzero(sink.append) {
+void json_references(NativeCodeView code,ArtifactSink sink) on cpu
+    requires nonzero(sink.append) {
     if (code.has_references == 0) { ascii(sink,"null"); return; }
     ascii(sink,"[");
     u64 index = 0u64;
-    while (index < code.references) {
+    while (index < code.references.length) {
         if (index != 0u64) { ascii(sink,","); }
-        NativeTailReference row = source.reference_at(code.owner,index);
+        NativeTailReference row = unsafe_position<NativeTailReference>(
+            unsafe_address(address_bits(code.references.data) + index * size_of<NativeTailReference>()));
         ascii(sink,"{\"target_offset_bytes\":");
         decimal(sink,row.target);
         ascii(sink,",\"rel32_field_offsets_bytes\":[");
@@ -236,8 +237,7 @@ NativeEncoding json_region(NativeCodeSource source,ArtifactSink sink,NativeCodeV
 }
 
 extern "C" NativeEncoding write_native_code(NativeCodeView code,NativeCodeSource source,u64 ip,ArtifactSink sink) on cpu
-    requires nonzero(sink.append) requires nonzero(source.call_site) requires nonzero(source.relocation)
-    requires nonzero(source.reference_at) requires nonzero(source.decode) requires nonzero(source.origin) {
+    requires nonzero(sink.append) requires nonzero(source.decode) requires nonzero(source.origin) {
     if (code.retained == 0) { return NativeEncoding::MissingRegions; }
     ascii(sink,"{\"kind\":\"native_code\",\"bitness\":64,\"origin_ip\":");
     json_address(sink,ip);
@@ -249,9 +249,10 @@ extern "C" NativeEncoding write_native_code(NativeCodeView code,NativeCodeSource
     decimal(sink,code.stack_bytes);
     ascii(sink,",\"call_sites\":[");
     u64 index = 0u64;
-    while (index < code.calls) {
+    while (index < code.calls.length) {
         if (index != 0u64) { ascii(sink,","); }
-        NativeOffset offset = source.call_site(code.owner,index);
+        NativeOffset offset = unsafe_position<NativeOffset>(
+            unsafe_address(address_bits(code.calls.data) + index * size_of<NativeOffset>()));
         if (offset.present != 0) { decimal(sink,offset.value); }
         else { ascii(sink,"null"); }
         index += 1u64;
@@ -262,7 +263,9 @@ extern "C" NativeEncoding write_native_code(NativeCodeView code,NativeCodeSource
     index = 0u64;
     while (index < code.relocations.length) {
         if (index != 0u64) { ascii(sink,","); }
-        json_relocation(sink,source.relocation(code.relocations.data,index));
+        RelocationRow row = unsafe_position<RelocationRow>(
+            unsafe_address(address_bits(code.relocations.data) + index * size_of<RelocationRow>()));
+        json_relocation(sink,row);
         index += 1u64;
     }
     ascii(sink,"],\"regions\":[");
@@ -284,7 +287,7 @@ extern "C" NativeEncoding write_native_code(NativeCodeView code,NativeCodeSource
     ascii(sink,",\"function_abi\":");
     source.origin(code.owner,sink,NativeOrigin::FunctionAbi);
     ascii(sink,",\"tail_references\":");
-    json_references(code,source,sink);
+    json_references(code,sink);
     ascii(sink,"}");
     return NativeEncoding::Ready;
 }
@@ -800,15 +803,55 @@ extern "C" u32 write_native_program_report(ImageProgram image,ImageRange range,A
 }
 
 struct RuntimeFunctionSpan {usize section;usize start;usize end;usize record;};
-extern "C" void qsort(address data,usize count,usize width,cfn<i32,address,address> compare) on cpu from "ucrtbase.dll";
 
-extern "C" i32 compare_runtime_functions(address left,address right) on cpu {
-    let a=unsafe_position<RuntimeFunctionSpan>(left);
-    let b=unsafe_position<RuntimeFunctionSpan>(right);
-    if(a.section!=b.section){return a.section<b.section ? i32(-1) : i32(1);}
-    if(a.start!=b.start){return a.start<b.start ? i32(-1) : i32(1);}
-    if(a.end!=b.end){return a.end<b.end ? i32(-1) : i32(1);}
-    return a.record==b.record ? i32(0) : a.record<b.record ? i32(-1) : i32(1);
+bool runtime_function_less(RuntimeFunctionSpan a,RuntimeFunctionSpan b) on cpu {
+    if(a.section!=b.section){return a.section<b.section;}
+    if(a.start!=b.start){return a.start<b.start;}
+    if(a.end!=b.end){return a.end<b.end;}
+    return a.record<b.record;
+}
+
+RuntimeFunctionSpan runtime_span_at(address data,usize index) on cpu {
+    return unsafe_position<RuntimeFunctionSpan>(unsafe_address(address_bits(data)+index*size_of<RuntimeFunctionSpan>()));
+}
+
+void runtime_span_put(address data,usize index,RuntimeFunctionSpan value) on cpu {
+    unsafe_position<RuntimeFunctionSpan>(unsafe_address(address_bits(data)+index*size_of<RuntimeFunctionSpan>()))=value;
+}
+
+void sift_runtime_function(address data,usize root,usize end) on cpu {
+    usize current=root;
+    RuntimeFunctionSpan value=runtime_span_at(data,current);
+    while(current*2u64+1u64<end){
+        usize child=current*2u64+1u64;
+        RuntimeFunctionSpan picked=runtime_span_at(data,child);
+        if(child+1u64<end){
+            RuntimeFunctionSpan right=runtime_span_at(data,child+1u64);
+            if(runtime_function_less(picked,right)){child+=1u64;picked=right;}
+        }
+        if(!runtime_function_less(value,picked)){break;}
+        runtime_span_put(data,current,picked);
+        current=child;
+    }
+    runtime_span_put(data,current,value);
+}
+
+void sort_runtime_functions(address data,usize count) on cpu {
+    if(count<2u64){return;}
+    usize start=count/2u64;
+    while(start!=0u64){
+        start-=1u64;
+        sift_runtime_function(data,start,count);
+    }
+    usize end=count;
+    while(end>1u64){
+        end-=1u64;
+        RuntimeFunctionSpan top=runtime_span_at(data,0u64);
+        RuntimeFunctionSpan last=runtime_span_at(data,end);
+        runtime_span_put(data,0u64,last);
+        runtime_span_put(data,end,top);
+        sift_runtime_function(data,0u64,end);
+    }
 }
 
 EncodedBytes image_slice(EncodedBytes bytes,usize start,usize end) on cpu {
@@ -958,7 +1001,7 @@ ModuleImageResult write_module_sections(usize sections,ArtifactSink sink,ModuleI
     requires nonzero(sink.append) requires nonzero(host.section) requires nonzero(host.relocation)
     requires nonzero(host.decode) {
     let count=spans.length/size_of<RuntimeFunctionSpan>();
-    if(count>1u64){qsort(spans.data,count,size_of<RuntimeFunctionSpan>(),c_function(compare_runtime_functions));}
+    if(count>1u64){sort_runtime_functions(spans.data,count);}
     usize at=0u64;
     usize index=0u64;
     while(index<sections){

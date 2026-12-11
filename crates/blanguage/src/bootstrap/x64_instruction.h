@@ -13,26 +13,20 @@ enum FunctionRangeKind:u32 { HiddenHome=0; Home=1; Input=2; ScratchSave=3;
     ScratchRestore=4; FrameAllocate=5; FrameRelease=6; NonvolatileSave=7; NonvolatileRestore=8;
     ResultAddress=9; IndirectResult=10; FloatResult=11; IntegerResult=12; SuccessStatus=13; FunctionReturn=14; };
 
-struct FunctionHost {
-    Host ir;
-    cfn<Node,address,u64> ensures memory(read) parameter;
-    cfn<void,address,address,u32> publish;
-};
-
 struct FunctionCodeInput {
     FrameSaveLayout storage;
     Span code;
     address emitter;
     Node result;
     u32 flags;
-    u64 parameters;
+    Span parameters;
     Span inputs;
     Span outputs;
 };
 
-struct FunctionCode { u64 stack; u32 oversized; u32 status; };
+struct FunctionCode { u32 oversized; u32 status; };
 
-struct RangeBodyProduct { u32 stack_bytes; u32 status; u32 oversized; };
+struct RangeBodyProduct { u32 status; u32 oversized; };
 
 struct CustomRangeInput {
     Span code;
@@ -42,36 +36,26 @@ struct CustomRangeInput {
     FrameSaveLayout storage;
 };
 
-extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput input, FunctionHost abi, RangeFrameHost storage, ScalarBodyHost scalar) on cpu
-    requires nonzero(abi.ir.inspect) requires nonzero(abi.parameter)
-    requires nonzero(abi.publish)
-    requires nonzero(storage.reserve) requires nonzero(storage.publish)
+extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput input,
+    cfn<void,address,address,u32> publish, ScalarBodyHost scalar) on cpu
+    requires nonzero(publish)
     requires nonzero(scalar.addresses.values.ir.inspect)
     requires nonzero(scalar.tile.observe)
     requires nonzero(scalar.publish);
 
 // The frame, range body and phase steps write to the same emitter.
 RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost host, address packet) on cpu
-    requires nonzero(host.frame.reserve) requires nonzero(host.frame.publish)
     requires nonzero(host.phase)
     requires nonzero(host.scalar.addresses.values.ir.inspect)
     requires nonzero(host.scalar.publish)
     requires nonzero(host.scalar.tile.observe);
 
-// B owns the frame and lexical control targets for this emission. The original
-// emitter lends its buffers and owns the final image and source observations.
+// B owns the frame, literals, unwind records and tail completion for this emission.
 extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput input,
-    ScalarBodyHost scalar, RangeFrameHost frame) on cpu
-    requires nonzero(frame.reserve) requires nonzero(frame.publish)
+    ScalarBodyHost scalar) on cpu
     requires nonzero(scalar.addresses.values.ir.inspect)
     requires nonzero(scalar.tile.observe)
     requires nonzero(scalar.publish);
-
-extern "C" void release_literal_uses(read LiteralUses uses) on cpu;
-
-// The original owner lends the current image, tail records and unwind storage.
-extern "C" void finish_tail(u64 end,u32 stack_bytes,u64 probe,read LiteralUses literals,Span operations,u8 prolog,
-    address code) on cpu;
 
 extern "C" u64 scalar_math_outgoing(ScalarMathOperation operation) on cpu;
 

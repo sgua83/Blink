@@ -32,25 +32,6 @@ mod image {
         }
     }
 
-    #[cfg(feature = "compiler")]
-    #[repr(u32)]
-    enum RelocationKind {
-        Print,
-        External,
-        Function,
-    }
-
-    #[cfg(feature = "compiler")]
-    #[repr(C)]
-    #[doc(hidden)]
-    pub struct RelocationRow {
-        first: BorrowedBytes,
-        second: BorrowedBytes,
-        offset: usize,
-        kind: RelocationKind,
-        scalar: u32,
-    }
-
     #[derive(Clone, Copy)]
     #[repr(C)]
     pub struct NcBytes {
@@ -650,24 +631,13 @@ mod image {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.names::collect_external_module_names"]
-        fn collect_external_module_names(
-            local: *const ModuleName<'_>, local_count: usize,
-            references: *mut c_void, next: unsafe extern "C" fn(*mut c_void) -> Bytes,
-            external: *mut c_void, push: unsafe extern "C" fn(*mut c_void, Bytes),
-        );
+        #[link_name = "bootstrap.names::order_external_module_names"]
+        fn order_external_module_names(
+            local: *const ModuleName<'_>, local_count: u64,
+            references: *mut ModuleName<'_>, reference_count: u64,
+        ) -> u64;
         #[link_name = "bootstrap.names::order_imports"]
         fn order_imports(names: *mut Bytes, count: u64) -> u64;
-    }
-
-    unsafe extern "C" fn next_module_reference<'a, I: Iterator<Item = &'a str>>(source: *mut c_void) -> Bytes {
-        let references = unsafe { &mut *source.cast::<I>() };
-        references.next().map_or_else(Bytes::default, Bytes::of)
-    }
-
-    unsafe extern "C" fn push_module_reference(output: *mut c_void, name: Bytes) {
-        let external = unsafe { &mut *output.cast::<Vec<ModuleName<'_>>>() };
-        external.push(ModuleName(name, PhantomData));
     }
 
     fn module_names<'a, R: IntoIterator<Item = &'a str>>(
@@ -677,15 +647,10 @@ mod image {
         let defined = unsafe { order_imports(local.as_mut_ptr().cast(), local.len() as u64) };
         local.truncate(defined as usize);
 
-        let mut references = references.into_iter();
-        let mut external: Vec<ModuleName<'a>> = Vec::new();
-        // B borrows source names for this call; the original image outlives both outputs.
-        unsafe {
-            collect_external_module_names(local.as_ptr(), local.len(),
-                std::ptr::from_mut(&mut references).cast(), next_module_reference::<R::IntoIter>,
-                std::ptr::from_mut(&mut external).cast(), push_module_reference);
-        }
-        let used = unsafe { order_imports(external.as_mut_ptr().cast(), external.len() as u64) };
+        let mut external: Vec<_> = references.into_iter().map(ModuleName::new).collect();
+        let used = unsafe {
+            order_external_module_names(local.as_ptr(), local.len() as u64, external.as_mut_ptr(), external.len() as u64)
+        };
         external.truncate(used as usize);
         (local, external)
     }
@@ -831,7 +796,7 @@ pub use crate::codec::ArtifactSink;
 pub(crate) use instruction_json::emit as append_instructions;
 #[cfg(feature = "compiler")]
 #[doc(hidden)]
-pub use report::{ImageStage, NativeCodeSource, NativeCodeView, NativeEncoding};
+pub use report::{ImageStage, NativeCodeSource, NativeEncoding};
 
 #[cfg(feature = "compiler")]
 #[path = "native/facts/material.rs"]
@@ -889,43 +854,13 @@ mod report {
         #[link_name = "bootstrap.native_code_bridge::module_code_write_report"]
         fn write_module_report(handle: *mut c_void, sink: Sink, decode_ctx: Context,
             decode_cb: unsafe extern "C" fn(Context, *const u8, usize, usize, usize, usize, Sink) -> u32) -> u32;
-        #[link_name = "bootstrap.native_code_bridge::native_code_artifact_view"]
-        fn b_artifact_view(owner: Addr) -> NativeCodeView;
-        #[link_name = "bootstrap.native_code_bridge::native_code_owner_call_site"]
-        fn b_call_site(owner: Addr, index: usize) -> Offset;
-        #[link_name = "bootstrap.native_code_bridge::native_code_reloc_row"]
-        fn b_reloc_row(handle: Addr, index: usize) -> RelocationRow;
-        #[link_name = "bootstrap.native_code_bridge::native_code_owner_reference"]
-        fn b_reference_at(owner: Addr, index: usize) -> Reference;
+        #[link_name = "bootstrap.native_code_bridge::write_native_code_owner"]
+        fn write_code_owner(owner: Addr, source: NativeCodeSource, ip: u64, sink: Sink) -> NativeEncoding;
     }
-
-    #[repr(C)]
-    pub struct NativeCodeView {
-        bytes: Bytes,
-        unwind: Bytes,
-        tails: Bytes,
-        relocations: Bytes,
-        function_end: usize,
-        stack_bytes: u64,
-        calls: usize,
-        references: usize,
-        has_references: u32,
-        retained: u32,
-        owner: Addr,
-    }
-
-    #[repr(C)]
-    struct Offset { value: usize, present: u32 }
-
-    #[repr(C)]
-    struct Reference { target: usize, fields: Bytes }
 
     #[repr(C)]
     pub struct NativeCodeSource {
         context: Context,
-        call_site: unsafe extern "C" fn(Addr, usize) -> Offset,
-        relocation: unsafe extern "C" fn(Addr, usize) -> RelocationRow,
-        reference_at: unsafe extern "C" fn(Addr, usize) -> Reference,
         decode: unsafe extern "C" fn(Context, Addr, Sink, usize, usize, u64) -> u32,
         origin: unsafe extern "C" fn(Addr, Sink, u32),
     }
@@ -933,7 +868,7 @@ mod report {
     impl NativeCodeSource {
         #[doc(hidden)]
         pub fn new(context: *mut Option<Error>) -> Self {
-            Self { context: context.cast(), call_site: b_call_site, relocation: b_reloc_row, reference_at: b_reference_at, decode, origin }
+            Self { context: context.cast(), decode, origin }
         }
     }
 
@@ -952,11 +887,6 @@ mod report {
         }
     }
 
-    unsafe extern "C" {
-        #[link_name = "bootstrap.artifact_encoding::write_native_code"]
-        fn write_code(code: NativeCodeView, source: NativeCodeSource, ip: u64, sink: Sink) -> NativeEncoding;
-    }
-
     unsafe extern "C" fn decode(error: Context, code: Addr, sink: Sink, start: usize, end: usize, ip: u64) -> u32 {
         match emit(&unsafe { &*code.cast::<NativeCode>() }.bytes()[start..end], ip.wrapping_add(start as u64), sink) {
             Ok(()) => 1,
@@ -969,15 +899,6 @@ mod report {
 
     unsafe extern "C" fn origin(code: Addr, sink: Sink, kind: u32) {
         unsafe { &*code.cast::<NativeCode>() }.write_origin(ImageRange::default(), u32::from(kind == 0), sink);
-    }
-
-    impl NativeCode {
-        /// # Safety
-        /// The original emitted code stays borrowed until the artifact writer returns.
-        #[doc(hidden)]
-        pub unsafe extern "C" fn artifact_view(owner: Addr) -> NativeCodeView {
-            unsafe { b_artifact_view(owner) }
-        }
     }
 
     impl NativeCode {
@@ -996,7 +917,7 @@ mod report {
         pub fn code_json_into(&self, ip: u64, sink: Sink) -> Result<()> {
             let mut error = None;
             let source = NativeCodeSource::new(ptr::from_mut(&mut error));
-            unsafe { write_code(Self::artifact_view(addr(self)), source, ip, sink) }.result(error)
+            unsafe { write_code_owner(addr(self), source, ip, sink) }.result(error)
         }
 
         fn report_into(&self, range: ImageRange, ip: u64, sink: Sink) -> Result<()> {
@@ -1766,58 +1687,7 @@ mod x64 {
     const BUFFER_BYTES: u32 = std::mem::size_of::<BufferAddress>() as u32;
     const BUFFER_STRIDE: u32 = std::mem::offset_of!(BufferAddress, stride) as u32;
 
-    #[repr(C)]
-    struct UnwindOperation {
-        offset: u8,
-        reg: u8,
-        kind: u16,
-        amount: u32,
-    }
-
-    #[repr(C)]
-    struct FrameOutput {
-        code: *mut u8,
-        operations: *mut UnwindOperation,
-    }
-
-    #[repr(C)]
-    struct FrameEntry {
-        length: usize,
-        probe_field: usize,
-        operations: usize,
-        prolog: u8,
-    }
-
-    #[repr(C)]
-    struct RangeFrameHost {
-        reserve: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize) -> FrameOutput,
-        publish: unsafe extern "C" fn(*mut std::ffi::c_void, FrameEntry),
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct LiteralUses {
-        data: *mut std::ffi::c_void,
-        count: usize,
-        capacity: usize,
-    }
-
-    impl Drop for LiteralUses {
-        fn drop(&mut self) {
-            unsafe { release_literal_uses(self) }
-        }
-    }
-
     unsafe extern "C" {
-        #[link_name = "codec.native_code_store::native_code_reserve_bytes"]
-        fn native_code_reserve_bytes(handle: *mut c_void, extra: usize) -> NativeCodeBuffer;
-        #[link_name = "codec.native_code_store::native_code_commit_bytes"]
-        fn native_code_commit_bytes(handle: *mut c_void, new_len: usize);
-        #[link_name = "bootstrap.x64_instruction::release_literal_uses"]
-        fn release_literal_uses(uses: &LiteralUses);
-        #[link_name = "bootstrap.x64_instruction::finish_tail"]
-        fn finish_tail(end: usize, stack_bytes: u32, probe: usize, literals: &LiteralUses, operations: Span, prolog: u8,
-            code: *mut c_void);
         #[link_name = "bootstrap.native_entries::emit_map_entry"]
         fn emit_map_entry(input: MapRangeInput, host: MapRangeHost, source: MapEntrySource) -> RangeBodyProduct;
     }
@@ -1861,30 +1731,22 @@ mod x64 {
     }
 
     #[repr(C)]
+    struct LocalDeclaration { end: usize, scalars: Span, offsets: Span, size: u32, alignment: u32 }
+
+    #[repr(C)]
     struct GraphRequest {
         code: Span,
         registers: Span,
         local_slots: usize,
-        locals: *mut std::ffi::c_void,
+        locals: Span,
         live: *mut PrivateSlots,
         empty: *const PrivateSlots,
     }
 
     #[repr(C)]
-    struct GraphHost {
-        ir: dataflow::Host,
-        next_local: unsafe extern "C" fn(*mut std::ffi::c_void) -> Span,
-    }
-
-    #[repr(C)]
-    struct LocalLayout { offsets: Span, size: u32, alignment: u32 }
-
-    #[repr(C)]
     struct EntryFrameSource {
         request: *const GraphRequest,
-        graph: GraphHost,
-        locals: *const std::ffi::c_void,
-        local_layout: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LocalLayout,
+        ir: dataflow::Host,
         tiles: Span,
         shared: Span,
         workgroup: u32,
@@ -1921,18 +1783,6 @@ mod x64 {
         fn release_entry_frame(frame: EntryFrame);
     }
 
-    unsafe extern "C" fn next_graph_local(context: *mut std::ffi::c_void) -> Span {
-        let types = unsafe { &mut *context.cast::<std::collections::btree_map::Values<'_, usize, Ty>>() };
-        types.next().map_or(Span::EMPTY, |ty| Span::field(&ty.components, |component| &component.0))
-    }
-
-    unsafe extern "C" fn local_layout(locals: *const std::ffi::c_void, end: usize) -> LocalLayout {
-        let declarations = unsafe { &*locals.cast::<std::collections::BTreeMap<usize, Ty>>() };
-        let ty = &declarations[&end];
-        LocalLayout { offsets: Span::field(&ty.components, |component| &component.1),
-            size: ty.size, alignment: ty.align }
-    }
-
     struct TileFacts<'a, 'code> {
         registers: &'a [Scalar],
         locals: &'a std::collections::BTreeMap<usize, Ty>,
@@ -1961,17 +1811,22 @@ mod x64 {
             live: &mut PrivateSlots, tiles: &'a [Tile], workgroup: u32, mut shared: dataflow::TileLayout,
             produce: impl FnOnce(EntryFrameSource) -> EntryFrame,
         ) -> Self {
-            let mut types = locals.values();
+            let declarations: Vec<LocalDeclaration> = locals.iter().map(|(&end, ty)| LocalDeclaration {
+                end,
+                scalars: Span::field(&ty.components, |component| &component.0),
+                offsets: Span::field(&ty.components, |component| &component.1),
+                size: ty.size,
+                alignment: ty.align,
+            }).collect();
             let empty = PrivateSlots::default();
             let request = GraphRequest {
                 code, registers,
                 local_slots: locals.last_key_value().map_or(0, |(&end, _)| end),
-                locals: std::ptr::from_mut(&mut types).cast(), live, empty: &empty,
+                locals: Span::slice(&declarations), live, empty: &empty,
             };
             let source = EntryFrameSource {
                 request: &request,
-                graph: GraphHost { ir, next_local: next_graph_local },
-                locals: std::ptr::from_ref(locals).cast(), local_layout,
+                ir,
                 tiles: Span::slice(tiles), shared: Span::mutable(&mut shared), workgroup,
                 buffer_bytes: BUFFER_BYTES, stride_field: BUFFER_STRIDE,
             };
@@ -2001,12 +1856,8 @@ mod x64 {
     struct Emitter<'a> {
         tile_reads: Span,
         native: NativeCode,
-        unwind: Vec<UnwindOperation>,
-        prolog: u8,
-        probe: usize,
         operation_ranges: Vec<super::OperationRange>,
         function_abi: Option<super::FunctionAbi>,
-        literals: LiteralUses,
         range_origin: OperationOrigin,
         buffer_count: usize,
         textures: &'a [TextureBinding],
@@ -2017,37 +1868,14 @@ mod x64 {
             textures: &'a [TextureBinding], buffer_count: usize) -> Self {
             Self {
                 native: NativeCode::for_emission(),
-                unwind: Vec::new(), prolog: 0, probe: 0, literals: LiteralUses::default(),
                 operation_ranges: Vec::new(), function_abi, frame,
                 tile_reads: Span::EMPTY, range_origin: OperationOrigin::default(), buffer_count, textures,
             }
         }
 
-        // Literal bytes belong to this code image, after all returning instructions
-        // and any local helpers. Their references move with the same image.
-        fn finish(mut self, stack_bytes: u32) -> NativeCode {
-            let end = self.native.summary().bytes.length;
-            unsafe {
-                finish_tail(end, stack_bytes, self.probe, &self.literals, Span::slice(&self.unwind),
-                    self.prolog, self.native.handle());
-            }
+        fn finish(mut self) -> NativeCode {
             self.native.set_emitted(self.operation_ranges, self.function_abi);
             self.native
-        }
-        fn reserve_frame(&mut self, code_bytes: usize, operations: usize) -> FrameOutput {
-            let buf = unsafe { native_code_reserve_bytes(self.native.handle(), code_bytes) };
-            self.unwind.reserve(operations);
-            FrameOutput {
-                code: buf.image, operations: self.unwind.as_mut_ptr(),
-            }
-        }
-        unsafe fn publish_frame(&mut self, entry: FrameEntry) {
-            unsafe {
-                native_code_commit_bytes(self.native.handle(), entry.length);
-                self.unwind.set_len(entry.operations);
-            }
-            self.probe = entry.probe_field;
-            self.prolog = entry.prolog;
         }
         fn record_abi_range(&mut self, range: AbiRange) {
             if let Some(abi) = &mut self.function_abi {
@@ -2079,11 +1907,7 @@ mod x64 {
     }
 
     #[repr(C)]
-    pub(super) struct NativeCodeBuffer { image: *mut u8, end: usize }
-
-    #[repr(C)]
     struct RangeBodyProduct {
-        stack_bytes: u32,
         status: ScalarBodyStatus,
         oversized: u32,
     }
@@ -2094,7 +1918,7 @@ mod x64 {
                 return Err(oversized);
             }
             self.status.result()?;
-            Ok(emitter.finish(self.stack_bytes))
+            Ok(emitter.finish())
         }
     }
 
@@ -2102,22 +1926,8 @@ mod x64 {
     struct MapRangeHost {
         emitter: Slot,
         plan: *const std::ffi::c_void,
-        frame: RangeFrameHost,
         scalar: ScalarHost,
         phase: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> TilePhase,
-    }
-
-    const RANGE_FRAME_HOST: RangeFrameHost = RangeFrameHost {
-        reserve: reserve_range_frame,
-        publish: publish_range_frame,
-    };
-
-    unsafe extern "C" fn reserve_range_frame(slot: Slot, code_bytes: usize, operations: usize) -> FrameOutput {
-        unsafe { &mut *slot.cast::<Emitter<'_>>() }.reserve_frame(code_bytes, operations)
-    }
-
-    unsafe extern "C" fn publish_range_frame(slot: Slot, entry: FrameEntry) {
-        unsafe { (&mut *slot.cast::<Emitter<'_>>()).publish_frame(entry) };
     }
 
     unsafe extern "C" fn map_range_phase(plan: *const c_void, index: usize) -> TilePhase {
@@ -2167,7 +1977,6 @@ mod x64 {
             emit_map_entry(input, MapRangeHost {
                 emitter,
                 plan: std::ptr::from_ref(&phases).cast(),
-                frame: RANGE_FRAME_HOST,
                 scalar: ScalarHost::new(emitter),
                 phase: map_range_phase,
             }, MapEntrySource {
@@ -2225,7 +2034,7 @@ mod x64 {
         code: *mut c_void,
         publish: unsafe extern "C" fn(Slot, *const Inst, NativeOperationRange),
         addresses: IndexedAddressHost,
-        literals: *mut LiteralUses,
+        literals: *mut c_void,
         tile: TileBodyHost,
         abi_scalar_offset: u32,
         abi_field_offset: u32,
@@ -2255,7 +2064,7 @@ mod x64 {
                 code: e.native.handle(),
                 publish: publish_scalar,
                 addresses: e.frame.result.addresses,
-                literals: unsafe { std::ptr::addr_of_mut!((*emitter).literals) },
+                literals: std::ptr::null_mut(),
                 tile: TileBodyHost { reads: e.tile_reads, private_slots: e.frame.result.private_slots,
                     stack_end: e.frame.result.storage.end as u32, observe: observe_parallel },
                 abi_scalar_offset: std::mem::offset_of!((Scalar, u32), 0) as u32,
@@ -2281,73 +2090,40 @@ mod x64 {
     }
 
     #[repr(C)]
-    struct FunctionHost {
-        ir: dataflow::Host,
-        parameter: unsafe extern "C" fn(*const c_void, usize) -> Node,
-        publish: unsafe extern "C" fn(*mut c_void, *const AbiRecord, u32),
-    }
-
-    #[repr(C)]
     struct FunctionCodeInput {
         storage: FrameSaveLayout,
         code: dataflow::Span,
         emitter: *mut c_void,
         result: Node,
         flags: u32,
-        parameters: usize,
+        parameters: dataflow::Span,
         inputs: dataflow::Span,
         outputs: dataflow::Span,
     }
 
     #[repr(C)]
-    struct FunctionCode { stack: u64, oversized: u32, status: ScalarBodyStatus }
+    struct FunctionCode { oversized: u32, status: ScalarBodyStatus }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.x64_instruction::emit_function_code"]
         fn emit_function_code(
-            context: *mut c_void, input: FunctionCodeInput, abi: FunctionHost,
-            storage: RangeFrameHost, scalar: ScalarHost,
+            context: *mut c_void, input: FunctionCodeInput,
+            publish: unsafe extern "C" fn(*mut c_void, *const AbiRecord, u32), scalar: ScalarHost,
         ) -> FunctionCode;
-    }
-
-    #[derive(Clone, Copy)]
-    enum FunctionParameters<'a> {
-        Checked(&'a [CallParameter]),
-        Task(Node),
-    }
-
-    impl FunctionParameters<'_> {
-        fn len(&self) -> usize {
-            match self { Self::Checked(parameters) => parameters.len(), Self::Task(_) => 3 }
-        }
     }
 
     struct FunctionEmission<'a, 'ir> {
         emitter: *mut Emitter<'ir>,
-        parameters: FunctionParameters<'a>,
-    }
-
-    unsafe extern "C" fn function_parameter(context: *const c_void, index: usize) -> Node {
-        let state = unsafe { &*context.cast::<FunctionEmission<'_, '_>>() };
-        match state.parameters {
-            FunctionParameters::Checked(parameters) => match &parameters[index].kind {
-                CallParameterKind::Value(ty) => Node::ty(ty),
-                CallParameterKind::Reference { .. } => Node::EMPTY,
-            },
-            FunctionParameters::Task(parameter) => parameter,
-        }
+        parameters: Option<&'a [CallParameter]>,
     }
 
     unsafe extern "C" fn publish_function(context: *mut c_void, record: *const AbiRecord, has_parameter: u32) {
         let state = unsafe { &mut *context.cast::<FunctionEmission<'_, '_>>() };
         let record = unsafe { *record };
-        let parameter = match (has_parameter != 0, state.parameters) {
-            (true, FunctionParameters::Checked(parameters)) => parameters[record.values[1] as usize].origin.clone(),
-            _ => None,
-        };
+        let parameter = (has_parameter != 0).then_some(state.parameters).flatten()
+            .and_then(|parameters| parameters[record.values[1] as usize].origin.clone());
         unsafe { &mut *state.emitter }.record_abi_range(AbiRange { record, parameter, origin: None });
     }
-
 
     fn emit_value(
         body: &ValueCode,
@@ -2362,7 +2138,11 @@ mod x64 {
             locals: &body.locals, inputs: Span::slice(&body.inputs), outputs: Span::slice(&body.outputs),
             ir: dataflow::HOST, publish: publish_scalar,
             component_offsets: (std::mem::offset_of!((Scalar, u32), 0) as u32, std::mem::offset_of!((Scalar, u32), 1) as u32) };
-        emit_value_source(source, FunctionParameters::Checked(parameters), result, fallible, definition, instance)
+        let param_nodes: Vec<Node> = parameters.iter().map(|parameter| match &parameter.kind {
+            CallParameterKind::Value(ty) => Node::ty(ty),
+            CallParameterKind::Reference { .. } => Node::EMPTY,
+        }).collect();
+        emit_value_source(source, &param_nodes, Some(parameters), result, fallible, definition, instance)
     }
 
     #[repr(C)]
@@ -2401,7 +2181,8 @@ mod x64 {
         let locals = std::collections::BTreeMap::new();
         let source = ValueSource { code, registers, locals: &locals, inputs, outputs: Span::EMPTY,
             ir: dataflow::ENTRY_HOST, publish: publish_entry, component_offsets: (4, 0) };
-        emit_value_source(source, FunctionParameters::Task(parameter), None, true, None, Some(name))
+        let param_nodes = [parameter; 3];
+        emit_value_source(source, &param_nodes, None, None, true, None, Some(name))
     }
 
     struct ValueSource<'a> {
@@ -2416,8 +2197,8 @@ mod x64 {
     }
 
     fn emit_value_source(
-        source: ValueSource<'_>, parameters: FunctionParameters<'_>, result: Option<&Ty>, fallible: bool,
-        definition: Option<&SourceOrigin>, instance: Option<&str>,
+        source: ValueSource<'_>, param_nodes: &[Node], parameters: Option<&[CallParameter]>, result: Option<&Ty>,
+        fallible: bool, definition: Option<&SourceOrigin>, instance: Option<&str>,
     ) -> Result<NativeCode, &'static str> {
         let frame = NativeFrame::scalar(source.code, source.registers, source.ir, source.locals,
             PrivateSlots::default(), source.inputs, source.outputs);
@@ -2432,27 +2213,22 @@ mod x64 {
             emitter: emitter.cast(),
             result: result.map_or(Node::EMPTY, Node::ty),
             flags,
-            parameters: parameters.len(),
+            parameters: Span::slice(param_nodes),
             inputs: source.inputs,
             outputs: source.outputs,
         };
         let mut emission = FunctionEmission { emitter, parameters };
-        let function = FunctionHost {
-            ir: source.ir, parameter: function_parameter, publish: publish_function,
-        };
         let mut scalar = unsafe { ScalarHost::new(emitter.cast()) };
         scalar.publish = source.publish;
         (scalar.abi_scalar_offset, scalar.abi_field_offset) = source.component_offsets;
         let compiled = unsafe {
-            emit_function_code(
-                std::ptr::from_mut(&mut emission).cast(), input, function, RANGE_FRAME_HOST, scalar,
-            )
+            emit_function_code(std::ptr::from_mut(&mut emission).cast(), input, publish_function, scalar)
         };
         if compiled.oversized != 0 {
             return Err("应用栈帧超出x64地址编码");
         }
         compiled.status.result()?;
-        Ok(e.finish(compiled.stack as u32))
+        Ok(e.finish())
     }
 
     #[repr(u32)]
@@ -2553,7 +2329,6 @@ mod x64 {
         move_block: unsafe extern "C" fn(*mut Vec<Inst>, *mut Vec<Inst>),
         take: unsafe extern "C" fn(*mut c_void, *mut c_void),
         size: unsafe extern "C" fn(*const Vec<Inst>) -> usize,
-        keep_slot: unsafe extern "C" fn(*mut c_void, usize, bool),
     }
 
     unsafe extern "C" {
@@ -2576,7 +2351,6 @@ mod x64 {
         registers: &'a mut Vec<Scalar>,
         locals: &'a mut std::collections::BTreeMap<usize, Ty>,
         reduction: &'a CustomReduction,
-        live: *mut PrivateSlots,
     }
 
     unsafe extern "C" fn range_reg(context: *mut c_void, ty: RangeType, component: usize) -> Reg {
@@ -2609,11 +2383,6 @@ mod x64 {
         unsafe { &*block }.len()
     }
 
-    unsafe extern "C" fn keep_range_slot(context: *mut c_void, slot: usize, local: bool) {
-        let writer = unsafe { &mut *context.cast::<RangeWriter<'_>>() };
-        unsafe { &mut *writer.live }.insert(if local { PrivateSlot::Local(slot) } else { PrivateSlot::Register(slot) });
-    }
-
     unsafe extern "C" fn place_collective_reads(context: *mut c_void, phases: *mut RangeBody) -> Span {
         let writer = unsafe { &mut *context.cast::<RangeWriter<'_>>() };
         let code = unsafe { &mut *writer.code };
@@ -2633,7 +2402,7 @@ mod x64 {
     unsafe extern "C" {
         #[link_name = "bootstrap.x64_instruction::emit_custom_range"]
         fn emit_custom_range(
-            emitter: *mut c_void, input: CustomRangeInput, scalar: ScalarHost, frame: RangeFrameHost,
+            emitter: *mut c_void, input: CustomRangeInput, scalar: ScalarHost,
         ) -> RangeBodyProduct;
     }
 
@@ -2677,14 +2446,14 @@ mod x64 {
         let placement = RangePlacement { live: &mut live, place: place_collective_reads };
         let mut writer = RangeWriter {
             code, writes: &stage.writes, registers: &mut lowered.registers,
-            locals: &mut lowered.locals, reduction: r, live: placement.live,
+            locals: &mut lowered.locals, reduction: r,
         };
         let mut instruction = std::mem::MaybeUninit::<InstKind>::uninit();
         let host = RangeHost {
             ir: dataflow::HOST, reg: range_reg, local: range_local,
             scratch: instruction.as_mut_ptr(), block_bytes: std::mem::size_of::<Vec<Inst>>(),
             emit: range_emit, move_block: crate::optimize::move_code, take: dataflow::take_block,
-            size: range_size, keep_slot: keep_range_slot,
+            size: range_size,
         };
         let body = unsafe {
             prepare_collective_body(input, plan, std::ptr::from_mut(&mut writer).cast(), host, placement)
@@ -2697,7 +2466,7 @@ mod x64 {
             body, plan, storage: e.frame.result.storage,
         };
         let emitted = unsafe {
-            emit_custom_range(emitter.cast(), input, ScalarHost::new(emitter.cast()), RANGE_FRAME_HOST)
+            emit_custom_range(emitter.cast(), input, ScalarHost::new(emitter.cast()))
         };
         emitted.finish(e, "原生集合栈帧超过 x64 范围函数 ABI")
     }

@@ -8,6 +8,7 @@ import bootstrap.spirv_observation_catalog;
 import bootstrap.spirv_observation_image;
 import spirv.scan_roles;
 import bootstrap.artifact_encoding;
+import bootstrap.native_code_bridge;
 import bootstrap.build_digest;
 import bootstrap.export_output;
 import bootstrap.host_file;
@@ -225,17 +226,15 @@ bool export_gpu_image(ExportHost host, ExportSpan stem, address image, u64 count
 }
 
 bool export_native(ExportHost host, ExportSpan stem, address code, bool relocations) on cpu
-    requires nonzero(host.native_view) requires nonzero(host.native_error)
-    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
-    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin)
-    requires nonzero(host.io_error) {
+    requires nonzero(host.native_error) requires nonzero(host.native.decode)
+    requires nonzero(host.native.origin) requires nonzero(host.io_error) {
     ExportSpan name = stem;
     export_ascii(name, ".x64");
-    NativeCodeView view = host.native_view(code);
-    if (!write_export_bytes(host,name,ExportSpan(view.bytes.data,view.bytes.length))) { return false; }
+    EncodedBytes raw = native_code_owner_bytes(code);
+    if (!write_export_bytes(host,name,ExportSpan(raw.data,raw.length))) { return false; }
     export_ascii(name, ".json");
     ArtifactBuffer json = ArtifactBuffer(address(),0u64,0u64,false);
-    let status = write_native_code(view,host.native,0u64,ArtifactSink(address_of(json),c_function(append_encoded)));
+    let status = write_native_code_owner(code,host.native,0u64,ArtifactSink(address_of(json),c_function(append_encoded)));
     if (status != NativeEncoding::Ready && status != NativeEncoding::DecodeFailed) {
         host.native_error(host.context,status);
     }
@@ -245,7 +244,7 @@ bool export_native(ExportHost host, ExportSpan stem, address code, bool relocati
     if (!relocations) { return true; }
     name.length = stem.length;
     export_ascii(name, ".reloc");
-    RelocationText encoded = encode_relocations(view.relocations.data,view.relocations.length,host.native.relocation);
+    RelocationText encoded = encode_owner_relocations(code);
     if (encoded.failed != 0) {
         host.io_error(host.context,2,8);
         return false;
@@ -256,19 +255,16 @@ bool export_native(ExportHost host, ExportSpan stem, address code, bool relocati
 }
 
 bool export_named_native<const N:u32 in {4,5,7,8,10}>(ExportHost host, ExportSpan stem, read array<u8,N> suffix,
-    address code, bool relocations) on cpu requires nonzero(host.native_view) requires nonzero(host.native_error)
-    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
-    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin) requires nonzero(host.io_error) {
+    address code, bool relocations) on cpu requires nonzero(host.native_error)
+    requires nonzero(host.native.decode) requires nonzero(host.native.origin) requires nonzero(host.io_error) {
     ExportSpan name = stem;
     export_ascii(name, suffix);
     return export_native(host, name, code, relocations);
 }
 
 bool export_cpu_sort(ExportHost host, ExportSpan name, ImageStage stage) on cpu
-    requires nonzero(host.native_view) requires nonzero(host.native_error)
-    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
-    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin)
-    requires nonzero(host.io_error) {
+    requires nonzero(host.native_error) requires nonzero(host.native.decode)
+    requires nonzero(host.native.origin) requires nonzero(host.io_error) {
     if (!export_native(host, name, stage.initialize.data, true)) { return false; }
     u64 remaining = stage.initialize.length - 1u64;
     u64 key = 0u64;
@@ -284,10 +280,8 @@ bool export_cpu_sort(ExportHost host, ExportSpan name, ImageStage stage) on cpu
 }
 
 bool export_cpu_element(ExportHost host, ExportSpan name, ImageStage stage, bool custom_scan) on cpu
-    requires nonzero(host.native_view) requires nonzero(host.native_error)
-    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
-    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin)
-    requires nonzero(host.io_error) {
+    requires nonzero(host.native_error) requires nonzero(host.native.decode)
+    requires nonzero(host.native.origin) requires nonzero(host.io_error) {
     if (!export_native(host, name, stage.first, true)) { return false; }
     if (stage.continuation == ImageContinuation::ReductionTail) {
         return export_named_native(host, name, ".tail", stage.second, true);
@@ -310,10 +304,8 @@ bool export_cpu_element(ExportHost host, ExportSpan name, ImageStage stage, bool
 }
 
 bool export_cpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
-    requires nonzero(host.cpu_stage) requires nonzero(host.native_view) requires nonzero(host.native_error)
-    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
-    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin)
-    requires nonzero(host.io_error) {
+    requires nonzero(host.cpu_stage) requires nonzero(host.native_error)
+    requires nonzero(host.native.decode) requires nonzero(host.native.origin) requires nonzero(host.io_error) {
     u64 index = 0u64;
     while (index < count) {
         ExportCpuStage stage = host.cpu_stage(image, index);
@@ -332,10 +324,8 @@ bool export_target(ExportHost host,ExportSpan stem,ExportTarget target,inout Art
     requires nonzero(host.open_image) requires nonzero(host.close_image)
     requires nonzero(host.gpu.stage) requires nonzero(host.gpu.words)
     requires nonzero(host.spirv_error) requires nonzero(host.io_error)
-    requires nonzero(host.cpu_stage) requires nonzero(host.native_view) requires nonzero(host.native_error)
-    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
-    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin)
-    {
+    requires nonzero(host.cpu_stage) requires nonzero(host.native_error)
+    requires nonzero(host.native.decode) requires nonzero(host.native.origin) {
     let image=host.open_image(host.context,target);
     if(image.data==address()){return false;}
     bool written = false;
@@ -352,9 +342,8 @@ void export_selected(ExportTarget target,ExportSpan stem,ExportHost host,inout A
     requires nonzero(host.open_image) requires nonzero(host.close_image)
     requires nonzero(host.gpu.stage) requires nonzero(host.gpu.words)
     requires nonzero(host.spirv_error) requires nonzero(host.io_error)
-    requires nonzero(host.cpu_stage) requires nonzero(host.native_view) requires nonzero(host.native_error)
-    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
-    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin)
+    requires nonzero(host.cpu_stage) requires nonzero(host.native_error)
+    requires nonzero(host.native.decode) requires nonzero(host.native.origin)
     requires nonzero(host.layout_json) {
     if (target != ExportTarget::Cpu && !export_target(host,stem,ExportTarget::Gpu,layout)) { return; }
     if (target != ExportTarget::Gpu && !export_target(host,stem,ExportTarget::Cpu,layout)) { return; }
@@ -372,9 +361,8 @@ extern "C" void export_program_artifacts(ExportTarget target, ExportSpan name, u
     requires nonzero(host.open_image) requires nonzero(host.close_image)
     requires nonzero(host.gpu.stage) requires nonzero(host.gpu.words)
     requires nonzero(host.spirv_error) requires nonzero(host.io_error)
-    requires nonzero(host.cpu_stage) requires nonzero(host.native_view) requires nonzero(host.native_error)
-    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
-    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin)
+    requires nonzero(host.cpu_stage) requires nonzero(host.native_error)
+    requires nonzero(host.native.decode) requires nonzero(host.native.origin)
     requires nonzero(host.layout_json) {
     // The largest suffix contains three decimal u64s and fixed punctuation.
     address names=malloc(name.length+85u64);

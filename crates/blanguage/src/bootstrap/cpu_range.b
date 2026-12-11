@@ -1,5 +1,6 @@
 module bootstrap.cpu_range;
 import codec.ir_dataflow;
+import bootstrap.private_slots;
 
 extern "C" CpuRangePlan cpu_range_plan(CpuRangePass pass,u32 value_bytes,u32 has_head,u32 counted,usize buffers) on cpu {
  bool apply=pass==CpuRangePass::ScanAdd;
@@ -116,11 +117,14 @@ void range_segment_tail(CpuRangeInput input,usize carry,usize index,usize length
  range_branch(host,body,tail,yes,no);
 }
 
-extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,address context,CpuRangeHost host) on cpu
+void keep_range_slot(address live,usize slot,bool local) on cpu {
+ private_slots_insert(live,TilePrivateKey(local ? TilePrivateSpace::Local : TilePrivateSpace::Register,slot));
+}
+
+extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,address context,CpuRangeHost host,address live) on cpu
  requires nonzero(host.ir.inspect)
  requires nonzero(host.reg) requires nonzero(host.local) requires nonzero(host.emit)
- requires nonzero(host.move_block) requires nonzero(host.take) requires nonzero(host.size)
- requires nonzero(host.keep_slot) {
+ requires nonzero(host.move_block) requires nonzero(host.take) requires nonzero(host.size) {
  address body=input.blocks.body;
  address yes=input.blocks.yes;
  address no=input.blocks.no;
@@ -141,21 +145,21 @@ extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,add
  if(has_head && !apply){range_local(local_end,CpuRangeType::Bool,input.values.count,context,host);}
  usize field=0u64;
  while(field<input.values.count){
-  host.keep_slot(context,carry+field,true);
+  keep_range_slot(live,carry+field,true);
   field+=1u64;
  }
- if(history){host.keep_slot(context,flag_slot,true);}
+ if(history){keep_range_slot(live,flag_slot,true);}
  usize count_slot=0u64;
  if(counted){
   count_slot=range_local(local_end,CpuRangeType::U32,input.values.count,context,host);
-  host.keep_slot(context,count_slot,true);
+  keep_range_slot(live,count_slot,true);
  }
  usize private_index=host.reg(context,CpuRangeType::U32,0u64);
  if(apply || finish){range_constant(host,body,private_index,NATIVE_U32,0u64);}
  usize length_slot=0u64;
  if(finish) {
   length_slot=range_local(local_end,CpuRangeType::U32,input.values.count,context,host);
-  host.keep_slot(context,length_slot,true);
+  keep_range_slot(live,length_slot,true);
   usize length=host.reg(context,CpuRangeType::U32,0u64);
   range_load(host,body,length,input.temporary,private_index,payload);
   range_local_word(host,body,OP_STORE_LOCAL,length_slot,length);
@@ -209,7 +213,7 @@ extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,add
   }else if(reset_on_head) {
    usize initial=0u64;
    while(initial<input.initial.count){
-    host.keep_slot(context,word_at(input.initial,initial),false);
+    keep_range_slot(live,word_at(input.initial,initial),false);
     initial+=1u64;
    }
    range_store_locals(input.initial,carry,yes,context,host);

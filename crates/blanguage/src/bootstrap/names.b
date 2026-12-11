@@ -213,14 +213,19 @@ bool local_module_name(address local, u64 count, NameBytes name) on cpu {
     return false;
 }
 
-extern "C" void collect_external_module_names(address local, u64 local_count,
-    address references, cfn<NameBytes,address> next, address external,
-    cfn<void,address,NameBytes> push) on cpu requires nonzero(next) requires nonzero(push) {
-    NameBytes name = next(references);
-    while (address_bits(name.bytes) != 0u64) {
-        if (!local_module_name(local, local_count, name)) { push(external, name); }
-        name = next(references);
+extern "C" u64 order_external_module_names(address local, u64 local_count,
+    address references, u64 reference_count) on cpu {
+    u64 kept = 0u64;
+    u64 index = 0u64;
+    while (index < reference_count) {
+        NameBytes name = name_at(references, index);
+        if (!local_module_name(local, local_count, name)) {
+            unsafe_position<NameBytes>(row_at<NameBytes>(references, kept)) = name;
+            kept += 1u64;
+        }
+        index += 1u64;
     }
+    return order_imports(references, kept);
 }
 
 extern "C" void write_domain_symbol(NameBytes name,u32 cpu,address output) on cpu {

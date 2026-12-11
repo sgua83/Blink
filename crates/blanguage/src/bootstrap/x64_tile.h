@@ -67,7 +67,6 @@ struct TilePhaseView { Span code; Node step; Span live_in; Span saved; };
 struct MapRangeHost {
     address emitter;
     address plan;
-    RangeFrameHost frame;
     ScalarBodyHost scalar;
     cfn<TilePhaseView,address,u64> phase;
 };

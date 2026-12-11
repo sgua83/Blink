@@ -414,12 +414,11 @@ ColorLayout color_locations(address graph,address places,u32 mode,Span packet_us
     return ColorLayout(end,saved_gpr,saved_xmm);
 }
 
-extern "C" ScalarAllocation finish_scalar(address graph,u32 mode,address locals,
-    cfn<LocalLayout,address,usize> ensures memory(read) local_layout) on cpu requires nonzero(local_layout) {
+extern "C" ScalarAllocation finish_scalar(address graph,u32 mode,Span locals) on cpu {
     graph_seal(graph);
     GraphData data=unsafe_position<GraphData>(graph);
     ColorLayout layout=color_locations(graph,data.places,mode,Span(address(),0u64,0u64));
-    layout.end=place_private(data,layout.end,locals,local_layout);
+    layout.end=place_private(data,layout.end,locals);
     unsafe_position<GraphData>(graph).places=address();
     ColorPositions positions=ColorPositions(Span(data.places,data.count,size_of<ColorPlace>()),data.registers);
     return ScalarAllocation(positions,layout);
@@ -448,8 +447,19 @@ extern "C" void color_places_drop(Span places) on cpu {
     HeapFree(GetProcessHeap(), 0, places.data);
 }
 
-u64 place_private(GraphData data, u64 data_end, address locals,
-    cfn<LocalLayout,address,usize> ensures memory(read) local_layout) on cpu requires nonzero(local_layout) {
+LocalDeclaration find_local_declaration(Span locals, usize limit) on cpu {
+    usize first = 0u64;
+    usize last = locals.count;
+    while (first < last) {
+        usize middle = first + (last - first) / 2u64;
+        LocalDeclaration row = unsafe_position<LocalDeclaration>(color_offset(locals.data, middle * locals.stride));
+        if (row.end == limit) { return row; }
+        if (row.end < limit) { first = middle + 1u64; } else { last = middle; }
+    }
+    return LocalDeclaration(0u64, Span(address(), 0u64, 0u64), Span(address(), 0u64, 0u64), 0, 1);
+}
+
+u64 place_private(GraphData data, u64 data_end, Span locals) on cpu {
     u64 end = data_end;
     usize slot = data.registers;
     while (slot < data.count) {
@@ -460,7 +470,7 @@ u64 place_private(GraphData data, u64 data_end, address locals,
         }
         // The addressable declaration's first row still holds its local end.
         usize limit = first.value;
-        LocalLayout layout = local_layout(locals, limit);
+        LocalDeclaration layout = find_local_declaration(locals, limit);
         u64 alignment = max(16u64, u64(layout.alignment));
         u64 base = ((end + alignment - 1u64) / alignment) * alignment;
         Span offsets = layout.offsets;
@@ -906,29 +916,28 @@ extern "C" void mark_private(address graph, usize begin, usize end) on cpu {
     }
 }
 
-void initialize_scalar_places(address graph,GraphRequest input,GraphHost host) on cpu
-    requires nonzero(host.next_local) requires nonzero(host.ir.inspect) {
+void initialize_scalar_places(address graph,GraphRequest input,Host ir) on cpu
+    requires nonzero(ir.inspect) {
     address places=unsafe_position<GraphData>(graph).places;
     u32 widths=0;
     usize first=initialize_scalar_span(places,0u64,input.registers,widths);
-    while(true){
-        Span scalars=host.next_local(input.locals);
-        if(address_bits(scalars.data)==0u64){break;}
-        first=initialize_scalar_span(places,first,scalars,widths);
+    usize index=0u64;
+    while(index<input.locals.count){
+        LocalDeclaration decl=unsafe_position<LocalDeclaration>(color_offset(input.locals.data,index*input.locals.stride));
+        first=initialize_scalar_span(places,first,decl.scalars,widths);
+        index+=1u64;
     }
     // Keep logical widths before marking addressable places.
     unsafe_position<GraphData>(graph).scalar_widths=widths;
-    private_spans(input.code,host.ir,graph,c_function(mark_private));
+    private_spans(input.code,ir,graph,c_function(mark_private));
 }
 
-extern "C" GraphBuilt graph_create(address request,GraphHost host) on cpu
-    requires nonzero(host.ir.inspect)
-    requires nonzero(host.next_local)
-     {
+extern "C" GraphBuilt graph_create(address request,Host ir) on cpu
+    requires nonzero(ir.inspect) {
     GraphRequest input=unsafe_position<GraphRequest>(request);
     address graph=graph_storage(input.registers.count+input.local_slots,input.registers.count);
-    initialize_scalar_places(graph,input,host);
+    initialize_scalar_places(graph,input,ir);
     graph_together(graph,input.live);
-    u32 uses_r15=walk_graph(graph,input,host.ir);
+    u32 uses_r15=walk_graph(graph,input,ir);
     return GraphBuilt(graph,uses_r15);
 }

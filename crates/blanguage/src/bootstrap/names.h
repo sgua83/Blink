@@ -25,10 +25,9 @@ extern "C" void pair_functions(address names, u64 declarations, u64 implementati
 void sort_rows<T>(address rows, u64 count, address context,
     cfn<bool,address,address,address> less) on cpu requires nonzero(less);
 
-// The ordered local names and each reference borrow the original image.
-extern "C" void collect_external_module_names(address local, u64 local_count,
-    address references, cfn<NameBytes,address> next, address external,
-    cfn<void,address,NameBytes> push) on cpu requires nonzero(next) requires nonzero(push);
+// The ordered local names and references borrow the original image; unique external names occupy the prefix.
+extern "C" u64 order_external_module_names(address local, u64 local_count,
+    address references, u64 reference_count) on cpu;
 
 // The caller supplies name.length + 10 bytes of final symbol storage.
 extern "C" void write_domain_symbol(NameBytes name,u32 cpu,address output) on cpu;

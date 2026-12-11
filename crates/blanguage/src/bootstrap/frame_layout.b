@@ -194,17 +194,17 @@ extern "C" FramePrologue function_frame_prologue(u32 frame, bool scratch, u64 st
     return save_frame(frame, end, u64(scratch), output, storage);
 }
 
-extern "C" RangePrologue range_prologue(u32 frame, FrameSaveLayout storage, address context, RangeFrameHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.publish) {
-    FrameOutput buffers = host.reserve(context, 39u64 + 9u64 * storage.count, 6u64 + storage.count);
+extern "C" RangePrologue range_prologue(u32 frame, FrameSaveLayout storage, address code, address operations) on cpu {
+    NativeCodeBuffer buffer = code_reserve(code, 39u64 + 9u64 * storage.count);
+    FrameOutput buffers = FrameOutput(buffer.image, operations);
     u64 cursor = 0u64;
     for (index in 0..RANGE_SAVE_COUNT) {
         cursor = save_stack_register(RANGE_SAVES[index], cursor, u64(index), buffers);
     }
     FramePrologue entry = save_frame(frame, cursor, u64(RANGE_SAVE_COUNT), buffers, storage);
     u64 end = entry.end + range_arguments(unsafe_address(address_bits(buffers.code) + entry.end));
-    host.publish(context, FrameEntry(end, entry.probe_field, entry.operations, u8(entry.end)));
-    return RangePrologue(end, frame + 8 * RANGE_SAVE_COUNT);
+    code_commit(code, end);
+    return RangePrologue(end, frame + 8 * RANGE_SAVE_COUNT, entry.probe_field, entry.operations, u8(entry.end));
 }
 
 struct RestoredFrame { u64 saved_end; u64 frame_end; };

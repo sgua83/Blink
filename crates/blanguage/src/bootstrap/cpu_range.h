@@ -32,11 +32,9 @@ struct CpuRangeHost {
  cfn<void,address,address> move_block;
  cfn<void,address,address> take;
  cfn<usize,address> ensures memory(read) size;
- cfn<void,address,usize,bool> keep_slot;
 };
 extern "C" CpuRangePlan cpu_range_plan(CpuRangePass pass,u32 value_bytes,u32 has_head,u32 counted,usize buffers) on cpu;
-extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,address context,CpuRangeHost host) on cpu
+extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,address context,CpuRangeHost host,address live) on cpu
  requires nonzero(host.ir.inspect)
  requires nonzero(host.reg) requires nonzero(host.local) requires nonzero(host.emit)
- requires nonzero(host.move_block) requires nonzero(host.take) requires nonzero(host.size)
- requires nonzero(host.keep_slot);
+ requires nonzero(host.move_block) requires nonzero(host.take) requires nonzero(host.size);

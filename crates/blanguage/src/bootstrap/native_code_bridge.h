@@ -36,8 +36,8 @@ extern "C" ModuleImageResult module_code_write_report(
     cfn<u32, address, address, u64, u64, u64, u64, ArtifactSink> decode_cb
 ) on cpu requires nonzero(sink.append) requires nonzero(decode_cb);
 
-extern "C" NativeCodeView native_code_artifact_view(address owner) on cpu;
-extern "C" NativeOffset native_code_owner_call_site(address owner, u64 index) on cpu;
-extern "C" RelocationRow native_code_reloc_row(address handle, u64 index) on cpu;
-extern "C" NativeTailReference native_code_owner_reference(address owner, u64 index) on cpu;
+extern "C" EncodedBytes native_code_owner_bytes(address owner) on cpu;
+extern "C" NativeEncoding write_native_code_owner(address owner, NativeCodeSource source, u64 ip, ArtifactSink sink) on cpu
+    requires nonzero(sink.append) requires nonzero(source.decode) requires nonzero(source.origin);
+extern "C" RelocationText encode_owner_relocations(address owner) on cpu;
 extern "C" EncodedBytes native_code_coff_tail_ref(address handle, u64 index, inout u64 target) on cpu;

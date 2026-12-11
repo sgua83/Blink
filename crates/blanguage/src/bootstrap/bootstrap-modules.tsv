@@ -170,7 +170,7 @@ c	s	x64_collective	bootstrap/x64_collective.b	unwind;x64_encoding;x64_tail
 c	s	x64_storage	bootstrap/x64_storage.b	scalar_values;x64_encoding;x64_scalar;x64_tile;x64_packet	
 c	s	x64_step	bootstrap/x64_step.b	scalar_values;x64_encoding;x64_tail;x64_scalar;x64_texture;x64_tile;x64_storage	
 c	s	x64_body	bootstrap/x64_body.b	native_rows;scalar_values;x64_encoding;x64_tail;x64_tile;x64_packet;x64_step	
-c	s	x64_instruction	bootstrap/x64_instruction.b	scalar_values;frame_layout;x64_encoding;x64_tail;x64_scalar;x64_texture;x64_tile;x64_packet;x64_collective;x64_storage;x64_body	
+c	s	x64_instruction	bootstrap/x64_instruction.b	scalar_values;frame_layout;unwind;x64_encoding;x64_tail;x64_scalar;x64_texture;x64_tile;x64_packet;x64_collective;x64_storage;x64_body	
 c	s	dead_values	bootstrap/dead_values.b	ir_dataflow;private_slots	
 c	s	coloring	bootstrap/coloring.b	scalar_values;private_slots;x64_encoding;x64_scalar;x64_packet	
 c	s	spirv_words	bootstrap/spirv_words.b	native_rows	
@@ -214,7 +214,7 @@ c	s	ir_reads	bootstrap/ir_reads.b	ir_dataflow;shared_ir_dataflow
 c	s	ir_sdk_resources	bootstrap/ir_sdk_resources.b	ir_dataflow;shared_ir_dataflow;shared_type_layout;native_rows	
 c	s	ir_return_alias	bootstrap/ir_return_alias.b	ir_dataflow;shared_ir_dataflow	
 c	s	shader_requirements	bootstrap/shader_requirements.b	shared_type_layout;shared_ir_dataflow;names;native_rows	
-c	s	cpu_range	bootstrap/cpu_range.b	shared_ir_dataflow	
+c	s	cpu_range	bootstrap/cpu_range.b	shared_ir_dataflow;private_slots	
 c	s	native_entries	bootstrap/native_entries.b	coloring;cpu_range;frame_layout;private_liveness;private_slots;x64_instruction;x64_packet	
 c	s	application_snapshot	bootstrap/application_snapshot.b	ir_dataflow;source_writes;scalar_values	
 c	s	application_diagnostics	bootstrap/application_diagnostics.b	native_rows;names	
@@ -239,7 +239,7 @@ c	s	generic_instance	bootstrap/generic_instance.b	generic_match;generic_speciali
 c	s	generic_diagnostics	bootstrap/generic_diagnostics.b	native_rows;names	
 c	s	participation	bootstrap/participation.b	native_rows	
 c	s	program_description	bootstrap/program_description.b	shared_ir_dataflow;ir_inspection;shared_type_layout;ordered_tree;layout	
-c	s	cli	bootstrap/cli.b	artifact_buffer;artifact_encoding;spirv_observation_catalog;spirv_observation_image;spirv_observation;spirv_reports;spirv_file;export_output;program_description;host_file;metadata_read;build_digest;number_text;command_arguments;process_core	
+c	s	cli	bootstrap/cli.b	artifact_buffer;artifact_encoding;native_code_bridge;spirv_observation_catalog;spirv_observation_image;spirv_observation;spirv_reports;spirv_file;export_output;program_description;host_file;metadata_read;build_digest;number_text;command_arguments;process_core	
 c	s	numeric_literal	bootstrap/numeric_literal.b		
 c	s	build_graph	bootstrap/build_graph.b	ordered_tree	
 c	s	build_schedule	bootstrap/build_schedule.b	native_rows	

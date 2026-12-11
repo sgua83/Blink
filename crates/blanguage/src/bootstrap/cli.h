@@ -120,7 +120,6 @@ struct ExportHost {
     cfn<ExportCpuStage,address,u64> cpu_stage;
     cfn<void,address,u64,ExportSpan> spirv_error;
     ExportSpan layout;
-    cfn<NativeCodeView,address> native_view;
     NativeCodeSource native;
     cfn<void,address,NativeEncoding> native_error;
     cfn<void,address,ArtifactSink> layout_json;
@@ -131,10 +130,8 @@ extern "C" void export_program_artifacts(ExportTarget target, ExportSpan name, u
     requires nonzero(host.open_image) requires nonzero(host.close_image)
     requires nonzero(host.gpu.stage) requires nonzero(host.gpu.words)
     requires nonzero(host.spirv_error) requires nonzero(host.io_error)
-    requires nonzero(host.cpu_stage)
-    requires nonzero(host.native_view) requires nonzero(host.native_error)
-    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
-    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin) requires nonzero(host.layout_json);
+    requires nonzero(host.cpu_stage) requires nonzero(host.native_error)
+    requires nonzero(host.native.decode) requires nonzero(host.native.origin) requires nonzero(host.layout_json);
 
 struct CompileDispatchHost {
     address context;

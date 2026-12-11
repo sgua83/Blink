@@ -4,7 +4,7 @@ use blanguage::{ToolArgument as Argument, ToolArguments};
 use blanguage::{
     ast::Target,
     ir::{Operation, Program, interface_layout_into},
-    native::{self, ArtifactSink, ImageStage, NativeCode, NativeCodeSource, NativeCodeView, NativeEncoding},
+    native::{self, ArtifactSink, ImageStage, NativeCodeSource, NativeEncoding},
     spirv::{self, ImageSource},
 };
 use std::{io, ptr, slice};
@@ -1115,7 +1115,6 @@ struct ExportHost {
     cpu_stage: unsafe extern "C" fn(*const c_void, usize) -> CpuStage,
     spirv_error: unsafe extern "C" fn(*mut c_void, u64, Span),
     layout: Span,
-    native_view: unsafe extern "C" fn(*const c_void) -> NativeCodeView,
     native: NativeCodeSource,
     native_error: unsafe extern "C" fn(*mut c_void, NativeEncoding),
     layout_json: unsafe extern "C" fn(*mut c_void, ArtifactSink),
@@ -1178,7 +1177,6 @@ fn host(context: *mut c_void, directory: OutputDirectory, layout: Span, native: 
         cpu_stage,
         spirv_error,
         layout,
-        native_view: NativeCode::artifact_view,
         native,
         native_error,
         layout_json,
