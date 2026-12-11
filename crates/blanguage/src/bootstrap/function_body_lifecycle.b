@@ -375,17 +375,7 @@ extern "C" FinishStep impl_finish_step(Cursor state,FinishFacts facts) on cpu {
  if(c.phase==41){c.phase=42;if(facts.top!=0){return FinishStep(c,FinishNeed::Publish);}}
  return FinishStep(c,FinishNeed::Complete);
 }
-extern "C" u32 impl_allocate_written(address context,
- cfn<WrittenItem,address> next,cfn<void,address,u64> allocate,cfn<void,address> finish) on cpu
- requires nonzero(next) requires nonzero(allocate) requires nonzero(finish) {
- u32 consumer=0;
- while(true){
-  WrittenItem item=next(context);if(item.present==0){return consumer;}
-  if(item.kind!=2){consumer=1;}
-  u64 index=0u64;while(index<item.fields){allocate(context,index);index+=1u64;}
-  finish(context);
- }
-}
+extern "C" u32 impl_written_consumer(u32 kind) on cpu {return kind!=2 ? 1 : 0;}
 extern "C" u64 impl_parameter(u64 count,address context,cfn<u32,address,u64> equal) on cpu requires nonzero(equal) {
  u64 index=0u64;while(index<count){if(equal(context,index)!=0){return index;}index+=1u64;}return count;
 }
@@ -408,50 +398,27 @@ extern "C" BranchStep impl_branch_step(BranchCursor cursor,BranchFacts facts) on
     }
     return BranchStep(c,BranchNeed::Complete,0);
 }
-extern "C" void impl_selection_merge(SelectionMergeInput input, address context,
- cfn<u32,address> next_region, cfn<SelectionWriteFacts,address> next_write,
- cfn<u32,address,u32> owner_possible, cfn<u32,address> next_owner,
- cfn<void,address,SelectionMergeAction,u32> action) on cpu
- requires nonzero(next_region) requires nonzero(next_write) requires nonzero(owner_possible) requires nonzero(next_owner) requires nonzero(action) {
+extern "C" SelectionMergePlan impl_selection_merge(SelectionMergeInput input) on cpu {
  bool yes=input.yes_live!=0;bool no=input.no_live!=0;
- if(input.truth==2||(input.truth==0&&yes&&!no)){action(context,SelectionMergeAction::RememberYes,0);}
- else if(input.truth==1||(input.truth==0&&!yes&&no)){action(context,SelectionMergeAction::RememberNo,0);}
- action(context,SelectionMergeAction::Initialize,0);action(context,SelectionMergeAction::Split,0);
- u32 side=0;while(side<2){
-  bool retain=side==0 ? input.truth!=1 : input.truth!=2;
-  if(retain){
-   action(context,SelectionMergeAction::BeginRegions,side);
-   while(next_region(context)!=0){
-    action(context,SelectionMergeAction::Region,0);
-    while(true){SelectionWriteFacts write=next_write(context);if(write.present==0){break;}
-     SelectionMergeAction act=write.occupied==0 ? SelectionMergeAction::InsertWrite : (write.stored!=0&&write.value!=0 ? SelectionMergeAction::JoinWrite : SelectionMergeAction::ClearWrite);
-     action(context,act,0);
-    }
-   }
-  }
-  action(context,SelectionMergeAction::EndRegions,side);side+=1;
- }
- action(context,SelectionMergeAction::Environment,0);
- if(input.truth==2){action(context,SelectionMergeAction::YesEffects,0);}
- else if(input.truth==1){action(context,SelectionMergeAction::NoEnvironment,0);}
- else {action(context,SelectionMergeAction::MergeEffects,0);}
- if(input.truth!=0){
-  action(context,input.truth==2 ? SelectionMergeAction::YesPath : SelectionMergeAction::NoPath,0);
-  if(input.returns!=0){action(context,SelectionMergeAction::SelectExits,input.truth==2 ? 1 : 0);}
-  action(context,input.truth==2 ? SelectionMergeAction::YesFlow : SelectionMergeAction::NoFlow,0);
-  action(context,SelectionMergeAction::RestoreInit,0);
- }else{
-  action(context,yes ? (no ? SelectionMergeAction::EitherPath : SelectionMergeAction::YesPath) : (no ? SelectionMergeAction::NoPath : SelectionMergeAction::ImpossiblePath),0);
-  if(yes&&no){action(context,SelectionMergeAction::JoinEnvironment,0);}
-  if(yes&&!no){action(context,SelectionMergeAction::RestoreInit,0);}
-  else if(!yes&&no){action(context,SelectionMergeAction::NoEnvironment,0);action(context,SelectionMergeAction::RestoreInit,0);}
-  action(context,SelectionMergeAction::UnionFlow,0);
- }
- action(context,SelectionMergeAction::Control,input.uniform);action(context,SelectionMergeAction::PrepareOwners,0);
- side=0;while(side<2){
-  if(owner_possible(context,side)!=0){action(context,SelectionMergeAction::BeginOwners,side);while(next_owner(context)!=0){action(context,SelectionMergeAction::HoldOwner,0);}}
-  action(context,SelectionMergeAction::EndOwners,side);side+=1;
- }
+ SelectionInitChoice remember=input.truth==2||(input.truth==0&&yes&&!no) ? SelectionInitChoice::Yes
+  : (input.truth==1||(input.truth==0&&!yes&&no) ? SelectionInitChoice::No : SelectionInitChoice::None);
+ u32 keep_yes=input.truth!=1 ? 1 : 0;
+ u32 keep_no=input.truth!=2 ? 1 : 0;
+ SelectionEffectsChoice effects=input.truth==2 ? SelectionEffectsChoice::Yes
+  : (input.truth==1 ? SelectionEffectsChoice::No : SelectionEffectsChoice::Merge);
+ SelectionPathChoice path=input.truth!=0
+  ? (input.truth==2 ? SelectionPathChoice::Yes : SelectionPathChoice::No)
+  : (yes ? (no ? SelectionPathChoice::Either : SelectionPathChoice::Yes)
+         : (no ? SelectionPathChoice::No : SelectionPathChoice::Impossible));
+ u32 select_exits=input.truth!=0&&input.returns!=0 ? (input.truth==2 ? 2 : 1) : 0;
+ SelectionFlowChoice flow=input.truth!=0
+  ? (input.truth==2 ? SelectionFlowChoice::Yes : SelectionFlowChoice::No)
+  : SelectionFlowChoice::Union;
+ SelectionEnvChoice env=input.truth==1 ? SelectionEnvChoice::No
+  : (input.truth==0&&yes&&no ? SelectionEnvChoice::Join
+     : (input.truth==0&&!yes&&no ? SelectionEnvChoice::No : SelectionEnvChoice::Yes));
+ u32 restore_init=input.truth!=0||(yes!=no) ? 1 : 0;
+ return SelectionMergePlan(remember,keep_yes,keep_no,effects,path,select_exits,flow,env,restore_init,input.uniform);
 }
 extern "C" SelectionStep impl_selection_step(SelectionCursor cursor,SelectionFacts facts) on cpu {
  SelectionCursor c=cursor;
@@ -476,17 +443,8 @@ bool temporary_owner_name(OwnerName name) on cpu {
   if(unsafe_position<u8>(unsafe_address(address_bits(name.data)+index))!=u8(part>>shift)){return false;}index+=1u64;
  }return true;
 }
-extern "C" void impl_next_owner_candidate(address context,
- cfn<OwnerName,address> next_binding, cfn<OwnerBinding,address> describe) on cpu
- requires nonzero(next_binding) requires nonzero(describe) {
- while(true){
-  OwnerName name=next_binding(context);
-  if(address_bits(name.data)==0u64){return;}
-  if(temporary_owner_name(name)){
-   OwnerBinding binding=describe(context);
-   if(binding.original==0&&binding.may_own!=0&&binding.reference==0){return;}
-  }
- }
+extern "C" u32 impl_is_owner_candidate(OwnerName name, OwnerBinding binding) on cpu {
+ return temporary_owner_name(name)&&binding.original==0&&binding.may_own!=0&&binding.reference==0 ? 1 : 0;
 }
 extern "C" u32 impl_retain_owner(address context,
  cfn<u32,address> append_resource, cfn<u32,address> restrict, cfn<OwnerSource,address> next_source) on cpu
@@ -514,12 +472,9 @@ void sift_owner_names(address names,u64 root,u64 end) on cpu {
   swap_owner_names(names,at,child);at=child;
  }
 }
-extern "C" void impl_move_owners(address names, u64 count, address context,
- cfn<void,address,OwnerName> take) on cpu
- requires nonzero(take) {
+extern "C" void impl_sort_owner_names(address names, u64 count) on cpu {
  u64 root=count/2u64;while(root>0u64){root-=1u64;sift_owner_names(names,root,count);}
  u64 end=count;while(end>1u64){end-=1u64;swap_owner_names(names,0u64,end);sift_owner_names(names,0u64,end);}
- u64 index=0u64;while(index<count){take(context,unsafe_position<OwnerName>(owner_name_at(names,index)));index+=1u64;}
 }
 extern "C" LexicalStep impl_lexical_block_step(Cursor cursor,u64 count,u32 continuing) on cpu {
  Cursor c=cursor;

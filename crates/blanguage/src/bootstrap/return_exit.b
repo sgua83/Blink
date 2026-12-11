@@ -18,22 +18,16 @@ extern "C" Evaluation statement_evaluation(Statement form,u32 continuing,u32 pre
     return Evaluation::Check;
 }
 
-extern "C" OutputSelection select_output(address context,usize index,usize count,cfn<ParameterFacts,address,usize> describe) on cpu
-    requires nonzero(describe) {
-    usize at=index;
-    while(at<count){
-        let facts=describe(context,at);
-        if(facts.dataset!=0){
-            if(facts.writable!=0 && facts.binding==1){
-                return OutputSelection(at,facts.declared!=0 ? OutputKind::GuardedDataset : OutputKind::Dataset,facts.declared);
-            }
-            if(facts.write!=0 && facts.binding==2){return OutputSelection(at,OutputKind::Element,1);}
-        }else if(facts.writable!=0 && facts.tile==0){
-            return OutputSelection(at,facts.declared!=0 ? OutputKind::GuardedValue : OutputKind::Value,facts.declared);
+extern "C" OutputSelection classify_output(ParameterFacts facts) on cpu {
+    if(facts.dataset!=0){
+        if(facts.writable!=0 && facts.binding==1){
+            return OutputSelection(facts.declared!=0 ? OutputKind::GuardedDataset : OutputKind::Dataset,facts.declared);
         }
-        at+=1u64;
+        if(facts.write!=0 && facts.binding==2){return OutputSelection(OutputKind::Element,1);}
+    }else if(facts.writable!=0 && facts.tile==0){
+        return OutputSelection(facts.declared!=0 ? OutputKind::GuardedValue : OutputKind::Value,facts.declared);
     }
-    return OutputSelection(at,OutputKind::End,0);
+    return OutputSelection(OutputKind::End,0);
 }
 
 extern "C" u32 check_element_guards(address context,usize count,
@@ -47,17 +41,9 @@ extern "C" u32 check_element_guards(address context,usize count,
     return 1;
 }
 
-extern "C" u32 check_outputs(address context,CheckPass phase,cfn<ReturnedKind,address> next,cfn<u32,address,ReturnedKind> visit) on cpu
-    requires nonzero(next) requires nonzero(visit) {
-    ReturnedKind kind=next(context);
-    while(kind!=ReturnedKind::End){
-        let selected=phase==CheckPass::Own
-            ? kind==ReturnedKind::Dataset || kind==ReturnedKind::Owned
-            : kind==ReturnedKind::Value || kind==ReturnedKind::Owned;
-        if(selected && visit(context,kind)==0){return 0;}
-        kind=next(context);
-    }
-    return 1;
+extern "C" u32 output_selected(CheckPass phase,ReturnedKind kind) on cpu {
+    if(phase==CheckPass::Own){return kind==ReturnedKind::Dataset || kind==ReturnedKind::Owned ? 1 : 0;}
+    return kind==ReturnedKind::Value || kind==ReturnedKind::Owned ? 1 : 0;
 }
 
 extern "C" u32 project_initialization(u32 dataset,u32 write,u32 application) on cpu {
@@ -146,23 +132,17 @@ bool owns_exit(Span code,Host ir) on cpu requires nonzero(ir.inspect) {
  return false;
 }
 
-extern "C" void publish_body_code(BodyCode body,u32 scoped) on cpu
-    requires nonzero(body.ir.inspect) requires nonzero(body.code.emit)
-    requires nonzero(body.take) requires nonzero(body.append) {
-    if(scoped==0){
-        body.append(body.code.context,body.storage,0);
-        return;
-    }
-    if(body.body.count!=0u64){
-        let last=body.body.count-1u64;
-        let tail=body.ir.inspect(node_at(body.body,last,N_INSTRUCTION));
-        if(tail.tag==OP_EXIT_VALUE && !owns_exit(Span(body.body.data,last,body.body.stride),body.ir)){
-            body.append(body.code.context,body.storage,1);
-            return;
+extern "C" BodyCodeAction body_code_action(Span body,Host ir,u32 scoped) on cpu
+    requires nonzero(ir.inspect) {
+    if(scoped==0){return BodyCodeAction::Append;}
+    if(body.count!=0u64){
+        let last=body.count-1u64;
+        let tail=ir.inspect(node_at(body,last,N_INSTRUCTION));
+        if(tail.tag==OP_EXIT_VALUE && !owns_exit(Span(body.data,last,body.stride),ir)){
+            return BodyCodeAction::AppendTrim;
         }
     }
-    write_scope(body.code.output,body.storage,body.take);
-    body.code.emit(body.code.context,body.code.output);
+    return BodyCodeAction::Scope;
 }
 
 extern "C" usize load_exit_slot(NativeEmitter code,u8 scalar,usize slot) on cpu
@@ -185,56 +165,35 @@ void selection_stores(address context, NativeEmitter code,
     }
 }
 
-void selection_branch(SelectionResultInput input, NativeEmitter code, NativeBlocks blocks) on cpu
-    requires nonzero(code.emit) requires nonzero(blocks.take) {
-    write_branch(code.output, input.condition, blocks);
-    code.emit(code.context, code.output);
+extern "C" SelectionResultPlan selection_result_plan(u32 truth, u32 uniform,
+    u32 yes, u32 no, u32 yes_uniform, u32 no_uniform) on cpu {
+    if (truth != 0) {
+        return SelectionResultPlan(truth == 2 ? SelectionOutcome::KnownYes : SelectionOutcome::KnownNo, 0);
+    }
+    if (yes == 0 && no == 0) { return SelectionResultPlan(SelectionOutcome::Empty, 0); }
+    u32 out_uniform = uniform != 0 && (yes == 0 || yes_uniform != 0) && (no == 0 || no_uniform != 0) ? 1 : 0;
+    SelectionOutcome outcome = yes != 0 && no != 0 ? SelectionOutcome::Both
+        : (yes != 0 ? SelectionOutcome::OnlyYes : SelectionOutcome::OnlyNo);
+    return SelectionResultPlan(outcome, out_uniform);
 }
 
-extern "C" void selection_result(SelectionResultInput input, address context, NativeEmitter code, NativeBlocks blocks,
-    cfn<SelectionStorage,address> storage,
-    cfn<SelectionLayout,address> layout,
-    cfn<void,address,u32,address> append,
-    cfn<void,address,SelectionAction,u32> action) on cpu
+extern "C" void selection_emit_branch(usize condition, NativeEmitter code, NativeBlocks blocks,
+    Span slots, Span yes_regs, Span no_regs, Span components, address results,
+    address append_context, cfn<void,address,u32,address> append) on cpu
     requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(blocks.take)
-    requires nonzero(storage) requires nonzero(layout) requires nonzero(append)
-    requires nonzero(action) {
-    if (input.truth != 0) {
-        action(context, SelectionAction::Known, input.truth == 2 ? 0 : 1);
-        return;
-    }
-
-    SelectionStorage values = storage(context);
-    if (values.yes == 0 && values.no == 0) {
-        selection_branch(input, code, blocks);
-        return;
-    }
-
-    SelectionLayout resolved = layout(context);
-    selection_stores(context, code, append, resolved.slots, values.yes_regs, 0);
-    selection_stores(context, code, append, resolved.slots, values.no_regs, 1);
-    selection_branch(input, code, blocks);
-
-    usize count = min(resolved.slots.count, resolved.components.count);
+    requires nonzero(append) {
+    selection_stores(append_context, code, append, slots, yes_regs, 0);
+    selection_stores(append_context, code, append, slots, no_regs, 1);
+    write_branch(code.output, condition, blocks);
+    code.emit(code.context, code.output);
+    usize count = min(slots.count, components.count);
     usize index = 0u64;
     while (index < count) {
-        u8 scalar = unsafe_position<u8>(unsafe_address(address_bits(resolved.components.data) + index * resolved.components.stride));
-        usize reg_val = load_exit_slot(code, scalar, word_at(resolved.slots, index));
-        unsafe_position<usize>(unsafe_address(address_bits(resolved.results) + index * size_of<usize>())) = reg_val;
+        u8 scalar = unsafe_position<u8>(unsafe_address(address_bits(components.data) + index * components.stride));
+        usize reg_val = load_exit_slot(code, scalar, word_at(slots, index));
+        unsafe_position<usize>(unsafe_address(address_bits(results) + index * size_of<usize>())) = reg_val;
         index += 1u64;
     }
-
-    action(context, SelectionAction::BeginPaths, 0);
-    if (values.yes != 0) { action(context, SelectionAction::Aliases, 0); }
-    if (values.no != 0) { action(context, SelectionAction::Aliases, 1); }
-    action(context, SelectionAction::Path, 0);
-    bool both = values.yes != 0 && values.no != 0;
-    action(context, both ? SelectionAction::CommonProof : SelectionAction::CaptureProof, 0);
-    if (both) { action(context, SelectionAction::Join, 0); }
-    else { action(context, SelectionAction::Take, values.yes != 0 ? 0 : 1); }
-    u32 uniform = input.uniform != 0 && (values.yes == 0 || values.yes_uniform != 0)
-        && (values.no == 0 || values.no_uniform != 0) ? 1 : 0;
-    action(context, SelectionAction::Finish, uniform);
 }
 
 extern "C" usize task_origin_index(NativeEmitter code) on cpu
@@ -250,44 +209,30 @@ usize emit_origin_identity(NativeEmitter code) on cpu
     return register;
 }
 
-extern "C" void task_return_origin(NativeEmitter code, TaskOriginInput input, address context,
-    cfn<u32,address,usize> read_input,
-    cfn<TaskOriginSource,address,u32> next,
-    cfn<TaskOriginGuard,address,address> guard_fn,
-    cfn<void,address,address,address,usize> bind,
-    cfn<void,address,usize,u32,usize> store) on cpu
-    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(read_input)
-    requires nonzero(next) requires nonzero(guard_fn) requires nonzero(bind)
-    requires nonzero(store) {
-    bool select = input.open == 0 && input.active > 1u64;
-    bool direct = true;
-    if (select) {
-        usize index = 0u64;
-        while (index < input.active && direct) {
-            direct = read_input(context, index) != 0;
-            index += 1u64;
-        }
-    }
-
+extern "C" usize task_return_origin(NativeEmitter code, usize register, usize active, u32 open,
+    u32 all_params, address rows, usize count, address context,
+    cfn<TaskOriginGuard,address,usize> guard_fn) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(guard_fn) {
+    bool select = open == 0 && active > 1u64;
+    bool direct = select && all_params != 0;
     usize exit = emit_origin_identity(code);
     usize result = exit;
-    TaskOriginSource source = next(context, u32(select));
-    while (source.source != address()) {
+    usize index = 0u64;
+    while (index < count) {
+        address slot = unsafe_address(address_bits(rows) + index * size_of<TaskOriginRow>());
+        TaskOriginRow row = unsafe_position<TaskOriginRow>(slot);
         usize origin = exit;
-        if (select && source.active != 0) {
-            TaskOriginGuard guard;
-            if (direct) {
-                guard = TaskOriginGuard(1, emit_comparison(code, u8(0), input.register, source.input));
-            } else {
-                guard = guard_fn(context, source.source);
-            }
+        if (select && row.active != 0) {
+            TaskOriginGuard guard = direct
+                ? TaskOriginGuard(1, emit_comparison(code, u8(0), register, row.input))
+                : guard_fn(context, index);
             if (guard.present != 0) {
                 origin = emit_origin_identity(code);
                 result = emit_select_word(code, guard.register, origin, result);
             }
         }
-        bind(context, source.source, source.path, origin);
-        source = next(context, u32(select));
+        unsafe_position<TaskOriginRow>(slot).origin = origin;
+        index += 1u64;
     }
-    store(context, input.index, u32(input.slot) * 4, result);
+    return result;
 }

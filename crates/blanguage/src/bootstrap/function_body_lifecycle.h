@@ -35,14 +35,11 @@ struct FinishFacts {
  u32 expected;u32 continuing;u32 empty;u32 scoped;u32 present;u32 result;u32 other_result;u32 return_consumer;u32 model;u32 declared;u32 owns;u32 top;u32 cpu;u32 active;
  u64 slots;u64 scalars;u64 guards;
 };
-struct WrittenItem {u32 present;u32 kind;u64 fields;};
 extern "C" Cursor impl_start() on cpu;
 extern "C" BeginStep impl_begin_step(Cursor state,BeginFacts facts) on cpu;
 extern "C" SequenceStep impl_sequence_step(Cursor state,u64 count,u32 possible,u32 continuing) on cpu;
 extern "C" FinishStep impl_finish_step(Cursor state,FinishFacts facts) on cpu;
-extern "C" u32 impl_allocate_written(address context,
- cfn<WrittenItem,address> next,cfn<void,address,u64> allocate,cfn<void,address> finish) on cpu
- requires nonzero(next) requires nonzero(allocate) requires nonzero(finish);
+extern "C" u32 impl_written_consumer(u32 kind) on cpu;
 extern "C" u64 impl_parameter(u64 count,address context,cfn<u32,address,u64> equal) on cpu requires nonzero(equal);
 struct BranchCursor { u32 phase; };
 struct BranchFacts { u32 truth; u32 outer_control; u32 condition_uniform; u32 yes_live; u32 no_live; };
@@ -50,17 +47,17 @@ enum BranchNeed:u32 { KnownYes=0; KnownNo=1; DynamicYes=2; DynamicNo=3; OnlyYes=
 struct BranchStep { BranchCursor cursor; BranchNeed need; u32 uniform; };
 extern "C" BranchStep impl_branch_step(BranchCursor cursor,BranchFacts facts) on cpu;
 struct SelectionMergeInput {u32 truth;u32 yes_live;u32 no_live;u32 returns;u32 uniform;};
-struct SelectionWriteFacts {u32 present;u32 occupied;u32 stored;u32 value;};
-enum SelectionMergeAction:u32 {
- RememberYes=0;RememberNo=1;Initialize=2;Split=3;BeginRegions=4;Region=5;InsertWrite=6;JoinWrite=7;ClearWrite=8;EndRegions=9;
- Environment=10;YesEffects=11;MergeEffects=12;YesPath=13;NoPath=14;EitherPath=15;ImpossiblePath=16;SelectExits=17;
- YesFlow=18;NoFlow=19;UnionFlow=20;RestoreInit=21;NoEnvironment=22;JoinEnvironment=23;Control=24;PrepareOwners=25;BeginOwners=26;HoldOwner=27;EndOwners=28;
+enum SelectionInitChoice:u32 {None=0;Yes=1;No=2;};
+enum SelectionEffectsChoice:u32 {Yes=0;No=1;Merge=2;};
+enum SelectionPathChoice:u32 {Yes=0;No=1;Either=2;Impossible=3;};
+enum SelectionFlowChoice:u32 {Yes=0;No=1;Union=2;};
+enum SelectionEnvChoice:u32 {Yes=0;No=1;Join=2;};
+struct SelectionMergePlan {
+ SelectionInitChoice remember_init; u32 keep_yes_regions; u32 keep_no_regions;
+ SelectionEffectsChoice effects; SelectionPathChoice path; u32 select_exits;
+ SelectionFlowChoice flow; SelectionEnvChoice env; u32 restore_init; u32 control_uniform;
 };
-extern "C" void impl_selection_merge(SelectionMergeInput input, address context,
- cfn<u32,address> next_region, cfn<SelectionWriteFacts,address> next_write,
- cfn<u32,address,u32> owner_possible, cfn<u32,address> next_owner,
- cfn<void,address,SelectionMergeAction,u32> action) on cpu
- requires nonzero(next_region) requires nonzero(next_write) requires nonzero(owner_possible) requires nonzero(next_owner) requires nonzero(action);
+extern "C" SelectionMergePlan impl_selection_merge(SelectionMergeInput input) on cpu;
 struct SelectionCursor {u32 phase;};
 struct SelectionFacts {u32 continuing;u32 present;u32 other;u32 outer;u32 condition;};
 enum SelectionNeed:u32 {Prepare=0;Modified=1;EnterYes=2;Yes=3;Missing=4;EnterNo=5;No=6;Same=7;Finish=8;};
@@ -69,15 +66,11 @@ extern "C" SelectionStep impl_selection_step(SelectionCursor cursor,SelectionFac
 struct OwnerName {address data;u64 length;};
 struct OwnerBinding {u32 original;u32 may_own;u32 reference;};
 enum OwnerSource:u32 {End=0;Different=1;Overlap=2;};
-extern "C" void impl_next_owner_candidate(address context,
- cfn<OwnerName,address> next_binding, cfn<OwnerBinding,address> describe) on cpu
- requires nonzero(next_binding) requires nonzero(describe);
+extern "C" u32 impl_is_owner_candidate(OwnerName name, OwnerBinding binding) on cpu;
 extern "C" u32 impl_retain_owner(address context,
  cfn<u32,address> append_resource, cfn<u32,address> restrict, cfn<OwnerSource,address> next_source) on cpu
  requires nonzero(append_resource) requires nonzero(restrict) requires nonzero(next_source);
-extern "C" void impl_move_owners(address names, u64 count, address context,
- cfn<void,address,OwnerName> take) on cpu
- requires nonzero(take);
+extern "C" void impl_sort_owner_names(address names, u64 count) on cpu;
 enum LexicalNeed:u32 {Enter=0;Statement=1;After=2;Finish=3;Release=4;Retain=5;Complete=6;};
 struct LexicalStep {Cursor cursor;LexicalNeed need;};
 extern "C" LexicalStep impl_lexical_block_step(Cursor cursor,u64 count,u32 continuing) on cpu;

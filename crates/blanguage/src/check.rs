@@ -1195,37 +1195,39 @@ mod returns {
                 let open = borrow.inputs.paths().any(|when| self.path.overlaps(when))
                     || borrow.calls.paths().any(|when| self.path.overlaps(when))
                     || borrow.reads.paths().any(|when| self.path.overlaps(when));
-                let input = TaskOriginInput { register:value.regs[component], index, slot, active:active.len(), open:open.into() };
-                let mut entries = sources.borrowed_entries();
-                let mut rows = TaskOriginRows {
-                    builder,
-                    address,
-                    component,
-                    entries:&mut entries,
-                    active:&active,
-                    annotated:&mut borrow.sources,
-                };
-                unsafe {
+                let all_params = active.iter().all(|(source,_)| matches!(source, view::Source::Parameter(ValueIdentity::Register(_),_)));
+                let entries: Vec<_> = sources.borrowed_entries().collect();
+                let mut rows: Vec<_> = entries.iter().map(|(source,path)| TaskOriginRow {
+                    active: self.path.overlaps(path).into(),
+                    input: match source { view::Source::Parameter(ValueIdentity::Register(i),_) => *i, _ => 0 },
+                    origin: 0,
+                }).collect();
+                let mut guard_ctx = TaskOriginGuardContext { builder, entries: &entries, active: &active };
+                let result = unsafe {
                     task_return_origin(
-                        code, input, ptr::from_mut(&mut rows).cast(),
-                        task_source_input, task_source_next, task_source_guard, task_source_bind, task_source_store,
+                        code, value.regs[component], active.len(), open.into(), all_params.into(),
+                        rows.as_mut_ptr(), rows.len(), ptr::from_mut(&mut guard_ctx).cast(), task_source_guard,
                     )
                 };
+                for ((source, path), row) in entries.into_iter().zip(rows) {
+                    let path = bounds::Clause::both(path, &bounds::Clause::task_return_source(component, row.origin as u32));
+                    borrow.sources.insert_when(source.clone(), path);
+                }
+                self.emit(InstKind::StoreIndexed {
+                    source: IndexedSource::View { address, index, stride: ElementStride::Constant(0) },
+                    offset: index, word: (slot as u32) * 4, value: result,
+                });
                 value.proof.set_view_borrow(component,borrow);
             }
         }
 
     }
 
-
-
     use std::{ffi::c_void, mem::{ManuallyDrop, MaybeUninit, size_of}, ptr};
     use crate::check::owned_presence::Presence;
 
     #[repr(C)]
-    struct TaskOriginInput { register:Reg, index:Reg, slot:usize, active:usize, open:u32 }
-    #[repr(C)]
-    struct TaskOriginSource { source:*const c_void, path:*const c_void, active:u32, input:Reg }
+    struct TaskOriginRow { active:u32, input:Reg, origin:Reg }
     #[repr(C)]
     struct TaskOriginGuard { present:u32, register:Reg }
     unsafe extern "C" {
@@ -1233,70 +1235,23 @@ mod returns {
         fn task_origin_index(code:NativeEmitter)->Reg;
         #[link_name="bootstrap.return_exit::task_return_origin"]
         fn task_return_origin(
-            code:NativeEmitter, input:TaskOriginInput, context:*mut c_void,
-            read_input:unsafe extern "C" fn(*mut c_void,usize)->u32,
-            next:unsafe extern "C" fn(*mut c_void,u32)->TaskOriginSource,
-            guard:unsafe extern "C" fn(*mut c_void,*const c_void)->TaskOriginGuard,
-            bind:unsafe extern "C" fn(*mut c_void,*const c_void,*const c_void,Reg),
-            store:unsafe extern "C" fn(*mut c_void,Reg,u32,Reg),
-        );
+            code:NativeEmitter, register:Reg, active:usize, open:u32, all_params:u32,
+            rows:*mut TaskOriginRow, count:usize, context:*mut c_void,
+            guard:unsafe extern "C" fn(*mut c_void,usize)->TaskOriginGuard,
+        ) -> Reg;
     }
-    type OriginEntry<'a> = (&'a view::Source, &'a bounds::Clause);
-
-    struct TaskOriginRows<'scope,'source,'w> {
+    struct TaskOriginGuardContext<'a,'w> {
         builder:*mut Builder<'w>,
-        address:[Reg;2],
-        component:usize,
-        entries:&'scope mut dyn Iterator<Item=OriginEntry<'source>>,
-        active:&'scope [(&'source view::Source,bounds::Clause)],
-        annotated:&'scope mut view::Edges<view::Source>,
+        entries:&'a [(&'a view::Source, &'a bounds::Clause)],
+        active:&'a [(&'a view::Source, bounds::Clause)],
     }
-    unsafe extern "C" fn task_source_input(context:*mut c_void,index:usize)->u32 {
-        let rows=unsafe { &*context.cast::<TaskOriginRows<'_,'_,'_>>() };
-        matches!(rows.active[index].0,view::Source::Parameter(ValueIdentity::Register(_),_)).into()
-    }
-    unsafe extern "C" fn task_source_next(context:*mut c_void,select:u32)->TaskOriginSource {
-        let rows=unsafe { &mut *context.cast::<TaskOriginRows<'_,'_,'_>>() };
-        let Some((source,path))=rows.entries.next() else {
-            return TaskOriginSource { source:ptr::null(), path:ptr::null(), active:0, input:0 };
-        };
-        let input=match source {
-            view::Source::Parameter(ValueIdentity::Register(index),_)=>*index,
-            _=>0,
-        };
-        let active=select != 0 && unsafe { (*rows.builder).path.overlaps(path) };
-        TaskOriginSource {
-            source:ptr::from_ref(source).cast(),
-            path:ptr::from_ref(path).cast(),
-            active:active.into(),
-            input,
-        }
-    }
-    unsafe extern "C" fn task_source_guard(context:*mut c_void,source:*const c_void)->TaskOriginGuard {
-        let rows=unsafe { &mut *context.cast::<TaskOriginRows<'_,'_,'_>>() };
-        let builder=unsafe { &mut *rows.builder };
-        let source=unsafe { &*source.cast::<view::Source>() };
-        match builder.task_source_presence(source,rows.active) {
+    unsafe extern "C" fn task_source_guard(context:*mut c_void,index:usize)->TaskOriginGuard {
+        let ctx=unsafe { &mut *context.cast::<TaskOriginGuardContext<'_,'_>>() };
+        let builder=unsafe { &mut *ctx.builder };
+        match builder.task_source_presence(ctx.entries[index].0, ctx.active) {
             Some(presence)=>TaskOriginGuard { present:1, register:builder.presence_register(&presence,None) },
             None=>TaskOriginGuard { present:0, register:0 },
         }
-    }
-    unsafe extern "C" fn task_source_bind(context:*mut c_void,source:*const c_void,path:*const c_void,origin:Reg) {
-        let rows=unsafe { &mut *context.cast::<TaskOriginRows<'_,'_,'_>>() };
-        let source=unsafe { &*source.cast::<view::Source>() };
-        let path=unsafe { &*path.cast::<bounds::Clause>() };
-        let path=bounds::Clause::both(path,&bounds::Clause::task_return_source(rows.component,origin as u32));
-        rows.annotated.insert_when(source.clone(),path);
-    }
-    unsafe extern "C" fn task_source_store(context:*mut c_void,index:Reg,word:u32,value:Reg) {
-        let rows=unsafe { &mut *context.cast::<TaskOriginRows<'_,'_,'_>>() };
-        let builder=unsafe { &mut *rows.builder };
-        builder.emit(InstKind::StoreIndexed {
-            source:IndexedSource::View { address:rows.address, index, stride:ElementStride::Constant(0) },
-            offset:index,
-            word,
-            value,
-        });
     }
 
 
@@ -1318,7 +1273,8 @@ mod returns {
     #[repr(C)]
     struct ParameterFacts { dataset: u32, tile: u32, writable: u32, write: u32, binding: u32, declared: u32 }
     #[repr(C)]
-    struct OutputSelection { index: usize, kind: OutputKind, guarded: u32 }
+    struct OutputSelection { kind: OutputKind, guarded: u32 }
+    #[derive(Clone, Copy)]
     #[repr(u32)]
     enum CheckPass { Own, View }
 
@@ -1327,9 +1283,8 @@ mod returns {
         fn statement_form(context: u32, expected: u32, expression: u32) -> Statement;
         #[link_name = "bootstrap.return_exit::statement_evaluation"]
         fn statement_evaluation(form: Statement, continuing: u32, present: u32, kind: u32) -> Evaluation;
-        #[link_name = "bootstrap.return_exit::select_output"]
-        fn select_output(context: *mut c_void, index: usize, count: usize,
-            describe: unsafe extern "C" fn(*mut c_void, usize) -> ParameterFacts) -> OutputSelection;
+        #[link_name = "bootstrap.return_exit::classify_output"]
+        fn classify_output(facts: ParameterFacts) -> OutputSelection;
         #[link_name = "bootstrap.return_exit::check_element_guards"]
         fn check_element_guards(
             context: *mut c_void, count: usize,
@@ -1337,9 +1292,8 @@ mod returns {
             initialized: unsafe extern "C" fn(*mut c_void) -> u32,
             defer: unsafe extern "C" fn(*mut c_void) -> u32,
         ) -> u32;
-        #[link_name = "bootstrap.return_exit::check_outputs"]
-        fn check_outputs(context: *mut c_void, pass: CheckPass, next: unsafe extern "C" fn(*mut c_void) -> u32,
-            visit: unsafe extern "C" fn(*mut c_void, u32) -> u32) -> u32;
+        #[link_name = "bootstrap.return_exit::output_selected"]
+        fn output_selected(pass: CheckPass, kind: u32) -> u32;
         #[link_name = "bootstrap.return_exit::project_initialization"]
         fn project_initialization(dataset: u32, write: u32, application: u32) -> u32;
         #[link_name = "bootstrap.return_exit::keep_temporary"]
@@ -1394,22 +1348,12 @@ mod returns {
 
     const NO_RETURN: u32 = 4;
 
-    fn scan_outputs<'a, I, F>(outputs: I, pass: CheckPass, action: F) -> Result<()>
+    fn scan_outputs<'a, I, F>(outputs: I, pass: CheckPass, mut action: F) -> Result<()>
     where I: Iterator<Item = &'a Returned>, F: FnMut(&'a Returned) -> Result<()> {
-        struct Scan<'a, I, F> { remaining: I, current: Option<&'a Returned>, visit: F, result: Result<()> }
-        unsafe extern "C" fn next<'a, I: Iterator<Item = &'a Returned>, F>(context: *mut c_void) -> u32 {
-            let scan = unsafe { &mut *context.cast::<Scan<'a, I, F>>() };
-            scan.current = scan.remaining.next();
-            scan.current.map_or(NO_RETURN, Returned::kind)
+        for output in outputs {
+            if unsafe { output_selected(pass, output.kind()) } != 0 { action(output)?; }
         }
-        unsafe extern "C" fn visit<'a, I, F: FnMut(&'a Returned) -> Result<()>>(context: *mut c_void, _: u32) -> u32 {
-            let scan = unsafe { &mut *context.cast::<Scan<'a, I, F>>() };
-            scan.result = (scan.visit)(scan.current.unwrap());
-            scan.result.is_ok().into()
-        }
-        let mut scan = Scan { remaining: outputs, current: None, visit: action, result: Ok(()) };
-        unsafe { check_outputs(ptr::from_mut(&mut scan).cast(), pass, next::<I, F>, visit::<I, F>) };
-        scan.result
+        Ok(())
     }
 
     struct GuardInputs { inputs: BTreeMap<String, Value>, returned: Option<Value> }
@@ -1488,33 +1432,24 @@ mod returns {
         }
 
         async fn return_borrowed(&mut self, value: &Option<Returned>, span: Span) -> Result<BTreeMap<String, Returned>> {
-            struct Parameters<'a, 'world> { builder: &'a Builder<'world>, instance: &'a crate::generics::Instance }
-            unsafe extern "C" fn describe(context: *mut c_void, index: usize) -> ParameterFacts {
-                let state = unsafe { &*context.cast::<Parameters<'_, '_>>() };
-                let param = state.instance.definition.function.params().at(index);
-                let binding = match state.builder.env.get(param.name()) {
-                    Some(Binding::ApplicationData(_)) => 1, Some(Binding::Data(_)) => 2, _ => 0,
-                };
-                let access = param.access();
-                ParameterFacts {
-                    dataset: param.ty().dataset().into(), tile: param.ty().tile().into(),
-                    writable: matches!(access, Access::Write | Access::InOut).into(), write: (access == Access::Write).into(),
-                    binding, declared: outputs::declared(state.instance, index).into(),
-                }
-            }
             let world = self.world;
             let instance = self.return_context.as_ref().unwrap().instance.clone();
             let params = instance.definition.function.params();
-            let mut index = 0;
             let mut borrowed = BTreeMap::new();
             let mut snapshot = None;
-            loop {
-                let mut context = Parameters { builder: self, instance: &instance };
-                let selection = unsafe { select_output(ptr::from_mut(&mut context).cast(), index, params.len(), describe) };
-                if matches!(selection.kind, OutputKind::End) { return Ok(borrowed); }
-                index = selection.index + 1;
-                let param = params.at(selection.index);
+            for index in 0..params.len() {
+                let param = params.at(index);
                 let name = param.name();
+                let access = param.access();
+                let binding = match self.env.get(name) {
+                    Some(Binding::ApplicationData(_)) => 1, Some(Binding::Data(_)) => 2, _ => 0,
+                };
+                let selection = unsafe { classify_output(ParameterFacts {
+                    dataset: param.ty().dataset().into(), tile: param.ty().tile().into(),
+                    writable: matches!(access, Access::Write | Access::InOut).into(), write: (access == Access::Write).into(),
+                    binding, declared: outputs::declared(&instance, index).into(),
+                }) };
+                if matches!(selection.kind, OutputKind::End) { continue; }
                 if selection.guarded != 0 && snapshot.is_none() {
                     snapshot = Some(GuardInputs { inputs: self.return_context.as_ref().unwrap().inputs.clone(),
                         returned: value.as_ref().map(|value| self.returned_storage(value)) });
@@ -1525,7 +1460,7 @@ mod returns {
                         let data = data.clone();
                         if matches!(selection.kind, OutputKind::GuardedDataset) {
                             let input = snapshot.as_ref().unwrap();
-                            let guards = unsafe { world.call(outputs::guards(self, &instance, selection.index, &data.ty,
+                            let guards = unsafe { world.call(outputs::guards(self, &instance, index, &data.ty,
                                 &input.inputs, input.returned.as_ref())).await }?;
                             unsafe { world.call(self.check_data_output(&data, &guards, span)).await }?;
                         } else if !self.application_initialized(&data) {
@@ -1541,7 +1476,7 @@ mod returns {
                         let Binding::Data(view) = &self.env[name] else { unreachable!() };
                         let place = self.dataset_element(&view.clone(), self.global_index, false);
                         let input = snapshot.as_ref().unwrap();
-                        let guards = unsafe { world.call(outputs::guards(self, &instance, selection.index, place.ty(),
+                        let guards = unsafe { world.call(outputs::guards(self, &instance, index, place.ty(),
                             &input.inputs, input.returned.as_ref())).await }?;
                         self.check_element_output(&place, guards, span)?;
                         continue;
@@ -1549,7 +1484,7 @@ mod returns {
                     OutputKind::GuardedValue => {
                         let place = self.env[name].stored_place().unwrap();
                         let input = snapshot.as_ref().unwrap();
-                        let guards = unsafe { world.call(outputs::guards(self, &instance, selection.index, place.ty(),
+                        let guards = unsafe { world.call(outputs::guards(self, &instance, index, place.ty(),
                             &input.inputs, input.returned.as_ref())).await }?;
                         drop(place);
                         unsafe { world.call(self.conditional_written_model(&name, &guards, span)).await }?
@@ -1563,6 +1498,7 @@ mod returns {
                 }
                 borrowed.insert(name.to_owned(), model);
             }
+            Ok(borrowed)
         }
 
         async fn return_outputs(&mut self, value: &Option<Returned>, borrowed: &Result<BTreeMap<String, Returned>>,
@@ -1682,40 +1618,17 @@ mod returns {
     #[repr(C)] struct FinishStep{cursor:Cursor,need:FinishNeed}
     #[derive(Clone,Copy,Default)]
     #[repr(C)] struct FinishFacts{expected:u32,continuing:u32,empty:u32,scoped:u32,present:u32,result:u32,other_result:u32,return_consumer:u32,model:u32,declared:u32,owns:u32,top:u32,cpu:u32,active:u32,slots:u64,scalars:u64,guards:u64}
-    #[repr(C)]
-    struct BodyCode {
-        code: NativeEmitter,
-        body: dataflow::Span,
-        storage: *mut Vec<Inst>,
-        ir: dataflow::Host,
-        take: unsafe extern "C" fn(*mut c_void, *mut c_void),
-        append: unsafe extern "C" fn(*mut c_void, *mut Vec<Inst>, u32),
-    }
-
-    unsafe extern "C" fn append_body(context: *mut c_void, storage: *mut Vec<Inst>, trim: u32) {
-        let body = unsafe { &mut *storage };
-        if trim != 0 {
-            body.pop();
-        }
-        unsafe { (&mut *context.cast::<Builder<'_>>()).code.append(body) };
-    }
-
-    #[repr(C)] struct WrittenItem{present:u32,kind:u32,fields:u64}
+    #[repr(u32)] enum BodyCodeAction { Append, AppendTrim, Scope }
     unsafe extern "C"{
      #[link_name="bootstrap.function_body::start"]fn b_start()->Cursor;
      #[link_name="bootstrap.function_body::begin_step"]fn b_begin_step(state:Cursor,facts:BeginFacts)->BeginStep;
      #[link_name="bootstrap.function_body::sequence_step"]fn b_sequence_step(state:Cursor,count:u64,possible:u32,continuing:u32)->SequenceStep;
      #[link_name="bootstrap.function_body::finish_step"]fn b_finish_step(state:Cursor,facts:FinishFacts)->FinishStep;
-     #[link_name = "bootstrap.return_exit::publish_body_code"]
-     fn publish_body_code(body: BodyCode, scoped: u32);
+     #[link_name = "bootstrap.return_exit::body_code_action"]
+     fn body_code_action(body: dataflow::Span, ir: dataflow::Host, scoped: u32) -> BodyCodeAction;
      #[link_name = "bootstrap.return_exit::load_exit_slot"]
      fn load_exit_slot(code: NativeEmitter, scalar: Scalar, slot: usize) -> Reg;
-     #[link_name="bootstrap.function_body_lifecycle::impl_allocate_written"]fn b_allocate_written(
-      context:*mut c_void,
-      next:unsafe extern "C" fn(*mut c_void)->WrittenItem,
-      allocate:unsafe extern "C" fn(*mut c_void,u64),
-      finish:unsafe extern "C" fn(*mut c_void),
-     )->u32;
+     #[link_name="bootstrap.function_body_lifecycle::impl_written_consumer"]fn b_written_consumer(kind:u32)->u32;
      #[link_name="bootstrap.function_body::parameter"]fn b_parameter(count:u64,context:*mut c_void,equal:unsafe extern "C" fn(*mut c_void,u64)->u32)->u64;
     }
     impl Expected{
@@ -1724,20 +1637,14 @@ mod returns {
     }
     fn model_fields(value:&Returned)->usize{match value{Returned::Unit=>0,Returned::Value(value)=>value.ty.components.len(),Returned::OwnedValue(value)=>value.value.ty.components.len(),Returned::Dataset(_)=>2}}
     fn model_scalar(value:&Returned,index:usize)->Scalar{match value{Returned::Value(value)=>value.ty.components[index].0,Returned::OwnedValue(value)=>value.value.ty.components[index].0,Returned::Dataset(data)=>if index==0{data.root.ty.components[0].0}else{Scalar::U32},Returned::Unit=>unsafe{std::hint::unreachable_unchecked()}}}
-    struct Written<'a,'b,'world>{builder:&'b mut Builder<'world>,entries:std::collections::btree_map::Iter<'a,String,Returned>,current:Option<(&'a String,&'a Returned)>,registers:Vec<Reg>,output:BTreeMap<String,Vec<Reg>>}
-    unsafe extern "C" fn next_written(context:*mut c_void)->WrittenItem{
-     let c=unsafe{&mut *context.cast::<Written<'_,'_,'_>>()};c.current=c.entries.next();
-     c.current.map_or(WrittenItem{present:0,kind:0,fields:0},|(_,value)|WrittenItem{present:1,kind:value.kind(),fields:model_fields(value)as u64})
-    }
-    unsafe extern "C" fn allocate_written(context:*mut c_void,index:u64){
-     let c=unsafe{&mut *context.cast::<Written<'_,'_,'_>>()};let scalar=model_scalar(unsafe{c.current.unwrap_unchecked()}.1,index as usize);c.registers.push(c.builder.reg(scalar));
-    }
-    unsafe extern "C" fn finish_written(context:*mut c_void){
-     let c=unsafe{&mut *context.cast::<Written<'_,'_,'_>>()};let(name,_)=unsafe{c.current.take().unwrap_unchecked()};c.output.insert(name.clone(),std::mem::take(&mut c.registers));
-    }
     fn written(builder:&mut Builder<'_>,models:&BTreeMap<String,Returned>)->(BTreeMap<String,Vec<Reg>>,u32){
-     let mut c=Written{builder,entries:models.iter(),current:None,registers:Vec::new(),output:BTreeMap::new()};
-     let consumer=unsafe{b_allocate_written(std::ptr::from_mut(&mut c).cast(),next_written,allocate_written,finish_written)};(c.output,consumer)
+     let mut output=BTreeMap::new();let mut consumer=0;
+     for(name,value)in models{
+      consumer|=unsafe{b_written_consumer(value.kind())};
+      let regs=(0..model_fields(value)).map(|i|builder.reg(model_scalar(value,i))).collect();
+      output.insert(name.clone(),regs);
+     }
+     (output,consumer)
     }
     struct Parameter<'a>{definition:&'a Definition,name:&'a str}
     unsafe extern "C" fn equal_parameter(context:*mut c_void,index:u64)->u32{
@@ -1830,14 +1737,10 @@ mod returns {
         }
         FinishNeed::Code=>{
          let mut body = self.code.split_off(code_start);
-         let mut scratch = MaybeUninit::uninit();
-         let code = NativeEmitter::new(self, scratch.as_mut_ptr());
-         let storage = ptr::from_mut(&mut body);
-         unsafe {
-          publish_body_code(BodyCode {
-           code, body:dataflow::Span::slice(&*storage), storage, ir:dataflow::HOST,
-           take:dataflow::take_block, append:append_body,
-          }, facts.scoped);
+         match unsafe { body_code_action(dataflow::Span::slice(&body), dataflow::HOST, facts.scoped) } {
+          BodyCodeAction::Append => self.code.append(&mut body),
+          BodyCodeAction::AppendTrim => { body.pop(); self.code.append(&mut body); }
+          BodyCodeAction::Scope => self.emit(InstKind::Scope(body)),
          }
         }
         FinishNeed::Initial=>{self.initialized=unsafe{initial.take().unwrap_unchecked()};}
@@ -2023,46 +1926,136 @@ mod selection {
                         let a=self.returned_storage(first.as_ref().unwrap().a_result.as_ref().unwrap());let b=self.returned_storage(b_result.as_ref().unwrap());self.require_same(&a.ty,&b.ty,span)?;
                     },
                     SelectionNeed::Finish=>{
-                        let SelectionFirst {prefix,outer_regions,original:_,yes_flow,yes_env,yes_path,yes_init,yes_effects,yes,yes_regions,first_exit,yes_exit,a_result,yes_owners}=first.take().unwrap();
+                        let SelectionFirst {prefix,outer_regions,original:_,yes_flow,yes_env,yes_path,yes_init,yes_effects,mut yes,yes_regions,first_exit,yes_exit,a_result,yes_owners}=first.take().unwrap();
                         let partition=partition.take().unwrap();
                         let no_flow = self.flow;
                         let no_path = self.path.clone();
                         let no_init = self.take_application_initialization_state();
-                        let input=SelectionMergeInput {truth:c.constant.as_ref().map_or(0,|bits|if bits[0]!=0{2}else{1}),yes_live:u32::from(yes_flow.continues()),no_live:u32::from(no_flow.continues()),
-                            returns:u32::from(self.return_context.is_some()),uniform:u32::from(control)};
-                        let mut merge=SelectionMerge {builder:self,condition:&c,prefix,first_exit,yes_exit,yes_flow,no_flow,
-                            yes_env:Some(yes_env),no_env:None,yes_path:Some(yes_path),no_path:Some(no_path),yes_init:Some(yes_init),no_init:Some(no_init),selected_init:None,yes_effects:Some(yes_effects),
-                            outer_regions:Some(outer_regions),regions:[Some(yes_regions),None],no:None,region_entries:None,region:None,binding:0,write_entries:None,write:None,
-                            owners:[Some(yes_owners),Some(no_owners)],presences:[None,None],owner_entries:None,present:None,owner:None};
-                        unsafe {
-                            selection_merge(
-                                input, &mut merge, merge_region, merge_write,
-                                merge_owner_possible, merge_owner, merge_action,
-                            )
+                        let truth = c.constant.as_ref().map_or(0,|bits|if bits[0]!=0{2}else{1});
+                        let plan = unsafe { selection_merge(SelectionMergeInput {
+                            truth, yes_live:u32::from(yes_flow.continues()), no_live:u32::from(no_flow.continues()),
+                            returns:u32::from(self.return_context.is_some()), uniform:u32::from(control),
+                        }) };
+                        let selected_init = match plan.remember_init {
+                            SelectionInitChoice::Yes => Some(yes_init.clone()),
+                            SelectionInitChoice::No => Some(no_init.clone()),
+                            SelectionInitChoice::None => None,
                         };
-                        let no=merge.no.take().unwrap();drop(merge);
-                        let input=SelectionResultInput {
-                            truth:c.constant.as_ref().map_or(0,|bits|if bits[0]!=0{2}else{1}),
-                            uniform:u32::from(c.uniform),
-                            condition:c.regs[0],
+                        self.join_initialization(&owned_presence::Presence::input(&c), yes_init, no_init);
+                        let mut no = self.code.split_off(prefix);
+                        let no_regions = std::mem::replace(&mut self.memory_regions, outer_regions);
+                        for (keep, regions) in [(plan.keep_yes_regions, yes_regions), (plan.keep_no_regions, no_regions)] {
+                            if keep == 0 { continue; }
+                            for (binding, (reads, writes)) in regions {
+                                let entry = self.memory_regions.entry(binding).or_default();
+                                entry.0.extend(reads);
+                                for (range, value) in writes {
+                                    match entry.1.entry(range) {
+                                        std::collections::btree_map::Entry::Vacant(slot) => { slot.insert(value); }
+                                        std::collections::btree_map::Entry::Occupied(mut slot) => match (slot.get_mut(), value) {
+                                            (Some(stored), Some(value)) => stored.join(&value, 1, None),
+                                            (stored, _) => *stored = None,
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                        let no_env = std::mem::replace(&mut self.env, yes_env);
+                        match plan.effects {
+                            SelectionEffectsChoice::Yes => { (self.reads, self.writes, self.cross_access) = yes_effects; }
+                            SelectionEffectsChoice::No => {}
+                            SelectionEffectsChoice::Merge => { self.reads.extend(yes_effects.0); self.writes.extend(yes_effects.1); self.cross_access.extend(yes_effects.2); }
+                        }
+                        self.path = match plan.path {
+                            SelectionPathChoice::Yes => yes_path,
+                            SelectionPathChoice::No => no_path,
+                            SelectionPathChoice::Either => bounds::Clause::either(&yes_path, &no_path),
+                            SelectionPathChoice::Impossible => bounds::Clause::impossible(),
                         };
-                        let mut scratch=std::mem::MaybeUninit::uninit();
-                        let code=NativeEmitter::new(self,scratch.as_mut_ptr());
-                        let mut values=SelectionValues {builder:self,partition,yes,no,yes_result:a_result,no_result:b_result,
-                            a:None,b:None,slots:Vec::new(),regs:Vec::new(),selected:None,proof:None,output:None};
-                        let blocks=ir::dataflow::NativeBlocks {
-                            first:(&raw mut values.yes).cast(),
-                            second:(&raw mut values.no).cast(),
-                            bytes:std::mem::size_of::<Vec<Inst>>(),
-                            take:ir::dataflow::take_block,
+                        if plan.select_exits != 0 {
+                            self.return_context.as_mut().unwrap().select_exits(first_exit, yes_exit, plan.select_exits == 2);
+                        }
+                        self.flow = match plan.flow {
+                            SelectionFlowChoice::Yes => yes_flow,
+                            SelectionFlowChoice::No => no_flow,
+                            SelectionFlowChoice::Union => yes_flow.union(no_flow),
                         };
-                        unsafe {
-                            selection_result(
-                                input, ptr::from_mut(&mut values).cast(), code, blocks,
-                                selection_storage, selection_layout, selection_append, selection_action,
-                            )
+                        match plan.env {
+                            SelectionEnvChoice::Yes => {}
+                            SelectionEnvChoice::No => self.env = no_env,
+                            SelectionEnvChoice::Join => { let when = owned_presence::Presence::input(&c); self.join_environment_selected(no_env, &when, &when.condition()); }
+                        }
+                        if plan.restore_init != 0 { self.initialized = selected_init.unwrap(); }
+                        self.control_uniform = plan.control_uniform != 0;
+                        for (owners, present) in [(yes_owners, owned_presence::Presence::input(&c)), (no_owners, owned_presence::Presence::input(&c).not())] {
+                            if !self.owned_possible(&present) { continue; }
+                            for mut binding in owners {
+                                match &mut binding {
+                                    Binding::OwnedValue(value) => value.restrict_owned(&present),
+                                    Binding::ApplicationData(data) => data.ownership = data.ownership.restricted(&present),
+                                    _ => {}
+                                }
+                                self.hold_binding(binding);
+                            }
+                        }
+                        let (a, b) = if truth != 0 { (None, None) } else {
+                            (a_result.as_ref().map(|v| self.returned_storage(v)), b_result.as_ref().map(|v| self.returned_storage(v)))
                         };
-                        return Ok(values.output);
+                        let res = unsafe { selection_result_plan(truth, u32::from(c.uniform), u32::from(a.is_some()), u32::from(b.is_some()),
+                            u32::from(a.as_ref().is_none_or(|v| v.uniform)), u32::from(b.as_ref().is_none_or(|v| v.uniform))) };
+                        match res.outcome {
+                            SelectionOutcome::KnownYes => { self.code.extend(yes); return Ok(a_result); }
+                            SelectionOutcome::KnownNo => { self.code.extend(no); return Ok(b_result); }
+                            SelectionOutcome::Empty => {
+                                self.emit(ir::dataflow::native_branch(c.regs[0], yes, no));
+                                return Ok(None);
+                            }
+                            outcome => {
+                                let primary = a.as_ref().or(b.as_ref()).unwrap();
+                                let ty = &primary.ty;
+                                let slots = self.local_slots(ty).0;
+                                let mut regs = vec![0; slots.len().min(ty.components.len())];
+                                let reg_span = |arm: &Option<Value>| arm.as_ref().map_or_else(
+                                    || ir::dataflow::Span::slice::<Reg>(&[]), |v| ir::dataflow::Span::slice(&v.regs));
+                                let mut scratch = std::mem::MaybeUninit::uninit();
+                                let code = NativeEmitter::new(self, scratch.as_mut_ptr());
+                                let blocks = ir::dataflow::NativeBlocks {
+                                    first: (&raw mut yes).cast(), second: (&raw mut no).cast(),
+                                    bytes: std::mem::size_of::<Vec<Inst>>(), take: ir::dataflow::take_block,
+                                };
+                                let mut arms = [&raw mut yes, &raw mut no];
+                                unsafe {
+                                    selection_emit_branch(
+                                        c.regs[0], code, blocks, ir::dataflow::Span::slice(&slots),
+                                        reg_span(&a), reg_span(&b), ir::dataflow::Span::field(&ty.components, |part| &part.0),
+                                        regs.as_mut_ptr(), arms.as_mut_ptr().cast(), selection_append,
+                                    );
+                                }
+                                let mut selected = bounds::Clause::impossible();
+                                for (arm, side) in [(&a, true), (&b, false)] {
+                                    if let Some(value) = arm {
+                                        let aliases = bounds::Proof::capture(value).output_aliases(&regs, &self.registers, &bounds::OutputBindings::new());
+                                        selected = bounds::Clause::either(&selected, &partition.assume(&aliases, side));
+                                    }
+                                }
+                                self.path = bounds::Clause::both(&self.path, &selected);
+                                let (proof, mut output) = match outcome {
+                                    SelectionOutcome::Both => {
+                                        let mut out = a_result.unwrap();
+                                        out.join(b_result.unwrap(), false, Some(&partition));
+                                        (bounds::Proof::common(a.as_ref().unwrap(), b.as_ref().unwrap(), Some(&partition), Some(&regs)), out)
+                                    }
+                                    SelectionOutcome::OnlyYes => (bounds::Proof::capture(primary), a_result.unwrap()),
+                                    SelectionOutcome::OnlyNo => (bounds::Proof::capture(primary), b_result.unwrap()),
+                                    _ => unreachable!(),
+                                };
+                                self.rebind_returned(&mut output, regs);
+                                if let returns::Returned::Value(value) = &mut output {
+                                    value.proof = proof; value.uniform = res.uniform != 0; value.literal = false; value.constant = None;
+                                }
+                                return Ok(Some(output));
+                            }
+                        }
                     },
                 }
             }
@@ -2076,30 +2069,24 @@ mod selection {
                 let value=lower(builder).await?;
                 let retained=value.as_ref().and_then(returns::Returned::view_value).map(|value|value.proof.typed_view_borrow(&value.ty)).unwrap_or_default();
                 let borrow=retained.owners().restricted(&builder.path);
-                let names = {
-                    let mut scan = OwnerScan { bindings: builder.env.iter(), original, current: None };
-                    let mut names = Vec::new();
-                    while let Some((name, binding)) = scan.next_candidate() {
-                        let references = unsafe { builder.world.call(binding.view_borrow(builder)).await }?.owners();
-                        let mut evidence = OwnerEvidence {
-                            builder,
-                            borrow: &borrow,
-                            references,
-                            resources: binding.application_resources().into_iter(),
-                            sources: borrow.sources.borrowed_entries(),
-                        };
-                        if evidence.retains_owner() {
-                            names.push(name.clone());
-                        }
-                    }
-                    names
-                };
-                let mut entries: Vec<OwnerName> = names.iter().map(|name| OwnerName { data: name.as_ptr(), length: name.len() }).collect();
-                let mut moves = OwnerMoves { builder, owners: Vec::new() };
-                unsafe {
-                    move_owners(entries.as_mut_ptr(), entries.len(), &mut moves, take_owner_move);
+                let mut names = Vec::new();
+                for (name, binding) in &builder.env {
+                    let info = owner_binding_info(original.contains(name), binding);
+                    if unsafe { is_owner_candidate(OwnerName { data: name.as_ptr(), length: name.len() }, info) } == 0 { continue; }
+                    let references = unsafe { builder.world.call(binding.view_borrow(builder)).await }?.owners();
+                    let mut evidence = OwnerEvidence {
+                        builder, borrow: &borrow, references,
+                        resources: binding.application_resources().into_iter(),
+                        sources: borrow.sources.borrowed_entries(),
+                    };
+                    if evidence.retains_owner() { names.push(name.clone()); }
                 }
-                let owners = moves.owners;
+                let mut entries: Vec<OwnerName> = names.iter().map(|name| OwnerName { data: name.as_ptr(), length: name.len() }).collect();
+                unsafe { sort_owner_names(entries.as_mut_ptr(), entries.len()); }
+                let owners = entries.into_iter().map(|entry| {
+                    let name = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(entry.data, entry.length)) };
+                    builder.env.remove(name).unwrap()
+                }).collect();
                 Ok(((value,owners),retained))
             })).await }
         }
@@ -2170,188 +2157,43 @@ mod selection {
         }
     }
 
-    #[repr(C)]
-    struct SelectionResultInput { truth:u32, uniform:u32, condition:Reg }
-    #[repr(C)]
-    struct SelectionStorage {
-        yes: u32,
-        no: u32,
-        yes_regs: ir::dataflow::Span,
-        no_regs: ir::dataflow::Span,
-        yes_uniform: u32,
-        no_uniform: u32,
-    }
-    #[repr(C)]
-    struct SelectionLayout { slots: ir::dataflow::Span, components: ir::dataflow::Span, results: *mut Reg }
-    #[repr(u32)]
-    enum SelectionAction {Known,BeginPaths,Aliases,Path,CommonProof,CaptureProof,Join,Take,Finish}
+    #[repr(u32)] enum SelectionOutcome { KnownYes, KnownNo, Empty, OnlyYes, OnlyNo, Both }
+    #[repr(C)] struct SelectionResultPlan { outcome: SelectionOutcome, uniform: u32 }
     unsafe extern "C" {
-        #[link_name="bootstrap.return_exit::selection_result"]
-        fn selection_result(
-            input:SelectionResultInput, context:*mut c_void, code:NativeEmitter, blocks:ir::dataflow::NativeBlocks,
-            storage:unsafe extern "C" fn(*mut c_void)->SelectionStorage,
-            layout:unsafe extern "C" fn(*mut c_void)->SelectionLayout,
-            append:unsafe extern "C" fn(*mut c_void,u32,*mut InstKind),
-            action:unsafe extern "C" fn(*mut c_void,SelectionAction,u32),
+        #[link_name="bootstrap.return_exit::selection_result_plan"]
+        fn selection_result_plan(truth:u32, uniform:u32, yes:u32, no:u32, yes_uniform:u32, no_uniform:u32) -> SelectionResultPlan;
+        #[link_name="bootstrap.return_exit::selection_emit_branch"]
+        fn selection_emit_branch(
+            condition:Reg, code:NativeEmitter, blocks:ir::dataflow::NativeBlocks,
+            slots:ir::dataflow::Span, yes_regs:ir::dataflow::Span, no_regs:ir::dataflow::Span,
+            components:ir::dataflow::Span, results:*mut Reg,
+            append_context:*mut c_void, append:unsafe extern "C" fn(*mut c_void,u32,*mut InstKind),
         );
-    }
-    struct SelectionValues<'a,'w> {
-        builder:&'a mut Builder<'w>,partition:bounds::SharedCondition,
-        yes:Vec<Inst>,no:Vec<Inst>,yes_result:Option<returns::Returned>,no_result:Option<returns::Returned>,
-        a:Option<Value>,b:Option<Value>,slots:Vec<usize>,regs:Vec<Reg>,selected:Option<bounds::Clause>,proof:Option<bounds::Proof>,output:Option<returns::Returned>,
-    }
-    impl SelectionValues<'_,'_> {
-        fn storage(&self)->&Value {self.a.as_ref().or(self.b.as_ref()).unwrap()}
-    }
-    unsafe extern "C" fn selection_storage(context:*mut c_void)->SelectionStorage {
-        let values=unsafe { &mut *context.cast::<SelectionValues<'_,'_>>() };
-        values.a=values.yes_result.as_ref().map(|value|values.builder.returned_storage(value));
-        values.b=values.no_result.as_ref().map(|value|values.builder.returned_storage(value));
-        let regs = |arm: &Option<Value>| arm.as_ref().map_or_else(
-            || ir::dataflow::Span::slice::<Reg>(&[]),
-            |value| ir::dataflow::Span::slice(&value.regs),
-        );
-        SelectionStorage {
-            yes:u32::from(values.a.is_some()), no:u32::from(values.b.is_some()),
-            yes_regs:regs(&values.a), no_regs:regs(&values.b),
-            yes_uniform:u32::from(values.a.as_ref().is_none_or(|v|v.uniform)),
-            no_uniform:u32::from(values.b.as_ref().is_none_or(|v|v.uniform)),
-        }
-    }
-    unsafe extern "C" fn selection_layout(context:*mut c_void)->SelectionLayout {
-        let values=unsafe { &mut *context.cast::<SelectionValues<'_,'_>>() };
-        let ty=&values.a.as_ref().or(values.b.as_ref()).unwrap().ty;
-        values.slots=values.builder.local_slots(ty).0;
-        values.regs=vec![0;values.slots.len().min(ty.components.len())];
-        SelectionLayout {
-            slots:ir::dataflow::Span::slice(&values.slots),
-            components:ir::dataflow::Span::field(&ty.components,|component|&component.0),
-            results:values.regs.as_mut_ptr(),
-        }
     }
     unsafe extern "C" fn selection_append(context:*mut c_void,side:u32,kind:*mut InstKind) {
-        let values=unsafe { &mut *context.cast::<SelectionValues<'_,'_>>() };
-        let arm=if side==0 { &mut values.yes } else { &mut values.no };
-        arm.push(Inst::new(unsafe { kind.read() }));
-    }
-    unsafe extern "C" fn selection_action(context:*mut c_void,action:SelectionAction,side:u32) {
-     let v=unsafe { &mut *context.cast::<SelectionValues<'_,'_>>() };
-     match action {
-      SelectionAction::Known=>{
-       let(code,result)=if side==0{(&mut v.yes,&mut v.yes_result)}else{(&mut v.no,&mut v.no_result)};
-       v.builder.code.extend(std::mem::take(code));v.output=result.take();
-      },
-      SelectionAction::BeginPaths=>v.selected=Some(bounds::Clause::impossible()),
-      SelectionAction::Aliases=>{
-       let value=if side==0{v.a.as_ref().unwrap()}else{v.b.as_ref().unwrap()};
-       let aliases=bounds::Proof::capture(value).output_aliases(&v.regs,&v.builder.registers,&bounds::OutputBindings::new());
-       v.selected=Some(bounds::Clause::either(v.selected.as_ref().unwrap(),&v.partition.assume(&aliases,side==0)));
-      },
-      SelectionAction::Path=>v.builder.path=bounds::Clause::both(&v.builder.path,v.selected.as_ref().unwrap()),
-      SelectionAction::CommonProof=>v.proof=Some(bounds::Proof::common(v.a.as_ref().unwrap(),v.b.as_ref().unwrap(),Some(&v.partition),Some(&v.regs))),
-      SelectionAction::CaptureProof=>v.proof=Some(bounds::Proof::capture(v.storage())),
-      SelectionAction::Join=>{
-       let mut a=v.yes_result.take().unwrap();a.join(v.no_result.take().unwrap(),false,Some(&v.partition));v.output=Some(a);
-      },
-      SelectionAction::Take=>v.output=if side==0{v.yes_result.take()}else{v.no_result.take()},
-      SelectionAction::Finish=>{
-       let result=v.output.as_mut().unwrap();v.builder.rebind_returned(result,std::mem::take(&mut v.regs));
-       if let returns::Returned::Value(value)=result {value.proof=v.proof.take().unwrap();value.uniform=side!=0;value.literal=false;value.constant=None;}
-      },
-     }
+        let arms=unsafe { &mut *context.cast::<[*mut Vec<Inst>;2]>() };
+        unsafe { (&mut *arms[side as usize]).push(Inst::new(kind.read())) };
     }
 
-    #[repr(C)]
-    struct SelectionMergeInput {truth:u32,yes_live:u32,no_live:u32,returns:u32,uniform:u32}
-    #[repr(C)]
-    struct SelectionWriteFacts {present:u32,occupied:u32,stored:u32,value:u32}
-    #[repr(u32)]
-    enum SelectionMergeAction {
-     RememberYes,RememberNo,Initialize,Split,BeginRegions,Region,InsertWrite,JoinWrite,ClearWrite,EndRegions,
-     Environment,YesEffects,MergeEffects,YesPath,NoPath,EitherPath,ImpossiblePath,SelectExits,
-     YesFlow,NoFlow,UnionFlow,RestoreInit,NoEnvironment,JoinEnvironment,Control,PrepareOwners,BeginOwners,HoldOwner,EndOwners,
+    #[repr(C)] struct SelectionMergeInput {truth:u32,yes_live:u32,no_live:u32,returns:u32,uniform:u32}
+    #[repr(u32)] enum SelectionInitChoice {None,Yes,No}
+    #[repr(u32)] enum SelectionEffectsChoice {Yes,No,Merge}
+    #[repr(u32)] enum SelectionPathChoice {Yes,No,Either,Impossible}
+    #[repr(u32)] enum SelectionFlowChoice {Yes,No,Union}
+    #[repr(u32)] enum SelectionEnvChoice {Yes,No,Join}
+    #[repr(C)] struct SelectionMergePlan {
+        remember_init:SelectionInitChoice, keep_yes_regions:u32, keep_no_regions:u32,
+        effects:SelectionEffectsChoice, path:SelectionPathChoice, select_exits:u32,
+        flow:SelectionFlowChoice, env:SelectionEnvChoice, restore_init:u32, control_uniform:u32,
     }
     unsafe extern "C" {
-     #[link_name="bootstrap.function_body_lifecycle::impl_selection_merge"]
-     fn selection_merge(
-      input:SelectionMergeInput, context:*mut SelectionMerge<'_,'_>,
-      next_region:unsafe extern "C" fn(*mut SelectionMerge<'_,'_>)->u32,
-      next_write:unsafe extern "C" fn(*mut SelectionMerge<'_,'_>)->SelectionWriteFacts,
-      owner_possible:unsafe extern "C" fn(*mut SelectionMerge<'_,'_>,u32)->u32,
-      next_owner:unsafe extern "C" fn(*mut SelectionMerge<'_,'_>)->u32,
-      action:unsafe extern "C" fn(*mut SelectionMerge<'_,'_>,SelectionMergeAction,u32),
-     );
+        #[link_name="bootstrap.function_body_lifecycle::impl_selection_merge"]
+        fn selection_merge(input:SelectionMergeInput) -> SelectionMergePlan;
     }
     type SelectionWrites=BTreeMap<(u32,u32),Option<Box<bounds::Proof>>>;
     type SelectionRegion=(BTreeSet<(bool,u32,u32)>,SelectionWrites);
     type SelectionRegions=BTreeMap<usize,SelectionRegion>;
     type SelectionEffects=(BTreeSet<usize>,BTreeSet<usize>,BTreeSet<usize>);
-    struct SelectionMerge<'a,'w> {
-     builder:&'a mut Builder<'w>,condition:&'a Value,prefix:usize,first_exit:usize,yes_exit:usize,yes_flow:Flow,no_flow:Flow,
-     yes_env:Option<BTreeMap<String,Binding>>,no_env:Option<BTreeMap<String,Binding>>,yes_path:Option<bounds::Clause>,no_path:Option<bounds::Clause>,
-     yes_init:Option<BTreeSet<Position>>,no_init:Option<BTreeSet<Position>>,selected_init:Option<BTreeSet<Position>>,yes_effects:Option<SelectionEffects>,
-     outer_regions:Option<SelectionRegions>,regions:[Option<SelectionRegions>;2],no:Option<Vec<Inst>>,
-     region_entries:Option<std::collections::btree_map::IntoIter<usize,SelectionRegion>>,region:Option<(usize,SelectionRegion)>,binding:usize,
-     write_entries:Option<std::collections::btree_map::IntoIter<(u32,u32),Option<Box<bounds::Proof>>>>,write:Option<((u32,u32),Option<Box<bounds::Proof>>)>,
-     owners:[Option<Vec<Binding>>;2],presences:[Option<owned_presence::Presence>;2],owner_entries:Option<std::vec::IntoIter<Binding>>,present:Option<owned_presence::Presence>,owner:Option<Binding>,
-    }
-    unsafe extern "C" fn merge_region(context:*mut SelectionMerge<'_,'_>)->u32 {
-     let v=unsafe {&mut *context};v.region=v.region_entries.as_mut().unwrap().next();u32::from(v.region.is_some())
-    }
-    unsafe extern "C" fn merge_write(context:*mut SelectionMerge<'_,'_>)->SelectionWriteFacts {
-     let v=unsafe {&mut *context};v.write=v.write_entries.as_mut().unwrap().next();
-     let Some((range,value))=&v.write else{return SelectionWriteFacts {present:0,occupied:0,stored:0,value:0}};
-     let stored=v.builder.memory_regions[&v.binding].1.get(range);
-     SelectionWriteFacts {present:1,occupied:u32::from(stored.is_some()),stored:u32::from(stored.is_some_and(|v|v.is_some())),value:u32::from(value.is_some())}
-    }
-    unsafe extern "C" fn merge_owner_possible(context:*mut SelectionMerge<'_,'_>,side:u32)->u32 {
-     let v=unsafe {&mut *context};u32::from(v.builder.owned_possible(v.presences[side as usize].as_ref().unwrap()))
-    }
-    unsafe extern "C" fn merge_owner(context:*mut SelectionMerge<'_,'_>)->u32 {
-     let v=unsafe {&mut *context};v.owner=v.owner_entries.as_mut().unwrap().next();u32::from(v.owner.is_some())
-    }
-    unsafe extern "C" fn merge_action(context:*mut SelectionMerge<'_,'_>,action:SelectionMergeAction,side:u32) {
-     let v=unsafe {&mut *context};
-     match action {
-      SelectionMergeAction::RememberYes=>v.selected_init=Some(v.yes_init.as_ref().unwrap().clone()),
-      SelectionMergeAction::RememberNo=>v.selected_init=Some(v.no_init.as_ref().unwrap().clone()),
-      SelectionMergeAction::Initialize=>v.builder.join_initialization(&owned_presence::Presence::input(v.condition),v.yes_init.take().unwrap(),v.no_init.take().unwrap()),
-      SelectionMergeAction::Split=>{v.no=Some(v.builder.code.split_off(v.prefix));v.regions[1]=Some(std::mem::replace(&mut v.builder.memory_regions,v.outer_regions.take().unwrap()));},
-      SelectionMergeAction::BeginRegions=>v.region_entries=Some(v.regions[side as usize].take().unwrap().into_iter()),
-      SelectionMergeAction::Region=>{
-       let(binding,(reads,writes))=v.region.take().unwrap();v.binding=binding;v.builder.memory_regions.entry(binding).or_default().0.extend(reads);v.write_entries=Some(writes.into_iter());
-      },
-      SelectionMergeAction::InsertWrite=>{let(range,value)=v.write.take().unwrap();v.builder.memory_regions.get_mut(&v.binding).unwrap().1.insert(range,value);},
-      SelectionMergeAction::JoinWrite=>{
-       let(range,value)=v.write.take().unwrap();v.builder.memory_regions.get_mut(&v.binding).unwrap().1.get_mut(&range).unwrap().as_deref_mut().unwrap().join(value.as_deref().unwrap(),1,None);
-      },
-      SelectionMergeAction::ClearWrite=>{let(range,_value)=v.write.take().unwrap();*v.builder.memory_regions.get_mut(&v.binding).unwrap().1.get_mut(&range).unwrap()=None;},
-      SelectionMergeAction::EndRegions=>{v.regions[side as usize].take();v.region_entries=None;v.write_entries=None;},
-      SelectionMergeAction::Environment=>v.no_env=Some(std::mem::replace(&mut v.builder.env,v.yes_env.take().unwrap())),
-      SelectionMergeAction::YesEffects=>{(v.builder.reads,v.builder.writes,v.builder.cross_access)=v.yes_effects.take().unwrap();},
-      SelectionMergeAction::MergeEffects=>{let(reads,writes,cross)=v.yes_effects.take().unwrap();v.builder.reads.extend(reads);v.builder.writes.extend(writes);v.builder.cross_access.extend(cross);},
-      SelectionMergeAction::YesPath=>v.builder.path=v.yes_path.take().unwrap(),
-      SelectionMergeAction::NoPath=>v.builder.path=v.no_path.take().unwrap(),
-      SelectionMergeAction::EitherPath=>v.builder.path=bounds::Clause::either(v.yes_path.as_ref().unwrap(),v.no_path.as_ref().unwrap()),
-      SelectionMergeAction::ImpossiblePath=>v.builder.path=bounds::Clause::impossible(),
-      SelectionMergeAction::SelectExits=>v.builder.return_context.as_mut().unwrap().select_exits(v.first_exit,v.yes_exit,side!=0),
-      SelectionMergeAction::YesFlow=>v.builder.flow=v.yes_flow,
-      SelectionMergeAction::NoFlow=>v.builder.flow=v.no_flow,
-      SelectionMergeAction::UnionFlow=>v.builder.flow=v.yes_flow.union(v.no_flow),
-      SelectionMergeAction::RestoreInit=>v.builder.initialized=v.selected_init.take().unwrap(),
-      SelectionMergeAction::NoEnvironment=>v.builder.env=v.no_env.take().unwrap(),
-      SelectionMergeAction::JoinEnvironment=>{let when=owned_presence::Presence::input(v.condition);v.builder.join_environment_selected(v.no_env.take().unwrap(),&when,&when.condition());},
-      SelectionMergeAction::Control=>v.builder.control_uniform=side!=0,
-      SelectionMergeAction::PrepareOwners=>v.presences=[Some(owned_presence::Presence::input(v.condition)),Some(owned_presence::Presence::input(v.condition).not())],
-      SelectionMergeAction::BeginOwners=>{v.owner_entries=Some(v.owners[side as usize].take().unwrap().into_iter());v.present=v.presences[side as usize].take();},
-      SelectionMergeAction::HoldOwner=>{
-       let mut binding=v.owner.take().unwrap();let present=v.present.as_ref().unwrap();
-       match &mut binding {Binding::OwnedValue(value)=>value.restrict_owned(present),Binding::ApplicationData(data)=>data.ownership=data.ownership.restricted(present),_=>{},}
-       v.builder.hold_binding(binding);
-      },
-      SelectionMergeAction::EndOwners=>{v.owners[side as usize].take();v.presences[side as usize].take();v.owner_entries=None;v.present=None;},
-     }
-    }
 
     #[repr(C)]
     #[derive(Clone,Copy)]
@@ -2394,12 +2236,8 @@ mod selection {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.function_body_lifecycle::impl_next_owner_candidate"]
-        fn next_owner_candidate(
-            context: *mut c_void,
-            next_binding: unsafe extern "C" fn(*mut c_void) -> OwnerName,
-            describe: unsafe extern "C" fn(*mut c_void) -> OwnerBinding,
-        );
+        #[link_name = "bootstrap.function_body_lifecycle::impl_is_owner_candidate"]
+        fn is_owner_candidate(name: OwnerName, binding: OwnerBinding) -> u32;
         #[link_name = "bootstrap.function_body_lifecycle::impl_retain_owner"]
         fn retain_owner(
             context: *mut c_void,
@@ -2407,57 +2245,21 @@ mod selection {
             restrict: unsafe extern "C" fn(*mut c_void) -> u32,
             next_source: unsafe extern "C" fn(*mut c_void) -> OwnerSource,
         ) -> u32;
-        #[link_name = "bootstrap.function_body_lifecycle::impl_move_owners"]
-        fn move_owners(
-            names: *mut OwnerName,
-            count: usize,
-            context: *mut OwnerMoves<'_, '_>,
-            take: unsafe extern "C" fn(*mut OwnerMoves<'_, '_>, OwnerName),
-        );
+        #[link_name = "bootstrap.function_body_lifecycle::impl_sort_owner_names"]
+        fn sort_owner_names(names: *mut OwnerName, count: usize);
     }
 
-    struct OwnerScan<'a> {
-        bindings: std::collections::btree_map::Iter<'a, String, Binding>,
-        original: &'a BTreeSet<String>,
-        current: Option<(&'a String, &'a Binding)>,
-    }
-
-    impl<'a> OwnerScan<'a> {
-        fn next_candidate(&mut self) -> Option<(&'a String, &'a Binding)> {
-            unsafe {
-                next_owner_candidate(ptr::from_mut(self).cast(), next_owner_binding, describe_owner_binding);
-            }
-            self.current
-        }
-    }
-
-    unsafe extern "C" fn next_owner_binding(context: *mut c_void) -> OwnerName {
-        let scan = unsafe { &mut *context.cast::<OwnerScan<'_>>() };
-        scan.current = scan.bindings.next();
-        match scan.current {
-            Some((name, _)) => OwnerName { data: name.as_ptr(), length: name.len() },
-            None => OwnerName { data: ptr::null(), length: 0 },
-        }
-    }
-
-    unsafe extern "C" fn describe_owner_binding(context: *mut c_void) -> OwnerBinding {
-        let scan = unsafe { &*context.cast::<OwnerScan<'_>>() };
-        let (name, binding) = scan.current.unwrap();
-        let original = u32::from(scan.original.contains(name));
+    fn owner_binding_info(original: bool, binding: &Binding) -> OwnerBinding {
+        let original = u32::from(original);
         match binding {
             Binding::OwnedValue(value) => {
                 let may_own = value.ownership.may_own();
                 OwnerBinding {
-                    original,
-                    may_own: u32::from(may_own),
+                    original, may_own: u32::from(may_own),
                     reference: u32::from(may_own && matches!(value.place(), Some(Place::Reference { .. }))),
                 }
             }
-            Binding::ApplicationData(data) => OwnerBinding {
-                original,
-                may_own: u32::from(data.ownership.may_own()),
-                reference: 0,
-            },
+            Binding::ApplicationData(data) => OwnerBinding { original, may_own: u32::from(data.ownership.may_own()), reference: 0 },
             _ => OwnerBinding { original, may_own: 0, reference: 0 },
         }
     }
@@ -2507,16 +2309,7 @@ mod selection {
         }
     }
 
-    struct OwnerMoves<'a, 'w> {
-        builder: &'a mut Builder<'w>,
-        owners: Vec<Binding>,
-    }
 
-    unsafe extern "C" fn take_owner_move(context: *mut OwnerMoves<'_, '_>, name: OwnerName) {
-        let moves = unsafe { &mut *context };
-        let name = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(name.data, name.length)) };
-        moves.owners.push(moves.builder.env.remove(name).unwrap());
-    }
 }
 pub(crate) use application::compile_application;
 mod tile {
