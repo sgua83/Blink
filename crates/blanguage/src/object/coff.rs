@@ -528,7 +528,7 @@ impl Reader<'_, super::ObjectBytes> {
 #[cfg(feature = "compiler")]
 pub(super) mod facts {
     use super::*;
-    use crate::native::{ArtifactSink, NativeCode};
+    use crate::native::ArtifactSink;
     use std::{ffi::c_void, ptr};
 
     #[derive(Clone, Copy, Debug)]
@@ -644,59 +644,22 @@ pub(super) mod facts {
         Ok(std::str::from_utf8(&output.bytes)?.to_owned())
     }
 
-    pub(crate) enum Layout {
-        /// The original .pdata owns the main end; ABI facts and tails belong to this section.
-        Function(NativeCode),
-        /// Each original handwritten producer owns this entire code section.
-        Startup,
-        Print(crate::ir::Scalar),
-        ImportThunk,
-        ResourceFactory,
-    }
-
-    #[repr(u32)]
-    enum LayoutKind { Function, Startup, Print, ImportThunk, ResourceFactory, Missing }
-
     #[repr(C)]
-    struct LayoutView { code: *const NativeCode, handle: *mut c_void, scalar: u32, kind: LayoutKind }
-
-    #[repr(C)]
-    struct MaterialWriter {
-        context: *mut c_void,
-        layout: unsafe extern "C" fn(*mut c_void, usize) -> LayoutView,
-        write_emitted: unsafe extern "C" fn(*mut c_void, *const NativeCode, *mut c_void, unsafe extern "C" fn(*mut c_void, *const u8, usize)) -> u32,
+    struct SectionLayouts {
+        rows: *const c_void,
+        count: u64,
     }
 
     unsafe extern "C" {
+        #[link_name = "bootstrap.object_store::object_store_layouts"]
+        fn object_store_layouts(obj: *mut c_void) -> SectionLayouts;
         #[link_name = "bootstrap.coff_observation::write_coff_observations"]
-        fn write_coff_observations(plan: *const c_void, writer: MaterialWriter) -> ObservationOutput;
-    }
-
-    unsafe extern "C" fn layout_view(context: *mut c_void, index: usize) -> LayoutView {
-        let object = unsafe { &*context.cast::<Object>() };
-        match object.layout(index) {
-            Some(Layout::Function(code)) => LayoutView { code, handle: code.handle(), scalar: 0, kind: LayoutKind::Function },
-            Some(Layout::Startup) => LayoutView { code: ptr::null(), handle: ptr::null_mut(), scalar: 0, kind: LayoutKind::Startup },
-            Some(Layout::Print(value)) => LayoutView { code: ptr::null(), handle: ptr::null_mut(), scalar: *value as u32, kind: LayoutKind::Print },
-            Some(Layout::ImportThunk) => LayoutView { code: ptr::null(), handle: ptr::null_mut(), scalar: 0, kind: LayoutKind::ImportThunk },
-            Some(Layout::ResourceFactory) => LayoutView { code: ptr::null(), handle: ptr::null_mut(), scalar: 0, kind: LayoutKind::ResourceFactory },
-            None => LayoutView { code: ptr::null(), handle: ptr::null_mut(), scalar: 0, kind: LayoutKind::Missing },
-        }
-    }
-
-    unsafe extern "C" fn write_emitted(
-        _context: *mut c_void, code: *const NativeCode, output: *mut c_void,
-        append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-    ) -> u32 {
-        unsafe { &*code }.write_emitted_sources(output, append)
+        fn write_coff_observations(plan: *const c_void, layouts: *const c_void, layout_count: u64) -> ObservationOutput;
     }
 
     fn write_observations(object: &Object, plan: *const c_void) -> Result<Vec<u8>> {
-        let output = unsafe { write_coff_observations(plan, MaterialWriter {
-            context: ptr::from_ref(object).cast_mut().cast(),
-            layout: layout_view,
-            write_emitted,
-        }) };
+        let layouts = unsafe { object_store_layouts(object.handle()) };
+        let output = unsafe { write_coff_observations(plan, layouts.rows, layouts.count) };
         output.error.result(output.diagnostic, None)?;
         Ok(output.bytes.to_vec())
     }

@@ -60,6 +60,17 @@ struct ObjCall {
     BindingBytes reason;
 };
 
+struct ObjSectionLayout {
+    u32 kind; // 0 = Missing, 1 = Function, 2 = Startup, 3 = Print, 4 = ImportThunk, 5 = ResourceFactory
+    u32 scalar;
+    address code;
+};
+
+struct ObjLayouts {
+    address rows;
+    u64 count;
+};
+
 struct ObjectStore {
     address arena;
     u32 kind;
@@ -87,6 +98,7 @@ struct ObjectStore {
     Rows res_codes;    // BindingBytes
     Rows frames;       // ObjFrame
     Rows calls;        // ObjCall
+    Rows layouts;      // ObjSectionLayout
 };
 
 struct ObjHeaderView {
@@ -166,6 +178,9 @@ extern "C" void object_store_add_frame(
     address obj, BindingBytes name, u32 has_coff, u64 section, u32 start, u32 local,
     address calls, u64 call_count
 ) on cpu;
+extern "C" void object_store_set_layouts(address obj, address layouts, u64 count) on cpu;
+extern "C" void object_store_set_factory_layout(address obj, u64 code_section) on cpu;
+extern "C" ObjLayouts object_store_layouts(address obj) on cpu;
 
 // Inspection & runtime library splice
 extern "C" ObjHeaderView object_store_header(address obj) on cpu;

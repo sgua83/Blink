@@ -108,7 +108,7 @@ l	s	contract_apply	bootstrap/contract_apply.b	native_rows;condition_index
 l	s	condition_slot_fields	bootstrap/condition_slot_fields.b	ordered_tree;clause_storage	
 l	s	condition_slots	bootstrap/condition_slots.b	ordered_tree;proof_facts;fact_key;clause_storage;condition_slot_fields;condition_index;output_bindings;proof_origins;scalar_values	
 l	s	element_proofs	bootstrap/element_proofs.b	native_rows;ordered_tree;value_wire;proof_columns;proof_origins;proof_ranges;clause_storage;proof_range_storage;proof_facts;contract_codec;condition_codec;scalar_ranges	
-l	s	object_store	bootstrap/object_store.b	native_rows;bindings;coff_format;metadata;native_resources	
+l	s	object_store	bootstrap/object_store.b	native_rows;bindings;coff_format;metadata;native_resources;native_code_store	
 l	s	object_encode	bootstrap/object_encode.b	native_rows;bindings;coff_format;coff;coff_write;metadata;host_file;object_store	
 l	s	object_restore	bootstrap/object_restore.b	native_rows;bindings;coff_read;metadata_read;object_read;object_store	
 l	s	object_link	bootstrap/object_link.b	native_rows;bindings;coff;combine;stack_report;object_store	

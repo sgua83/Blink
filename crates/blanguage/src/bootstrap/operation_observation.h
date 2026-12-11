@@ -15,17 +15,11 @@ struct OperationHost {
     cfn<void,address,ArtifactSink> span;
 };
 struct OriginalOperationRange { u64 start; u64 end; address origin; u32 nested; };
-struct OperationRanges { address context; u64 count; cfn<OriginalOperationRange,address,u64> range; };
 struct OperationSelection { u64 start; u64 end; u32 enabled; };
 extern "C" void write_operation_origin(address origin,OperationHost host,ArtifactSink sink) on cpu
     requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw) requires nonzero(host.span) requires nonzero(sink.append);
 extern "C" void write_operation_range(OriginalOperationRange range,OperationHost host,ArtifactSink sink) on cpu
     requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw) requires nonzero(host.span) requires nonzero(sink.append);
-extern "C" void report_original_operations(OperationRanges ranges,OperationSelection selection,OperationHost host,ArtifactSink sink) on cpu
-    requires nonzero(ranges.range)
-    requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw)
-    requires nonzero(host.ir.ir.inspect) requires nonzero(host.ir.instruction)
-    requires nonzero(sink.append);
 extern "C" bool selects_operation(u64 start,u64 end,OperationSelection selection) on cpu;
 extern "C" void operation_range_prefix(u64 start,u64 end,bool nested,ArtifactSink sink) on cpu requires nonzero(sink.append);
 

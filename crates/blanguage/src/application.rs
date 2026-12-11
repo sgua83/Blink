@@ -565,7 +565,7 @@ mod factory {
         fn object_build_emit_factory(
             obj: *mut c_void, info: FactoryInfo, image: BindingBytes,
             entries: *const c_void, entry_count: u64, abi: BindingBytes,
-        ) -> u64;
+        );
         #[link_name = "bootstrap.resource_factory::write_range_name"]
         fn write_range_name(prefix: Text, index: usize, output: *mut u8) -> usize;
         #[link_name = "bootstrap.resource_factory::encode_wrappers"]
@@ -599,13 +599,12 @@ mod factory {
         }
 
         pub(super) fn emit(self, object: &mut Object, entries: *const c_void, entry_count: u64) {
-            let code_section = unsafe {
+            unsafe {
                 object_build_emit_factory(
                     object.handle(), self.info, BindingBytes::from_slice(&self.image),
                     entries, entry_count, BindingBytes::from_slice(crate::resource::ABI),
-                )
-            } as usize;
-            object.set_factory_code_layout(code_section);
+                );
+            }
         }
     }
 

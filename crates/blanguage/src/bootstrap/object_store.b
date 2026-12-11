@@ -4,6 +4,7 @@ import bootstrap.bindings;
 import bootstrap.coff_format;
 import bootstrap.metadata;
 import bootstrap.native_resources;
+import codec.native_code_store;
 
 address obj_row_ptr(address base, u64 index, u64 stride) on cpu {
     return unsafe_address(address_bits(base) + index * stride);
@@ -85,9 +86,22 @@ extern "C" address object_store_create() on cpu {
     return obj;
 }
 
+void release_section_layouts(Rows rows) on cpu {
+    u64 i = 0u64;
+    while (i < rows.count) {
+        ObjSectionLayout row = unsafe_position<ObjSectionLayout>(obj_row_ptr(rows.data, i, size_of<ObjSectionLayout>()));
+        if (row.kind == 1 && row.code != address()) {
+            native_code_drop(row.code);
+        }
+        i += 1u64;
+    }
+}
+
 extern "C" void object_store_destroy(address obj) on cpu {
     if (obj == address()) { return; }
     ObjectStore st = unsafe_position<ObjectStore>(obj);
+    release_section_layouts(st.layouts);
+    free_bytes(st.layouts.data);
     free_bytes(st.requirements.data);
     free_bytes(st.sections.data);
     free_bytes(st.relocations.data);
@@ -265,6 +279,47 @@ extern "C" void object_store_add_frame(
     address fslot = obj_push_row(frows, size_of<ObjFrame>());
     unsafe_position<ObjectStore>(obj).frames = frows;
     unsafe_position<ObjFrame>(fslot) = ObjFrame(cname, has_coff, local, section, start, 0, call_start, call_count, obj);
+}
+
+extern "C" void object_store_set_layouts(address obj, address layouts, u64 count) on cpu {
+    Rows rows = unsafe_position<ObjectStore>(obj).layouts;
+    release_section_layouts(rows);
+    rows.count = 0u64;
+    if (count > 0u64) {
+        obj_ensure_rows(rows, count, size_of<ObjSectionLayout>());
+        copy_bytes(rows.data, layouts, count * size_of<ObjSectionLayout>());
+        rows.count = count;
+    }
+    unsafe_position<ObjectStore>(obj).layouts = rows;
+}
+
+extern "C" void object_store_set_factory_layout(address obj, u64 code_section) on cpu {
+    u64 total = unsafe_position<ObjectStore>(obj).sections.count;
+    Rows rows = unsafe_position<ObjectStore>(obj).layouts;
+    if (rows.count < total) {
+        obj_ensure_rows(rows, total, size_of<ObjSectionLayout>());
+        u64 i = rows.count;
+        while (i < total) {
+            unsafe_position<ObjSectionLayout>(obj_row_ptr(rows.data, i, size_of<ObjSectionLayout>())) =
+                ObjSectionLayout(0, 0, address());
+            i += 1u64;
+        }
+        rows.count = total;
+        unsafe_position<ObjectStore>(obj).layouts = rows;
+    }
+    if (code_section < rows.count) {
+        address slot = obj_row_ptr(rows.data, code_section, size_of<ObjSectionLayout>());
+        ObjSectionLayout prev = unsafe_position<ObjSectionLayout>(slot);
+        if (prev.kind == 1 && prev.code != address()) {
+            native_code_drop(prev.code);
+        }
+        unsafe_position<ObjSectionLayout>(slot) = ObjSectionLayout(5, 0, address());
+    }
+}
+
+extern "C" ObjLayouts object_store_layouts(address obj) on cpu {
+    Rows rows = unsafe_position<ObjectStore>(obj).layouts;
+    return ObjLayouts(rows.data, rows.count);
 }
 
 extern "C" ObjHeaderView object_store_header(address obj) on cpu {

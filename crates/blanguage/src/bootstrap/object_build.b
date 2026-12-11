@@ -396,7 +396,7 @@ extern "C" void factory_bind(address context, FactoryInfo info, usize section) o
     object_store_set_resource(ctx.obj, info.prefix, info.types, info.programs, ctx.abi, address_of(fname), 1u64);
 }
 
-extern "C" u64 object_build_emit_factory(
+extern "C" void object_build_emit_factory(
     address obj,
     FactoryInfo info,
     BindingBytes image,
@@ -410,5 +410,5 @@ extern "C" u64 object_build_emit_factory(
         info, usize(hdr.section_count), image.length, entry_count, address_of(ctx),
         FactoryObject(c_function(factory_add_section), c_function(factory_add_define), c_function(factory_bind))
     );
-    return ctx.code_section;
+    object_store_set_factory_layout(obj, ctx.code_section);
 }

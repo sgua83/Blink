@@ -6,8 +6,6 @@ pub(crate) mod stack {
 }
 pub(crate) use coff::Reader as ObjectReader;
 pub(crate) use coff::ReadBuild as CoffBuildInputs;
-#[cfg(feature = "compiler")]
-pub(crate) use coff::facts::Layout as CodeLayout;
 // This name is stored in compiled objects. The linker resolves it through the installed runtime package.
 #[cfg(feature = "compiler")]
 pub(crate) const RUNTIME_LINK_INPUT: &str = "BRuntime";
@@ -164,12 +162,10 @@ pub(crate) enum Kind {
 }
 
 /// B-owned compiled object container. All sections, relocations, symbols, imports,
-/// stack frames, and archive/resource metadata live inside `bootstrap.object_store::ObjectStore`.
+/// stack frames, section code layouts, and archive/resource metadata live inside `bootstrap.object_store::ObjectStore`.
 pub struct Object {
     handle: NonNull<c_void>,
     backing: Option<ObjectBytes>,
-    #[cfg(feature = "compiler")]
-    layouts: Vec<Option<CodeLayout>>,
 }
 
 // B stores only owned heap/arena memory and immutable slices backed by `backing`.
@@ -185,12 +181,7 @@ impl Drop for Object {
 
 impl Object {
     pub(crate) unsafe fn from_handle(handle: NonNull<c_void>, backing: Option<ObjectBytes>) -> Self {
-        Self {
-            handle,
-            backing,
-            #[cfg(feature = "compiler")]
-            layouts: Vec::new(),
-        }
+        Self { handle, backing }
     }
 
     pub(crate) fn handle(&self) -> *mut c_void { self.handle.as_ptr() }
@@ -267,22 +258,6 @@ impl Object {
     #[cfg(feature = "compiler")]
     pub(crate) fn has_code_section(&self) -> bool { self.header().has_code_section != 0 }
 
-    #[cfg(feature = "compiler")]
-    pub(crate) fn layout(&self, index: usize) -> Option<&CodeLayout> {
-        self.layouts.get(index).and_then(Option::as_ref)
-    }
-
-    #[cfg(feature = "compiler")]
-    pub(crate) fn set_factory_code_layout(&mut self, code_section: usize) {
-        let total = self.header().section_count as usize;
-        if self.layouts.len() < total {
-            self.layouts.resize_with(total, || None);
-        }
-        if code_section < self.layouts.len() {
-            self.layouts[code_section] = Some(CodeLayout::ResourceFactory);
-        }
-    }
-
     pub fn stack_report(&self, budget: Option<u64>) -> String {
         stack::report(self, budget, crate::resource::RUNTIME_LIBRARY)
     }
@@ -324,7 +299,7 @@ pub(crate) use emission::{BuildIdentity, BuiltObject, build_emitted};
 #[cfg(feature = "compiler")]
 mod emission {
     use super::*;
-    use crate::{ir::Scalar, native::NativeCode};
+    use crate::native::NativeCode;
 
     pub(crate) enum BuildIdentity<'a> {
         Application,
@@ -387,13 +362,6 @@ mod emission {
     }
 
     #[repr(C)]
-    struct EmittedLayoutInfo {
-        kind: u32,
-        scalar: u32,
-        source_index: u64,
-    }
-
-    #[repr(C)]
     struct EmittedObjectBuild {
         object: *mut c_void,
         status: EmitObjectStatus,
@@ -401,8 +369,8 @@ mod emission {
         missing_function: BindingBytes,
         factory_entries: *const c_void,
         factory_entry_count: u64,
-        section_layouts: *const EmittedLayoutInfo,
-        section_count: u64,
+        _section_layouts: *const c_void,
+        _section_count: u64,
     }
 
     unsafe extern "C" {
@@ -411,14 +379,6 @@ mod emission {
             req: NativeBuildRequest,
             identity: ObjectBuildIdentity,
         ) -> EmittedObjectBuild;
-    }
-
-    fn scalar_from_code(code: u32) -> Scalar {
-        match code {
-            0 => Scalar::F32, 1 => Scalar::U32, 2 => Scalar::I32, 3 => Scalar::Bool,
-            4 => Scalar::U64, 5 => Scalar::I64, 6 => Scalar::F64,
-            7 => Scalar::U8, 8 => Scalar::I8, 9 => Scalar::U16, _ => Scalar::I16,
-        }
     }
 
     pub(crate) fn build_emitted(
@@ -496,19 +456,7 @@ mod emission {
             }
         }
         let handle = NonNull::new(built.object).expect("B object_build_emitted returned null");
-        let mut object = unsafe { Object::from_handle(handle, None) };
-        let layout_rows = if built.section_count == 0 {
-            &[]
-        } else {
-            unsafe { slice::from_raw_parts(built.section_layouts, built.section_count as usize) }
-        };
-        object.layouts = layout_rows.iter().map(|info| match info.kind {
-            1 => all[info.source_index as usize].1.take_layout().map(CodeLayout::Function),
-            2 => Some(CodeLayout::Startup),
-            3 => Some(CodeLayout::Print(scalar_from_code(info.scalar))),
-            4 => Some(CodeLayout::ImportThunk),
-            _ => None,
-        }).collect();
+        let object = unsafe { Object::from_handle(handle, None) };
         Ok(BuiltObject {
             object,
             factory_entries: built.factory_entries,

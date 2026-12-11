@@ -8,12 +8,7 @@ enum CoffMaterialStatus:u32 {
     MissingLayout=6; MissingMain=7; AmbiguousMain=8; Tail=9; Coverage=10; Source=11;
 };
 enum CoffLayoutKind:u32 { Function=0; Startup=1; Print=2; ImportThunk=3; ResourceFactory=4; Missing=5; };
-struct CoffObservationLayout { address code; address handle; u32 scalar; CoffLayoutKind kind; };
-struct CoffObservationWriter {
-    address context;
-    cfn<CoffObservationLayout,address,u64> layout;
-    cfn<u32,address,address,address,cfn<void,address,address,u64>> write_emitted;
-};
+struct CoffSectionLayout { u32 kind; u32 scalar; address code; };
 enum CoffPdataStatus:u32 { Ready=0; Incomplete=1; Multiple=2; Target=3; Outside=4; Reversed=5; Name=6; };
 enum CoffQueryKind:u32 { CodeSections=0; Section=1; Function=2; };
 enum CoffReportStatus:u32 {
@@ -40,7 +35,6 @@ enum CoffReportIssue:u32 { Ready=0; Message=1; Physical=2; Instruction=3; Source
 struct CoffReportError { SavedSourceError source; u32 format; CoffReportIssue issue; };
 struct CoffObservationOutput { HostBytes bytes; HostBytes diagnostic; CoffReportError error; };
 
-extern "C" CoffObservationOutput write_coff_observations(address plan,CoffObservationWriter writer) on cpu
-    requires nonzero(writer.layout) requires nonzero(writer.write_emitted);
+extern "C" CoffObservationOutput write_coff_observations(address plan,address layouts,u64 layout_count) on cpu;
 extern "C" CoffObservationOutput write_coff_report(CoffQuerySource source,CoffQueryRange range,CoffQueryTarget target) on cpu
     requires nonzero(source.decode);

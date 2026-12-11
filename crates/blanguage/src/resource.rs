@@ -188,7 +188,7 @@ mod image_codec {
         };
     }
     native_handle_codec!(native::ModuleCode, "codec.module_code_store::module_code_write", "codec.module_code_store::module_code_read", |_out| {});
-    native_handle_codec!(native::NativeCode, "codec.native_code_store::native_code_write", "codec.native_code_store::native_code_read", |out| out.clear_emitted());
+    native_handle_codec!(native::NativeCode, "codec.native_code_store::native_code_write", "codec.native_code_store::native_code_read", |_out| {});
     projected_record!(@ [C],native::SortCode<C>,"codec.resource_image::resource_write_sort_code","codec.resource_image::resource_read_sort_code",{
     source:usize,
     target:usize,

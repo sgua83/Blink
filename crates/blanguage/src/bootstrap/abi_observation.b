@@ -96,51 +96,6 @@ extern "C" void abi_parameter_start(AbiParameter parameter,ArtifactSink sink) on
     ascii(sink,",\"site\":");
 }
 
-void report_parameter(AbiParameter parameter,AbiInput input,ArtifactSink sink) on cpu
-    requires nonzero(input.ir.project) requires nonzero(input.ir.visit) requires nonzero(input.ir.raw)
-    requires nonzero(input.ir.ir.inspect) requires nonzero(input.ir.instruction)
-    requires nonzero(sink.append) {
-    if(parameter.kind==0){ascii(sink,"null");return;}
-    if(parameter.kind==1){ascii(sink,"{\"kind\":\"implicit_frame\"}");return;}
-    abi_parameter_start(parameter,sink);
-    if(parameter.site==address()){ascii(sink,"null");}
-    else{write_report(IrValue(parameter.site,0u64,0u64,ValueKind::Record,49),IrSink(sink.context,sink.append),input.ir);}
-    ascii(sink,"}");
-}
-
-extern "C" void report_function_abi(AbiInput input,AbiSelection selection,ArtifactSink sink) on cpu
-    requires nonzero(input.event)
-    requires nonzero(input.ir.project) requires nonzero(input.ir.visit) requires nonzero(input.ir.raw)
-    requires nonzero(input.ir.ir.inspect) requires nonzero(input.ir.instruction)
-    requires nonzero(sink.append) {
-    ascii(sink,"{\"kind\":\"function_abi\",\"definition\":");
-    if(input.definition==address()){ascii(sink,"null");}
-    else{write_report(IrValue(input.definition,0u64,0u64,ValueKind::Record,45),IrSink(sink.context,sink.append),input.ir);}
-    ascii(sink,",\"instance\":");
-    if(input.has_instance==0){ascii(sink,"null");}
-    else{json_string(sink,input.instance);}
-    ascii(sink,",\"ranges\":[");
-    bool separated=false;
-    u64 index=0u64;
-    while(index<input.count){
-        let row=input.event(input.context,index);
-        if(abi_selected(row.start,row.end,selection)){
-            if(separated){ascii(sink,",");}
-            separated=true;
-            abi_event_start(row,sink);
-            if(row.kind==1||row.kind==2){report_parameter(row.parameter,input,sink);}
-            if(row.kind==15){
-                abi_part_start(row,sink);
-                write_report(IrValue(row.origin,0u64,0u64,ValueKind::Record,52),IrSink(sink.context,sink.append),input.ir);
-                abi_part_fields(row,sink);
-            }
-            ascii(sink,"}");
-        }
-        index+=1u64;
-    }
-    ascii(sink,"]}");
-}
-
 void hex_word(ArtifactSink sink,u64 bits) on cpu requires nonzero(sink.append) {
     ascii(sink,"\"0x");
     u64 i=16u64;

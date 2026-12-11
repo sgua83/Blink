@@ -85,12 +85,6 @@ fn writer_sink(writer: *mut Writer) -> ArtifactSink {
 pub(crate) fn write_saved_origin(data: *const u8, length: usize, selection: ObservationRange, kind: u32, output: ArtifactSink) {
     unsafe { write_saved_source(EncodedSource { data, length }, selection.start, selection.end, selection.selected, kind, output); }
 }
-pub(crate) fn write_emitted_abi(abi: &crate::native::FunctionAbi, selection: ObservationRange, output: ArtifactSink) {
-    abi::write_report(abi, selection, output);
-}
-pub(crate) fn write_emitted_operations(ranges: &[crate::native::OperationRange], selection: ObservationRange, output: ArtifactSink) {
-    operations::write_report(ranges, selection, output);
-}
 
 pub(crate) mod cpu_ranges {
     use super::{SavedSourceError, writer_sink};
@@ -98,7 +92,7 @@ pub(crate) mod cpu_ranges {
         codec::{ArtifactSink as Sink, Writer},
         native::NativeCode,
     };
-    use std::{ffi::c_void, io, ptr};
+    use std::{ffi::c_void, io};
 
     type Outcome<T> = crate::build::Result<T>;
 
@@ -125,10 +119,7 @@ pub(crate) mod cpu_ranges {
 
     unsafe extern "C" {
         #[link_name = "bootstrap.cpu_observation::capture_cpu_ranges"]
-        fn capture_cpu_ranges(
-            handles: *const *mut c_void, count: usize, sink: Sink, context: *mut c_void,
-            write_emitted: unsafe extern "C" fn(*mut c_void, usize, *mut c_void, unsafe extern "C" fn(*mut c_void, *const u8, usize)) -> u32,
-        ) -> Status;
+        fn capture_cpu_ranges(handles: *const *mut c_void, count: usize, sink: Sink) -> Status;
         #[link_name = "bootstrap.cpu_observation::restore_cpu_ranges"]
         fn restore_cpu_ranges(bytes: Bytes, handles: *const *mut c_void, images: usize) -> RestoreResult;
     }
@@ -156,34 +147,18 @@ pub(crate) mod cpu_ranges {
         })
     }
 
-    unsafe extern "C" fn write_emitted(
-        context: *mut c_void, index: usize, output: *mut c_void,
-        append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-    ) -> u32 {
-        unsafe { (&*context.cast::<Vec<&NativeCode>>())[index] }.write_emitted_sources(output, append)
-    }
-
     pub(crate) fn capture<'a, I: Iterator<Item = &'a NativeCode>>(codes: I) -> Outcome<Vec<u8>> {
-        let codes: Vec<&NativeCode> = codes.collect();
-        let handles: Vec<*mut c_void> = codes.iter().map(|code| code.handle()).collect();
+        let handles: Vec<*mut c_void> = codes.map(NativeCode::handle).collect();
         let mut writer = Writer::default();
-        let status = unsafe {
-            capture_cpu_ranges(
-                handles.as_ptr(), handles.len(), writer_sink(&mut writer),
-                ptr::from_ref(&codes).cast_mut().cast(), write_emitted,
-            )
-        };
+        let status = unsafe { capture_cpu_ranges(handles.as_ptr(), handles.len(), writer_sink(&mut writer)) };
         finish(status, None)?;
         Ok(writer.0)
     }
 
     pub(crate) fn restore<'a>(codes: impl Iterator<Item = &'a mut NativeCode>, material: &[u8]) -> Outcome<()> {
-        let mut codes: Vec<&mut NativeCode> = codes.collect();
-        let handles: Vec<*mut c_void> = codes.iter().map(|code| code.handle()).collect();
+        let handles: Vec<*mut c_void> = codes.map(|code| code.handle()).collect();
         let result = unsafe { restore_cpu_ranges(Bytes::of(material), handles.as_ptr(), handles.len()) };
-        finish(result.status, Some(result.source))?;
-        for code in &mut codes { code.clear_emitted(); }
-        Ok(())
+        finish(result.status, Some(result.source))
     }
 }
 
@@ -240,7 +215,7 @@ pub(super) mod abi {
         ir,
         native::FunctionAbi as EmittedAbi,
     };
-    use super::{ObservationRange as Selection, writer_sink};
+    use super::writer_sink;
     use crate::native::ArtifactSink as Sink;
     use std::{ffi::c_void, ptr, slice};
 
@@ -333,8 +308,6 @@ pub(super) mod abi {
     unsafe extern "C" {
         #[link_name = "bootstrap.abi_observation::capture_function_abi"]
         fn capture_function_abi(input: Input, sink: Sink);
-        #[link_name = "bootstrap.abi_observation::report_function_abi"]
-        fn report_function_abi(input: Input, selection: Selection, sink: Sink);
     }
 
     fn input(abi: &EmittedAbi) -> Input {
@@ -350,10 +323,6 @@ pub(super) mod abi {
         fn encode(&self, writer: &mut Writer) {
             unsafe { capture_function_abi(input(self), writer_sink(writer)); }
         }
-    }
-
-    pub(super) fn write_report(abi: &EmittedAbi, selected: Selection, sink: Sink) {
-        unsafe { report_function_abi(input(abi), selected, sink); }
     }
 
     unsafe extern "C" fn event(abi: *const EmittedAbi, index: usize) -> Event {
@@ -377,7 +346,7 @@ pub(super) mod abi {
 pub(super) mod operations {
     use super::source;
     use crate::{codec::{Encode, Result, Writer}, ir, native::OperationRange};
-    use super::{ObservationRange as Selection, writer_sink};
+    use super::writer_sink;
     use crate::native::ArtifactSink as Sink;
     use std::{ffi::c_void, ptr, slice};
 
@@ -418,13 +387,6 @@ pub(super) mod operations {
     struct OriginalRange { start: usize, end: usize, origin: *const c_void, nested: u32 }
 
     #[repr(C)]
-    struct OriginalRanges {
-        context: *const c_void,
-        count: usize,
-        range: unsafe extern "C" fn(*const c_void, usize) -> OriginalRange,
-    }
-
-    #[repr(C)]
     struct AnchorLocation {
         site: *const ir::SourceSite,
         anchor_site: *const ir::GenerationAnchor,
@@ -437,8 +399,6 @@ pub(super) mod operations {
     unsafe extern "C" {
         #[link_name = "bootstrap.operation_observation::write_operation_range"]
         fn write_operation_range(range: OriginalRange, host: Host, sink: Sink);
-        #[link_name = "bootstrap.operation_observation::report_original_operations"]
-        fn report_original_operations(ranges: OriginalRanges, selection: Selection, host: Host, sink: Sink);
         #[link_name = "bootstrap.operation_observation::anchor_location"]
         fn project_anchor(anchor: &ir::GenerationAnchor, host: Host) -> AnchorLocation;
     }
@@ -467,15 +427,6 @@ pub(super) mod operations {
         }
     }
 
-    unsafe extern "C" fn range(data: *const c_void, index: usize) -> OriginalRange {
-        let row = unsafe { &*data.cast::<OperationRange>().add(index) };
-        OriginalRange {
-            start: row.start, end: row.end,
-            origin: ptr::from_ref(&row.origin).cast(),
-            nested: u32::from(row.includes_nested_operations),
-        }
-    }
-
     impl Encode for OperationRange {
         fn encode(&self, writer: &mut Writer) {
             let row = OriginalRange {
@@ -485,11 +436,6 @@ pub(super) mod operations {
             };
             unsafe { write_operation_range(row, host(), writer_sink(writer)); }
         }
-    }
-
-    pub(super) fn write_report(ranges: &[OperationRange], selected: Selection, sink: Sink) {
-        let input = OriginalRanges { context: ranges.as_ptr().cast(), count: ranges.len(), range };
-        unsafe { report_original_operations(input, selected, host(), sink); }
     }
 }
 

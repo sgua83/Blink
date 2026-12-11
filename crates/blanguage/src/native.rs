@@ -60,13 +60,6 @@ mod image {
         pub second: NcBytes,
     }
 
-    #[cfg(feature = "compiler")]
-    #[derive(Clone, Debug)]
-    pub(super) struct EmittedSources {
-        pub(super) operation_ranges: Option<Vec<OperationRange>>,
-        pub(super) function_abi: Option<FunctionAbi>,
-    }
-
     unsafe extern "C" {
         #[link_name = "codec.native_code_store::native_code_empty"]
         fn native_code_empty() -> *mut c_void;
@@ -78,52 +71,37 @@ mod image {
         #[link_name = "codec.native_code_store::native_code_drop"]
         fn native_code_drop(handle: *mut c_void);
         #[cfg(feature = "compiler")]
-        #[link_name = "codec.native_code_store::native_code_take_layout"]
-        fn native_code_take_layout(handle: *mut c_void) -> *mut c_void;
+        #[link_name = "codec.native_code_store::native_code_set_saved_sources"]
+        fn native_code_set_saved_sources(handle: *mut c_void, abi: NcBytes, ops: NcBytes);
         #[link_name = "codec.native_code_store::native_code_summary"]
         fn native_code_summary(handle: *mut c_void) -> NcSummary;
         #[link_name = "codec.native_code_store::native_code_reloc"]
         fn native_code_reloc(handle: *mut c_void, index: usize) -> NcRelocView;
     }
 
-    #[repr(C)]
-    pub struct NativeCode {
-        handle: NonNull<c_void>,
-        #[cfg(feature = "compiler")]
-        emitted: Option<Box<EmittedSources>>,
-    }
+    #[repr(transparent)]
+    pub struct NativeCode(NonNull<c_void>);
 
     unsafe impl Send for NativeCode {}
     unsafe impl Sync for NativeCode {}
 
     impl NativeCode {
         pub(crate) fn empty() -> Self {
-            Self {
-                handle: NonNull::new(unsafe { native_code_empty() }).expect("B native_code_empty returned null"),
-                #[cfg(feature = "compiler")]
-                emitted: None,
-            }
+            Self(NonNull::new(unsafe { native_code_empty() }).expect("B native_code_empty returned null"))
         }
         #[cfg(feature = "compiler")]
         pub(super) fn for_emission() -> Self {
-            Self {
-                handle: NonNull::new(unsafe { native_code_for_emission() }).expect("B native_code_for_emission returned null"),
-                emitted: Some(Box::new(EmittedSources { operation_ranges: None, function_abi: None })),
-            }
+            Self(NonNull::new(unsafe { native_code_for_emission() }).expect("B native_code_for_emission returned null"))
         }
-        pub(crate) fn handle(&self) -> *mut c_void { self.handle.as_ptr() }
-        pub(crate) fn handle_slot(&mut self) -> *mut *mut c_void { &raw mut self.handle as *mut *mut c_void }
-        pub(crate) fn clear_emitted(&mut self) {
-            #[cfg(feature = "compiler")]
-            { self.emitted = None; }
-        }
+        pub(crate) fn handle(&self) -> *mut c_void { self.0.as_ptr() }
+        pub(crate) fn handle_slot(&mut self) -> *mut *mut c_void { &raw mut self.0 as *mut *mut c_void }
         #[doc(hidden)]
         pub fn summary(&self) -> NcSummary {
-            unsafe { native_code_summary(self.handle.as_ptr()) }
+            unsafe { native_code_summary(self.0.as_ptr()) }
         }
         #[doc(hidden)]
         pub fn reloc_view(&self, index: usize) -> NcRelocView {
-            unsafe { native_code_reloc(self.handle.as_ptr(), index) }
+            unsafe { native_code_reloc(self.0.as_ptr(), index) }
         }
         pub fn bytes(&self) -> &[u8] {
             let s = self.summary();
@@ -143,39 +121,15 @@ mod image {
         }
         #[cfg(feature = "compiler")]
         pub(super) fn set_emitted(&mut self, operation_ranges: Vec<OperationRange>, function_abi: Option<FunctionAbi>) {
-            self.emitted = Some(Box::new(EmittedSources {
-                operation_ranges: Some(operation_ranges),
-                function_abi,
-            }));
-        }
-        #[cfg(feature = "compiler")]
-        pub(crate) fn take_layout(&mut self) -> Option<Self> {
-            let handle = NonNull::new(unsafe { native_code_take_layout(self.handle.as_ptr()) })?;
-            let emitted = self.emitted.take();
-            Some(Self { handle, emitted })
-        }
-        #[cfg(feature = "compiler")]
-        pub(crate) fn write_emitted_sources(
-            &self, output: *mut c_void, append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-        ) -> u32 {
             use crate::codec::Encode;
-            let Some(emitted) = &self.emitted else { return 0; };
-            let mut writer = crate::codec::Writer::default();
-            emitted.function_abi.encode(&mut writer);
-            emitted.operation_ranges.encode(&mut writer);
-            unsafe { append(output, writer.0.as_ptr(), writer.0.len()) };
-            1
+            let mut abi = crate::codec::Writer::default();
+            if let Some(value) = &function_abi { value.encode(&mut abi); }
+            let mut ops = crate::codec::Writer::default();
+            operation_ranges.encode(&mut ops);
+            unsafe { native_code_set_saved_sources(self.0.as_ptr(), NcBytes::of(&abi.0), NcBytes::of(&ops.0)); }
         }
         #[cfg(feature = "compiler")]
         pub(super) fn write_origin(&self, selection: super::material::ObservationRange, kind: u32, output: super::ArtifactSink) {
-            if let Some(emitted) = &self.emitted {
-                match (kind, &emitted.function_abi, &emitted.operation_ranges) {
-                    (0, Some(abi), _) => super::material::write_emitted_abi(abi, selection, output),
-                    (1, _, Some(ranges)) => super::material::write_emitted_operations(ranges, selection, output),
-                    _ => output.append("null"),
-                }
-                return;
-            }
             let s = self.summary();
             if s.has_saved_sources != 0 {
                 let raw = if kind == 0 { s.saved_abi } else { s.saved_ops };
@@ -188,17 +142,13 @@ mod image {
 
     impl Clone for NativeCode {
         fn clone(&self) -> Self {
-            Self {
-                handle: NonNull::new(unsafe { native_code_clone(self.handle.as_ptr()) }).expect("B native_code_clone returned null"),
-                #[cfg(feature = "compiler")]
-                emitted: self.emitted.clone(),
-            }
+            Self(NonNull::new(unsafe { native_code_clone(self.0.as_ptr()) }).expect("B native_code_clone returned null"))
         }
     }
 
     impl Drop for NativeCode {
         fn drop(&mut self) {
-            unsafe { native_code_drop(self.handle.as_ptr()) };
+            unsafe { native_code_drop(self.0.as_ptr()) };
         }
     }
 

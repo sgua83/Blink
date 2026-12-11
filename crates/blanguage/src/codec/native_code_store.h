@@ -124,6 +124,7 @@ extern "C" void native_code_apply_restored(
     NcBytes abi,
     NcBytes ops
 ) on cpu;
+extern "C" void native_code_set_saved_sources(address handle, NcBytes abi, NcBytes ops) on cpu;
 
 extern "C" void native_code_encode_tail_refs(
     address handle,

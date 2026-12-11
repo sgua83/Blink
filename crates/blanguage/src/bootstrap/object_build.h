@@ -52,7 +52,7 @@ extern "C" EmittedObjectBuild object_build_emitted(
     ObjectBuildExtra extra
 ) on cpu;
 
-extern "C" u64 object_build_emit_factory(
+extern "C" void object_build_emit_factory(
     address obj,
     FactoryInfo info,
     BindingBytes image,

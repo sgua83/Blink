@@ -35,11 +35,6 @@ struct AbiInput {
 extern "C" void capture_function_abi(AbiInput input,ArtifactSink sink) on cpu
     requires nonzero(input.event) requires nonzero(input.ir.project) requires nonzero(input.ir.visit)
     requires nonzero(input.ir.raw) requires nonzero(input.span) requires nonzero(sink.append);
-extern "C" void report_function_abi(AbiInput input,AbiSelection selection,ArtifactSink sink) on cpu
-    requires nonzero(input.event)
-    requires nonzero(input.ir.project) requires nonzero(input.ir.visit) requires nonzero(input.ir.raw)
-    requires nonzero(input.ir.ir.inspect) requires nonzero(input.ir.instruction)
-    requires nonzero(sink.append);
 
 extern "C" array<AbiField,9> abi_range_layout(u32 kind) on cpu;
 extern "C" array<AbiField,9> abi_parallel_layout(u32 part) on cpu;

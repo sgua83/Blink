@@ -136,6 +136,31 @@ extern "C" EmittedObjectBuild object_build_from_native_codes(
         req.import_contracts, req.add_defined_symbols, 0
     );
     EmittedObjectBuild built = object_build_emitted(emit_input, identity, extra);
+    if (built.status == EmitObjectStatus::Ready && built.section_count > 0u64) {
+        address obj_layouts = alloc_array(built.section_count, size_of<ObjSectionLayout>());
+        u64 li = 0u64;
+        while (li < built.section_count) {
+            EmittedLayoutInfo info = unsafe_position<EmittedLayoutInfo>(
+                ptr_add(built.section_layouts, li * size_of<EmittedLayoutInfo>())
+            );
+            u32 lkind = info.kind;
+            address lcode = address();
+            if (lkind == 1) {
+                NativeCodeEntry entry = unsafe_position<NativeCodeEntry>(
+                    ptr_add(req.entries, info.source_index * size_of<NativeCodeEntry>())
+                );
+                lcode = native_code_take_layout(entry.code);
+                if (lcode == address()) { lkind = 0; }
+            } else if (lkind > 4) {
+                lkind = 0;
+            }
+            unsafe_position<ObjSectionLayout>(ptr_add(obj_layouts, li * size_of<ObjSectionLayout>())) =
+                ObjSectionLayout(lkind, info.scalar, lcode);
+            li += 1u64;
+        }
+        object_store_set_layouts(built.object, obj_layouts, built.section_count);
+        free_bytes(obj_layouts);
+    }
 
     free_bytes(calls);
     free_bytes(relocs);

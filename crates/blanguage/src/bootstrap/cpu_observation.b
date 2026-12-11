@@ -29,10 +29,8 @@ RangeStatus check_tails(u64 length,u64 function_end,EncodedBytes tails) on cpu {
     return RangeStatus::Ready;
 }
 
-extern "C" RangeStatus capture_cpu_ranges(
-    address handles, u64 count, ArtifactSink sink, address context,
-    cfn<u32, address, u64, address, cfn<void, address, address, u64>> write_emitted
-) on cpu requires nonzero(sink.append) requires nonzero(write_emitted) {
+extern "C" RangeStatus capture_cpu_ranges(address handles, u64 count, ArtifactSink sink) on cpu
+    requires nonzero(sink.append) {
     if(count==0u64){return RangeStatus::NoImages;}
     let header=array<u64,2>(CPU_OBSERVATION_FORMAT,count);
     sink.append(sink.context,address_of(header[0]),16u64);
@@ -62,13 +60,11 @@ extern "C" RangeStatus capture_cpu_ranges(
             ti+=1u64;
         }
         native_code_encode_tail_refs(handle,sink.context,sink.append);
-        if(write_emitted(context,index,sink.context,sink.append)==0){
-            if(s.has_saved_sources!=0){
-                native_code_encode_saved_sources(handle,sink.context,sink.append);
-            }else{
-                let zeros=array<u8,2>(u8(0),u8(0));
-                sink.append(sink.context,address_of(zeros[0]),2u64);
-            }
+        if(s.has_saved_sources!=0){
+            native_code_encode_saved_sources(handle,sink.context,sink.append);
+        }else{
+            let zeros=array<u8,2>(u8(0),u8(0));
+            sink.append(sink.context,address_of(zeros[0]),2u64);
         }
         index+=1u64;
     }

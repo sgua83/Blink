@@ -81,27 +81,6 @@ extern "C" void operation_range_prefix(u64 start,u64 end,bool nested,ArtifactSin
     else{ascii(sink,"false");}
     ascii(sink,",\"origin\":");
 }
-extern "C" void report_original_operations(OperationRanges ranges,OperationSelection selection,OperationHost host,ArtifactSink sink) on cpu
-    requires nonzero(ranges.range)
-    requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw)
-    requires nonzero(host.ir.ir.inspect) requires nonzero(host.ir.instruction)
-    requires nonzero(sink.append) {
-    ascii(sink,"[");
-    u64 at=0u64;
-    bool separated=false;
-    while(at<ranges.count){
-        let range=ranges.range(ranges.context,at);
-        if(selects_operation(range.start,range.end,selection)){
-            if(separated){ascii(sink,",");}
-            separated=true;
-            operation_range_prefix(range.start,range.end,range.nested!=0,sink);
-            write_report(IrValue(range.origin,0u64,0u64,ValueKind::Record,52),IrSink(sink.context,sink.append),host.ir);
-            ascii(sink,"}");
-        }
-        at+=1u64;
-    }
-    ascii(sink,"]");
-}
 
 OperationLayout layout<const N:u32>(read array<OperationColumn,N> fields) on cpu {
     let empty=OperationColumn(OperationNode::Word,Cardinality::One,OperationMember::SourceSite);

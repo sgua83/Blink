@@ -12,9 +12,7 @@ struct RestoreResult {
     RangeStatus status;
 };
 
-extern "C" RangeStatus capture_cpu_ranges(
-    address handles, u64 count, ArtifactSink sink, address context,
-    cfn<u32, address, u64, address, cfn<void, address, address, u64>> write_emitted
-) on cpu requires nonzero(sink.append) requires nonzero(write_emitted);
+extern "C" RangeStatus capture_cpu_ranges(address handles, u64 count, ArtifactSink sink) on cpu
+    requires nonzero(sink.append);
 
 extern "C" RestoreResult restore_cpu_ranges(EncodedBytes bytes, address handles, u64 images) on cpu;

@@ -421,6 +421,16 @@ extern "C" void native_code_apply_restored(
     unsafe_position<NativeCodeStore>(handle).has_saved_sources = 1;
 }
 
+extern "C" void native_code_set_saved_sources(address handle, NcBytes abi, NcBytes ops) on cpu {
+    Rows saved_abi = unsafe_position<NativeCodeStore>(handle).saved_abi;
+    replace_blob_rows(saved_abi, abi);
+    unsafe_position<NativeCodeStore>(handle).saved_abi = saved_abi;
+    Rows saved_ops = unsafe_position<NativeCodeStore>(handle).saved_ops;
+    replace_blob_rows(saved_ops, ops);
+    unsafe_position<NativeCodeStore>(handle).saved_ops = saved_ops;
+    unsafe_position<NativeCodeStore>(handle).has_saved_sources = (abi.length != 0u64 || ops.length != 0u64) ? 1 : 0;
+}
+
 extern "C" void native_code_encode_tail_refs(
     address handle,
     address output,

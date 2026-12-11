@@ -433,16 +433,25 @@ CoffLayoutRanges coff_layout_ranges(CoffLayoutKind kind,EncodedBytes tails,u64 l
     return CoffLayoutRanges(main,CoffMaterialStatus::Ready);
 }
 
-void encode_capture_layout(CoffObservationLayout layout,CoffObservationWriter writer,ArtifactSink output) on cpu
-    requires nonzero(writer.write_emitted) requires nonzero(output.append) {
-    let kind=u32(layout.kind);
+CoffLayoutKind section_layout_kind(CoffSectionLayout row) on cpu {
+    if(row.kind==1&&row.code!=address()){return CoffLayoutKind::Function;}
+    if(row.kind==2){return CoffLayoutKind::Startup;}
+    if(row.kind==3){return CoffLayoutKind::Print;}
+    if(row.kind==4){return CoffLayoutKind::ImportThunk;}
+    if(row.kind==5){return CoffLayoutKind::ResourceFactory;}
+    return CoffLayoutKind::Missing;
+}
+
+void encode_capture_layout(CoffLayoutKind layout_kind,CoffSectionLayout layout,ArtifactSink output) on cpu
+    requires nonzero(output.append) {
+    let kind=u32(layout_kind);
     output.append(output.context,address_of(kind),4u64);
-    if(layout.kind==CoffLayoutKind::Print){
+    if(layout_kind==CoffLayoutKind::Print){
         let scalar=layout.scalar;
         output.append(output.context,address_of(scalar),4u64);
     }
-    if(layout.kind==CoffLayoutKind::Function){
-        NcSummary s=native_code_summary(layout.handle);
+    if(layout_kind==CoffLayoutKind::Function){
+        NcSummary s=native_code_summary(layout.code);
         let count=s.tails.length;
         output.append(output.context,address_of(count),8u64);
         u64 index=0u64;
@@ -454,20 +463,18 @@ void encode_capture_layout(CoffObservationLayout layout,CoffObservationWriter wr
             output.append(output.context,address_of(tail_kind),4u64);
             index+=1u64;
         }
-        native_code_encode_tail_refs(layout.handle,output.context,output.append);
-        if(writer.write_emitted(writer.context,layout.code,output.context,output.append)==0){
-            if(s.has_saved_sources!=0){
-                native_code_encode_saved_sources(layout.handle,output.context,output.append);
-            }else{
-                let zeros=array<u8,2>(u8(0),u8(0));
-                output.append(output.context,address_of(zeros[0]),2u64);
-            }
+        native_code_encode_tail_refs(layout.code,output.context,output.append);
+        if(s.has_saved_sources!=0){
+            native_code_encode_saved_sources(layout.code,output.context,output.append);
+        }else{
+            let zeros=array<u8,2>(u8(0),u8(0));
+            output.append(output.context,address_of(zeros[0]),2u64);
         }
     }
 }
 
-CoffMaterialStatus write_material(read CoffObservationInput input,CoffObservationWriter writer,ArtifactSink output) on cpu
-    requires nonzero(writer.layout) requires nonzero(writer.write_emitted) requires nonzero(output.append) {
+CoffMaterialStatus write_material(read CoffObservationInput input,address layouts,u64 layout_count,ArtifactSink output) on cpu
+    requires nonzero(output.append) {
     u64 count=0u64;
     u64 index=0u64;
     while(index<input.count){
@@ -481,13 +488,16 @@ CoffMaterialStatus write_material(read CoffObservationInput input,CoffObservatio
     while(index<input.count){
         let section=physical_section(input,index);
         if((section.flags&32u64)!=0u64){
-            let layout=writer.layout(writer.context,index);
+            let raw_layout=index<layout_count
+                ? unsafe_position<CoffSectionLayout>(at(layouts,index*size_of<CoffSectionLayout>()))
+                : CoffSectionLayout(0,0,address());
+            let layout_kind=section_layout_kind(raw_layout);
             EncodedBytes tails=EncodedBytes(address(),0u64);
-            if(layout.kind==CoffLayoutKind::Function){
-                NcSummary s=native_code_summary(layout.handle);
+            if(layout_kind==CoffLayoutKind::Function){
+                NcSummary s=native_code_summary(raw_layout.code);
                 tails=EncodedBytes(s.tails.data,s.tails.length);
             }
-            let ranges=coff_layout_ranges(layout.kind,tails,section.length,section.spans);
+            let ranges=coff_layout_ranges(layout_kind,tails,section.length,section.spans);
             if(ranges.status!=CoffMaterialStatus::Ready){return ranges.status;}
             let number=index+1u64;
             output.append(output.context,address_of(number),8u64);
@@ -495,7 +505,7 @@ CoffMaterialStatus write_material(read CoffObservationInput input,CoffObservatio
             let raw=address_of(identity[0]);
             identify(section,input,raw);
             output.append(output.context,raw,32u64);
-            encode_capture_layout(layout,writer,output);
+            encode_capture_layout(layout_kind,raw_layout,output);
         }
         index+=1u64;
     }
@@ -1191,8 +1201,8 @@ CoffReportResult render_report(CoffQueryInput input,CoffQueryRange range,CoffQue
     return outcome(CoffReportStatus::Ready);
 }
 
-CoffReportResult write_plan_material(inout CoffObservationInput input,CoffObservationWriter writer,ArtifactSink output) on cpu
-    requires nonzero(writer.layout) requires nonzero(writer.write_emitted) requires nonzero(output.append) {
+CoffReportResult write_plan_material(inout CoffObservationInput input,address layouts,u64 layout_count,ArtifactSink output) on cpu
+    requires nonzero(output.append) {
     let spans=reserve_pdata(input.pdata_count,false);
     if(input.pdata_count!=0u64&&spans.spans.data==address()){return outcome(CoffReportStatus::Memory);}
     CoffPdataRows rows=spans;
@@ -1201,23 +1211,23 @@ CoffReportResult write_plan_material(inout CoffObservationInput input,CoffObserv
     if(pdata.status==CoffPdataStatus::Ready){
         sort_observation_spans(rows.spans.data,rows.spans.length,true);
         input.spans=rows.spans;
-        let status=write_material(input,writer,output);
+        let status=write_material(input,layouts,layout_count,output);
         result=status==CoffMaterialStatus::Ready ? outcome(CoffReportStatus::Ready) : layout_error(status);
     }
     release_table(rows.spans.data);
     return result;
 }
 
-CoffReportResult capture_observations(address plan,CoffObservationWriter writer,ArtifactSink output) on cpu
-    requires nonzero(writer.layout) requires nonzero(writer.write_emitted) requires nonzero(output.append) {
+CoffReportResult capture_observations(address plan,address layouts,u64 layout_count,ArtifactSink output) on cpu
+    requires nonzero(output.append) {
     CoffObservationInput input=empty_physical();
     if(plan==address()){
-        let status=write_material(input,writer,output);
+        let status=write_material(input,layouts,layout_count,output);
         return status==CoffMaterialStatus::Ready ? outcome(CoffReportStatus::Ready) : layout_error(status);
     }
     input.plan=plan;
     CoffReportResult result=outcome(CoffReportStatus::Memory);
-    if(prepare_plan(input)){result=write_plan_material(input,writer,output);}
+    if(prepare_plan(input)){result=write_plan_material(input,layouts,layout_count,output);}
     release_table(input.zeros);
     release_table(input.names);
     release_table(input.indices);
@@ -1262,13 +1272,12 @@ CoffReportResult query_report(CoffQuerySource source,CoffQueryRange range,CoffQu
     return result;
 }
 
-extern "C" CoffObservationOutput write_coff_observations(address plan,CoffObservationWriter writer) on cpu
-    requires nonzero(writer.layout) requires nonzero(writer.write_emitted) {
+extern "C" CoffObservationOutput write_coff_observations(address plan,address layouts,u64 layout_count) on cpu {
     CoffByteBuffer out=CoffByteBuffer(address(),0u64,0u64);
     CoffByteBuffer diag=CoffByteBuffer(address(),0u64,0u64);
     ArtifactSink out_sink=ArtifactSink(address_of(out),c_function(append_coff_bytes));
     ArtifactSink diag_sink=ArtifactSink(address_of(diag),c_function(append_coff_bytes));
-    let err=report_error(capture_observations(plan,writer,out_sink),diag_sink);
+    let err=report_error(capture_observations(plan,layouts,layout_count,out_sink),diag_sink);
     return CoffObservationOutput(
         finalize_coff_bytes(out,err.issue==CoffReportIssue::Ready),
         finalize_coff_bytes(diag,err.issue==CoffReportIssue::Message),
