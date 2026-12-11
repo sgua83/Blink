@@ -268,15 +268,16 @@ extern "C" void initialize_completion(address slots,u32 status,CompletionHeader 
 }
 
 extern "C" void read_completion(Node layout,usize count,address slots,address registers,address context,
-    CompletionReadHost host,NativeEmitter code) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.indexed)
+    Host ir,cfn<usize,address,u8,u32> indexed,NativeEmitter code) on cpu
+    requires nonzero(ir.inspect) requires nonzero(indexed)
     requires nonzero(code.reg) requires nonzero(code.emit) {
-    let fields=host.ir.inspect(layout).second;
+    let fields=ir.inspect(layout).second;
     usize index=0u64;
     while(index<count) {
-        let word=wait_word(fields,index,host.ir);
+        let word=wait_word(fields,index,ir);
         usize reg=0u64;
         if(slots==address()){
-            reg=host.indexed(context,word.scalar,word.offset);
+            reg=indexed(context,word.scalar,word.offset);
         }else{
             reg=code.reg(code.context,word.scalar);
             write_local(code.output,OP_LOAD_LOCAL,reg,unsafe_position<usize>(component_slot(slots,COMPLETION_HEADER_WORDS+index)));

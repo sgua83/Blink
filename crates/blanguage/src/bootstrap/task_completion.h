@@ -23,15 +23,11 @@ struct Code {
  cfn<void,address,address> take;
  cfn<usize,address,address> swap;
 };
-struct ReleaseHost {
- Host ir;
- cfn<usize,address,Packet,u8,u32> load;
- cfn<void,address,usize> initialize_guards;
- cfn<void,address,usize,usize> guard;
-};
 enum Need:u32 { Value=0; Dataset=1; Complete=2; };
 struct Release { address type; u32 offset; Need need; };
-extern "C" Release resume_release(inout Cursor cursor,Completion completion,address context,ReleaseHost host,Code code) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(code.swap) requires nonzero(code.take)
+extern "C" Release resume_release(inout Cursor cursor,Completion completion,address context,
+ Host ir,cfn<usize,address,Packet,u8,u32> load,
+ cfn<void,address,usize> initialize_guards,cfn<void,address,usize,usize> guard,Code code) on cpu
+ requires nonzero(ir.inspect) requires nonzero(code.swap) requires nonzero(code.take)
  requires nonzero(code.ir.reg) requires nonzero(code.ir.emit)
- requires nonzero(host.load) requires nonzero(host.initialize_guards) requires nonzero(host.guard);
+ requires nonzero(load) requires nonzero(initialize_guards) requires nonzero(guard);

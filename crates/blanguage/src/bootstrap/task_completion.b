@@ -37,10 +37,12 @@ void close_group(Group group,usize condition,u32 skip_empty,Code code) on cpu
  }
 }
 
-extern "C" Release resume_release(inout Cursor cursor,Completion completion,address context,ReleaseHost host,Code code) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(code.swap) requires nonzero(code.take)
+extern "C" Release resume_release(inout Cursor cursor,Completion completion,address context,
+ Host ir,cfn<usize,address,Packet,u8,u32> load,
+ cfn<void,address,usize> initialize_guards,cfn<void,address,usize,usize> guard,Code code) on cpu
+ requires nonzero(ir.inspect) requires nonzero(code.swap) requires nonzero(code.take)
  requires nonzero(code.ir.reg) requires nonzero(code.ir.emit)
- requires nonzero(host.load) requires nonzero(host.initialize_guards) requires nonzero(host.guard) {
+ requires nonzero(load) requires nonzero(initialize_guards) requires nonzero(guard) {
  let outputs=completion.outputs;
  let boolean=u8(u32(BuiltinScalar::Bool));
  while(true){
@@ -66,8 +68,8 @@ extern "C" Release resume_release(inout Cursor cursor,Completion completion,addr
    }else{
     let position=output_at(outputs,cursor.index);
     let scalar=u8(u32(BuiltinScalar::U32));
-    cursor.words[0]=host.load(context,Packet::Input,scalar,position.packet);
-    cursor.words[1]=host.load(context,Packet::Input,scalar,position.packet+u32(size_of<u32>()));
+    cursor.words[0]=load(context,Packet::Input,scalar,position.packet);
+    cursor.words[1]=load(context,Packet::Input,scalar,position.packet+u32(size_of<u32>()));
     if(position.guard==address()){
      cursor.phase=Phase::AfterPosition;
      return Release(position.type.data,0,Need::Value);
@@ -86,7 +88,7 @@ extern "C" Release resume_release(inout Cursor cursor,Completion completion,addr
     let output=output_at(outputs,cursor.index);
     let ty=unsafe_position<address>(node_at(output.owner_types,cursor.owner,0).data);
     let offset=unsafe_position<u32>(node_at(output.owner_offsets,cursor.owner,0).data);
-    cursor.owner_test=host.load(context,Packet::Output,boolean,marker_word(output.base,cursor.owner));
+    cursor.owner_test=load(context,Packet::Output,boolean,marker_word(output.base,cursor.owner));
     code.swap(code.ir.context,code.owner);
     cursor.phase=Phase::AfterOwner;
     return Release(ty,offset,Need::Value);
@@ -106,20 +108,20 @@ extern "C" Release resume_release(inout Cursor cursor,Completion completion,addr
    }
    let dataset=output_at(outputs,cursor.index);
    if(dataset.writes!=0){code.swap(code.ir.context,code.completed);}
-   let layout=host.ir.inspect(dataset.layout);
+   let layout=ir.inspect(dataset.layout);
    u32 part=0;
    while(part<4){
-    let component=host.ir.inspect(node_at(layout.second,u64(part),N_COMPONENT));
-    cursor.words[part]=host.load(context,Packet::Input,u8(component.c),dataset.packet+u32(component.a));
+    let component=ir.inspect(node_at(layout.second,u64(part),N_COMPONENT));
+    cursor.words[part]=load(context,Packet::Input,u8(component.c),dataset.packet+u32(component.a));
     part+=1;
    }
-   let fields=host.ir.inspect(dataset.type).second;
-   host.initialize_guards(context,fields.count);
+   let fields=ir.inspect(dataset.type).second;
+   initialize_guards(context,fields.count);
    usize index=0u64;
    while(index<dataset.owner_offsets.count){
     let offset=unsafe_position<u32>(node_at(dataset.owner_offsets,index,0).data);
-    let reg=host.load(context,Packet::Output,boolean,marker_word(dataset.base,index));
-    host.guard(context,ownership_component(fields,offset,host.ir),reg);
+    let reg=load(context,Packet::Output,boolean,marker_word(dataset.base,index));
+    guard(context,ownership_component(fields,offset,ir),reg);
     index+=1u64;
    }
    cursor.phase=dataset.writes!=0 ? Phase::CloseDataset : Phase::AfterDataset;

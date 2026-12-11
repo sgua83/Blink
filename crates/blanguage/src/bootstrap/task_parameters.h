@@ -54,12 +54,9 @@ extern "C" usize completion_return_index(usize result_count,address components,
 struct CompletionHeader { u32 size; u32 payload; };
 extern "C" void initialize_completion(address slots,u32 status,CompletionHeader header,NativeEmitter code) on cpu
     requires nonzero(code.reg) requires nonzero(code.emit);
-struct CompletionReadHost {
-    Host ir;
-    cfn<usize,address,u8,u32> indexed;
-};
 extern "C" void read_completion(Node layout,usize count,address slots,address registers,address context,
-    CompletionReadHost host,NativeEmitter code) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.indexed)
+    Host ir,cfn<usize,address,u8,u32> indexed,NativeEmitter code) on cpu
+    requires nonzero(ir.inspect) requires nonzero(indexed)
     requires nonzero(code.reg) requires nonzero(code.emit);
 
 enum PacketFieldMode:u32 { Value=0; Read=1; OwnedPosition=2; ReadDataset=3; WriteDataset=4; InOutDataset=5; };
