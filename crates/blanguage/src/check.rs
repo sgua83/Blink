@@ -11523,19 +11523,20 @@ mod array {
         #[link_name = "bootstrap.operator_types_dataset::project_component_selection"]
         fn project_component_selection(components: PlaceComponents, context: *mut c_void,
             emit: unsafe extern "C" fn(*mut c_void, usize));
+        #[link_name = "bootstrap.operator_types_dataset::project_component_bytes"]
+        fn project_component_bytes(source: *const c_void, stride: usize, components: PlaceComponents, output: *mut c_void);
     }
 
     fn project_words<T: Copy>(words: &[T], components: &[usize]) -> Vec<T> {
-        struct Projection<'a, T> { words: &'a [T], output: Vec<T> }
-        unsafe extern "C" fn append<T: Copy>(context: *mut c_void, component: usize) {
-            let projection = unsafe { &mut *context.cast::<Projection<'_, T>>() };
-            projection.output.push(projection.words[component]);
-        }
-        let mut projection = Projection { words, output: Vec::with_capacity(components.len()) };
+        let mut output: Vec<T> = Vec::with_capacity(components.len());
         unsafe {
-            project_component_selection(PlaceComponents::new(components), std::ptr::from_mut(&mut projection).cast(), append::<T>);
+            project_component_bytes(
+                words.as_ptr().cast(), std::mem::size_of::<T>(),
+                PlaceComponents::new(components), output.as_mut_ptr().cast(),
+            );
+            output.set_len(components.len());
         }
-        projection.output
+        output
     }
 
     pub(super) fn project_slots(slots: &[usize], components: &[usize]) -> Vec<usize> {
@@ -11582,37 +11583,11 @@ mod array {
         pub(super) fn project_components(
             &self, ty: Ty, components: &[usize], root: Option<&[usize]>,
         ) -> (Value, Option<Vec<usize>>) {
-            struct Projection<'a> {
-                value: &'a Value,
-                source_root: Option<&'a [usize]>,
-                regs: Vec<Reg>,
-                constant: Option<Vec<u64>>,
-                root: Option<Vec<usize>>,
-            }
-            unsafe extern "C" fn append(context: *mut c_void, component: usize) {
-                let projection = unsafe { &mut *context.cast::<Projection<'_>>() };
-                projection.regs.push(projection.value.regs[component]);
-                if let Some((source, output)) = projection.value.constant.as_ref().zip(projection.constant.as_mut()) {
-                    output.push(source[component]);
-                }
-                if let Some((source, output)) = projection.source_root.zip(projection.root.as_mut()) {
-                    output.push(source[component]);
-                }
-            }
-            let count = components.len();
-            let mut projection = Projection {
-                value: self,
-                source_root: root,
-                regs: Vec::with_capacity(count),
-                constant: self.constant.as_ref().map(|_| Vec::with_capacity(count)),
-                root: root.map(|_| Vec::with_capacity(count)),
-            };
-            unsafe {
-                project_component_selection(PlaceComponents::new(components), std::ptr::from_mut(&mut projection).cast(), append);
-            }
-            let value = Value { ty, regs: projection.regs, proof: self.projected_proof(components),
-                uniform: self.uniform, literal: false, constant: projection.constant };
-            (value, projection.root)
+            let regs = project_words(&self.regs, components);
+            let constant = self.constant.as_ref().map(|values| project_words(values, components));
+            let root = root.map(|values| project_words(values, components));
+            let value = Value { ty, regs, proof: self.projected_proof(components), uniform: self.uniform, literal: false, constant };
+            (value, root)
         }
     }
 
@@ -11792,6 +11767,8 @@ mod array {
         array: u32,
         value_uniform: u32,
         index_uniform: u32,
+        constant_present: u32,
+        constant_value: u32,
     }
 
     #[repr(C)]
@@ -11802,9 +11779,6 @@ mod array {
         valid: u32,
         uniform: u32,
     }
-
-    #[repr(C)]
-    struct FixedIndexValue { present: u32, value: u32 }
 
     struct FixedIndexCheck<'a, 'w> {
         builder: &'a mut Builder<'w>,
@@ -11819,8 +11793,7 @@ mod array {
         #[link_name = "bootstrap.operator_types_dataset::plan_fixed_index"]
         fn plan_fixed_index(shape: FixedIndexShape, context: *mut c_void,
             in_bounds: unsafe extern "C" fn(*const c_void) -> u32,
-            observe: unsafe extern "C" fn(*mut c_void),
-            constant: unsafe extern "C" fn(*const c_void) -> FixedIndexValue) -> FixedProjection;
+            observe: unsafe extern "C" fn(*mut c_void)) -> FixedProjection;
     }
 
     unsafe extern "C" fn fixed_index_bounds(context: *const c_void) -> u32 {
@@ -11833,14 +11806,6 @@ mod array {
         state.builder.observe_bounds(state.index);
     }
 
-    unsafe extern "C" fn fixed_index_constant(context: *const c_void) -> FixedIndexValue {
-        let state = unsafe { &*context.cast::<FixedIndexCheck<'_, '_>>() };
-        match &state.index.constant {
-            Some(bits) => FixedIndexValue { present: 1, value: bits[0] as u32 },
-            None => FixedIndexValue { present: 0, value: 0 },
-        }
-    }
-
     #[repr(C)]
     struct FixedArrayAddress {
         element_size: u32,
@@ -11848,72 +11813,35 @@ mod array {
         first_word: u32,
         nested: u32,
         parent_offset: Reg,
-        component_count: usize,
     }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.operator_types_dataset::fixed_array_address"]
-        fn fixed_array_address(layout: FixedArrayAddress, context: *mut c_void,
-            scale_index: unsafe extern "C" fn(*mut c_void, u32) -> Reg,
-            add_offset: unsafe extern "C" fn(*mut c_void, Reg, Reg) -> Reg,
-            component_offset: unsafe extern "C" fn(*mut c_void, usize) -> u32,
-            append_word: unsafe extern "C" fn(*mut c_void, u32)) -> Reg;
+        fn fixed_array_address(
+            layout: FixedArrayAddress, code: NativeEmitter, components: ir::dataflow::Span,
+            words: *mut u32, index: *const Value,
+            scale_index: unsafe extern "C" fn(*mut c_void, *const Value, u32) -> Reg,
+        ) -> Reg;
+
+        #[link_name = "bootstrap.operator_types_dataset::local_vector_words"]
+        fn local_vector_words(slots: *mut usize, count: usize, start: usize, words: *mut u32, component_words: ir::dataflow::Span);
+
+        #[link_name = "bootstrap.operator_types_dataset::join_vector_offset"]
+        fn join_vector_offset(nested: u32, parent: Reg, relative: Reg, code: NativeEmitter) -> Reg;
     }
 
-    struct FixedArrayEmission<'a, 'w> {
-        builder: &'a mut Builder<'w>,
-        index: &'a Value,
-        components: &'a [(Scalar, u32)],
-        words: Vec<u32>,
-    }
-
-    unsafe extern "C" fn array_scale_index(context: *mut c_void, stride: u32) -> Reg {
-        let state = unsafe { &mut *context.cast::<FixedArrayEmission<'_, '_>>() };
-        let factor = state.builder.constant(Scalar::U32, Bits::from(stride));
-        state.builder.lower_numeric_binary(
-            "*", Ty::scalar(Scalar::U32), state.index, &factor, Scalar::U32,
+    unsafe extern "C" fn array_scale_index(context: *mut c_void, index: *const Value, stride: u32) -> Reg {
+        let builder = unsafe { &mut *context.cast::<Builder<'_>>() };
+        let factor = builder.constant(Scalar::U32, Bits::from(stride));
+        builder.lower_numeric_binary(
+            "*", Ty::scalar(Scalar::U32), unsafe { &*index }, &factor, Scalar::U32,
             false, Some(BinaryOp::IMul), false, None, None,
         ).regs[0]
     }
 
-    unsafe extern "C" fn array_add_offset(context: *mut c_void, parent: Reg, relative: Reg) -> Reg {
-        let state = unsafe { &mut *context.cast::<FixedArrayEmission<'_, '_>>() };
-        emit_index_add(state.builder, parent, relative)
-    }
-
-    unsafe extern "C" fn array_component_offset(context: *mut c_void, component: usize) -> u32 {
-        let state = unsafe { &*context.cast::<FixedArrayEmission<'_, '_>>() };
-        state.components[component].1
-    }
-
-    unsafe extern "C" fn array_append_word(context: *mut c_void, word: u32) {
-        let state = unsafe { &mut *context.cast::<FixedArrayEmission<'_, '_>>() };
-        state.words.push(word);
-    }
-
-    unsafe extern "C" {
-        #[link_name = "bootstrap.operator_types_dataset::local_vector_words"]
-        fn local_vector_words(slots: *mut usize, count: usize, start: usize, words: *mut u32,
-            context: *const c_void, component_word: unsafe extern "C" fn(*const c_void, usize) -> u32);
-
-        #[link_name = "bootstrap.operator_types_dataset::join_vector_offset"]
-        fn join_vector_offset(nested: u32, parent: Reg, relative: Reg, context: *mut c_void,
-            add: unsafe extern "C" fn(*mut c_void, Reg, Reg) -> Reg) -> Reg;
-    }
-
-    unsafe extern "C" fn local_component_word(context: *const c_void, component: usize) -> u32 {
-        unsafe { (&*context.cast::<Ty>()).components[component].1 }
-    }
-
-    fn emit_index_add(builder: &mut Builder<'_>, base: Reg, relative: Reg) -> Reg {
-        let dst = builder.reg(Scalar::U32);
-        builder.emit(InstKind::Binary { dst, op: BinaryOp::IAdd, a: base, b: relative });
-        dst
-    }
-
-    unsafe extern "C" fn indexed_add(context: *mut c_void, base: Reg, relative: Reg) -> Reg {
-        emit_index_add(unsafe { &mut *context.cast::<Builder<'_>>() }, base, relative)
-    }
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum ComponentChoiceKind { Values, Offsets, Addresses }
 
     #[repr(C)]
     struct ComponentChoice { key: u32, registers: [Reg; 2] }
@@ -11921,83 +11849,12 @@ mod array {
     #[repr(C)]
     struct SelectedComponents { registers: [Reg; 2] }
 
-    #[repr(C)]
-    struct ComponentEmitter {
-        context: *mut c_void,
-        choice: unsafe extern "C" fn(*mut c_void, usize) -> ComponentChoice,
-        equal: unsafe extern "C" fn(*mut c_void, Reg, u32) -> Reg,
-        select: unsafe extern "C" fn(*mut c_void, Reg, Reg, Reg) -> Reg,
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.operator_types_dataset::select_indexed_components"]
-        fn select_indexed_components(index: Reg, count: usize, paired: u32, emitter: ComponentEmitter) -> SelectedComponents;
-    }
-
-    enum ComponentChoices<'a> {
-        Values(Scalar, &'a [Reg]),
-        Offsets(&'a [u32]),
-        Addresses(&'a [u32], &'a BTreeMap<u32, [Reg; 2]>),
-    }
-
-    struct ComponentSelection<'a, 'w> {
-        builder: &'a mut Builder<'w>,
-        choices: ComponentChoices<'a>,
-        scalar: Scalar,
-    }
-
-    impl ComponentChoices<'_> {
-        fn select(self, builder: &mut Builder<'_>, index: Reg) -> [Reg; 2] {
-            let (scalar, count, paired) = match self {
-                Self::Values(scalar, values) => (scalar, values.len(), 0),
-                Self::Offsets(words) => (Scalar::U32, words.len(), 0),
-                Self::Addresses(words, _) => (Scalar::U32, words.len(), 1),
-            };
-            let mut state = ComponentSelection { builder, choices: self, scalar };
-            unsafe { select_indexed_components(index, count, paired, state.emitter()) }.registers
-        }
-    }
-
-    impl ComponentSelection<'_, '_> {
-        fn emitter(&mut self) -> ComponentEmitter {
-            ComponentEmitter {
-                context: std::ptr::from_mut(self).cast(),
-                choice: component_choice, equal: component_equal, select: component_select,
-            }
-        }
-    }
-
-    unsafe extern "C" fn component_choice(context: *mut c_void, ordinal: usize) -> ComponentChoice {
-        let state = unsafe { &mut *context.cast::<ComponentSelection<'_, '_>>() };
-        match state.choices {
-            ComponentChoices::Values(_, values) => ComponentChoice { key: ordinal as u32, registers: [values[ordinal], 0] },
-            ComponentChoices::Offsets(words) => {
-                let word = state.builder.constant(Scalar::U32, Bits::from(words[ordinal])).regs[0];
-                ComponentChoice { key: ordinal as u32, registers: [word, 0] }
-            }
-            ComponentChoices::Addresses(words, addresses) => {
-                let key = words[ordinal];
-                ComponentChoice { key, registers: addresses[&key] }
-            }
-        }
-    }
-
-    unsafe extern "C" fn component_equal(context: *mut c_void, index: Reg, key: u32) -> Reg {
-        let state = unsafe { &mut *context.cast::<ComponentSelection<'_, '_>>() };
-        let b = &mut *state.builder;
-        let number = b.constant(Scalar::U32, Bits::from(key)).regs[0];
-        let dst = b.reg(Scalar::Bool);
-        b.emit(InstKind::Binary {
-            dst, op: BinaryOp::Compare(ir::Comparison::Equal), a: index, b: number,
-        });
-        dst
-    }
-
-    unsafe extern "C" fn component_select(context: *mut c_void, condition: Reg, a: Reg, b: Reg) -> Reg {
-        let state = unsafe { &mut *context.cast::<ComponentSelection<'_, '_>>() };
-        let dst = state.builder.reg(state.scalar);
-        state.builder.emit(InstKind::Select { dst, condition, a, b });
-        dst
+        fn select_indexed_components(
+            code: NativeEmitter, scalar: Scalar, index: Reg,
+            kind: ComponentChoiceKind, data: *const c_void, count: usize,
+        ) -> SelectedComponents;
     }
 
 
@@ -12072,28 +11929,18 @@ mod array {
 
     unsafe extern "C" {
         #[link_name = "bootstrap.operator_types_dataset::select_indexed_reference"]
-        fn select_indexed_reference(index: Reg, byte: u32, count: usize, components: ComponentEmitter,
-            constant_word: unsafe extern "C" fn(*mut c_void, u32) -> Reg,
-            add: unsafe extern "C" fn(*mut c_void, Reg, Reg) -> Reg) -> IndexedReference;
+        fn select_indexed_reference(
+            code: NativeEmitter, index: Reg, byte: u32, choices: *const ComponentChoice, count: usize,
+        ) -> IndexedReference;
 
         #[link_name = "bootstrap.operator_types_dataset::indexed_local_byte"]
-        fn local_byte(first_slot: usize, storage_start: usize, byte: u32,
-            layout: *const c_void, component_word: unsafe extern "C" fn(*const c_void, usize) -> u32) -> u32;
-    }
-
-    unsafe extern "C" fn indexed_reference_add(context: *mut c_void, base: Reg, relative: Reg) -> Reg {
-        let state = unsafe { &mut *context.cast::<ComponentSelection<'_, '_>>() };
-        emit_index_add(state.builder, base, relative)
-    }
-
-    unsafe extern "C" fn indexed_reference_constant(context: *mut c_void, word: u32) -> Reg {
-        let state = unsafe { &mut *context.cast::<ComponentSelection<'_, '_>>() };
-        state.builder.constant(Scalar::U32, Bits::from(word)).regs[0]
+        fn local_byte(first_slot: usize, storage_start: usize, byte: u32, component_words: ir::dataflow::Span) -> u32;
     }
 
     pub(super) fn indexed_local_byte(base: &Place, locals: &BTreeMap<usize, Ty>, byte: u32) -> u32 {
         let (Place::Local(_, slots, storage) | Place::ReadOnlyLocal(_, slots, storage, _)) = base else { unreachable!() };
-        unsafe { local_byte(slots[0], storage.start, byte, std::ptr::from_ref(&locals[&storage.end]).cast(), local_component_word) }
+        let words = ir::dataflow::Span::field(&locals[&storage.end].components, |component| &component.1);
+        unsafe { local_byte(slots[0], storage.start, byte, words) }
     }
 
     impl Builder<'_> {
@@ -12195,8 +12042,13 @@ mod array {
                 }
                 FixedProjectionKind::Vector => {
                     let proof = bounds::Proof::capture(&value);
-                    let [reg, _] = ComponentChoices::Values(ty.components[0].0, &value.regs)
-                        .select(self, index.regs[0]);
+                    let mut scratch = std::mem::MaybeUninit::uninit();
+                    let [reg, _] = unsafe {
+                        select_indexed_components(
+                            NativeEmitter::new(self, scratch.as_mut_ptr()), ty.components[0].0, index.regs[0],
+                            ComponentChoiceKind::Values, value.regs.as_ptr().cast(), value.regs.len(),
+                        )
+                    }.registers;
                     let selected = ownership::ApplicationIndex::of(&index);
                     let proof = self.array_value_proof(&proof, &value.ty, &ty, count, selected, &[reg]);
                     let constant = proof.known_value(&ty);
@@ -12224,15 +12076,19 @@ mod array {
                 FixedIndexBase::Place(place) => (place.ty(), true, false),
             };
             let (element, count) = ty.indexed_element().unwrap();
+            let (constant_present, constant_value) = match &index.constant {
+                Some(bits) => (1, bits[0] as u32),
+                None => (0, 0),
+            };
             let shape = FixedIndexShape {
                 width: element.components.len(), place: u32::from(place), array: u32::from(ty.array.is_some()),
                 value_uniform: u32::from(uniform), index_uniform: u32::from(index.uniform),
+                constant_present, constant_value,
             };
             self.require_same(&Ty::scalar(Scalar::U32), &index.ty, span)?;
             let mut state = FixedIndexCheck { builder: self, index, count };
             let projection = unsafe {
-                plan_fixed_index(shape, std::ptr::from_mut(&mut state).cast(),
-                    fixed_index_bounds, fixed_index_observe, fixed_index_constant)
+                plan_fixed_index(shape, std::ptr::from_mut(&mut state).cast(), fixed_index_bounds, fixed_index_observe)
             };
             if projection.valid != 0 { Ok((element, count, projection)) }
             else { self.body_fail(span, 0, if place { 56 } else { 57 }, "") }
@@ -12277,17 +12133,18 @@ mod array {
                 first_word,
                 nested: u32::from(parent.is_some()),
                 parent_offset: parent.unwrap_or(0),
-                component_count,
             };
-            let mut state = FixedArrayEmission {
-                builder: self, index, components: &element.components,
-                words: Vec::with_capacity(component_count),
-            };
+            let mut words = Vec::with_capacity(component_count);
+            let mut scratch = std::mem::MaybeUninit::uninit();
+            let components = ir::dataflow::Span::field(&element.components, |component| &component.1);
             let offset = unsafe {
-                fixed_array_address(layout, std::ptr::from_mut(&mut state).cast(),
-                    array_scale_index, array_add_offset, array_component_offset, array_append_word)
+                let offset = fixed_array_address(
+                    layout, NativeEmitter::new(self, scratch.as_mut_ptr()), components,
+                    words.as_mut_ptr(), index, array_scale_index,
+                );
+                words.set_len(component_count);
+                offset
             };
-            let words = state.words;
             Place::Indexed {
                 ty: element,
                 initialization,
@@ -12307,9 +12164,9 @@ mod array {
                         let count = slots.len();
                         let mut offsets = Vec::with_capacity(count);
                         // The B pass fills each logical word and reorders the original physical slots.
+                        let component_words = ir::dataflow::Span::field(&layout.components, |component| &component.1);
                         unsafe {
-                            local_vector_words(slots.as_mut_ptr(), count, storage.start, offsets.as_mut_ptr(),
-                                std::ptr::from_ref(layout).cast(), local_component_word);
+                            local_vector_words(slots.as_mut_ptr(), count, storage.start, offsets.as_mut_ptr(), component_words);
                             offsets.set_len(count);
                         }
                         Cow::Owned(offsets)
@@ -12319,15 +12176,24 @@ mod array {
                     | Place::TileElement { words, .. } | Place::Indexed { words, .. } => Cow::Borrowed(words),
                     Place::AtomicParameter(ty) => Cow::Owned(ty.components.iter().map(|(_, offset)| *offset).collect()),
                 };
-                ComponentChoices::Offsets(&offsets).select(self, index.regs[0])
+                let mut scratch = std::mem::MaybeUninit::uninit();
+                unsafe {
+                    select_indexed_components(
+                        NativeEmitter::new(self, scratch.as_mut_ptr()), Scalar::U32, index.regs[0],
+                        ComponentChoiceKind::Offsets, offsets.as_ptr().cast(), offsets.len(),
+                    )
+                }.registers
             };
             let (base, parent) = match place {
                 Place::Indexed { base, offset, .. } => (base, Some(offset)),
                 base => (Box::new(base), None),
             };
+            let mut scratch = std::mem::MaybeUninit::uninit();
             let offset = unsafe {
-                join_vector_offset(u32::from(parent.is_some()), parent.unwrap_or(0), relative,
-                    std::ptr::from_mut(self).cast(), indexed_add)
+                join_vector_offset(
+                    u32::from(parent.is_some()), parent.unwrap_or(0), relative,
+                    NativeEmitter::new(self, scratch.as_mut_ptr()),
+                )
             };
             Place::Indexed { ty, initialization, locations, base, offset, words: vec![0] }
         }
@@ -12356,12 +12222,15 @@ mod array {
                         address: *address, index: self.constant(Scalar::U32, 0).regs[0], stride: 0, aliases: borrow.aliases(&|_| true),
                     },
                     ReferenceAddress::Components(addresses) => {
-                        let mut state = ComponentSelection { builder: self,
-                            choices: ComponentChoices::Addresses(words, addresses), scalar: Scalar::U32 };
-                        let components = state.emitter();
+                        let choices: Vec<ComponentChoice> = words.iter()
+                            .map(|&key| ComponentChoice { key, registers: addresses[&key] })
+                            .collect();
+                        let mut scratch = std::mem::MaybeUninit::uninit();
                         let selected = unsafe {
-                            select_indexed_reference(offset, word, words.len(), components,
-                                indexed_reference_constant, indexed_reference_add)
+                            select_indexed_reference(
+                                NativeEmitter::new(self, scratch.as_mut_ptr()), offset, word,
+                                choices.as_ptr(), choices.len(),
+                            )
                         };
                         return Ok((IndexedSource::View { address: selected.registers,
                             index: selected.zero, stride: ElementStride::Constant(0) }, selected.zero, 0));

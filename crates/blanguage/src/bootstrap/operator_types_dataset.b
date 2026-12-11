@@ -5,36 +5,50 @@ import codec.type_layout;
 extern "C" u32 fixed_index_holds_base(u32 value_borrows,u32 application_element) on cpu {
     return u32(value_borrows != 0 || application_element != 0);
 }
+u32 span_u32(Span values, usize index) on cpu {
+    return unsafe_position<u32>(unsafe_address(address_bits(values.data) + index * values.stride));
+}
+usize emit_add_u32(NativeEmitter code, usize left, usize right) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    usize dst = code.reg(code.context, NATIVE_U32);
+    write_binary(code.output, dst, NATIVE_ADD, u8(0), left, right);
+    code.emit(code.context, code.output);
+    return dst;
+}
+usize emit_select_scalar(NativeEmitter code, u8 scalar, usize condition, usize yes, usize no) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    usize dst = code.reg(code.context, scalar);
+    write_select(code.output, dst, condition, yes, no);
+    code.emit(code.context, code.output);
+    return dst;
+}
 extern "C" FixedProjection plan_fixed_index(FixedIndexShape shape, address context,
-    cfn<u32,address> ensures memory(read) in_bounds, cfn<void,address> observe,
-    cfn<FixedIndexValue,address> ensures memory(read) constant) on cpu
-    requires nonzero(in_bounds) requires nonzero(observe) requires nonzero(constant) {
+    cfn<u32,address> ensures memory(read) in_bounds, cfn<void,address> observe) on cpu
+    requires nonzero(in_bounds) requires nonzero(observe) {
     if (in_bounds(context) == 0) {
         return FixedProjection(0u64, 0u64, FixedProjectionKind::Components, 0, 0);
     }
     if (shape.place != 0) { observe(context); }
-    let known = constant(context);
-    if (known.present != 0) {
-        usize first = u64(known.value) * shape.width;
+    if (shape.constant_present != 0) {
+        usize first = u64(shape.constant_value) * shape.width;
         return FixedProjection(first, first + shape.width, FixedProjectionKind::Components, 1, shape.value_uniform);
     }
     FixedProjectionKind kind = shape.array != 0 ? FixedProjectionKind::Array : FixedProjectionKind::Vector;
     return FixedProjection(0u64, 0u64, kind, 1, shape.value_uniform & shape.index_uniform);
 }
-extern "C" usize fixed_array_address(FixedArrayAddress layout, address context,
-    cfn<usize,address,u32> scale_index, cfn<usize,address,usize,usize> add_offset,
-    cfn<u32,address,usize> component_offset, cfn<void,address,u32> append_word) on cpu
-    requires nonzero(layout.alignment) requires nonzero(scale_index) requires nonzero(add_offset)
-    requires nonzero(component_offset) requires nonzero(append_word) {
+extern "C" usize fixed_array_address(FixedArrayAddress layout, NativeEmitter code, Span components, address words,
+    address index, cfn<usize,address,address,u32> scale_index) on cpu
+    requires nonzero(layout.alignment) requires nonzero(code.reg) requires nonzero(code.emit)
+    requires nonzero(scale_index) {
     let stride = fixed_array(layout.element_size, layout.alignment, 1).stride;
-    usize offset = scale_index(context, u32(stride));
+    usize offset = scale_index(code.context, index, u32(stride));
     if (layout.nested != 0) {
-        offset = add_offset(context, layout.parent_offset, offset);
+        offset = emit_add_u32(code, layout.parent_offset, offset);
     }
     usize component = 0u64;
-    while (component < layout.component_count) {
-        let relative_word = component_offset(context, component);
-        append_word(context, layout.first_word + relative_word);
+    while (component < components.count) {
+        unsafe_position<u32>(unsafe_address(address_bits(words) + component * size_of<u32>())) =
+            layout.first_word + span_u32(components, component);
         component += 1u64;
     }
     return offset;
@@ -45,14 +59,12 @@ address local_vector_slot(address base, usize index) on cpu {
 address local_vector_word(address base, usize index) on cpu {
     return unsafe_address(address_bits(base) + index * size_of<u32>());
 }
-extern "C" void local_vector_words(address slots, usize count, usize start, address words,
-    address context, cfn<u32,address,usize> ensures memory(read) component_word) on cpu
-    requires nonzero(component_word) {
+extern "C" void local_vector_words(address slots, usize count, usize start, address words, Span component_words) on cpu {
     u32 first = 0xffffffff;
     usize i = 0u64;
     while (i < count) {
         usize slot = unsafe_position<usize>(local_vector_slot(slots, i));
-        u32 word = component_word(context, slot - start);
+        u32 word = span_u32(component_words, slot - start);
         unsafe_position<u32>(local_vector_word(words, i)) = word;
         first = min(first, word);
         i += 1u64;
@@ -75,44 +87,55 @@ extern "C" void local_vector_words(address slots, usize count, usize start, addr
         i += 1u64;
     }
 }
-extern "C" usize join_vector_offset(u32 nested, usize parent, usize relative,
-    address context,cfn<usize,address,usize,usize> add) on cpu requires nonzero(add) {
-    return nested == 0 ? relative : add(context, parent, relative);
+extern "C" usize join_vector_offset(u32 nested, usize parent, usize relative, NativeEmitter code) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    return nested == 0 ? relative : emit_add_u32(code, parent, relative);
 }
-extern "C" SelectedComponents select_indexed_components(
-    usize index, usize count, u32 paired, ComponentEmitter emitter
-) on cpu requires nonzero(emitter.choice) requires nonzero(emitter.equal) requires nonzero(emitter.select) {
-    ComponentChoice first = emitter.choice(emitter.context, 0u64);
+ComponentChoice read_component_choice(NativeEmitter code, ComponentChoiceKind kind, address data, usize ordinal) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    if (kind == ComponentChoiceKind::Values) {
+        usize reg = unsafe_position<usize>(unsafe_address(address_bits(data) + ordinal * size_of<usize>()));
+        return ComponentChoice(u32(ordinal), array<usize,2>(reg, 0u64));
+    }
+    if (kind == ComponentChoiceKind::Offsets) {
+        u32 word = unsafe_position<u32>(unsafe_address(address_bits(data) + ordinal * size_of<u32>()));
+        return ComponentChoice(u32(ordinal), array<usize,2>(emit_constant(code, NATIVE_U32, u64(word)), 0u64));
+    }
+    return unsafe_position<ComponentChoice>(unsafe_address(address_bits(data) + ordinal * size_of<ComponentChoice>()));
+}
+extern "C" SelectedComponents select_indexed_components(NativeEmitter code, u8 scalar, usize index,
+    ComponentChoiceKind kind, address data, usize count) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    ComponentChoice first = read_component_choice(code, kind, data, 0u64);
     SelectedComponents selected = SelectedComponents(first.registers);
+    bool paired = kind == ComponentChoiceKind::Addresses;
     usize ordinal = 1u64;
     while (ordinal < count) {
-        ComponentChoice item = emitter.choice(emitter.context, ordinal);
-        let test = emitter.equal(emitter.context, index, item.key);
-        selected.registers[0] = emitter.select(emitter.context, test, item.registers[0], selected.registers[0]);
-        if (paired != 0) {
-            selected.registers[1] = emitter.select(emitter.context, test, item.registers[1], selected.registers[1]);
+        ComponentChoice item = read_component_choice(code, kind, data, ordinal);
+        usize number = emit_constant(code, NATIVE_U32, u64(item.key));
+        usize test = emit_comparison(code, u8(0), index, number);
+        selected.registers[0] = emit_select_scalar(code, scalar, test, item.registers[0], selected.registers[0]);
+        if (paired) {
+            selected.registers[1] = emit_select_scalar(code, scalar, test, item.registers[1], selected.registers[1]);
         }
         ordinal += 1u64;
     }
     return selected;
 }
-extern "C" IndexedReference select_indexed_reference(usize index, u32 byte, usize count,
-    ComponentEmitter components, cfn<usize,address,u32> constant_word, cfn<usize,address,usize,usize> add) on cpu
-    requires nonzero(constant_word) requires nonzero(add)
-    requires nonzero(components.choice) requires nonzero(components.equal)
-    requires nonzero(components.select) {
-    address context = components.context;
+extern "C" IndexedReference select_indexed_reference(NativeEmitter code, usize index, u32 byte,
+    address choices, usize count) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
     usize key = index;
     if (byte != 0) {
-        key = add(context, index, constant_word(context, byte));
+        usize offset = emit_constant(code, NATIVE_U32, u64(byte));
+        key = emit_add_u32(code, index, offset);
     }
-    SelectedComponents selected = select_indexed_components(key, count, 1, components);
-    return IndexedReference(selected.registers, constant_word(context, 0));
+    SelectedComponents selected = select_indexed_components(code, NATIVE_U32, key,
+        ComponentChoiceKind::Addresses, choices, count);
+    return IndexedReference(selected.registers, emit_constant(code, NATIVE_U32, 0u64));
 }
-extern "C" u32 indexed_local_byte(usize first_slot, usize storage_start, u32 byte, address layout,
-    cfn<u32,address,usize> ensures memory(read) component_word) on cpu
-    requires nonzero(component_word) {
-    return component_word(layout, first_slot - storage_start) + byte;
+extern "C" u32 indexed_local_byte(usize first_slot, usize storage_start, u32 byte, Span component_words) on cpu {
+    return span_u32(component_words, first_slot - storage_start) + byte;
 }
 usize dataset_const(DatasetAddressIr ir, DatasetAddressOrigin origin, u8 scalar, u64 bits) on cpu
     requires nonzero(ir.reg) requires nonzero(ir.emit) {
@@ -435,6 +458,19 @@ extern "C" void project_component_selection(PlaceComponents components,address c
     usize ordinal = 0u64;
     while (ordinal < components.count) {
         emit(context,place_component(components,ordinal));
+        ordinal += 1u64;
+    }
+}
+extern "C" void project_component_bytes(address source, usize stride, PlaceComponents components, address output) on cpu {
+    usize ordinal = 0u64;
+    while (ordinal < components.count) {
+        usize src = address_bits(source) + place_component(components, ordinal) * stride;
+        usize dst = address_bits(output) + ordinal * stride;
+        usize at = 0u64;
+        while (at < stride) {
+            unsafe_position<u8>(unsafe_address(dst + at)) = unsafe_position<u8>(unsafe_address(src + at));
+            at += 1u64;
+        }
         ordinal += 1u64;
     }
 }
