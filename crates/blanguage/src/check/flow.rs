@@ -55,11 +55,11 @@ unsafe extern "C" fn classify_loop_write(context: *const std::ffi::c_void, index
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.function_body::initial_loop_start"]
+    #[link_name = "bootstrap.function_body_loops::impl_initial_loop_start"]
     fn initial_loop_start(
         nodes: *const std::ffi::c_void, body: crate::syntax::wire::Slice, resources: u32, repeated: u32,
     ) -> InitialLoopStart;
-    #[link_name = "bootstrap.function_body::initial_loop_writes"]
+    #[link_name = "bootstrap.function_body_loops::impl_initial_loop_writes"]
     fn initial_loop_writes(
         start: InitialLoopStart, repeated: u32, count: usize, context: *const std::ffi::c_void,
         classify: unsafe extern "C" fn(*const std::ffi::c_void, usize, u32) -> u32,
@@ -746,7 +746,7 @@ struct LoopBackedgeScan<'a> {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.function_body::loop_backedge_next"]
+    #[link_name = "bootstrap.function_body_loops::impl_loop_backedge_next"]
     fn source_loop_backedge(
         context: *mut c_void, next: unsafe extern "C" fn(*mut c_void) -> LoopBackedgeFacts,
     ) -> LoopBackedgeNeed;
@@ -815,7 +815,7 @@ struct LoopEntryDataset<'a, 'path, 'output> {
 enum LoopEntryAction { Independent, Root, Elements }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.function_body::loop_entry_dataset"]
+    #[link_name = "bootstrap.function_body_loops::impl_loop_entry_dataset"]
     fn source_loop_entry_dataset(
         context: *mut c_void, index: usize, independent: u32, zero_valid: u32,
         action: unsafe extern "C" fn(*mut c_void, LoopEntryAction, usize, u32),
@@ -864,7 +864,7 @@ struct LoopSourceClose<'a, 'world, 'producer> {
 enum LoopSourceAction { Seed, AddEdge, Classify, Seal, Publish, WriteValue, WriteResources }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.function_body::close_loop_sources"]
+    #[link_name = "bootstrap.function_body_loops::impl_close_loop_sources"]
     fn source_close_loop(
         context: *mut c_void, inputs: usize, edges: usize, exits: usize,
         action: unsafe extern "C" fn(*mut c_void, LoopSourceAction, usize, usize),
@@ -960,21 +960,17 @@ struct Terminal {
     paths: Vec<Option<bounds::Clause>>,
 }
 
-struct TerminalPaths<'a> {
-    limit: &'a Value,
-    edges: &'a [LoopState],
-    paths: Vec<Option<bounds::Clause>>,
-}
-
-unsafe extern "C" fn project_terminal(context: *mut c_void, index: usize, equal: u32) -> u32 {
-    let state = unsafe { &mut *context.cast::<TerminalPaths<'_>>() };
-    let edge = &state.edges[index];
+unsafe extern "C" fn project_terminal(context: *mut c_void, index: usize) -> u32 {
+    let state = unsafe { &mut *context.cast::<LoopExitMerge<'_, '_>>() };
+    let limit = state.range.unwrap().1;
+    let edge = &state.context.continues[index];
     let path = bounds::residency_scope(&edge.path, &edge.env);
     let next = edge.cursor.as_ref().unwrap();
-    let (comparison, truth) = if equal != 0 { (Comparison::Equal, true) } else { (Comparison::Less, false) };
-    let path = bounds::Condition::comparison(comparison, next, state.limit).assume(&path, truth);
+    let equal = next.proof.domains(0).contains(&IndexDomain::Upper(limit.identity(), 0));
+    let (comparison, truth) = if equal { (Comparison::Equal, true) } else { (Comparison::Less, false) };
+    let path = bounds::Condition::comparison(comparison, next, limit).assume(&path, truth);
     let possible = path.possible();
-    state.paths.push(possible.then_some(path));
+    state.terminal.as_mut().unwrap().paths.push(possible.then_some(path));
     u32::from(possible)
 }
 
@@ -1011,7 +1007,7 @@ struct LoopExitMerge<'a, 'world> {
 enum LoopExitAction { Terminal, History, Reconcile, Close, Guards, Initialize, Adopt, Merge, Publish }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.function_body::loop_exit_join"]
+    #[link_name = "bootstrap.function_body_loops::impl_loop_exit_join"]
     fn source_loop_exit_join(
         context: *mut c_void, input: LoopExitInput,
         action: unsafe extern "C" fn(*mut c_void, LoopExitAction, usize, u32) -> usize,
@@ -1029,16 +1025,9 @@ unsafe extern "C" fn loop_exit_action(
             }
             let (begin, limit) = state.range.unwrap();
             let entered = bounds::Condition::comparison(Comparison::Less, begin, limit);
-            let edges = &state.context.continues;
-            let bounded: Vec<u32> = edges.iter().map(|edge| {
-                let next = edge.cursor.as_ref().unwrap();
-                u32::from(next.proof.domains(0).contains(&IndexDomain::Upper(limit.identity(), 0)))
-            }).collect();
-            let mut paths = TerminalPaths { limit, edges, paths: Vec::with_capacity(edges.len()) };
-            let reachable = unsafe {
-                natural_terminal_paths(ptr::from_mut(&mut paths).cast(), bounded.as_ptr(), edges.len(), project_terminal)
-            };
-            state.terminal = Some(Terminal { entered, paths: paths.paths });
+            let edges = state.context.continues.len();
+            state.terminal = Some(Terminal { entered, paths: Vec::with_capacity(edges) });
+            let reachable = unsafe { natural_terminal_paths(context, edges, project_terminal) };
             (if reachable != 0 { LoopTerminal::Reachable } else { LoopTerminal::Unreachable }) as usize
         }
         LoopExitAction::History => {
@@ -1136,7 +1125,7 @@ struct LoopElementProofs<'a, 'world> {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.function_body::loop_elements"]
+    #[link_name = "bootstrap.function_body_loops::impl_loop_elements"]
     fn source_loop_elements(
         context: *mut c_void, repeated: usize, broken: usize, complete: u32, direct: u32,
         action: unsafe extern "C" fn(*mut c_void, LoopElementAction, usize) -> u32,
@@ -1210,17 +1199,17 @@ enum NaturalDatasetAction { Terminal, Repeated, PublishTerminal, PublishRepeated
 enum NaturalScalarAction { HeaderIdentity, HeaderWrite, Repeated, Publish }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.function_body::loop_terminal_paths"]
+    #[link_name = "bootstrap.function_body_loops::impl_loop_terminal_paths"]
     fn natural_terminal_paths(
-        context: *mut c_void, bounded: *const u32, edges: usize,
-        project: unsafe extern "C" fn(*mut c_void, usize, u32) -> u32,
+        context: *mut c_void, edges: usize,
+        project: unsafe extern "C" fn(*mut c_void, usize) -> u32,
     ) -> u32;
-    #[link_name = "bootstrap.function_body::loop_natural_dataset"]
+    #[link_name = "bootstrap.function_body_loops::impl_loop_natural_dataset"]
     fn natural_loop_dataset(
         context: *mut c_void, edges: usize, written: u32, terminal: u32,
         action: unsafe extern "C" fn(*mut c_void, NaturalDatasetAction, usize),
     );
-    #[link_name = "bootstrap.function_body::loop_natural_scalar"]
+    #[link_name = "bootstrap.function_body_loops::impl_loop_natural_scalar"]
     fn natural_loop_scalar(
         context: *mut c_void, components: usize, edges: usize,
         action: unsafe extern "C" fn(*mut c_void, NaturalScalarAction, usize, usize) -> u32,
@@ -1641,7 +1630,7 @@ enum WhileNeed {Enter,Writes,Condition,Empty,Inspect,Refine,Bounds,NextBound,Bou
 #[repr(C)]
 struct WhileStep {cursor:WhileCursor,need:WhileNeed,uniform:u32,flow:u32}
 unsafe extern "C" {
- #[link_name="bootstrap.function_body::while_step"] fn while_step(cursor:WhileCursor,facts:WhileFacts)->WhileStep;
+ #[link_name="bootstrap.function_body_loops::impl_while_step"] fn while_step(cursor:WhileCursor,facts:WhileFacts)->WhileStep;
 }
 impl Builder<'_> {
  pub(super) async fn while_loop(&mut self,condition:&Expr,body:&Block,initial:bool,span:Span)->Result<()> {
@@ -1658,7 +1647,7 @@ impl Builder<'_> {
     WhileNeed::Writes=>{let writes=unsafe {self.world.call(self.loop_writes(Some(condition),body,None,None,initial)).await}?;self.loop_contexts.last_mut().unwrap().writes=writes;},
     WhileNeed::Condition=>{
      self.loop_contexts.last_mut().unwrap().outer=std::mem::take(&mut self.code);
-     c=unsafe {self.world.call(self.temporary_scope(condition.span(),async |builder|Ok((unsafe {builder.world.call(builder.expr(condition)).await}?,view::Borrow::default())))).await}?;
+     c=unsafe {self.world.call(self.temporary_scope(condition.span(),async |builder|Ok((builder.world.call(builder.expr(condition)).await?,view::Borrow::default())))).await}?;
      facts.present=u32::from(c.is_some());
     },
     WhileNeed::Empty=>{
@@ -1691,8 +1680,8 @@ impl Builder<'_> {
     WhileNeed::Split=>{self.iterators.pop();self.loop_depth-=1;code=Some(self.code.split_off(condition_prefix));condition_code=Some(std::mem::take(&mut self.code));},
     WhileNeed::Expand=>{
      let(expanded,flow)=unsafe {self.world.call(self.expand_initial_loop(code.take().unwrap(),body_flow.continues(),async |builder,_|{
-      let initial=unsafe {builder.world.call(builder.initial_loop_requirement(body,true)).await}?;
-      unsafe {builder.world.call(builder.while_loop(condition,body,initial,span)).await}
+      let initial=builder.world.call(builder.initial_loop_requirement(body,true)).await?;
+      builder.world.call(builder.while_loop(condition,body,initial,span)).await
      })).await}?;code=Some(expanded);body_flow=body_flow.union(flow);facts.flow=u32::from(body_flow.0);
     },
     WhileNeed::Leave=>{
@@ -1719,7 +1708,7 @@ enum ForNeed {EmptyBegin,EmptyNext,EmptyInitialize,EmptyDone,Seeks,ClearInitiali
 #[repr(C)]
 struct ForStep {cursor:ForCursor,need:ForNeed,uniform:u32,flow:u32}
 unsafe extern "C" {
- #[link_name="bootstrap.function_body::for_step"] fn for_step(cursor:ForCursor,facts:ForFacts)->ForStep;
+ #[link_name="bootstrap.function_body_loops::impl_for_step"] fn for_step(cursor:ForCursor,facts:ForFacts)->ForStep;
 }
 impl Builder<'_> {
  pub(super) async fn for_loop(&mut self,cursor_specification:ForLoop,body:&Block,span:Span,initial:bool,nonempty:bool,original_begin:&Value)->Result<effects::LoopWrites> {
@@ -1820,8 +1809,8 @@ impl Builder<'_> {
      let specification=cursor_specification.clone();let iteration=iteration.unwrap();
      let(expanded,flow)=unsafe {self.world.call(self.expand_initial_loop(code.take().unwrap(),body_reachable,async |builder,next|{
       let mut cursor=specification.clone();cursor.initialization=builder.application_iteration_prefix(&initialization,iteration);cursor.begin=next.unwrap();
-      let initial=unsafe {builder.world.call(builder.initial_loop_requirement(body,true)).await}?;let nonempty=cursor.begin.maximum()<cursor.limit.minimum();
-      unsafe {builder.world.call(builder.for_loop(cursor,body,span,initial,nonempty,original_begin)).await}.map(|_|())
+      let initial=builder.world.call(builder.initial_loop_requirement(body,true)).await?;let nonempty=cursor.begin.maximum()<cursor.limit.minimum();
+      builder.world.call(builder.for_loop(cursor,body,span,initial,nonempty,original_begin)).await.map(|_|())
      })).await}?;code=Some(expanded);body_flow=body_flow.union(flow);facts.flow=u32::from(body_flow.0);
     },
     ForNeed::Leave=>{
@@ -1847,12 +1836,12 @@ enum ForInputNeed {Collision,RangeBegin,RangeEnd,BeginType,EndType,ApplicationRe
 #[repr(C)]
 struct ForInputStep {cursor:ForInputCursor,need:ForInputNeed}
 unsafe extern "C" {
- #[link_name="bootstrap.function_body::for_input_step"] fn for_input_step(cursor:ForInputCursor,facts:ForInputFacts)->ForInputStep;
- #[link_name="bootstrap.function_body::for_written"] fn for_written(unknown:u32,storage_count:usize,local_count:usize,context:*const ForWritten<'_,'_>,check:unsafe extern "C" fn(*const ForWritten<'_,'_>,u32,usize)->u32)->u32;
+ #[link_name="bootstrap.function_body_loops::impl_for_input_step"] fn for_input_step(cursor:ForInputCursor,facts:ForInputFacts)->ForInputStep;
+ #[link_name="bootstrap.function_body_loops::impl_for_written"] fn for_written(unknown:u32,storage_count:usize,local_count:usize,context:*const c_void,check:unsafe extern "C" fn(*const c_void,u32,usize)->u32)->u32;
 }
 struct ForWritten<'a,'w> {builder:&'a Builder<'w>,writes:&'a effects::LoopWrites,data:&'a application::Data,slots:&'a [usize]}
-unsafe extern "C" fn for_written_check(context:*const ForWritten<'_,'_>,is_local:u32,index:usize)->u32 {
- let v=unsafe {&*context};
+unsafe extern "C" fn for_written_check(context:*const c_void,is_local:u32,index:usize)->u32 {
+ let v=unsafe {&*context.cast::<ForWritten<'_,'_>>()};
  if is_local!=0 {u32::from(v.writes.locals.contains(&v.slots[index]))}
  else {u32::from(v.writes.storage[index].includes_root(v.builder,v.data.root.regs[0]))}
 }
@@ -1867,10 +1856,10 @@ impl Builder<'_> {
    match step.need {
     ForInputNeed::Collision=>return self.body_fail(span,11,4,""),
     ForInputNeed::RangeBegin=>{
-     begin=unsafe {self.world.call(self.temporary_scope(start.span(),async |builder|Ok((unsafe {builder.world.call(builder.expr(start)).await}?,view::Borrow::default())))).await}?;facts.present=u32::from(begin.is_some());
+     begin=unsafe {self.world.call(self.temporary_scope(start.span(),async |builder|Ok((builder.world.call(builder.expr(start)).await?,view::Borrow::default())))).await}?;facts.present=u32::from(begin.is_some());
     },
     ForInputNeed::RangeEnd=>{
-     let end=end.as_ref().unwrap();limit=unsafe {self.world.call(self.temporary_scope(end.span(),async |builder|Ok((unsafe {builder.world.call(builder.expr(end)).await}?,view::Borrow::default())))).await}?;facts.present=u32::from(limit.is_some());
+     let end=end.as_ref().unwrap();limit=unsafe {self.world.call(self.temporary_scope(end.span(),async |builder|Ok((builder.world.call(builder.expr(end)).await?,view::Borrow::default())))).await}?;facts.present=u32::from(limit.is_some());
     },
     ForInputNeed::BeginType=>self.require_same(&Ty::scalar(Scalar::U32),&begin.as_ref().unwrap().ty,start.span())?,
     ForInputNeed::EndType=>self.require_same(&begin.as_ref().unwrap().ty,&limit.as_ref().unwrap().ty,start.span())?,
@@ -1907,7 +1896,7 @@ impl Builder<'_> {
      let writes=writes.as_ref().unwrap();unsafe {self.world.call(self.complete_application_writes(|builder,data|{
       let slots=match data.place.as_ref().map(Place::storage) {Some(Place::Local(_,slots,_))=>slots.as_slice(),_=>&[]};
       let context=ForWritten {builder,writes,data,slots};
-      (unsafe {for_written(u32::from(writes.unknown_storage),writes.storage.len(),slots.len(),&context,for_written_check)})!=0
+      for_written(u32::from(writes.unknown_storage),writes.storage.len(),slots.len(),ptr::from_ref(&context).cast(),for_written_check)!=0
      },span)).await}?;
     },
     ForInputNeed::Complete=>return Ok(()),
@@ -1928,10 +1917,10 @@ impl Builder<'_> {
 #[repr(u32)]enum ValueNeed {View,Collision,Mutability,ReadOnly,MaterializeReadOnly,BindReadOnly,Immutable,Slots,Store,Finish}
 #[repr(C)]struct ValueStep {cursor:ValueCursor,need:ValueNeed,uniform:u32,index:usize}
 unsafe extern "C" {
- #[link_name="bootstrap.function_body::local_publish"]fn local_publish(bytes:*const u8,length:usize)->u32;
- #[link_name="bootstrap.function_body::let_step"]fn let_step(cursor:LocalCursor,facts:LetFacts)->LetStep;
- #[link_name="bootstrap.function_body::declare_step"]fn declare_step(cursor:LocalCursor,facts:DeclareFacts)->DeclareStep;
- #[link_name="bootstrap.function_body::value_step"]fn value_step(cursor:ValueCursor,facts:ValueFacts)->ValueStep;
+ #[link_name="bootstrap.function_body_bindings::impl_local_publish"]fn local_publish(bytes:*const u8,length:usize)->u32;
+ #[link_name="bootstrap.function_body_bindings::impl_let_step"]fn let_step(cursor:LocalCursor,facts:LetFacts)->LetStep;
+ #[link_name="bootstrap.function_body_bindings::impl_declare_step"]fn declare_step(cursor:LocalCursor,facts:DeclareFacts)->DeclareStep;
+ #[link_name="bootstrap.function_body_bindings::impl_value_step"]fn value_step(cursor:ValueCursor,facts:ValueFacts)->ValueStep;
 }
 impl Builder<'_> {
  #[inline(never)]
@@ -1990,8 +1979,7 @@ impl Builder<'_> {
 }
 
 #[repr(C)]#[derive(Clone,Copy)]struct AssignmentCursor {phase:u32,compound:u32}
-#[repr(C)]#[derive(Clone,Copy)]struct OperatorSpelling {data:*const u8,length:usize}
-#[repr(C)]#[derive(Clone,Copy)]struct AssignmentFacts {operation:OperatorSpelling,owns:u32,kind:u32,dataset:u32,present:u32,name:u32,borrowed:u32}
+#[repr(C)]#[derive(Clone,Copy)]struct AssignmentFacts {operation:crate::ir::layout::Text,owns:u32,kind:u32,dataset:u32,present:u32,name:u32,borrowed:u32}
 #[repr(u32)]enum AssignmentNeed {Type,Projection,Inspect,BaseType,ElementType,Reference,Project,Name,NamedData,Application,Place,PlaceType,Owned,BorrowKind,Hold,Right,Release,Read,Combine,Write,Reverse,Element,Complete}
 #[repr(C)]struct AssignmentStep {cursor:AssignmentCursor,need:AssignmentNeed}
 #[allow(dead_code)] // Produced by B.
@@ -2000,16 +1988,15 @@ impl Builder<'_> {
 #[repr(u32)]enum ExpressionNeed {Inspect,AtomicQuery,BuiltinQuery,Atomic,Barrier,Cooperate,Evaluate,Drop,Complete,TextureStore}
 #[repr(C)]struct ExpressionStep {cursor:LocalCursor,need:ExpressionNeed}
 unsafe extern "C" {
- #[link_name="bootstrap.function_body::assignment_step"]fn assignment_step(cursor:AssignmentCursor,facts:AssignmentFacts)->AssignmentStep;
- #[link_name="bootstrap.function_body::reverse_projection"]fn reverse_projection(count:usize,context:*mut Vec<Expr>,exchange:unsafe extern "C" fn(*mut Vec<Expr>,usize,usize));
- #[link_name="bootstrap.function_body::statement_builtin"]fn statement_builtin(bytes:*const u8,length:usize)->StatementBuiltin;
- #[link_name="bootstrap.function_body::expression_step"]fn expression_step(cursor:LocalCursor,facts:ExpressionFacts)->ExpressionStep;
+ #[link_name="bootstrap.function_body_bindings::impl_assignment_step"]fn assignment_step(cursor:AssignmentCursor,facts:AssignmentFacts)->AssignmentStep;
+ #[link_name="bootstrap.function_body_bindings::impl_reverse_projection"]fn reverse_projection(data:*mut c_void,count:usize,stride:usize);
+ #[link_name="bootstrap.function_body_bindings::impl_statement_builtin"]fn statement_builtin(bytes:*const u8,length:usize)->StatementBuiltin;
+ #[link_name="bootstrap.function_body_bindings::impl_expression_step"]fn expression_step(cursor:LocalCursor,facts:ExpressionFacts)->ExpressionStep;
 }
-unsafe extern "C" fn exchange_projection(context:*mut Vec<Expr>,a:usize,b:usize){unsafe {&mut *context}.swap(a,b);}
 impl Builder<'_> {
  #[inline(never)]
  pub(super) async fn assign_statement(&mut self,lhs:&Expr,op:&str,rhs:&Expr,span:Span)->Result<()> {
-  let mut cursor=AssignmentCursor {phase:0,compound:0};let mut facts=AssignmentFacts {operation:OperatorSpelling {data:op.as_ptr(),length:op.len()},owns:0,kind:0,dataset:0,present:0,name:0,borrowed:0};
+  let mut cursor=AssignmentCursor {phase:0,compound:0};let mut facts=AssignmentFacts {operation:crate::ir::layout::Text::from(op),owns:0,kind:0,dataset:0,present:0,name:0,borrowed:0};
   let mut element=None;let mut base=None;let mut index=None;let mut reference=None;let mut projection=Vec::new();let mut resource=None;let mut name=None;let mut data=None;let mut place=None;let mut borrowed=None;let mut value=None;let mut current=None;
   loop {let step=unsafe {assignment_step(cursor,facts)};cursor=step.cursor;match step.need {
    AssignmentNeed::Type=>facts.owns=u32::from(unsafe {self.world.call(self.read_expression_type(lhs)).await}?.is_some_and(|ty|ty.owns_resources())),
@@ -2032,7 +2019,7 @@ impl Builder<'_> {
    AssignmentNeed::Read=>current=Some(unsafe {self.world.call(self.read_place(place.as_ref().unwrap(),lhs.span(),None)).await}?),
    AssignmentNeed::Combine=>value=Some(self.binary(&op[..op.len()-1],current.take().unwrap(),value.take().unwrap(),span,None)?),
    AssignmentNeed::Write=>{self.view_uses.after(span);return unsafe {self.world.call(self.write_place(place.as_ref().unwrap(),value.take().unwrap(),span,None)).await};},
-   AssignmentNeed::Reverse=>{unsafe {reverse_projection(projection.len(),&mut projection,exchange_projection)};},
+   AssignmentNeed::Reverse=>{unsafe {reverse_projection(projection.as_mut_ptr().cast(),projection.len(),std::mem::size_of::<Expr>())};},
    AssignmentNeed::Element=>return unsafe {self.world.call(self.assign_application_element(resource.take().unwrap(),index.as_ref().unwrap(),&projection,op,rhs,span)).await},
    AssignmentNeed::Complete=>return Ok(()),
   }}
@@ -2061,13 +2048,12 @@ impl Builder<'_> {
 #[repr(C)]#[derive(Clone,Copy)]struct JumpFacts {local:u32,breaking:u32,iterator:u32}
 #[repr(u32)]enum JumpNeed {Outside,Release,Break,Iterator,Advance,Backedge,Continue}
 #[repr(C)]struct JumpStep {cursor:LocalCursor,need:JumpNeed}
-#[repr(C)]#[derive(Clone,Copy)]struct SeekName {data:*const u8,length:usize}
-#[repr(C)]#[derive(Clone,Copy)]struct SeekFacts {requested:SeekName,current:SeekName,iterator:u32,present:u32,outside:u32}
+#[repr(C)]#[derive(Clone,Copy)]struct SeekFacts {requested:crate::ir::layout::Text,current:crate::ir::layout::Text,iterator:u32,present:u32,outside:u32}
 #[repr(u32)]enum SeekNeed {Iterator,Missing,WrongName,Position,Type,Release,Compare,Break,Store,Backedge,Continue,Complete}
 #[repr(C)]struct SeekStep {cursor:LocalCursor,need:SeekNeed}
 unsafe extern "C" {
- #[link_name="bootstrap.function_body::jump_step"]fn jump_step(cursor:LocalCursor,facts:JumpFacts)->JumpStep;
- #[link_name="bootstrap.function_body::seek_step"]fn seek_step(cursor:LocalCursor,facts:SeekFacts)->SeekStep;
+ #[link_name="bootstrap.function_body_loops::impl_jump_step"]fn jump_step(cursor:LocalCursor,facts:JumpFacts)->JumpStep;
+ #[link_name="bootstrap.function_body_loops::impl_seek_step"]fn seek_step(cursor:LocalCursor,facts:SeekFacts)->SeekStep;
 }
 impl Builder<'_> {
  // 循环出口的资源交接只在本语句分析时存活。
@@ -2089,14 +2075,14 @@ impl Builder<'_> {
  #[inline(never)]
  pub(super) async fn seek_statement(&mut self,name:&str,position:&Expr,span:Span)->Result<()> {
   let mut cursor=LocalCursor {phase:0};
-  let requested=SeekName {data:name.as_ptr(),length:name.len()};
+  let requested=crate::ir::layout::Text::from(name);
   let mut facts=SeekFacts {requested,current:requested,iterator:0,present:0,outside:0};
   let mut slot=None;let mut value=None;
   loop {let step=unsafe {seek_step(cursor,facts)};cursor=step.cursor;match step.need {
-   SeekNeed::Iterator=>{if let Some(Some((iterator,local,_)))=self.iterators.last(){facts.iterator=1;facts.current=SeekName {data:iterator.as_ptr(),length:iterator.len()};slot=Some(*local);}},
+   SeekNeed::Iterator=>{if let Some(Some((iterator,local,_)))=self.iterators.last(){facts.iterator=1;facts.current=crate::ir::layout::Text::from(iterator.as_str());slot=Some(*local);}},
    SeekNeed::Missing=>return self.body_fail(span,11,11,""),
    SeekNeed::WrongName=>return self.body_fail(span,11,12,""),
-   SeekNeed::Position=>{value=unsafe {self.world.call(self.temporary_scope(position.span(),async |builder| Ok((unsafe {builder.world.call(builder.expr(position)).await}?,view::Borrow::default())))).await}?;facts.present=u32::from(value.is_some());},
+   SeekNeed::Position=>{value=unsafe {self.world.call(self.temporary_scope(position.span(),async |builder| Ok((builder.world.call(builder.expr(position)).await?,view::Borrow::default())))).await}?;facts.present=u32::from(value.is_some());},
    SeekNeed::Type=>self.require_same(&Ty::scalar(Scalar::U32),&value.as_ref().unwrap().ty,position.span())?,
    SeekNeed::Release=>unsafe {self.world.call(self.release_application_loop()).await}?,
    SeekNeed::Compare=>{let(_,_,limit)=self.iterators.last().unwrap().as_ref().unwrap();let next=bounds::Condition::comparison(Comparison::Less,value.as_ref().unwrap(),limit);facts.outside=u32::from(self.condition_truth(&next,None)==Some(false));},

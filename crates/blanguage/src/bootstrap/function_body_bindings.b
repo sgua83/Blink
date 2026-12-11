@@ -247,8 +247,23 @@ extern "C" AssignmentStep impl_assignment_step(AssignmentCursor cursor,Assignmen
  if(c.phase==18){c.phase=19;return AssignmentStep(c,AssignmentNeed::Combine);}
  return AssignmentStep(c,AssignmentNeed::Write);
 }
-extern "C" void impl_reverse_projection(u64 count,address context,cfn<void,address,u64,u64> exchange) on cpu requires nonzero(exchange) {
- u64 index=0u64;while(index<count/2u64){exchange(context,index,count-1u64-index);index+=1u64;}
+extern "C" void impl_reverse_projection(address data,u64 count,u64 stride) on cpu {
+ u64 left=0u64;
+ while(left<count/2u64) {
+  u64 right=count-1u64-left;
+  u64 left_base=address_bits(data)+left*stride;
+  u64 right_base=address_bits(data)+right*stride;
+  u64 offset=0u64;
+  while(offset<stride) {
+   address a=unsafe_address(left_base+offset);
+   address b=unsafe_address(right_base+offset);
+   u8 value=unsafe_position<u8>(a);
+   unsafe_position<u8>(a)=unsafe_position<u8>(b);
+   unsafe_position<u8>(b)=value;
+   offset+=1u64;
+  }
+  left+=1u64;
+ }
 }
 extern "C" StatementBuiltin impl_statement_builtin(address bytes,u64 length) on cpu {
  if(local_spelling(bytes,length,"tile_barrier")){return StatementBuiltin::TileBarrier;}

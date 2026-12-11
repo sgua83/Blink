@@ -41,7 +41,7 @@ extern "C" u32 impl_initial_loop_progress(address context,
     cfn<LoopFactPair,address,usize> boolean_at,
     cfn<LoopPayload,address,address,usize> payload) on cpu
     requires nonzero(next) requires nonzero(boolean_at) requires nonzero(payload);
-extern "C" u32 impl_loop_terminal_paths(address context,address bounded,usize edges,cfn<u32,address,usize,u32> project) on cpu
+extern "C" u32 impl_loop_terminal_paths(address context,usize edges,cfn<u32,address,usize> project) on cpu
     requires nonzero(project);
 enum LoopElementAction:u32 { SeedPartial=0; JoinRepeated=1; JoinBroken=2; FinishPartial=3; AddNatural=4; FinishNatural=5; };
 enum LoopElementExit:u32 { Skip=0; Partial=1; Natural=2; };

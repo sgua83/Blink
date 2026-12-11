@@ -14,26 +14,11 @@ extern "C" FinishStep finish_step(Cursor state,FinishFacts facts) on cpu { retur
 extern "C" u64 parameter(u64 count,address context,cfn<u32,address,u64> equal) on cpu requires nonzero(equal) { return impl_parameter(count, context, equal); }
 extern "C" BranchStep branch_step(BranchCursor cursor,BranchFacts facts) on cpu { return impl_branch_step(cursor, facts); }
 extern "C" SelectionStep selection_step(SelectionCursor cursor,SelectionFacts facts) on cpu { return impl_selection_step(cursor, facts); }
-extern "C" WhileStep while_step(WhileCursor cursor,WhileFacts facts) on cpu { return impl_while_step(cursor, facts); }
-extern "C" ForStep for_step(ForCursor cursor,ForFacts facts) on cpu { return impl_for_step(cursor, facts); }
-extern "C" ForInputStep for_input_step(ForInputCursor cursor,ForInputFacts facts) on cpu { return impl_for_input_step(cursor, facts); }
-extern "C" u32 for_written(u32 unknown,u64 storage_count,u64 local_count,address context,cfn<u32,address,u32,u64> check) on cpu
- requires nonzero(check) { return impl_for_written(unknown, storage_count, local_count, context, check); }
-extern "C" u32 local_publish(address bytes,u64 length) on cpu { return impl_local_publish(bytes, length); }
-extern "C" LetStep let_step(LocalCursor cursor,LetFacts facts) on cpu { return impl_let_step(cursor, facts); }
-extern "C" DeclareStep declare_step(LocalCursor cursor,DeclareFacts facts) on cpu { return impl_declare_step(cursor, facts); }
-extern "C" ValueStep value_step(ValueCursor cursor,ValueFacts facts) on cpu { return impl_value_step(cursor, facts); }
 extern "C" OwnedStep owned_step(LocalCursor cursor,OwnedFacts facts) on cpu { return impl_owned_step(cursor, facts); }
 extern "C" ReturnedStep returned_step(LocalCursor cursor,ReturnedFacts facts) on cpu { return impl_returned_step(cursor, facts); }
 extern "C" u32 binding_rebound(address nodes,address source,address stored,Slice body,address name,u64 length) on cpu { return impl_binding_rebound(nodes, source, stored, body, name, length); }
 extern "C" void application_captures(SignatureNode statement, address context,
     cfn<void,address,Text> emit) on cpu requires nonzero(emit) { impl_application_captures(statement, context, emit); }
-extern "C" AssignmentStep assignment_step(AssignmentCursor cursor,AssignmentFacts facts) on cpu { return impl_assignment_step(cursor, facts); }
-extern "C" void reverse_projection(u64 count,address context,cfn<void,address,u64,u64> exchange) on cpu requires nonzero(exchange) { impl_reverse_projection(count, context, exchange); }
-extern "C" StatementBuiltin statement_builtin(address bytes,u64 length) on cpu { return impl_statement_builtin(bytes, length); }
-extern "C" ExpressionStep expression_step(LocalCursor cursor,ExpressionFacts facts) on cpu { return impl_expression_step(cursor, facts); }
-extern "C" JumpStep jump_step(LocalCursor cursor,JumpFacts facts) on cpu { return impl_jump_step(cursor, facts); }
-extern "C" SeekStep seek_step(LocalCursor cursor,SeekFacts facts) on cpu { return impl_seek_step(cursor, facts); }
 extern "C" MatchStep match_step(LocalCursor cursor,MatchFacts facts) on cpu { return impl_match_step(cursor, facts); }
 extern "C" MatchBranch match_branch(u64 index,u64 count,u32 kind) on cpu { return impl_match_branch(index, count, kind); }
 extern "C" u32 match_binding(u32 present,address data,u64 length) on cpu { return impl_match_binding(present, data, length); }
@@ -142,25 +127,6 @@ extern "C" void recursive_ranges(address context,SeekName function,usize models,
 extern "C" void recursive_call(address state,RecursiveNativeCall call) on cpu { impl_recursive_call(state, call); }
 extern "C" void recursive_domain(address state,usize component,RecursiveDomain domain) on cpu { impl_recursive_domain(state, component, domain); }
 extern "C" void recursive_apply(address state,RecursiveValue value) on cpu { impl_recursive_apply(state, value); }
-extern "C" InitialLoopStart initial_loop_start(address nodes, Slice body, u32 resources, u32 repeated) on cpu { return impl_initial_loop_start(nodes, body, resources, repeated); }
-extern "C" InitialLoopChoice initial_loop_writes(InitialLoopStart start, u32 repeated, usize count,
-    address context, cfn<u32,address,usize,u32> classify) on cpu requires nonzero(classify) { return impl_initial_loop_writes(start, repeated, count, context, classify); }
-extern "C" u32 loop_terminal_paths(address context,address bounded,usize edges,cfn<u32,address,usize,u32> project) on cpu
-    requires nonzero(project) { return impl_loop_terminal_paths(context, bounded, edges, project); }
-extern "C" LoopElementExit loop_elements(address context,usize repeated,usize broken,u32 complete,u32 direct,
-    cfn<u32,address,LoopElementAction,usize> action) on cpu requires nonzero(action) { return impl_loop_elements(context, repeated, broken, complete, direct, action); }
-extern "C" void loop_natural_dataset(address context,usize edges,u32 written,u32 terminal,
-    cfn<void,address,NaturalDatasetAction,usize> action) on cpu requires nonzero(action) { impl_loop_natural_dataset(context, edges, written, terminal, action); }
-extern "C" void loop_natural_scalar(address context,usize components,usize edges,
-    cfn<u32,address,NaturalScalarAction,usize,usize> action) on cpu requires nonzero(action) { impl_loop_natural_scalar(context, components, edges, action); }
-extern "C" u32 loop_exit_join(address context,LoopExitInput input,
-    cfn<usize,address,LoopExitAction,usize,u32> action) on cpu requires nonzero(action) { return impl_loop_exit_join(context, input, action); }
-extern "C" void loop_entry_dataset(address context,usize index,u32 independent,u32 zero_valid,
-    cfn<void,address,LoopEntryAction,usize,u32> action) on cpu requires nonzero(action) { impl_loop_entry_dataset(context, index, independent, zero_valid, action); }
-extern "C" LoopBackedgeNeed loop_backedge_next(address context,cfn<LoopBackedgeFacts,address> next) on cpu
-    requires nonzero(next) { return impl_loop_backedge_next(context, next); }
-extern "C" void close_loop_sources(address context,usize inputs,usize edges,usize exits,
-    cfn<void,address,LoopSourceAction,usize,usize> action) on cpu requires nonzero(action) { impl_close_loop_sources(context, inputs, edges, exits, action); }
 extern "C" StageWrites write_numeric_stage(ValueOperation operation,u32 operator,StageReductionFields fields,StageCollectiveEnd end,StageValueStorage storage) on cpu
  requires nonzero(storage.move_value) requires nonzero(end.move_head) { return impl_write_numeric_stage(operation, operator, fields, end, storage); }
 extern "C" StageWrites write_custom_stage(ValueOperation operation,usize target,StageCollectiveEnd end,StageValueStorage storage) on cpu

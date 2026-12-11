@@ -2,13 +2,12 @@ module bootstrap.function_body_loops;
 import bootstrap.ownership_payload;
 import bootstrap.return_scope;
 
-extern "C" u32 impl_loop_terminal_paths(address context,address bounded,usize edges,cfn<u32,address,usize,u32> project) on cpu
+extern "C" u32 impl_loop_terminal_paths(address context,usize edges,cfn<u32,address,usize> project) on cpu
     requires nonzero(project) {
     u32 reachable=0;
     usize edge=0u64;
     while(edge<edges) {
-        u32 equal=unsafe_position<u32>(unsafe_address(address_bits(bounded)+u64(edge)*4u64));
-        reachable|=project(context,edge,equal);
+        reachable|=project(context,edge);
         edge+=1u64;
     }
     return reachable;

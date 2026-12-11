@@ -147,7 +147,7 @@ c	s	function_body_places	bootstrap/function_body_places.b	function_body_types;sh
 c	s	function_body_parallel	bootstrap/function_body_parallel.b	function_body_types	
 c	s	function_body_collectives	bootstrap/function_body_collectives.b	function_body_types	
 c	s	function_body_tiles	bootstrap/function_body_tiles.b	function_body_types	
-c	s	function_body	bootstrap/function_body.b	function_body_types;function_body_loops;function_body_lifecycle;function_body_bindings;function_body_values;function_body_places;function_body_parallel;function_body_collectives;function_body_tiles	
+c	s	function_body	bootstrap/function_body.b	function_body_types;function_body_lifecycle;function_body_bindings;function_body_values;function_body_places;function_body_parallel;function_body_collectives;function_body_tiles	
 c	s	stage_diagnostics	bootstrap/stage_diagnostics.b	names;native_rows	
 c	s	check_surface_diagnostics	bootstrap/check_surface_diagnostics.b	names;native_rows	
 c	s	flow_view_diagnostics	bootstrap/flow_view_diagnostics.b	names;native_rows	

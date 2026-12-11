@@ -28,12 +28,11 @@ extern "C" u32 impl_binding_rebound(address nodes,address source,address stored,
 extern "C" void impl_application_captures(SignatureNode statement, address context,
     cfn<void,address,Text> emit) on cpu requires nonzero(emit);
 struct AssignmentCursor {u32 phase;u32 compound;};
-struct OperatorSpelling {address data;u64 length;};
-struct AssignmentFacts {OperatorSpelling operation;u32 owns;u32 kind;u32 dataset;u32 present;u32 name;u32 borrowed;};
+struct AssignmentFacts {SeekName operation;u32 owns;u32 kind;u32 dataset;u32 present;u32 name;u32 borrowed;};
 enum AssignmentNeed:u32 {Type=0;Projection=1;Inspect=2;BaseType=3;ElementType=4;Reference=5;Project=6;Name=7;NamedData=8;Application=9;Place=10;PlaceType=11;Owned=12;BorrowKind=13;Hold=14;Right=15;Release=16;Read=17;Combine=18;Write=19;Reverse=20;Element=21;Complete=22;};
 struct AssignmentStep {AssignmentCursor cursor;AssignmentNeed need;};
 extern "C" AssignmentStep impl_assignment_step(AssignmentCursor cursor,AssignmentFacts facts) on cpu;
-extern "C" void impl_reverse_projection(u64 count,address context,cfn<void,address,u64,u64> exchange) on cpu requires nonzero(exchange);
+extern "C" void impl_reverse_projection(address data,u64 count,u64 stride) on cpu;
 enum StatementBuiltin:u32 {None=0;TileBarrier=1;TextureStore=2;};
 struct ExpressionFacts {u32 kind;u32 atomic;StatementBuiltin builtin;u32 present;};
 enum ExpressionNeed:u32 {Inspect=0;AtomicQuery=1;BuiltinQuery=2;Atomic=3;Barrier=4;Cooperate=5;Evaluate=6;Drop=7;Complete=8;TextureStore=9;};
