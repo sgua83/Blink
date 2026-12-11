@@ -2,6 +2,7 @@ module bootstrap.cpu_observation;
 import bootstrap.build_digest;
 import bootstrap.source_observation_read;
 import bootstrap.operation_observation_read;
+import codec.native_code_store;
 import blink.windows.memory;
 
 const u64 CPU_OBSERVATION_FORMAT = 0x0000000752434c42u64;
@@ -20,46 +21,57 @@ address at(address bytes,u64 offset) on cpu {
     return unsafe_address(address_bits(bytes)+offset);
 }
 
-RangeStatus check_tails(RangeCode code,EncodedBytes tails) on cpu {
-    let result=cpu_observation_tails(code.length,code.function_end,tails);
+RangeStatus check_tails(u64 length,u64 function_end,EncodedBytes tails) on cpu {
+    let result=cpu_observation_tails(length,function_end,tails);
     if(result==ObservationTails::Function){return RangeStatus::Function;}
     if(result==ObservationTails::Region){return RangeStatus::Region;}
     if(result==ObservationTails::Coverage){return RangeStatus::Coverage;}
     return RangeStatus::Ready;
 }
 
-extern "C" RangeStatus capture_cpu_ranges(RangeWriter writer) on cpu
-    requires nonzero(writer.sink.append) requires nonzero(writer.next)
-    requires nonzero(writer.write_source) requires nonzero(writer.patch) {
-    let header=array<u64,2>(CPU_OBSERVATION_FORMAT,0u64);
-    writer.sink.append(writer.sink.context,address_of(header[0]),16u64);
-    u64 count=0u64;
-    RangeCode code=writer.next(writer.sink.context);
-    while(code.kind!=RangeKind::End){
-        if(code.kind==RangeKind::Missing){return RangeStatus::MissingTail;}
-        let status=check_tails(code,code.tails);
+extern "C" RangeStatus capture_cpu_ranges(
+    address handles, u64 count, ArtifactSink sink, address context,
+    cfn<u32, address, u64, address, cfn<void, address, address, u64>> write_emitted
+) on cpu requires nonzero(sink.append) requires nonzero(write_emitted) {
+    if(count==0u64){return RangeStatus::NoImages;}
+    let header=array<u64,2>(CPU_OBSERVATION_FORMAT,count);
+    sink.append(sink.context,address_of(header[0]),16u64);
+    u64 index=0u64;
+    while(index<count){
+        address handle=unsafe_position<address>(at(handles,index*size_of<address>()));
+        NcSummary s=native_code_summary(handle);
+        if(s.has_tails==0){return RangeStatus::MissingTail;}
+        let tails=EncodedBytes(s.tails.data,s.tails.length);
+        let status=check_tails(s.bytes.length,s.function_end,tails);
         if(status!=RangeStatus::Ready){return status;}
+        NcBytes encoded=native_code_encode_bytes(handle);
         array<u8,32> identity;
         let output=address_of(identity[0]);
-        sha256(code.encoded.data,code.encoded.length,output);
-        writer.sink.append(writer.sink.context,output,32u64);
-        let tail_count=code.tails.length;
-        writer.sink.append(writer.sink.context,address_of(tail_count),8u64);
-        u64 index=0u64;
-        while(index<tail_count){
-            let tail=unsafe_position<NativeTailRegion>(at(code.tails.data,index*size_of<NativeTailRegion>()));
+        sha256(encoded.data,encoded.length,output);
+        native_code_free_bytes(encoded.data);
+        sink.append(sink.context,output,32u64);
+        let tail_count=s.tails.length;
+        sink.append(sink.context,address_of(tail_count),8u64);
+        u64 ti=0u64;
+        while(ti<tail_count){
+            let tail=unsafe_position<NativeTailRegion>(at(s.tails.data,ti*size_of<NativeTailRegion>()));
             let end=tail.end;
             let kind=u32(tail.kind);
-            writer.sink.append(writer.sink.context,address_of(end),8u64);
-            writer.sink.append(writer.sink.context,address_of(kind),4u64);
-            index+=1u64;
+            sink.append(sink.context,address_of(end),8u64);
+            sink.append(sink.context,address_of(kind),4u64);
+            ti+=1u64;
         }
-        writer.write_source(writer.sink.context);
-        count+=1u64;
-        code=writer.next(writer.sink.context);
+        native_code_encode_tail_refs(handle,sink.context,sink.append);
+        if(write_emitted(context,index,sink.context,sink.append)==0){
+            if(s.has_saved_sources!=0){
+                native_code_encode_saved_sources(handle,sink.context,sink.append);
+            }else{
+                let zeros=array<u8,2>(u8(0),u8(0));
+                sink.append(sink.context,address_of(zeros[0]),2u64);
+            }
+        }
+        index+=1u64;
     }
-    if(count==0u64){return RangeStatus::NoImages;}
-    writer.patch(writer.sink.context,8u64,address_of(count),8u64);
     return RangeStatus::Ready;
 }
 
@@ -83,7 +95,7 @@ address take(inout RangeCursor cursor,u64 width) on cpu {
     return start;
 }
 
-u64 word<const N:u32 in {4,8}>(address input) on cpu {
+u64 read_word<const N:u32 in {4,8}>(address input) on cpu {
     u64 value=0u64;
     for(i in 0..N){
         value|=u64(unsafe_position<u8>(at(input,u64(i))))<<(u64(i)*8u64);
@@ -154,13 +166,12 @@ bool same_identity(EncodedBytes code,address identity) on cpu {
     return true;
 }
 
-extern "C" RestoreResult restore_cpu_ranges(EncodedBytes bytes,u64 images,RangeReader reader) on cpu
-    requires nonzero(reader.code) requires nonzero(reader.apply) {
-    if(bytes.length<8u64||word<8>(bytes.data)!=CPU_OBSERVATION_FORMAT){return status_result(RangeStatus::Unrecognized);}
+extern "C" RestoreResult restore_cpu_ranges(EncodedBytes bytes, address handles, u64 images) on cpu {
+    if(bytes.length<8u64||read_word<8>(bytes.data)!=CPU_OBSERVATION_FORMAT){return status_result(RangeStatus::Unrecognized);}
     RangeCursor cursor=RangeCursor(bytes,8u64);
     let width=take(cursor,8u64);
     if(width==address()){return status_result(RangeStatus::Truncated);}
-    let count=word<8>(width);
+    let count=read_word<8>(width);
     let max_rows=(bytes.length-cursor.used)/43u64;
     let cap=count<max_rows ? count : max_rows;
     address rows=cap==0u64 ? address() : alloc_table(cap,size_of<CpuSavedRow>());
@@ -199,18 +210,22 @@ extern "C" RestoreResult restore_cpu_ranges(EncodedBytes bytes,u64 images,RangeR
     }
     index=0u64;
     while(index<images){
-        let code=reader.code(reader.context,index);
+        address handle=unsafe_position<address>(at(handles,index*size_of<address>()));
+        NcSummary s=native_code_summary(handle);
         let row=unsafe_position<CpuSavedRow>(at(rows,index*size_of<CpuSavedRow>()));
-        if(!same_identity(code.encoded,row.identity)){
+        NcBytes encoded=native_code_encode_bytes(handle);
+        bool matched=same_identity(EncodedBytes(encoded.data,encoded.length),row.identity);
+        native_code_free_bytes(encoded.data);
+        if(!matched){
             free_saved_rows(rows,count);
             return status_result(RangeStatus::Identity);
         }
-        let tstatus=check_tails(code,row.tails);
+        let tstatus=check_tails(s.bytes.length,s.function_end,row.tails);
         if(tstatus!=RangeStatus::Ready){
             free_saved_rows(rows,count);
             return status_result(tstatus);
         }
-        let vstatus=verify_saved_function_facts(code.raw,code.function_end,row.references,
+        let vstatus=verify_saved_function_facts(EncodedBytes(s.bytes.data,s.bytes.length),s.function_end,row.references,
             row.abi_largest_end,row.abi_reversed,row.op_largest_end,row.op_reversed);
         if(vstatus!=SavedSourceStatus::Ready){
             free_saved_rows(rows,count);
@@ -220,8 +235,14 @@ extern "C" RestoreResult restore_cpu_ranges(EncodedBytes bytes,u64 images,RangeR
     }
     index=0u64;
     while(index<images){
+        address handle=unsafe_position<address>(at(handles,index*size_of<address>()));
         let row=unsafe_position<CpuSavedRow>(at(rows,index*size_of<CpuSavedRow>()));
-        reader.apply(reader.context,index,RestoredRange(row.tails,row.references,row.sources));
+        native_code_apply_restored(handle,
+            NcBytes(row.tails.data,row.tails.length),
+            row.references.present,
+            NcBytes(row.references.items.data,row.references.items.length),
+            NcBytes(row.sources.abi.data,row.sources.abi.length),
+            NcBytes(row.sources.operations.data,row.sources.operations.length));
         index+=1u64;
     }
     free_saved_rows(rows,count);

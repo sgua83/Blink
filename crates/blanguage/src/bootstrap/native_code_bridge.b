@@ -286,6 +286,20 @@ extern "C" NativeEncoding write_native_code_owner(address owner, NativeCodeSourc
     return result;
 }
 
+extern "C" void write_native_source_owner(
+    address owner, ImageRange range, ArtifactSink sink,
+    cfn<void, address, ArtifactSink, ImageRange, ImageOriginKind> origin
+) on cpu requires nonzero(sink.append) requires nonzero(origin) {
+    address handle = unsafe_position<NativeCodeOwner>(owner).handle;
+    NcSummary s = native_code_summary(handle);
+    ImageRegionView view = ImageRegionView(
+        s.bytes.length, s.function_end,
+        EncodedBytes(s.tails.data, s.tails.length),
+        s.has_tails
+    );
+    write_native_source_report(view, range, sink, owner, origin);
+}
+
 extern "C" RelocationText encode_owner_relocations(address owner) on cpu {
     address handle = unsafe_position<NativeCodeOwner>(owner).handle;
     NcSummary s = native_code_summary(handle);
@@ -294,10 +308,4 @@ extern "C" RelocationText encode_owner_relocations(address owner) on cpu {
     RelocationText text = encode_relocations(EncodedBytes(relocs, s.reloc_count));
     free_bytes(relocs);
     return text;
-}
-
-extern "C" EncodedBytes native_code_coff_tail_ref(address handle, u64 index, inout u64 target) on cpu {
-    NcRefView r = native_code_ref(handle, index);
-    target = r.target;
-    return EncodedBytes(r.fields.data, r.fields.length);
 }

@@ -525,6 +525,74 @@ extern "C" void native_code_write(
     write_counted(NcBytes(unwind.data, unwind.count), output, append);
 }
 
+void buf_byte(inout Rows out, u8 v) on cpu {
+    u8 tmp = v;
+    append_blob(out, address_of(tmp), 1u64);
+}
+
+void buf_word(inout Rows out, u32 v) on cpu {
+    u32 tmp = v;
+    append_blob(out, address_of(tmp), 4u64);
+}
+
+void buf_wide(inout Rows out, u64 v) on cpu {
+    u64 tmp = v;
+    append_blob(out, address_of(tmp), 8u64);
+}
+
+void buf_counted(inout Rows out, NcBytes s) on cpu {
+    buf_wide(out, s.length);
+    if (s.length != 0u64) {
+        append_blob(out, s.data, s.length);
+    }
+}
+
+extern "C" NcBytes native_code_encode_bytes(address handle) on cpu {
+    Rows out = empty_rows();
+    Rows bytes = unsafe_position<NativeCodeStore>(handle).bytes;
+    buf_counted(out, NcBytes(bytes.data, bytes.count));
+    Rows relocs = unsafe_position<NativeCodeStore>(handle).relocs;
+    Rows text = unsafe_position<NativeCodeStore>(handle).text;
+    buf_wide(out, relocs.count);
+    u64 i = 0u64;
+    while (i < relocs.count) {
+        StoredNcReloc r = unsafe_position<StoredNcReloc>(row_ptr(relocs, i, size_of<StoredNcReloc>()));
+        buf_wide(out, r.offset);
+        buf_word(out, r.kind);
+        if (r.kind == 0) {
+            buf_word(out, r.scalar);
+        } else if (r.kind == 1) {
+            buf_counted(out, slice_arena(text, r.first_off, r.first_len));
+            buf_counted(out, slice_arena(text, r.second_off, r.second_len));
+        } else {
+            buf_counted(out, slice_arena(text, r.first_off, r.first_len));
+        }
+        i += 1u64;
+    }
+    buf_word(out, unsafe_position<NativeCodeStore>(handle).stack_bytes);
+    Rows calls = unsafe_position<NativeCodeStore>(handle).calls;
+    buf_wide(out, calls.count);
+    i = 0u64;
+    while (i < calls.count) {
+        StoredNcCall c = unsafe_position<StoredNcCall>(row_ptr(calls, i, size_of<StoredNcCall>()));
+        if (c.direct == 0) {
+            buf_byte(out, u8(0));
+        } else {
+            buf_byte(out, u8(1));
+            buf_wide(out, c.offset);
+        }
+        i += 1u64;
+    }
+    buf_wide(out, unsafe_position<NativeCodeStore>(handle).function_end);
+    Rows unwind = unsafe_position<NativeCodeStore>(handle).unwind;
+    buf_counted(out, NcBytes(unwind.data, unwind.count));
+    return NcBytes(out.data, out.count);
+}
+
+extern "C" void native_code_free_bytes(address data) on cpu {
+    free_bytes(data);
+}
+
 ReadStatus read_utf8_into(
     Bytes input,
     inout u64 position,

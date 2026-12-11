@@ -93,12 +93,12 @@ pub(crate) fn write_emitted_operations(ranges: &[crate::native::OperationRange],
 }
 
 pub(crate) mod cpu_ranges {
-    use super::{EncodedSource, SavedSourceError};
+    use super::{SavedSourceError, writer_sink};
     use crate::{
-        codec::{Encode, Writer},
-        native::{NativeCode, NcBytes},
+        codec::{ArtifactSink as Sink, Writer},
+        native::NativeCode,
     };
-    use std::{ffi::c_void, io, ptr, slice};
+    use std::{ffi::c_void, io, ptr};
 
     type Outcome<T> = crate::build::Result<T>;
 
@@ -110,39 +110,11 @@ pub(crate) mod cpu_ranges {
         fn of<T>(values: &[T]) -> Self { Self { data: values.as_ptr().cast(), length: values.len() } }
     }
 
-    use crate::codec::ArtifactSink as Sink;
-
     #[repr(u32)]
     #[expect(dead_code, reason = "Blink returns the range codec status")]
     enum Status {
         Ready, Unrecognized, NoImages, CountMismatch, SourceError, Truncated, Extra,
         BadTailKind, MissingTail, Identity, Function, Region, Coverage, Memory,
-    }
-
-    #[repr(u32)]
-    enum Kind { End, Code, Missing }
-
-    #[repr(C)]
-    struct Code {
-        encoded: Bytes,
-        raw: Bytes,
-        tails: Bytes,
-        length: usize,
-        function_end: usize,
-        kind: Kind,
-    }
-
-    #[repr(C)]
-    struct SavedTailReferences { items: Bytes, present: u32 }
-
-    #[repr(C)]
-    struct SavedSourceView { abi: EncodedSource, operations: EncodedSource }
-
-    #[repr(C)]
-    struct RestoredRange {
-        tails: Bytes,
-        references: SavedTailReferences,
-        sources: SavedSourceView,
     }
 
     #[repr(C)]
@@ -151,26 +123,14 @@ pub(crate) mod cpu_ranges {
         status: Status,
     }
 
-    #[repr(C)]
-    struct CaptureHost {
-        sink: Sink,
-        next: unsafe extern "C" fn(*mut c_void) -> Code,
-        write_source: unsafe extern "C" fn(*mut c_void),
-        patch: unsafe extern "C" fn(*mut c_void, usize, *const u8, usize),
-    }
-
-    #[repr(C)]
-    struct RestoreHost {
-        context: *mut c_void,
-        code: unsafe extern "C" fn(*mut c_void, usize) -> Code,
-        apply: unsafe extern "C" fn(*mut c_void, usize, RestoredRange),
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.cpu_observation::capture_cpu_ranges"]
-        fn capture_cpu_ranges(host: CaptureHost) -> Status;
+        fn capture_cpu_ranges(
+            handles: *const *mut c_void, count: usize, sink: Sink, context: *mut c_void,
+            write_emitted: unsafe extern "C" fn(*mut c_void, usize, *mut c_void, unsafe extern "C" fn(*mut c_void, *const u8, usize)) -> u32,
+        ) -> Status;
         #[link_name = "bootstrap.cpu_observation::restore_cpu_ranges"]
-        fn restore_cpu_ranges(bytes: Bytes, images: usize, host: RestoreHost) -> RestoreResult;
+        fn restore_cpu_ranges(bytes: Bytes, handles: *const *mut c_void, images: usize) -> RestoreResult;
     }
 
     fn finish(status: Status, source: Option<SavedSourceError>) -> Outcome<()> {
@@ -196,108 +156,34 @@ pub(crate) mod cpu_ranges {
         })
     }
 
-    struct Capture<'a, I> {
-        codes: I,
-        current: Option<&'a NativeCode>,
-        encoded: Writer,
-        writer: Writer,
-    }
-
-    impl<'a, I: Iterator<Item = &'a NativeCode>> Capture<'a, I> {
-        unsafe extern "C" fn next(context: *mut c_void) -> Code {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            let code = state.codes.next();
-            state.current = code;
-            let Some(code) = code else {
-                return Code {
-                    encoded: Bytes::of(&state.encoded.0),
-                    raw: Bytes { data: ptr::null(), length: 0 },
-                    tails: Bytes { data: ptr::null(), length: 0 },
-                    length: 0, function_end: 0, kind: Kind::End,
-                };
-            };
-            let s = code.summary();
-            let kind = if s.has_tails == 0 {
-                Kind::Missing
-            } else {
-                state.encoded.clear();
-                code.encode(&mut state.encoded);
-                Kind::Code
-            };
-            Code {
-                encoded: Bytes::of(&state.encoded.0),
-                raw: Bytes { data: s.bytes.data, length: s.bytes.length },
-                tails: Bytes { data: s.tails.data, length: s.tails.length },
-                length: s.bytes.length,
-                function_end: s.function_end,
-                kind,
-            }
-        }
-        unsafe extern "C" fn write_source(context: *mut c_void) {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            let code = state.current.unwrap();
-            code.encode_tail_refs(&mut state.writer);
-            code.encode_sources(&mut state.writer);
-        }
-        unsafe extern "C" fn append(context: *mut c_void, bytes: *const u8, length: usize) {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            state.writer.0.extend_from_slice(unsafe { slice::from_raw_parts(bytes, length) });
-        }
-        unsafe extern "C" fn patch(context: *mut c_void, offset: usize, bytes: *const u8, length: usize) {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            state.writer.0[offset..offset + length].copy_from_slice(unsafe { slice::from_raw_parts(bytes, length) });
-        }
+    unsafe extern "C" fn write_emitted(
+        context: *mut c_void, index: usize, output: *mut c_void,
+        append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+    ) -> u32 {
+        unsafe { (&*context.cast::<Vec<&NativeCode>>())[index] }.write_emitted_sources(output, append)
     }
 
     pub(crate) fn capture<'a, I: Iterator<Item = &'a NativeCode>>(codes: I) -> Outcome<Vec<u8>> {
-        let mut state = Capture { codes, current: None, encoded: Writer::default(), writer: Writer::default() };
-        let status = unsafe { capture_cpu_ranges(CaptureHost {
-            sink: Sink::borrowed(ptr::from_mut(&mut state).cast(), Capture::<I>::append),
-            next: Capture::<I>::next, write_source: Capture::<I>::write_source, patch: Capture::<I>::patch,
-        }) };
+        let codes: Vec<&NativeCode> = codes.collect();
+        let handles: Vec<*mut c_void> = codes.iter().map(|code| code.handle()).collect();
+        let mut writer = Writer::default();
+        let status = unsafe {
+            capture_cpu_ranges(
+                handles.as_ptr(), handles.len(), writer_sink(&mut writer),
+                ptr::from_ref(&codes).cast_mut().cast(), write_emitted,
+            )
+        };
         finish(status, None)?;
-        Ok(state.writer.0)
-    }
-
-    struct Restore<'a> {
-        codes: Vec<&'a mut NativeCode>,
-        encoded: Writer,
-    }
-
-    impl Restore<'_> {
-        unsafe extern "C" fn code(context: *mut c_void, index: usize) -> Code {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            let code = &state.codes[index];
-            let s = code.summary();
-            state.encoded.clear();
-            code.encode(&mut state.encoded);
-            Code {
-                encoded: Bytes::of(&state.encoded.0),
-                raw: Bytes { data: s.bytes.data, length: s.bytes.length },
-                tails: Bytes { data: ptr::null(), length: 0 },
-                length: s.bytes.length,
-                function_end: s.function_end,
-                kind: Kind::Code,
-            }
-        }
-        unsafe extern "C" fn apply(context: *mut c_void, index: usize, saved: RestoredRange) {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            state.codes[index].apply_restored(
-                NcBytes { data: saved.tails.data, length: saved.tails.length },
-                saved.references.present,
-                NcBytes { data: saved.references.items.data, length: saved.references.items.length },
-                NcBytes { data: saved.sources.abi.data, length: saved.sources.abi.length },
-                NcBytes { data: saved.sources.operations.data, length: saved.sources.operations.length },
-            );
-        }
+        Ok(writer.0)
     }
 
     pub(crate) fn restore<'a>(codes: impl Iterator<Item = &'a mut NativeCode>, material: &[u8]) -> Outcome<()> {
-        let mut state = Restore { codes: codes.collect(), encoded: Writer::default() };
-        let result = unsafe { restore_cpu_ranges(Bytes::of(material), state.codes.len(), RestoreHost {
-            context: ptr::from_mut(&mut state).cast(), code: Restore::code, apply: Restore::apply,
-        }) };
-        finish(result.status, Some(result.source))
+        let mut codes: Vec<&mut NativeCode> = codes.collect();
+        let handles: Vec<*mut c_void> = codes.iter().map(|code| code.handle()).collect();
+        let result = unsafe { restore_cpu_ranges(Bytes::of(material), handles.as_ptr(), handles.len()) };
+        finish(result.status, Some(result.source))?;
+        for code in &mut codes { code.clear_emitted(); }
+        Ok(())
     }
 }
 

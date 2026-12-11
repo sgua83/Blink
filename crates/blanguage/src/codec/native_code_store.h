@@ -142,6 +142,8 @@ extern "C" void native_code_write(
     address output,
     cfn<void, address, address, u64> append
 ) on cpu requires nonzero(append);
+extern "C" NcBytes native_code_encode_bytes(address handle) on cpu;
+extern "C" void native_code_free_bytes(address data) on cpu;
 
 extern "C" ReadStatus native_code_read(
     Bytes input,

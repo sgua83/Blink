@@ -91,21 +91,6 @@ mod image {
         fn native_code_summary(handle: *mut c_void) -> NcSummary;
         #[link_name = "codec.native_code_store::native_code_reloc"]
         fn native_code_reloc(handle: *mut c_void, index: usize) -> NcRelocView;
-        #[cfg(feature = "compiler")]
-        #[link_name = "codec.native_code_store::native_code_apply_restored"]
-        fn native_code_apply_restored(
-            handle: *mut c_void, tails: NcBytes, has_refs: u32, refs: NcBytes, abi: NcBytes, ops: NcBytes,
-        );
-        #[cfg(feature = "compiler")]
-        #[link_name = "codec.native_code_store::native_code_encode_tail_refs"]
-        fn native_code_encode_tail_refs(
-            handle: *mut c_void, output: *mut c_void, append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-        );
-        #[cfg(feature = "compiler")]
-        #[link_name = "codec.native_code_store::native_code_encode_saved_sources"]
-        fn native_code_encode_saved_sources(
-            handle: *mut c_void, output: *mut c_void, append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-        );
     }
 
     #[repr(C)]
@@ -177,30 +162,16 @@ mod image {
             Some(Self { handle, emitted })
         }
         #[cfg(feature = "compiler")]
-        pub(crate) fn apply_restored(&mut self, tails: NcBytes, has_refs: u32, refs: NcBytes, abi: NcBytes, ops: NcBytes) {
-            self.emitted = None;
-            unsafe { native_code_apply_restored(self.handle.as_ptr(), tails, has_refs, refs, abi, ops) };
-        }
-        #[cfg(feature = "compiler")]
-        pub(crate) fn encode_tail_refs(&self, writer: &mut crate::codec::Writer) {
-            unsafe {
-                native_code_encode_tail_refs(self.handle.as_ptr(), std::ptr::from_mut(writer).cast(), crate::codec::contracts::append);
-            }
-        }
-        #[cfg(feature = "compiler")]
-        pub(crate) fn encode_sources(&self, writer: &mut crate::codec::Writer) {
+        pub(crate) fn write_emitted_sources(
+            &self, output: *mut c_void, append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+        ) -> u32 {
             use crate::codec::Encode;
-            if let Some(emitted) = &self.emitted {
-                emitted.function_abi.encode(writer);
-                emitted.operation_ranges.encode(writer);
-            } else if self.summary().has_saved_sources != 0 {
-                unsafe {
-                    native_code_encode_saved_sources(self.handle.as_ptr(), std::ptr::from_mut(writer).cast(), crate::codec::contracts::append);
-                }
-            } else {
-                false.encode(writer);
-                false.encode(writer);
-            }
+            let Some(emitted) = &self.emitted else { return 0; };
+            let mut writer = crate::codec::Writer::default();
+            emitted.function_abi.encode(&mut writer);
+            emitted.operation_ranges.encode(&mut writer);
+            unsafe { append(output, writer.0.as_ptr(), writer.0.len()) };
+            1
         }
         #[cfg(feature = "compiler")]
         pub(super) fn write_origin(&self, selection: super::material::ObservationRange, kind: u32, output: super::ArtifactSink) {
@@ -832,8 +803,6 @@ mod report {
         }
     }
     #[repr(C)]
-    struct Regions { total: usize, main: usize, tails: Bytes, retained: u32 }
-    #[repr(C)]
     pub struct ImageStage { kind: u32, continuation: u32, values: u32, words: usize, source: usize, target: usize,
         first: Addr, second: Addr, third: Addr, initialize: Bytes, stride: usize }
     #[repr(C)]
@@ -843,8 +812,8 @@ mod report {
     #[repr(C)]
     struct Part { item: Addr, name: Bytes, kind: u32 }
     unsafe extern "C" {
-        #[link_name = "bootstrap.artifact_encoding::write_native_source_report"]
-        fn write_source(view: Regions, range: ImageRange, sink: Sink, source: Addr,
+        #[link_name = "bootstrap.native_code_bridge::write_native_source_owner"]
+        fn write_source_owner(owner: Addr, range: ImageRange, sink: Sink,
             origin: unsafe extern "C" fn(Addr, Sink, ImageRange, u32));
         #[link_name = "bootstrap.artifact_encoding::write_native_stage_report"]
         fn write_stage(view: ImageStage, range: ImageRange, sink: Sink, emit: ImageEmit) -> u32;
@@ -925,11 +894,7 @@ mod report {
             unsafe extern "C" fn origin(code: Addr, sink: Sink, range: ImageRange, kind: u32) {
                 unsafe { &*code.cast::<NativeCode>() }.write_origin(range, kind, sink);
             }
-            let s = self.summary();
-            let view = Regions { total: s.bytes.length, main: s.function_end,
-                tails: Bytes { data: s.tails.data.cast(), length: s.tails.length },
-                retained: s.has_tails };
-            unsafe { write_source(view, range, sink, addr(self), origin) };
+            unsafe { write_source_owner(addr(self), range, sink, origin) };
             Ok(())
         }
     }

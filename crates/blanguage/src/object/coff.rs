@@ -710,7 +710,7 @@ impl Reader<'_, super::ObjectBytes> {
 #[cfg(feature = "compiler")]
 pub(super) mod facts {
     use super::*;
-    use crate::{codec::Writer, native::NativeCode};
+    use crate::native::{ArtifactSink, NativeCode};
     use std::{ffi::c_void, ptr};
 
     #[derive(Clone, Copy, Debug)]
@@ -735,7 +735,7 @@ pub(super) mod facts {
         artifact: ReadBytes,
         material: ReadBytes,
         context: *mut c_void,
-        decode: unsafe extern "C" fn(*mut c_void, usize, usize, ReadBytes, MaterialSink) -> bool,
+        decode: unsafe extern "C" fn(*mut c_void, usize, usize, ReadBytes, ArtifactSink) -> bool,
     }
 
     #[repr(u32)]
@@ -775,10 +775,9 @@ pub(super) mod facts {
     }
 
     unsafe extern "C" fn decode_instructions(
-        context: *mut c_void, section: usize, start: usize, raw: ReadBytes, sink: MaterialSink,
+        context: *mut c_void, section: usize, start: usize, raw: ReadBytes, output: ArtifactSink,
     ) -> bool {
         let error = unsafe { &mut *context.cast::<Option<Box<dyn std::error::Error>>>() };
-        let output = crate::native::ArtifactSink::borrowed(sink.context, sink.append);
         match crate::native::append_instructions(unsafe { raw.borrowed() }, start as u64, output) {
             Ok(()) => true,
             Err(decoded) => {
@@ -841,70 +840,45 @@ pub(super) mod facts {
     enum LayoutKind { Function, Startup, Print, ImportThunk, ResourceFactory, Missing }
 
     #[repr(C)]
-    struct LayoutView { tails: ReadBytes, kind: LayoutKind }
-
-    #[repr(C)]
-    struct MaterialSink {
-        context: *mut c_void,
-        append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-    }
+    struct LayoutView { code: *const NativeCode, handle: *mut c_void, scalar: u32, kind: LayoutKind }
 
     #[repr(C)]
     struct MaterialWriter {
         context: *mut c_void,
-        layout: unsafe extern "C" fn(*mut c_void, usize, *mut ReadBytes,
-            *mut *const NativeCode, *mut u32) -> LayoutView,
-        encode_sources: unsafe extern "C" fn(*mut c_void, *const NativeCode, MaterialSink),
+        layout: unsafe extern "C" fn(*mut c_void, usize) -> LayoutView,
+        write_emitted: unsafe extern "C" fn(*mut c_void, *const NativeCode, *mut c_void, unsafe extern "C" fn(*mut c_void, *const u8, usize)) -> u32,
     }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.coff_observation::write_coff_observations"]
-        fn write_coff_observations(plan: *const c_void, writer: MaterialWriter,
-            reference: unsafe extern "C" fn(*const c_void, usize, *mut usize) -> ReadBytes) -> ObservationOutput;
-        #[link_name = "bootstrap.native_code_bridge::native_code_coff_tail_ref"]
-        fn native_code_coff_tail_ref(handle: *const c_void, index: usize, target: *mut usize) -> ReadBytes;
+        fn write_coff_observations(plan: *const c_void, writer: MaterialWriter) -> ObservationOutput;
     }
 
-    unsafe extern "C" fn layout_view(context: *mut c_void, index: usize, references: *mut ReadBytes,
-        sources: *mut *const NativeCode, scalar: *mut u32) -> LayoutView {
+    unsafe extern "C" fn layout_view(context: *mut c_void, index: usize) -> LayoutView {
         let object = unsafe { &*context.cast::<Object>() };
-        let empty = ReadBytes::new(&[]);
         match object.layout(index) {
-            Some(Layout::Function(code)) => {
-                let s = code.summary();
-                unsafe {
-                    *references = if s.has_refs != 0 {
-                        ReadBytes { bytes: code.handle().cast(), length: s.ref_count }
-                    } else {
-                        ReadBytes { bytes: ptr::null(), length: 0 }
-                    };
-                    *sources = code;
-                }
-                LayoutView { tails: ReadBytes { bytes: s.tails.data, length: s.tails.length }, kind: LayoutKind::Function }
-            }
-            Some(Layout::Startup) => LayoutView { tails: empty, kind: LayoutKind::Startup },
-            Some(Layout::Print(value)) => {
-                unsafe { *scalar = *value as u32; }
-                LayoutView { tails: empty, kind: LayoutKind::Print }
-            }
-            Some(Layout::ImportThunk) => LayoutView { tails: empty, kind: LayoutKind::ImportThunk },
-            Some(Layout::ResourceFactory) => LayoutView { tails: empty, kind: LayoutKind::ResourceFactory },
-            None => LayoutView { tails: empty, kind: LayoutKind::Missing },
+            Some(Layout::Function(code)) => LayoutView { code, handle: code.handle(), scalar: 0, kind: LayoutKind::Function },
+            Some(Layout::Startup) => LayoutView { code: ptr::null(), handle: ptr::null_mut(), scalar: 0, kind: LayoutKind::Startup },
+            Some(Layout::Print(value)) => LayoutView { code: ptr::null(), handle: ptr::null_mut(), scalar: *value as u32, kind: LayoutKind::Print },
+            Some(Layout::ImportThunk) => LayoutView { code: ptr::null(), handle: ptr::null_mut(), scalar: 0, kind: LayoutKind::ImportThunk },
+            Some(Layout::ResourceFactory) => LayoutView { code: ptr::null(), handle: ptr::null_mut(), scalar: 0, kind: LayoutKind::ResourceFactory },
+            None => LayoutView { code: ptr::null(), handle: ptr::null_mut(), scalar: 0, kind: LayoutKind::Missing },
         }
     }
 
-    unsafe extern "C" fn encode_sources(_context: *mut c_void, code: *const NativeCode, sink: MaterialSink) {
-        let mut writer = Writer::default();
-        unsafe { &*code }.encode_sources(&mut writer);
-        unsafe { (sink.append)(sink.context, writer.0.as_ptr(), writer.0.len()) };
+    unsafe extern "C" fn write_emitted(
+        _context: *mut c_void, code: *const NativeCode, output: *mut c_void,
+        append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+    ) -> u32 {
+        unsafe { &*code }.write_emitted_sources(output, append)
     }
 
     fn write_observations(object: &Object, plan: *const c_void) -> Result<Vec<u8>> {
         let output = unsafe { write_coff_observations(plan, MaterialWriter {
             context: ptr::from_ref(object).cast_mut().cast(),
             layout: layout_view,
-            encode_sources,
-        }, native_code_coff_tail_ref) };
+            write_emitted,
+        }) };
         output.error.result(output.diagnostic, None)?;
         Ok(output.bytes.to_vec())
     }

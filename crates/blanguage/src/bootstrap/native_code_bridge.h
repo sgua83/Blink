@@ -39,5 +39,8 @@ extern "C" ModuleImageResult module_code_write_report(
 extern "C" EncodedBytes native_code_owner_bytes(address owner) on cpu;
 extern "C" NativeEncoding write_native_code_owner(address owner, NativeCodeSource source, u64 ip, ArtifactSink sink) on cpu
     requires nonzero(sink.append) requires nonzero(source.decode) requires nonzero(source.origin);
+extern "C" void write_native_source_owner(
+    address owner, ImageRange range, ArtifactSink sink,
+    cfn<void, address, ArtifactSink, ImageRange, ImageOriginKind> origin
+) on cpu requires nonzero(sink.append) requires nonzero(origin);
 extern "C" RelocationText encode_owner_relocations(address owner) on cpu;
-extern "C" EncodedBytes native_code_coff_tail_ref(address handle, u64 index, inout u64 target) on cpu;
