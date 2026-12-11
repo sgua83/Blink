@@ -167,89 +167,24 @@ impl Residency {
         Self::conditional(when.condition(), yes, no)
     }
     pub(super) fn conditional(when: bounds::Condition, yes: Self, no: Self) -> Self {
-        let plan = unsafe {
-            choose_residency(
+        let mut out = Self::Absent;
+        unsafe {
+            build_residency_conditional(
                 ptr::from_ref(&when).cast(), ptr::from_ref(&yes).cast(), ptr::from_ref(&no).cast(),
-                algebra_equal, compare_possible,
-            )
-        };
-        match plan.action {
-            ChoiceAction::Absent => Self::Absent,
-            ChoiceAction::Yes => yes.descend(plan.yes_depth, true),
-            ChoiceAction::No => no.descend(plan.no_depth, false),
-            ChoiceAction::Join => {
-                let mut result = yes;
-                result.join(&no);
-                result
-            }
-            ChoiceAction::Select => {
-                let yes = yes.descend(plan.yes_depth, true);
-                let no = no.descend(plan.no_depth, false);
-                match (yes, no) {
-                    (Self::Selected(first, yy, yn), no) if plan.split_yes != 0 => {
-                        let (ny, nn) = no.fork(plan.split_no != 0);
-                        Self::reorder(when, *first, *yy, *yn, ny, nn)
-                    }
-                    (yes, Self::Selected(first, ny, nn)) if plan.split_no != 0 => {
-                        let (yy, yn) = yes.fork(false);
-                        Self::reorder(when, *first, yy, yn, *ny, *nn)
-                    }
-                    (yes, no) => Self::Selected(Box::new(when), Box::new(yes), Box::new(no)),
-                }
-            }
+                ptr::from_mut(&mut out).cast(), std::mem::size_of::<Self>(),
+                algebra_equal, compare_possible, algebra_empty, clone_residency,
+                make_selected, extend_origins, set_bound_unknown, drop_residency,
+            );
         }
-    }
-    fn descend(mut self, depth: usize, yes: bool) -> Self {
-        for _ in 0..depth {
-            self = match self {
-                Self::Selected(_, left, right) => if yes { *left } else { *right },
-                value => value,
-            };
-        }
-        self
-    }
-    fn fork(self, split: bool) -> (Self, Self) {
-        match self {
-            Self::Selected(_, yes, no) if split => (*yes, *no),
-            value => (value.clone(), value),
-        }
-    }
-    fn reorder(when: bounds::Condition, first: bounds::Condition, yy: Self, yn: Self, ny: Self, nn: Self) -> Self {
-        let yes = Self::conditional(when.clone(), yy, ny);
-        let no = Self::conditional(when, yn, nn);
-        Self::conditional(first, yes, no)
+        out
     }
     pub fn join(&mut self, other: &Self) {
-        let plan = unsafe {
-            join_residency(
-                ptr::from_ref(self).cast(), ptr::from_ref(other).cast(),
-                algebra_equal, compare_possible, algebra_empty,
-            )
-        };
-        match plan.action {
-            JoinAction::Keep => {}
-            JoinAction::Copy => *self = other.clone(),
-            JoinAction::Clear => *self = Self::default(),
-            JoinAction::Extend => {
-                if let (Self::Origins(left), Self::Origins(right)) = (self, other) {
-                    left.extend(right.iter().cloned());
-                }
-            }
-            JoinAction::Select => {
-                // Borrowed right arms remain owned by other. The left pivot, when chosen,
-                // moves with its two arms into the replacement.
-                let (first, mut yes, mut no) = match std::mem::take(self) {
-                    Self::Selected(first, yes, no) if plan.split_left != 0 => (*first, *yes, *no),
-                    value => (
-                        unsafe { &*plan.condition.cast::<bounds::Condition>() }.clone(),
-                        value.clone(),
-                        value,
-                    ),
-                };
-                yes.join(unsafe { &*plan.right_yes.cast::<Self>() });
-                no.join(unsafe { &*plan.right_no.cast::<Self>() });
-                *self = Self::conditional(first, yes, no);
-            }
+        unsafe {
+            join_residency_into(
+                ptr::from_mut(self).cast(), ptr::from_ref(other).cast(), std::mem::size_of::<Self>(),
+                algebra_equal, compare_possible, algebra_empty, clone_residency,
+                make_selected, extend_origins, set_bound_unknown, drop_residency,
+            );
         }
     }
     pub(super) fn under(&self,path:&bounds::Clause)->Self{match self{
@@ -1106,29 +1041,6 @@ unsafe extern "C" fn visit_residency_origins(
     unsafe { body(context, ptr::from_mut(&mut iterator).cast(), origins.len()) }
 }
 
-#[repr(u32)]
-enum ChoiceAction { Absent, Yes, No, Join, Select }
-#[repr(u32)]
-enum JoinAction { Keep, Copy, Clear, Extend, Select }
-
-#[repr(C)]
-struct ChoicePlan {
-    action: ChoiceAction,
-    yes_depth: usize,
-    no_depth: usize,
-    split_yes: u32,
-    split_no: u32,
-}
-
-#[repr(C)]
-struct JoinPlan {
-    action: JoinAction,
-    split_left: u32,
-    condition: Borrowed,
-    right_yes: Borrowed,
-    right_no: Borrowed,
-}
-
 unsafe extern "C" fn algebra_equal(left: Borrowed, right: Borrowed) -> u32 {
     u32::from(unsafe { *left.cast::<Residency>() == *right.cast::<Residency>() })
 }
@@ -1141,7 +1053,24 @@ unsafe extern "C" fn compare_possible(path: Borrowed) -> u32 {
     u32::from(unsafe { &*path.cast::<bounds::Clause>() }.possible())
 }
 
-unsafe extern "C" fn finish_residency_choice(condition: Borrowed, yes: Context, no: Context, result: Context) {
+pub(super) unsafe extern "C" fn clone_residency(source: Borrowed, output: Context) {
+    unsafe { *output.cast::<Residency>() = (&*source.cast::<Residency>()).clone(); }
+}
+
+unsafe extern "C" fn make_selected(condition: Borrowed, yes: Borrowed, no: Borrowed, output: Context) {
+    let condition = unsafe { &*condition.cast::<bounds::Condition>() }.clone();
+    let yes = unsafe { &*yes.cast::<Residency>() }.clone();
+    let no = unsafe { &*no.cast::<Residency>() }.clone();
+    unsafe { *output.cast::<Residency>() = Residency::Selected(Box::new(condition), Box::new(yes), Box::new(no)); }
+}
+
+unsafe extern "C" fn extend_origins(left: Context, right: Borrowed) {
+    if let (Residency::Origins(left), Residency::Origins(right)) = (unsafe { &mut *left.cast::<Residency>() }, unsafe { &*right.cast::<Residency>() }) {
+        left.extend(right.iter().cloned());
+    }
+}
+
+pub(super) unsafe extern "C" fn finish_residency_choice(condition: Borrowed, yes: Context, no: Context, result: Context) {
     let condition = unsafe { &*condition.cast::<bounds::Condition>() };
     let (yes, no) = unsafe { (yes.cast::<Residency>().read(), no.cast::<Residency>().read()) };
     unsafe { *result.cast::<Residency>() = Residency::conditional(condition.clone(), yes, no) };
@@ -1778,12 +1707,20 @@ unsafe extern "C" {
     #[link_name = "bootstrap.residency_analysis::refine_loop_guards"]
     fn refine_loop_guards(value: Context, guards: Borrowed, guard_count: usize,
         select: unsafe extern "C" fn(Context, ResidencyGuard));
-    #[link_name = "bootstrap.residency_analysis::choose_residency"]
-    fn choose_residency(when: Borrowed, yes: Borrowed, no: Borrowed,
-        equal: unsafe extern "C" fn(Borrowed, Borrowed) -> u32, possible: unsafe extern "C" fn(Borrowed) -> u32) -> ChoicePlan;
-    #[link_name = "bootstrap.residency_analysis::join_residency"]
-    fn join_residency(left: Borrowed, right: Borrowed, equal: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
-        possible: unsafe extern "C" fn(Borrowed) -> u32, empty: unsafe extern "C" fn(Borrowed) -> u32) -> JoinPlan;
+    #[link_name = "bootstrap.residency_analysis::build_residency_conditional"]
+    fn build_residency_conditional(when: Borrowed, yes: Borrowed, no: Borrowed, output: Context, residency_size: usize,
+        equal: unsafe extern "C" fn(Borrowed, Borrowed) -> u32, possible: unsafe extern "C" fn(Borrowed) -> u32,
+        empty: unsafe extern "C" fn(Borrowed) -> u32, clone: unsafe extern "C" fn(Borrowed, Context),
+        make_selected: unsafe extern "C" fn(Borrowed, Borrowed, Borrowed, Context),
+        extend_origins: unsafe extern "C" fn(Context, Borrowed), set_unknown: unsafe extern "C" fn(Context),
+        drop_residency: unsafe extern "C" fn(Context));
+    #[link_name = "bootstrap.residency_analysis::join_residency_into"]
+    fn join_residency_into(left: Context, right: Borrowed, residency_size: usize,
+        equal: unsafe extern "C" fn(Borrowed, Borrowed) -> u32, possible: unsafe extern "C" fn(Borrowed) -> u32,
+        empty: unsafe extern "C" fn(Borrowed) -> u32, clone: unsafe extern "C" fn(Borrowed, Context),
+        make_selected: unsafe extern "C" fn(Borrowed, Borrowed, Borrowed, Context),
+        extend_origins: unsafe extern "C" fn(Context, Borrowed), set_unknown: unsafe extern "C" fn(Context),
+        drop_residency: unsafe extern "C" fn(Context));
     #[link_name = "bootstrap.residency_analysis::check_loop_residency"]
     fn check_loop_residency(context: Context, source_ctx: Context, local_req: Context,
         uses: Borrowed, count: usize, stride: usize, payload_offset: usize,

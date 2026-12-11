@@ -111,16 +111,20 @@ extern "C" void collect_residency_dependencies(address names, address cursor,
     requires nonzero(owned) requires nonzero(field) requires nonzero(visit_origins)
     requires nonzero(next_origin) requires nonzero(walk_arguments);
 
-enum ChoiceAction:u32 { Absent=0; Yes=1; No=2; Join=3; Select=4; };
-enum JoinAction:u32 { Keep=0; Copy=1; Clear=2; Extend=3; Select=4; };
-struct ChoicePlan { ChoiceAction action; u64 yes_depth; u64 no_depth; u32 split_yes; u32 split_no; };
-struct JoinPlan { JoinAction action; u32 split_left; address condition; address right_yes; address right_no; };
-extern "C" ChoicePlan choose_residency(address when, address yes, address no,
-    cfn<u32,address,address> equal, cfn<u32,address> possible) on cpu
-    requires nonzero(equal) requires nonzero(possible);
-extern "C" JoinPlan join_residency(address left, address right,
-    cfn<u32,address,address> equal, cfn<u32,address> possible, cfn<u32,address> empty) on cpu
-    requires nonzero(equal) requires nonzero(possible) requires nonzero(empty);
+extern "C" void build_residency_conditional(address when, address yes, address no, address output, usize residency_size,
+    cfn<u32,address,address> equal, cfn<u32,address> possible, cfn<u32,address> empty,
+    cfn<void,address,address> clone, cfn<void,address,address,address,address> make_selected,
+    cfn<void,address,address> extend_origins, cfn<void,address> set_unknown, cfn<void,address> drop_residency) on cpu
+    requires nonzero(equal) requires nonzero(possible) requires nonzero(empty)
+    requires nonzero(clone) requires nonzero(make_selected)
+    requires nonzero(extend_origins) requires nonzero(set_unknown) requires nonzero(drop_residency);
+extern "C" void join_residency_into(address left, address right, usize residency_size,
+    cfn<u32,address,address> equal, cfn<u32,address> possible, cfn<u32,address> empty,
+    cfn<void,address,address> clone, cfn<void,address,address,address,address> make_selected,
+    cfn<void,address,address> extend_origins, cfn<void,address> set_unknown, cfn<void,address> drop_residency) on cpu
+    requires nonzero(equal) requires nonzero(possible) requires nonzero(empty)
+    requires nonzero(clone) requires nonzero(make_selected)
+    requires nonzero(extend_origins) requires nonzero(set_unknown) requires nonzero(drop_residency);
 
 enum KeyOriginProjection:u32 { Concrete=0; Output=1; Input=2; };
 extern "C" void collect_query_value_key(address context, address value, address path, address wanted,

@@ -298,7 +298,7 @@ pub(super) mod path {
     use crate::ir::properties::{DATASET_PATH_TYPES, Host as TypeHost};
     use ownership::{PositionView, POSITION_VIEW};
     use residency::Residency;
-    use std::{ffi::c_void, mem::MaybeUninit, ptr};
+    use std::{ffi::c_void, ptr};
 
     type Read = *const c_void;
     type Write = *mut c_void;
@@ -310,22 +310,6 @@ pub(super) mod path {
         builder: &'a Builder<'b>,
         assumption: Option<&'a bounds::Condition>,
         presence: Option<&'a Presence>,
-    }
-
-    #[repr(C)]
-    struct Branch { condition: Read, yes: Read, no: Read }
-    #[repr(C)]
-    struct ResidencyHost {
-        branch: unsafe extern "C" fn(Read) -> Branch,
-        truth: unsafe extern "C" fn(Read, Read) -> u32,
-        copy: unsafe extern "C" fn(Read, Write),
-        join: unsafe extern "C" fn(Read, Write, Branch),
-    }
-
-    #[repr(C)]
-    struct ModelHost {
-        refine: unsafe extern "C" fn(Read, Write) -> usize,
-        child: unsafe extern "C" fn(Write, usize) -> Write,
     }
 
     #[repr(C)]
@@ -350,9 +334,14 @@ pub(super) mod path {
         #[link_name = "bootstrap.ownership_path::possible"]
         fn b_possible(truth: u32) -> u32;
         #[link_name = "bootstrap.ownership_path::resolve_path_residency"]
-        fn b_residency(context: Read, value: Read, output: Write, host: ResidencyHost);
+        fn b_residency(context: Read, value: Read, output: Write, residency_size: usize,
+            truth: unsafe extern "C" fn(Read, Read) -> u32,
+            copy: unsafe extern "C" fn(Read, Write),
+            finish_choice: unsafe extern "C" fn(Read, Write, Write, Write));
         #[link_name = "bootstrap.ownership_path::resolve_path_model"]
-        fn b_model(context: Read, value: Write, host: ModelHost);
+        fn b_model(context: Read, value: Write,
+            refine: unsafe extern "C" fn(Read, Write) -> usize,
+            child: unsafe extern "C" fn(Write, usize) -> Write);
         #[link_name = "bootstrap.ownership_path::update_path_metadata"]
         fn b_metadata(context: Write, value: Metadata, declared: Read, inherited: Read,
             is_field: u32, forget: u32, resolved: u32, host: MetadataHost);
@@ -392,36 +381,18 @@ pub(super) mod path {
         ownership::resolve_initialization(builder, value, assuming, assuming.map(Presence::condition).as_ref())
     }
 
-    unsafe extern "C" fn branch(value: Read) -> Branch {
-        match unsafe { &*value.cast::<Residency>() } {
-            Residency::Selected(when, yes, no) => Branch { condition: read(when.as_ref()), yes: read(yes.as_ref()), no: read(no.as_ref()) },
-            _ => Branch { condition: ptr::null(), yes: ptr::null(), no: ptr::null() },
-        }
-    }
-
     unsafe extern "C" fn condition(context: Read, when: Read) -> u32 {
         let context = unsafe { &*context.cast::<Refinement<'_, '_>>() };
         truth(context.builder.condition_truth(unsafe { &*when.cast() }, context.assumption))
     }
 
-    unsafe extern "C" fn copy(value: Read, output: Write) {
-        unsafe { output.cast::<Residency>().write((&*value.cast::<Residency>()).clone()); }
-    }
-
-    unsafe extern "C" fn join(context: Read, output: Write, branch: Branch) {
-        let output = output.cast::<Residency>();
-        let yes = unsafe { output.read() };
-        let no = unsafe { residency_at(context, branch.no) };
-        let when = unsafe { &*branch.condition.cast::<bounds::Condition>() };
-        unsafe { output.write(Residency::conditional(when.clone(), yes, no)); }
-    }
-
     unsafe fn residency_at(context: Read, value: Read) -> Residency {
-        let mut output = MaybeUninit::<Residency>::uninit();
+        let mut output = Residency::Absent;
         unsafe {
-            b_residency(context, value, output.as_mut_ptr().cast(), ResidencyHost { branch, truth: condition, copy, join });
-            output.assume_init()
+            b_residency(context, value, write(&mut output), size_of::<Residency>(),
+                condition, residency::clone_residency, residency::finish_residency_choice);
         }
+        output
     }
 
     pub(in crate::check) fn residency_in(builder: &Builder<'_>, value: &Residency, assumption: Option<&bounds::Condition>) -> Residency {
@@ -460,7 +431,7 @@ pub(super) mod path {
     pub(in crate::check) fn resolve_model(builder: &Builder<'_>, value: &mut Returned, presence: Option<&Presence>) {
         let assumption = presence.map(Presence::condition);
         let context = Refinement { builder, assumption: assumption.as_ref(), presence };
-        unsafe { b_model(read(&context), write(value), ModelHost { refine: refine_model, child: model_child }); }
+        unsafe { b_model(read(&context), write(value), refine_model, model_child); }
     }
 
     impl Metadata {

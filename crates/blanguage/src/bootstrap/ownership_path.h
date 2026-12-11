@@ -7,23 +7,16 @@ extern "C" u32 ownership_kind(address value) on cpu;
 extern "C" u32 ownership(u32 kind,u32 truth) on cpu;
 extern "C" u32 possible(u32 truth) on cpu;
 
-struct ResidencyBranch { address condition; address yes; address no; };
-struct PathResidencyHost {
-    cfn<ResidencyBranch,address> branch;
-    cfn<u32,address,address> truth;
-    cfn<void,address,address> copy;
-    cfn<void,address,address,ResidencyBranch> join;
-};
-extern "C" void resolve_path_residency(address context,address value,address output,PathResidencyHost host) on cpu
-    requires nonzero(host.branch) requires nonzero(host.truth)
-    requires nonzero(host.copy) requires nonzero(host.join);
+extern "C" void resolve_path_residency(address context,address value,address output,usize residency_size,
+    cfn<u32,address,address> truth,
+    cfn<void,address,address> copy,
+    cfn<void,address,address,address,address> finish_choice) on cpu
+    requires nonzero(truth) requires nonzero(copy) requires nonzero(finish_choice);
 
-struct PathModelHost {
-    cfn<usize,address,address> refine;
-    cfn<address,address,usize> child;
-};
-extern "C" void resolve_path_model(address context,address value,PathModelHost host) on cpu
-    requires nonzero(host.refine) requires nonzero(host.child);
+extern "C" void resolve_path_model(address context,address value,
+    cfn<usize,address,address> refine,
+    cfn<address,address,usize> child) on cpu
+    requires nonzero(refine) requires nonzero(child);
 
 enum PathModelKind:u32 { Other=0; Dataset=2; Aggregate=3; };
 struct PathMetadata { address node; address ty; address place; address ownership; PathModelKind kind; };

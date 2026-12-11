@@ -983,6 +983,8 @@ bool same_residency_condition(address a, address b) on cpu {
     return a != address() && equal_condition_structure(condition_roots(a), condition_roots(b));
 }
 
+enum ChoiceAction:u32 { Absent=0; Yes=1; No=2; Join=3; Select=4; };
+
 ChoiceAction choose_condition_action(address when, cfn<u32,address> possible) on cpu
     requires nonzero(possible) {
     let roots = condition_roots(when);
@@ -1017,11 +1019,42 @@ u32 choose_split_mask(address when, address left_cond, address right_cond, cfn<u
     return 3;
 }
 
-extern "C" ChoicePlan choose_residency(address when, address yes, address no,
-    cfn<u32,address,address> equal, cfn<u32,address> possible) on cpu
-    requires nonzero(equal) requires nonzero(possible) {
-    let plan = ChoicePlan(choose_condition_action(when, possible), 0u64, 0u64, 0, 0);
-    if (plan.action != ChoiceAction::Select) { return plan; }
+struct AlgebraFrame {
+    u32 kind;
+    address a;
+    address b;
+    address c;
+    address d;
+};
+
+struct AlgebraStack { address data; u64 len; u64 cap; };
+
+void push_algebra_frame(inout AlgebraStack stack, AlgebraFrame frame) on cpu {
+    if (stack.len + 1u64 > stack.cap) {
+        stack.cap = stack.cap * 2u64;
+        stack.data = realloc_bytes(stack.data, stack.cap * size_of<AlgebraFrame>());
+    }
+    unsafe_position<AlgebraFrame>(unsafe_address(address_bits(stack.data) + stack.len * size_of<AlgebraFrame>())) = frame;
+    stack.len += 1u64;
+}
+
+void step_conditional_frame(inout AlgebraStack stack, AlgebraFrame cur, usize residency_size,
+    cfn<u32,address,address> equal, cfn<u32,address> possible,
+    cfn<void,address,address> clone, cfn<void,address,address,address,address> make_selected) on cpu
+    requires nonzero(equal) requires nonzero(possible) requires nonzero(clone) requires nonzero(make_selected) {
+    address when = cur.a;
+    address yes = cur.b;
+    address no = cur.c;
+    address output = cur.d;
+    let action = choose_condition_action(when, possible);
+    if (action == ChoiceAction::Absent) { return; }
+    if (action == ChoiceAction::Yes) { clone(yes, output); return; }
+    if (action == ChoiceAction::No) { clone(no, output); return; }
+    if (action == ChoiceAction::Join) {
+        clone(yes, output);
+        push_algebra_frame(stack, AlgebraFrame(1, output, no, address(), address()));
+        return;
+    }
 
     address left_value = yes;
     address right_value = no;
@@ -1030,11 +1063,9 @@ extern "C" ChoicePlan choose_residency(address when, address yes, address no,
     while (true) {
         if (same_residency_condition(right.condition, when) && equal(left_value, right.yes) != 0) {
             right_value = right.no;
-            plan.no_depth += 1u64;
             right = residency_branch(right_value);
         } else if (same_residency_condition(left.condition, when) && equal(right_value, left.no) != 0) {
             left_value = left.yes;
-            plan.yes_depth += 1u64;
             left = residency_branch(left_value);
         } else {
             break;
@@ -1044,59 +1075,135 @@ extern "C" ChoicePlan choose_residency(address when, address yes, address no,
     if (exclusive) {
         if (same_residency_condition(left.condition, when)) {
             left_value = left.yes;
-            plan.yes_depth += 1u64;
             left = residency_branch(left_value);
         }
         if (same_residency_condition(right.condition, when)) {
             right_value = right.no;
-            plan.no_depth += 1u64;
             right = residency_branch(right_value);
         }
     }
     if (equal(left_value, right_value) != 0) {
-        plan.action = ChoiceAction::Yes;
-        return plan;
+        clone(left_value, output);
+        return;
     }
-    if (!exclusive) { return plan; }
-
-    u32 mask = choose_split_mask(when, left.condition, right.condition, possible);
-    plan.split_yes = mask & 1;
-    plan.split_no = (mask >> 1) & 1;
-    return plan;
+    u32 mask = exclusive ? choose_split_mask(when, left.condition, right.condition, possible) : 0;
+    if (mask == 0) {
+        make_selected(when, left_value, right_value, output);
+        return;
+    }
+    address first = (mask & 1) != 0 ? left.condition : right.condition;
+    address yy = (mask & 1) != 0 ? left.yes : left_value;
+    address yn = (mask & 1) != 0 ? left.no : left_value;
+    address ny = (mask & 2) != 0 ? right.yes : right_value;
+    address nn = (mask & 2) != 0 ? right.no : right_value;
+    address yes_buf = alloc_bytes(residency_size);
+    address no_buf = alloc_bytes(residency_size);
+    zero_bytes(yes_buf, residency_size);
+    zero_bytes(no_buf, residency_size);
+    push_algebra_frame(stack, AlgebraFrame(2, yes_buf, no_buf, address(), address()));
+    push_algebra_frame(stack, AlgebraFrame(0, first, yes_buf, no_buf, output));
+    push_algebra_frame(stack, AlgebraFrame(0, when, yn, nn, no_buf));
+    push_algebra_frame(stack, AlgebraFrame(0, when, yy, ny, yes_buf));
 }
 
-extern "C" JoinPlan join_residency(address left, address right,
-    cfn<u32,address,address> equal, cfn<u32,address> possible, cfn<u32,address> empty) on cpu
-    requires nonzero(equal) requires nonzero(possible) requires nonzero(empty) {
-    let plan = JoinPlan(JoinAction::Keep, 0, address(), right, right);
-    if (equal(left, right) != 0) { return plan; }
+void step_join_frame(inout AlgebraStack stack, AlgebraFrame cur, usize residency_size,
+    cfn<u32,address,address> equal, cfn<u32,address> possible, cfn<u32,address> empty,
+    cfn<void,address,address> clone, cfn<void,address,address> extend_origins, cfn<void,address> set_unknown) on cpu
+    requires nonzero(equal) requires nonzero(possible) requires nonzero(empty)
+    requires nonzero(clone) requires nonzero(extend_origins) requires nonzero(set_unknown) {
+    address left = cur.a;
+    address right = cur.b;
+    if (equal(left, right) != 0) { return; }
     ResidencyNode a = residency_node(left);
     ResidencyNode b = residency_node(right);
     bool left_selected = a.branch.condition != address();
     bool right_selected = b.branch.condition != address();
     bool left_origins = a.origins != address();
     bool right_origins = b.origins != address();
-    if (!right_selected && !right_origins) { return plan; }
-    if (!left_selected && !left_origins) { plan.action = JoinAction::Copy; return plan; }
+    if (!right_selected && !right_origins) { return; }
+    if (!left_selected && !left_origins) { clone(right, left); return; }
     if (left_origins && right_origins) {
-        plan.action = empty(a.origins) != 0 || empty(b.origins) != 0 ? JoinAction::Clear : JoinAction::Extend;
-        return plan;
+        if (empty(a.origins) != 0 || empty(b.origins) != 0) { set_unknown(left); }
+        else { extend_origins(left, right); }
+        return;
     }
+    bool split_left = left_selected
+        && (!right_selected || compare_proof_condition(condition_roots(a.branch.condition), condition_roots(b.branch.condition)) <= 0);
+    address pivot = split_left ? a.branch.condition : b.branch.condition;
+    address right_yes = right;
+    address right_no = right;
+    if (!split_left || (same_residency_condition(b.branch.condition, pivot) && condition_exclusive(pivot, possible))) {
+        right_yes = b.branch.yes;
+        right_no = b.branch.no;
+    }
+    address yes_buf = alloc_bytes(residency_size);
+    address no_buf = alloc_bytes(residency_size);
+    address out_buf = alloc_bytes(residency_size);
+    zero_bytes(yes_buf, residency_size);
+    zero_bytes(no_buf, residency_size);
+    zero_bytes(out_buf, residency_size);
+    clone(split_left ? a.branch.yes : left, yes_buf);
+    clone(split_left ? a.branch.no : left, no_buf);
+    push_algebra_frame(stack, AlgebraFrame(3, left, out_buf, yes_buf, no_buf));
+    push_algebra_frame(stack, AlgebraFrame(0, pivot, yes_buf, no_buf, out_buf));
+    push_algebra_frame(stack, AlgebraFrame(1, no_buf, right_no, address(), address()));
+    push_algebra_frame(stack, AlgebraFrame(1, yes_buf, right_yes, address(), address()));
+}
 
-    plan.action = JoinAction::Select;
-    if (left_selected && (!right_selected || compare_proof_condition(condition_roots(a.branch.condition), condition_roots(b.branch.condition)) <= 0)) {
-        plan.split_left = 1;
-        plan.condition = a.branch.condition;
-        if (same_residency_condition(b.branch.condition, plan.condition) && condition_exclusive(plan.condition, possible)) {
-            plan.right_yes = b.branch.yes;
-            plan.right_no = b.branch.no;
+void run_residency_algebra(AlgebraFrame initial, usize residency_size,
+    cfn<u32,address,address> equal, cfn<u32,address> possible, cfn<u32,address> empty,
+    cfn<void,address,address> clone, cfn<void,address,address,address,address> make_selected,
+    cfn<void,address,address> extend_origins, cfn<void,address> set_unknown, cfn<void,address> drop_residency) on cpu
+    requires nonzero(equal) requires nonzero(possible) requires nonzero(empty)
+    requires nonzero(clone) requires nonzero(make_selected)
+    requires nonzero(extend_origins) requires nonzero(set_unknown) requires nonzero(drop_residency) {
+    AlgebraStack stack = AlgebraStack(alloc_bytes(8u64 * size_of<AlgebraFrame>()), 1u64, 8u64);
+    unsafe_position<AlgebraFrame>(stack.data) = initial;
+    while (stack.len != 0u64) {
+        stack.len -= 1u64;
+        AlgebraFrame cur = unsafe_position<AlgebraFrame>(unsafe_address(address_bits(stack.data) + stack.len * size_of<AlgebraFrame>()));
+        if (cur.kind == 0) {
+            step_conditional_frame(stack, cur, residency_size, equal, possible, clone, make_selected);
+        } else if (cur.kind == 1) {
+            step_join_frame(stack, cur, residency_size, equal, possible, empty, clone, extend_origins, set_unknown);
+        } else if (cur.kind == 2) {
+            drop_residency(cur.b);
+            drop_residency(cur.a);
+            free_bytes(cur.b);
+            free_bytes(cur.a);
+        } else {
+            drop_residency(cur.a);
+            copy_bytes(cur.a, cur.b, residency_size);
+            free_bytes(cur.b);
+            drop_residency(cur.d);
+            drop_residency(cur.c);
+            free_bytes(cur.d);
+            free_bytes(cur.c);
         }
-    } else {
-        plan.condition = b.branch.condition;
-        plan.right_yes = b.branch.yes;
-        plan.right_no = b.branch.no;
     }
-    return plan;
+    free_bytes(stack.data);
+}
+
+extern "C" void build_residency_conditional(address when, address yes, address no, address output, usize residency_size,
+    cfn<u32,address,address> equal, cfn<u32,address> possible, cfn<u32,address> empty,
+    cfn<void,address,address> clone, cfn<void,address,address,address,address> make_selected,
+    cfn<void,address,address> extend_origins, cfn<void,address> set_unknown, cfn<void,address> drop_residency) on cpu
+    requires nonzero(equal) requires nonzero(possible) requires nonzero(empty)
+    requires nonzero(clone) requires nonzero(make_selected)
+    requires nonzero(extend_origins) requires nonzero(set_unknown) requires nonzero(drop_residency) {
+    run_residency_algebra(AlgebraFrame(0, when, yes, no, output), residency_size,
+        equal, possible, empty, clone, make_selected, extend_origins, set_unknown, drop_residency);
+}
+
+extern "C" void join_residency_into(address left, address right, usize residency_size,
+    cfn<u32,address,address> equal, cfn<u32,address> possible, cfn<u32,address> empty,
+    cfn<void,address,address> clone, cfn<void,address,address,address,address> make_selected,
+    cfn<void,address,address> extend_origins, cfn<void,address> set_unknown, cfn<void,address> drop_residency) on cpu
+    requires nonzero(equal) requires nonzero(possible) requires nonzero(empty)
+    requires nonzero(clone) requires nonzero(make_selected)
+    requires nonzero(extend_origins) requires nonzero(set_unknown) requires nonzero(drop_residency) {
+    run_residency_algebra(AlgebraFrame(1, left, right, address(), address()), residency_size,
+        equal, possible, empty, clone, make_selected, extend_origins, set_unknown, drop_residency);
 }
 
 extern "C" void collect_query_value_key(address context, address value, address path, address wanted,

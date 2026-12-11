@@ -13,33 +13,68 @@ extern "C" u32 ownership(u32 kind,u32 truth) on cpu {
 
 extern "C" u32 possible(u32 truth) on cpu {return truth!=0 ? 1 : 0;}
 
-extern "C" void resolve_path_residency(address context,address value,address output,PathResidencyHost host) on cpu
-    requires nonzero(host.branch) requires nonzero(host.truth)
-    requires nonzero(host.copy) requires nonzero(host.join) {
-    address node=value;
-    while(true){
-        let branch=host.branch(node);
-        if(branch.condition==address()){
-            host.copy(node,output);
-            return;
-        }
-        let result=host.truth(context,branch.condition);
-        if(result==2){
-            resolve_path_residency(context,branch.yes,output,host);
-            host.join(context,output,branch);
-            return;
-        }
-        node=result==1 ? branch.yes : branch.no;
+struct ResidencySelectedLayout { u32 tag; u32 pad; address condition; address yes; address no; };
+struct PathResidencyFrame { u32 stage; address a; address b; address c; address d; };
+struct PathResidencyStack { address data; u64 len; u64 cap; };
+
+void push_path_residency(inout PathResidencyStack stack, PathResidencyFrame frame) on cpu {
+    if (stack.len + 1u64 > stack.cap) {
+        stack.cap = stack.cap * 2u64;
+        stack.data = realloc_bytes(stack.data, stack.cap * size_of<PathResidencyFrame>());
     }
+    unsafe_position<PathResidencyFrame>(unsafe_address(address_bits(stack.data) + stack.len * size_of<PathResidencyFrame>())) = frame;
+    stack.len += 1u64;
 }
 
-extern "C" void resolve_path_model(address context,address value,PathModelHost host) on cpu
-    requires nonzero(host.refine) requires nonzero(host.child) {
-    let children=host.refine(context,value);
+extern "C" void resolve_path_residency(address context,address value,address output,usize residency_size,
+    cfn<u32,address,address> truth,
+    cfn<void,address,address> copy,
+    cfn<void,address,address,address,address> finish_choice) on cpu
+    requires nonzero(truth) requires nonzero(copy) requires nonzero(finish_choice) {
+    PathResidencyStack stack=PathResidencyStack(alloc_bytes(8u64*size_of<PathResidencyFrame>()),1u64,8u64);
+    unsafe_position<PathResidencyFrame>(stack.data)=PathResidencyFrame(0,value,output,address(),address());
+    while(stack.len!=0u64){
+        stack.len-=1u64;
+        PathResidencyFrame cur=unsafe_position<PathResidencyFrame>(unsafe_address(address_bits(stack.data)+stack.len*size_of<PathResidencyFrame>()));
+        if(cur.stage==1){
+            finish_choice(cur.a,cur.b,cur.c,cur.d);
+            free_bytes(cur.c);
+            free_bytes(cur.b);
+        }else{
+            address node=cur.a;
+            while(true){
+                let selected=unsafe_position<ResidencySelectedLayout>(node);
+                if(selected.tag!=2){
+                    copy(node,cur.b);
+                    break;
+                }
+                let result=truth(context,selected.condition);
+                if(result==2){
+                    let yes_buf=alloc_bytes(residency_size);
+                    let no_buf=alloc_bytes(residency_size);
+                    zero_bytes(yes_buf,residency_size);
+                    zero_bytes(no_buf,residency_size);
+                    push_path_residency(stack,PathResidencyFrame(1,selected.condition,yes_buf,no_buf,cur.b));
+                    push_path_residency(stack,PathResidencyFrame(0,selected.no,no_buf,address(),address()));
+                    push_path_residency(stack,PathResidencyFrame(0,selected.yes,yes_buf,address(),address()));
+                    break;
+                }
+                node=result==1 ? selected.yes : selected.no;
+            }
+        }
+    }
+    free_bytes(stack.data);
+}
+
+extern "C" void resolve_path_model(address context,address value,
+    cfn<usize,address,address> refine,
+    cfn<address,address,usize> child) on cpu
+    requires nonzero(refine) requires nonzero(child) {
+    let children=refine(context,value);
     usize index=0u64;
     while(index<children){
-        let child=host.child(value,index);
-        if(child!=address()){resolve_path_model(context,child,host);}
+        let next=child(value,index);
+        if(next!=address()){resolve_path_model(context,next,refine,child);}
         index+=1u64;
     }
 }

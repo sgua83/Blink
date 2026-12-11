@@ -187,64 +187,54 @@ extern "C" PayloadLeaf payload_leaf(address root,address ty,Indices path,address
 
 struct LookupNode { Item item; address place; address payload; address ty; u32 offset; u32 projected; };
 enum LookupMode:u32 { Collect=0; TaskWrite=1; };
-struct LookupHost {
-    cfn<u32,address,address> matches_place;
-    cfn<void,address,LookupNode,Indices> capture;
-    cfn<u32,address,LookupNode,u64,address,u32,u32,LookupMode,address,LookupHost>
-        requires nonzero(argument8.matches_place)
-        requires nonzero(argument8.capture)
-        requires nonzero(argument8.visit_child) visit_child;
-};
 
 extern "C" u32 collect_owned_places(address context,LookupNode node,LookupMode mode,
-    LookupHost host,FieldHost fields) on cpu
-    requires nonzero(host.matches_place)
-    requires nonzero(host.capture)
-    requires nonzero(host.visit_child)
-    requires nonzero(fields.types.inspect)
-    requires nonzero(fields.types.child)
-    requires nonzero(fields.part);
+    cfn<u32,address,address> matches_place,
+    cfn<void,address,LookupNode,Indices> capture,
+    cfn<u32,address,LookupNode,u64,address,u32,u32,LookupMode,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
+    FieldHost fields) on cpu
+    requires nonzero(matches_place) requires nonzero(capture) requires nonzero(visit_child)
+    requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part);
 extern "C" u32 collect_owned_places_in(address context,LookupNode node,LookupMode mode,
-    address stack_ptr,LookupHost host,FieldHost fields) on cpu
-    requires nonzero(host.matches_place)
-    requires nonzero(host.capture)
-    requires nonzero(host.visit_child)
-    requires nonzero(fields.types.inspect)
-    requires nonzero(fields.types.child)
-    requires nonzero(fields.part);
+    address stack_ptr,
+    cfn<u32,address,address> matches_place,
+    cfn<void,address,LookupNode,Indices> capture,
+    cfn<u32,address,LookupNode,u64,address,u32,u32,LookupMode,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
+    FieldHost fields) on cpu
+    requires nonzero(matches_place) requires nonzero(capture) requires nonzero(visit_child)
+    requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part);
 extern "C" void find_task_owned_place(address context,usize count,cfn<LookupNode,address,usize> owner,
-    LookupHost host,FieldHost fields) on cpu
-    requires nonzero(owner) requires nonzero(host.matches_place) requires nonzero(host.capture)
-    requires nonzero(host.visit_child)
+    cfn<u32,address,address> matches_place,
+    cfn<void,address,LookupNode,Indices> capture,
+    cfn<u32,address,LookupNode,u64,address,u32,u32,LookupMode,address,cfn<u32,address,address>,cfn<void,address,LookupNode,Indices>> visit_child,
+    FieldHost fields) on cpu
+    requires nonzero(owner) requires nonzero(matches_place) requires nonzero(capture) requires nonzero(visit_child)
     requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part);
 
-struct PayloadPair { Item left; Item right; };
 enum DataInitial:u32 {Left=0;Right=1;Selected=2;};
 enum DataJoin:u32 {Left=0;Right=1;Selected=2;Common=3;};
-struct ReturnedHost {
-    address context;PayloadHost values;
-    cfn<void,address,address,address,address,u32,bootstrap.ownership_presence::Host> either;
-    cfn<void,address,address,DataInitial,address,u32> initialization;
-    cfn<void,address,address,DataJoin,address,u32> residency;
-    cfn<void,address,address,address> save;
-    cfn<void,address,address,address> restore;
-    cfn<u32,address> maximum;
-    cfn<void,address,address,DataJoin,address,address,JoinStorage> elements;
-    cfn<void,address,address,address> prefixes;
-};
 extern "C" void join_returned(Item left,Item right,JoinStorage stored,address choice,address presence,
-    u32 merge_metadata,ReturnedHost host,bootstrap.ownership_presence::Host presence_host) on cpu
-    requires nonzero(host.values.count) requires nonzero(host.values.child)
-    requires nonzero(host.values.proof_join_stored) requires nonzero(host.values.proof_join_common)
-    requires nonzero(host.values.constant_equal) requires nonzero(host.values.clear_constant)
-    requires nonzero(host.values.move_child)
-    requires nonzero(host.either)
-    requires nonzero(host.initialization) requires nonzero(host.residency)
-    requires nonzero(host.save) requires nonzero(host.restore) requires nonzero(host.maximum)
-    requires nonzero(host.elements) requires nonzero(host.prefixes)
+    u32 merge_metadata,address context,PayloadHost values,
+    cfn<void,address,address,address,address,u32,bootstrap.ownership_presence::Host> either,
+    cfn<void,address,address,DataInitial,address,u32> initialization,
+    cfn<void,address,address,DataJoin,address,u32> residency,
+    cfn<void,address,address,address> save,
+    cfn<void,address,address,address> restore,
+    cfn<u32,address> maximum,
+    cfn<void,address,address,DataJoin,address,address,JoinStorage> elements,
+    cfn<void,address,address,address> prefixes,
+    bootstrap.ownership_presence::Host presence_host) on cpu
+    requires nonzero(values.count) requires nonzero(values.child)
+    requires nonzero(values.proof_join_stored) requires nonzero(values.proof_join_common)
+    requires nonzero(values.constant_equal) requires nonzero(values.clear_constant)
+    requires nonzero(values.move_child)
+    requires nonzero(either)
+    requires nonzero(initialization) requires nonzero(residency)
+    requires nonzero(save) requires nonzero(restore) requires nonzero(maximum)
+    requires nonzero(elements) requires nonzero(prefixes)
     requires nonzero(presence_host.drop_payload);
 
-extern "C" void retain_presence(PayloadPair pair,address presence,u32 take_right,
+extern "C" void retain_presence(Item left,Item right,address presence,u32 take_right,
     PayloadHost values,
     cfn<void,address,address,address,address,u32,bootstrap.ownership_presence::Host> either,
     cfn<void,address,address,DataInitial,address,u32> initialization,

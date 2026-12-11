@@ -2226,27 +2226,21 @@ mod model {
     #[repr(u32)]
     enum LookupMode { Collect, TaskWrite }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct LookupHost {
-        matches_place: unsafe extern "C" fn(Address, Address) -> u32,
-        capture: unsafe extern "C" fn(Address, LookupNode, Indices),
-        visit_child: unsafe extern "C" fn(Address, LookupNode, usize, Address, u32, u32, LookupMode, Address, LookupHost) -> u32,
-    }
+    type LookupMatch = unsafe extern "C" fn(Address, Address) -> u32;
+    type LookupCapture = unsafe extern "C" fn(Address, LookupNode, Indices);
+    type LookupVisit = unsafe extern "C" fn(Address, LookupNode, usize, Address, u32, u32, LookupMode, Address, LookupMatch, LookupCapture) -> u32;
 
     unsafe extern "C" {
         #[link_name = "bootstrap.ownership_payload::collect_owned_places"]
-        fn source_collect_places(context: Address, node: LookupNode, mode: LookupMode, host: LookupHost, fields: ir::properties::FieldHost) -> u32;
+        fn source_collect_places(context: Address, node: LookupNode, mode: LookupMode,
+            matches_place: LookupMatch, capture: LookupCapture, visit_child: LookupVisit, fields: ir::properties::FieldHost) -> u32;
         #[link_name = "bootstrap.ownership_payload::collect_owned_places_in"]
-        fn source_collect_places_in(context: Address, node: LookupNode, mode: LookupMode, stack: Address, host: LookupHost, fields: ir::properties::FieldHost) -> u32;
+        fn source_collect_places_in(context: Address, node: LookupNode, mode: LookupMode, stack: Address,
+            matches_place: LookupMatch, capture: LookupCapture, visit_child: LookupVisit, fields: ir::properties::FieldHost) -> u32;
         #[link_name = "bootstrap.ownership_payload::find_task_owned_place"]
         fn source_find_task_place(context: Address, count: usize, owner: unsafe extern "C" fn(Address, usize) -> LookupNode,
-            host: LookupHost, fields: ir::properties::FieldHost);
+            matches_place: LookupMatch, capture: LookupCapture, visit_child: LookupVisit, fields: ir::properties::FieldHost);
     }
-
-    const LOOKUP: LookupHost = LookupHost {
-        matches_place, capture: capture_owned_place, visit_child: visit_lookup_child,
-    };
 
     struct CandidateLookup<'a, 'w> {
         builder: &'a Builder<'w>,
@@ -2281,7 +2275,7 @@ mod model {
                 let node = LookupNode {
                     item, place: place_pointer(storage), payload: std::ptr::null_mut(), ty, offset: 0, projected: 0,
                 };
-                unsafe { source_collect_places(pointer_mut(&mut context), node, LookupMode::Collect, LOOKUP, ir::properties::FIELD_HOST); }
+                unsafe { source_collect_places(pointer_mut(&mut context), node, LookupMode::Collect, matches_place, capture_owned_place, visit_lookup_child, ir::properties::FIELD_HOST); }
             }
             output
         }
@@ -2314,7 +2308,8 @@ mod model {
     }
 
     unsafe extern "C" fn visit_lookup_child(context: Address, parent: LookupNode, index: usize,
-        field_ty: Address, field_offset: u32, offset: u32, mode: LookupMode, stack: Address, host: LookupHost) -> u32 {
+        field_ty: Address, field_offset: u32, offset: u32, mode: LookupMode, stack: Address,
+        matches_place: LookupMatch, capture: LookupCapture) -> u32 {
         let owner = unsafe { &*parent.item.node.cast::<OwnedValuePayload>() };
         let payload = unsafe { owner.payloads[index].as_deref().unwrap_unchecked() };
         let item = returned_item(Some(payload));
@@ -2334,7 +2329,7 @@ mod model {
             item, place: place_pointer(place), payload: pointer(payload), ty: field_ty, offset,
             projected: u32::from(projected.is_some()),
         };
-        unsafe { source_collect_places_in(context, node, mode, stack, host, ir::properties::FIELD_HOST) }
+        unsafe { source_collect_places_in(context, node, mode, stack, matches_place, capture, visit_lookup_child, ir::properties::FIELD_HOST) }
     }
 
     struct TaskPlaceLookup<'a, 'b> {
@@ -2362,20 +2357,16 @@ mod model {
         state.result = Some(unsafe { &*node.place.cast::<Place>() }.clone());
     }
 
-    const TASK_LOOKUP: LookupHost = LookupHost { matches_place: task_write_place_matches,
-        capture: task_write_place_capture, visit_child: visit_lookup_child };
-
     impl Builder<'_> {
         pub(in super::super) fn task_owned_write_place(&self, owners: &[OwnedValue], target: &[Position]) -> Option<Place> {
             let mut state = TaskPlaceLookup { builder: self, owners, target, result: None };
-            unsafe { source_find_task_place(pointer_mut(&mut state), owners.len(), task_write_owner, TASK_LOOKUP, ir::properties::FIELD_HOST) };
+            unsafe {
+                source_find_task_place(pointer_mut(&mut state), owners.len(), task_write_owner,
+                    task_write_place_matches, task_write_place_capture, visit_lookup_child, ir::properties::FIELD_HOST);
+            }
             state.result
         }
     }
-
-
-    #[repr(C)]
-    struct PayloadPair { left: Item, right: Item }
 
     #[repr(u32)]
     enum DataInitial { Left,Right,Selected }
@@ -2407,27 +2398,14 @@ mod model {
     #[repr(u32)]
     enum JoinStorage { Current, Stored, Element }
 
-    struct ReturnedJoin {borrows:Option<(view::Borrow,view::Borrow)>}
-    #[repr(C)]
-    struct ReturnedHost {
-        context:Address,values:Host,
-        either:unsafe extern "C" fn(Address,Address,Address,Address,u32,PresenceHost),
-        initialization:unsafe extern "C" fn(Address,Address,DataInitial,Address,u32),
-        residency:unsafe extern "C" fn(Address,Address,DataJoin,Address,u32),
-        save:unsafe extern "C" fn(Address,Address,Address),
-        restore:unsafe extern "C" fn(Address,Address,Address),
-        maximum:unsafe extern "C" fn(Address)->u32,
-        elements:unsafe extern "C" fn(Address,Address,DataJoin,Address,Address,JoinStorage),
-        prefixes:unsafe extern "C" fn(Address,Address,Address),
-    }
     unsafe extern "C" fn save_root_borrows(context:Address,a:Address,b:Address) {
         let left=unsafe { &mut *a.cast::<Data>() };let right=unsafe { &mut *b.cast::<Data>() };
         let first=view::resource_borrow(left);let second=view::resource_borrow(right);
         left.root.proof.set_view_borrow(0,view::Borrow::default());right.root.proof.set_view_borrow(0,view::Borrow::default());
-        unsafe { &mut *context.cast::<ReturnedJoin>() }.borrows=Some((first,second));
+        unsafe { *context.cast::<Option<(view::Borrow, view::Borrow)>>() = Some((first, second)); }
     }
     unsafe extern "C" fn restore_root_borrows(context:Address,a:Address,when:Address) {
-        let (left,right)=unsafe { &mut *context.cast::<ReturnedJoin>() }.borrows.take().unwrap();
+        let (left,right)=unsafe { &mut *context.cast::<Option<(view::Borrow, view::Borrow)>>() }.take().unwrap();
         unsafe { &mut *a.cast::<Data>() }.root.proof.set_view_borrow(0,left.selected(unsafe { &*when.cast::<bounds::Condition>() },&right));
     }
     pub(super) unsafe extern "C" fn data_maximum(value:Address)->u32 {unsafe { &*value.cast::<Data>() }.length.maximum()}
@@ -2459,20 +2437,27 @@ mod model {
     }
     unsafe extern "C" {
         #[link_name="bootstrap.ownership_payload::join_returned"]
-        fn source_join_returned(left:Item,right:Item,stored:JoinStorage,choice:Address,presence:Address,merge_metadata:u32,host:ReturnedHost,presence_host:PresenceHost);
+        fn source_join_returned(left:Item,right:Item,stored:JoinStorage,choice:Address,presence:Address,
+            merge_metadata:u32,context:Address,values:Host,
+            either:unsafe extern "C" fn(Address,Address,Address,Address,u32,PresenceHost),
+            initialization:unsafe extern "C" fn(Address,Address,DataInitial,Address,u32),
+            residency:unsafe extern "C" fn(Address,Address,DataJoin,Address,u32),
+            save:unsafe extern "C" fn(Address,Address,Address),restore:unsafe extern "C" fn(Address,Address,Address),
+            maximum:unsafe extern "C" fn(Address)->u32,
+            elements:unsafe extern "C" fn(Address,Address,DataJoin,Address,Address,JoinStorage),
+            prefixes:unsafe extern "C" fn(Address,Address,Address),presence_host:PresenceHost);
     }
 
     fn join_items(left: Item, right: Item, stored: JoinStorage, choice: Option<&bounds::Condition>,
         presence: Option<&owned_presence::Presence>, merge_metadata: u32)
     {
-        let mut context = ReturnedJoin { borrows: None };
-        unsafe { source_join_returned(left, right, stored,
-            choice.map_or(std::ptr::null_mut(),pointer), presence.map_or(std::ptr::null_mut(),pointer), merge_metadata, ReturnedHost {
-                context:pointer_mut(&mut context),values:MUT_HOST,either:source_either,
-                initialization:data_merge_initialization,residency:data_merge_residency,
-                save:save_root_borrows,restore:restore_root_borrows,maximum:data_maximum,
-                elements:merge_elements,prefixes:merge_prefixes,
-            }, PRESENCE_HOST); }
+        let mut borrows = None::<(view::Borrow, view::Borrow)>;
+        unsafe {
+            source_join_returned(left, right, stored, choice.map_or(std::ptr::null_mut(), pointer),
+                presence.map_or(std::ptr::null_mut(), pointer), merge_metadata, pointer_mut(&mut borrows),
+                MUT_HOST, source_either, data_merge_initialization, data_merge_residency,
+                save_root_borrows, restore_root_borrows, data_maximum, merge_elements, merge_prefixes, PRESENCE_HOST);
+        }
     }
 
     fn join_selected_model<T>(left: &mut T, mut right: T, when: &owned_presence::Presence,
@@ -2527,7 +2512,7 @@ mod model {
     unsafe extern "C" {
         #[link_name = "bootstrap.ownership_payload::retain_presence"]
         fn source_retain_presence(
-            pair: PayloadPair, presence: Address, take_right: u32, values: Host,
+            left: Item, right: Item, presence: Address, take_right: u32, values: Host,
             either: unsafe extern "C" fn(Address, Address, Address, Address, u32, PresenceHost),
             initialization: unsafe extern "C" fn(Address, Address, DataInitial, Address, u32),
             residency: unsafe extern "C" fn(Address, Address, DataJoin, Address, u32),
@@ -2539,11 +2524,10 @@ mod model {
         pub(in super::super) fn merge_retained_presence(
             &mut self, other: &mut Self, presence: &owned_presence::Presence, take_right: bool,
         ) {
-            let pair = PayloadPair { left: mutable_item(Some(self)), right: mutable_item(Some(other)) };
             unsafe {
                 source_retain_presence(
-                    pair, pointer(presence), u32::from(take_right), MUT_HOST, source_either,
-                    data_merge_initialization, data_merge_residency, PRESENCE_HOST,
+                    mutable_item(Some(self)), mutable_item(Some(other)), pointer(presence), u32::from(take_right),
+                    MUT_HOST, source_either, data_merge_initialization, data_merge_residency, PRESENCE_HOST,
                 );
             }
         }
