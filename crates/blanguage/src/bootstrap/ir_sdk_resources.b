@@ -103,10 +103,8 @@ usize sdk_select(SdkResourceEmission out,SdkResourceHost host,usize condition,us
     return dst;
 }
 
-extern "C" void sdk_call_arguments(address arguments,usize count,address context,
-    cfn<void,address,usize> original,cfn<void,address,u8,usize> scalar,
-    cfn<void,address,usize,SdkPacketType> packet) on cpu
-    requires nonzero(original) requires nonzero(scalar) requires nonzero(packet) {
+void sdk_emit_call(SdkResourceEmission out, SdkResourceHost host, Span symbol, u32 retain_source,
+    address arguments, usize count) on cpu requires nonzero(host.call) {
     let ds_name="@blink.DatasetBinding";
     let ds_f0="handle";
     let ds_f1="offset";
@@ -118,13 +116,19 @@ extern "C" void sdk_call_arguments(address arguments,usize count,address context
     let int_f1="upper";
     let empty=Span(address(),0u64,1u64);
     let empty_field=SdkPacketField(empty,u8(0),0);
+    let empty_layout=SdkPacketLayout(empty,u8(0),0,0,0,array<SdkPacketField,2>(empty_field,empty_field));
+    let empty_packet=SdkPacketType(empty_layout,0,0,0u64);
+    let empty_arg=SdkResolvedArg(SdkResolvedKind::Original,u8(0),0u64,empty_packet);
+    array<SdkResolvedArg,9> resolved=array<SdkResolvedArg,9>(
+        empty_arg,empty_arg,empty_arg,empty_arg,empty_arg,empty_arg,empty_arg,empty_arg,empty_arg);
     usize at=0u64;
-    while(at<count){
+    while(at<count && at<9u64){
         let item=unsafe_position<SdkArgument>(unsafe_address(address_bits(arguments)+at*size_of<SdkArgument>()));
-        if(item.kind==SdkArgumentKind::Original){original(context,item.value);}
-        else if(item.kind==SdkArgumentKind::U32 || item.kind==SdkArgumentKind::U64){
+        if(item.kind==SdkArgumentKind::Original){
+            resolved[u32(at)]=SdkResolvedArg(SdkResolvedKind::Original,u8(0),item.value,empty_packet);
+        }else if(item.kind==SdkArgumentKind::U32 || item.kind==SdkArgumentKind::U64){
             let scalar_kind=item.kind==SdkArgumentKind::U32 ? NATIVE_U32 : NATIVE_U64;
-            scalar(context,scalar_kind,item.value);
+            resolved[u32(at)]=SdkResolvedArg(SdkResolvedKind::Scalar,scalar_kind,item.value,empty_packet);
         }else{
             SdkPacketLayout layout=SdkPacketLayout(empty,
                 item.kind==SdkArgumentKind::Textures ? NATIVE_U64 : NATIVE_U32,
@@ -147,10 +151,13 @@ extern "C" void sdk_call_arguments(address arguments,usize count,address context
             let length=u32(item.count);
             let bytes=u32(fixed_array(layout.size,layout.alignment,length).size);
             let components=u64(length)*max(1u64,u64(layout.fields));
-            packet(context,item.value,SdkPacketType(layout,length,bytes,components));
+            resolved[u32(at)]=SdkResolvedArg(SdkResolvedKind::Packet,u8(0),item.value,
+                SdkPacketType(layout,length,bytes,components));
         }
         at+=1u64;
     }
+    host.call(unsafe_position<SdkResourceState>(out.state).locals,out.block,
+        symbol,retain_source,address_of(resolved[0]),count);
 }
 
 SdkArgument sdk_packet(SdkResourceEmission out, SdkArgumentKind kind, usize count) on cpu {
@@ -189,8 +196,7 @@ void sdk_allocate(SdkResourceEmission out, SdkResourceHost host, usize index) on
         SdkArgument(SdkArgumentKind::U32, value, 0u64),
         SdkArgument(SdkArgumentKind::Original, 1u64, 0u64));
     let symbol="blink_allocate";
-    host.call(unsafe_position<SdkResourceState>(out.state).locals,out.block,
-        Span(address_of(symbol[0]),14u64,1u64),0,address_of(arguments[0]),3u64);
+    sdk_emit_call(out,host,Span(address_of(symbol[0]),14u64,1u64),0,address_of(arguments[0]),3u64);
 }
 
 void sdk_run(SdkResourceEmission out, SdkResourceHost host, SdkResourceLayout layout,
@@ -238,8 +244,7 @@ void sdk_run(SdkResourceEmission out, SdkResourceHost host, SdkResourceLayout la
         SdkArgument(SdkArgumentKind::Original, 0u64, 0u64),
         SdkArgument(SdkArgumentKind::U32, program_id, 0u64), data, values, textures);
     let symbol="blink_run";
-    host.call(unsafe_position<SdkResourceState>(out.state).locals,out.block,
-        Span(address_of(symbol[0]),9u64,1u64),0,address_of(arguments[0]),5u64);
+    sdk_emit_call(out,host,Span(address_of(symbol[0]),9u64,1u64),0,address_of(arguments[0]),5u64);
 }
 
 struct SdkLimit { usize value; usize count; };
@@ -305,14 +310,13 @@ void sdk_complete_field(SdkResourceEmission out, SdkResourceHost host, SdkComple
         SdkArgument(SdkArgumentKind::U64, mask, 0u64),
         SdkArgument(SdkArgumentKind::U64, bits, 0u64));
     let symbol="blink_complete_field";
-    host.call(unsafe_position<SdkResourceState>(out.state).locals,out.block,
-        Span(address_of(symbol[0]),20u64,1u64),1,address_of(arguments[0]),9u64);
+    sdk_emit_call(out,host,Span(address_of(symbol[0]),20u64,1u64),1,address_of(arguments[0]),9u64);
 }
 
 bool sdk_resource_call(SdkResourceEmission out, read SdkResourceInput input,
     SdkResourceHost host, Node call) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.emit) requires nonzero(host.call)
-    requires nonzero(host.layout) requires nonzero(host.completions) requires nonzero(host.completion) requires nonzero(host.register) {
+    requires nonzero(host.register) {
     View invocation = host.ir.inspect(call);
     View target = host.ir.inspect(invocation.left);
     if(target.tag!=0){return false;}
@@ -322,14 +326,15 @@ bool sdk_resource_call(SdkResourceEmission out, read SdkResourceInput input,
         return true;
     }
     if(resource.kind==ApplicationResourceKind::Run){
-        sdk_run(out,host,host.layout(input.programs,resource.index),invocation.first,resource.index);
+        let layout=unsafe_position<SdkResourceLayout>(unsafe_address(address_bits(input.layouts.data)+resource.index*input.layouts.stride));
+        sdk_run(out,host,layout,invocation.first,resource.index);
         return true;
     }
     if(resource.kind!=ApplicationResourceKind::Complete){return false;}
-    Span fields=host.completions(input.completions,resource.index);
+    Span fields=span_at(input.completions,resource.index);
     usize row = 0u64;
     while (row < fields.count) {
-        SdkCompletion field = host.completion(node_at(fields, row, N_INSTRUCTION).data);
+        SdkCompletion field = unsafe_position<SdkCompletion>(unsafe_address(address_bits(fields.data)+row*fields.stride));
         sdk_complete_field(out, host, field, invocation.first);
         row += 1u64;
     }
@@ -340,9 +345,7 @@ extern "C" void sdk_resource_block(address state, read SdkResourceInput input,
     SdkResourceHost host,address block,address instruction_slot) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.child)
     requires nonzero(host.block) requires nonzero(host.keep)
-    requires nonzero(host.emit)
-    requires nonzero(host.call) requires nonzero(host.layout)
-    requires nonzero(host.completions) requires nonzero(host.completion) requires nonzero(host.register) {
+    requires nonzero(host.emit) requires nonzero(host.call) requires nonzero(host.register) {
     SdkResourceEmission out = SdkResourceEmission(state,block,instruction_slot);
     Node current = host.next(block);
     while (address_bits(current.data) != 0u64) {
@@ -361,41 +364,14 @@ extern "C" void sdk_resource_block(address state, read SdkResourceInput input,
     }
 }
 
-void sdk_resource_body(SdkResourceBody body, read SdkResourceInput input, SdkResourceHost host) on cpu
-    requires nonzero(host.block) {
-    SdkResourceState state = SdkResourceState(body.registers, body.locals, body.local);
-    host.block(body.code, address_of(state), address_of(input), host);
-}
-
-void sdk_resource_stages(Span stages, read SdkResourceInput input, SdkResourceHost host) on cpu
-    requires nonzero(host.stage) requires nonzero(host.block) {
-    usize index = 0u64;
-    while (index < stages.count) {
-        SdkResourceStage stage = host.stage(node_at(stages, index, N_STAGE).data);
-        sdk_resource_body(stage.main, input, host);
-        if (address_bits(stage.project.code) != 0u64) { sdk_resource_body(stage.project, input, host); }
-        if (address_bits(stage.identity.code) != 0u64) {
-            sdk_resource_body(stage.identity, input, host);
-            sdk_resource_body(stage.combine, input, host);
-        }
-        index += 1u64;
-    }
-}
-
 extern "C" void lower_sdk_resources(read SdkResourceInput input, SdkResourceHost host) on cpu
-    requires nonzero(host.function) requires nonzero(host.stages) requires nonzero(host.stage)
     requires nonzero(host.block) {
-    usize function_index = 0u64;
-    while (function_index < input.functions.count) {
-        SdkResourceBody body = host.function(node_at(input.functions, function_index, N_INSTRUCTION).data);
-        sdk_resource_body(body, input, host);
-        function_index += 1u64;
-    }
-    sdk_resource_stages(input.root, input, host);
-    usize program_index = 0u64;
-    while (program_index < input.program_count) {
-        sdk_resource_stages(host.stages(input.programs, program_index), input, host);
-        program_index += 1u64;
+    usize i = 0u64;
+    while (i < input.bodies.count) {
+        let body = unsafe_position<SdkResourceBody>(unsafe_address(address_bits(input.bodies.data)+i*input.bodies.stride));
+        SdkResourceState state = SdkResourceState(body.registers, body.locals, body.local);
+        host.block(body.code, address_of(state), address_of(input), host);
+        i += 1u64;
     }
 }
 
@@ -519,16 +495,16 @@ void rename_resource_symbol(address item, ApplicationResourceKind kind, usize ma
     rename(item, Span(address_of(buf[0]), u64(len + count), 1u64));
 }
 
-void rewrite_resource_block(Span code, ResourceCompactionHost host, read ResourceScanState state) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.rename) {
+void rewrite_resource_block(Span code, Host ir, cfn<void,address,Span> rename, read ResourceScanState state) on cpu
+    requires nonzero(ir.inspect) requires nonzero(rename) {
     usize i = 0u64;
     while (i < code.count) {
         Node item = node_at(code, i, N_INSTRUCTION);
-        View inst = host.ir.inspect(item);
+        View inst = ir.inspect(item);
         u32 kind = inst.tag;
         if (kind == OP_INVOKE) {
-            View invocation = host.ir.inspect(inst.left);
-            View target = host.ir.inspect(invocation.left);
+            View invocation = ir.inspect(inst.left);
+            View target = ir.inspect(invocation.left);
             if (target.tag == 0) {
                 ApplicationResourceSlot resource = application_resource_slot(target.first, target.second);
                 usize mapped = DEAD_SLOT;
@@ -540,87 +516,84 @@ void rewrite_resource_block(Span code, ResourceCompactionHost host, read Resourc
                     mapped = slot_get(state.completions, resource.index);
                 }
                 if (mapped != DEAD_SLOT && mapped != resource.index) {
-                    rename_resource_symbol(item.data, resource.kind, mapped, host.rename);
+                    rename_resource_symbol(item.data, resource.kind, mapped, rename);
                 }
             }
         } else if (kind == OP_SCOPE || kind == OP_CLEANUP) {
-            rewrite_resource_block(inst.first, host, state);
+            rewrite_resource_block(inst.first, ir, rename, state);
         } else if (kind == OP_BRANCH || kind == OP_LOOP_VALUE) {
-            rewrite_resource_block(inst.first, host, state);
-            rewrite_resource_block(inst.second, host, state);
+            rewrite_resource_block(inst.first, ir, rename, state);
+            rewrite_resource_block(inst.second, ir, rename, state);
         }
         i += 1u64;
     }
 }
 
-void scan_stage_list(Span stages, ResourceCompactionHost host, inout ResourceScanState state) on cpu
-    requires nonzero(host.ir.inspect) {
+void scan_stage_list(Span stages, Host ir, inout ResourceScanState state) on cpu
+    requires nonzero(ir.inspect) {
     usize i = 0u64;
     while (i < stages.count) {
-        View stage = host.ir.inspect(node_at(stages, i, N_STAGE));
-        if (stage.first.count != 0u64) { scan_resource_block(stage.first, host.ir, state); }
-        View op = host.ir.inspect(stage.left);
+        View stage = ir.inspect(node_at(stages, i, N_STAGE));
+        if (stage.first.count != 0u64) { scan_resource_block(stage.first, ir, state); }
+        View op = ir.inspect(stage.left);
         if (op.tag == 2 || op.tag == 3 || op.tag == 4) {
-            View custom = host.ir.inspect(op.left);
+            View custom = ir.inspect(op.left);
             if (custom.first.count != 0u64) {
-                Span project = host.ir.inspect(node_at(custom.first, 0u64, N_VALUE_CODE)).first;
-                if (project.count != 0u64) { scan_resource_block(project, host.ir, state); }
+                Span project = ir.inspect(node_at(custom.first, 0u64, N_VALUE_CODE)).first;
+                if (project.count != 0u64) { scan_resource_block(project, ir, state); }
             }
-            Span identity = host.ir.inspect(custom.left).first;
-            if (identity.count != 0u64) { scan_resource_block(identity, host.ir, state); }
-            Span combine = host.ir.inspect(custom.right).first;
-            if (combine.count != 0u64) { scan_resource_block(combine, host.ir, state); }
+            Span identity = ir.inspect(custom.left).first;
+            if (identity.count != 0u64) { scan_resource_block(identity, ir, state); }
+            Span combine = ir.inspect(custom.right).first;
+            if (combine.count != 0u64) { scan_resource_block(combine, ir, state); }
         }
         i += 1u64;
     }
 }
 
-void rewrite_stage_list(Span stages, ResourceCompactionHost host, read ResourceScanState state) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.rename) {
+void rewrite_stage_list(Span stages, Host ir, cfn<void,address,Span> rename, read ResourceScanState state) on cpu
+    requires nonzero(ir.inspect) requires nonzero(rename) {
     usize i = 0u64;
     while (i < stages.count) {
-        View stage = host.ir.inspect(node_at(stages, i, N_STAGE));
-        if (stage.first.count != 0u64) { rewrite_resource_block(stage.first, host, state); }
-        View op = host.ir.inspect(stage.left);
+        View stage = ir.inspect(node_at(stages, i, N_STAGE));
+        if (stage.first.count != 0u64) { rewrite_resource_block(stage.first, ir, rename, state); }
+        View op = ir.inspect(stage.left);
         if (op.tag == 2 || op.tag == 3 || op.tag == 4) {
-            View custom = host.ir.inspect(op.left);
+            View custom = ir.inspect(op.left);
             if (custom.first.count != 0u64) {
-                Span project = host.ir.inspect(node_at(custom.first, 0u64, N_VALUE_CODE)).first;
-                if (project.count != 0u64) { rewrite_resource_block(project, host, state); }
+                Span project = ir.inspect(node_at(custom.first, 0u64, N_VALUE_CODE)).first;
+                if (project.count != 0u64) { rewrite_resource_block(project, ir, rename, state); }
             }
-            Span identity = host.ir.inspect(custom.left).first;
-            if (identity.count != 0u64) { rewrite_resource_block(identity, host, state); }
-            Span combine = host.ir.inspect(custom.right).first;
-            if (combine.count != 0u64) { rewrite_resource_block(combine, host, state); }
+            Span identity = ir.inspect(custom.left).first;
+            if (identity.count != 0u64) { rewrite_resource_block(identity, ir, rename, state); }
+            Span combine = ir.inspect(custom.right).first;
+            if (combine.count != 0u64) { rewrite_resource_block(combine, ir, rename, state); }
         }
         i += 1u64;
     }
 }
 
-extern "C" u32 compact_application_resources(read ResourceCompactionInput input, ResourceCompactionHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.stages)
-    requires nonzero(host.rename) requires nonzero(host.retain) {
+extern "C" u32 compact_application_resources(read ResourceCompactionInput input, Host ir,
+    cfn<void,address,Span> rename) on cpu
+    requires nonzero(ir.inspect) requires nonzero(rename) {
     address arena = scratch_create();
-    address types = input.type_count != 0u64 ? scratch_alloc(arena, input.type_count * size_of<usize>()) : address();
-    address programs = input.program_count != 0u64 ? scratch_alloc(arena, input.program_count * size_of<usize>()) : address();
-    address completions = input.completion_count != 0u64 ? scratch_alloc(arena, input.completion_count * size_of<usize>()) : address();
     address pending = input.program_count != 0u64 ? scratch_alloc(arena, input.program_count * size_of<usize>()) : address();
-    init_dead_slots(types, input.type_count);
-    init_dead_slots(programs, input.program_count);
-    init_dead_slots(completions, input.completion_count);
+    init_dead_slots(input.types, input.type_count);
+    init_dead_slots(input.programs, input.program_count);
+    init_dead_slots(input.completions, input.completion_count);
     ResourceScanState state = ResourceScanState(
-        types, input.type_count, programs, input.program_count,
-        completions, input.completion_count, pending, 0u64, 0
+        input.types, input.type_count, input.programs, input.program_count,
+        input.completions, input.completion_count, pending, 0u64, 0
     );
     usize block_index = 0u64;
     while (block_index < input.blocks.count) {
-        scan_resource_block(span_at(input.blocks, block_index), host.ir, state);
+        scan_resource_block(span_at(input.blocks, block_index), ir, state);
         block_index += 1u64;
     }
     while (state.pending_count != 0u64) {
         state.pending_count -= 1u64;
         usize program_index = slot_get(state.pending, state.pending_count);
-        scan_stage_list(host.stages(input.programs, program_index), host, state);
+        scan_stage_list(span_at(input.program_stages, program_index), ir, state);
     }
     u32 moved = compact_slots(state.types, state.type_count)
         | compact_slots(state.programs, state.program_count)
@@ -628,18 +601,17 @@ extern "C" u32 compact_application_resources(read ResourceCompactionInput input,
     if (moved != 0) {
         block_index = 0u64;
         while (block_index < input.blocks.count) {
-            rewrite_resource_block(span_at(input.blocks, block_index), host, state);
+            rewrite_resource_block(span_at(input.blocks, block_index), ir, rename, state);
             block_index += 1u64;
         }
         usize program_index = 0u64;
         while (program_index < state.program_count) {
             if (slot_get(state.programs, program_index) != DEAD_SLOT) {
-                rewrite_stage_list(host.stages(input.programs, program_index), host, state);
+                rewrite_stage_list(span_at(input.program_stages, program_index), ir, rename, state);
             }
             program_index += 1u64;
         }
     }
-    host.retain(input.resources, state.types, state.programs, state.completions);
     u32 task_starts = state.task_starts;
     scratch_destroy(arena);
     return task_starts;

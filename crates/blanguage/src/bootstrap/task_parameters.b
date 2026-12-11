@@ -295,8 +295,8 @@ extern "C" void read_completion(Node layout,usize count,address slots,address re
     }
 }
 
-void append_packet_field(address context,cfn<void,address,PacketField> append,PacketPlacement placement,
-    PacketFieldMode mode,bool dataset,usize ordinal) on cpu requires nonzero(append) {
+PacketField format_packet_field(PacketPlacement placement,usize arg_index,
+    PacketFieldMode mode,bool dataset,usize ordinal) on cpu {
     array<u8,48> buf=array<u8,48>(u8(0));
     u32 len=0;
     if(mode==PacketFieldMode::Read){
@@ -341,7 +341,7 @@ void append_packet_field(address context,cfn<void,address,PacketField> append,Pa
         u32 src=start+i;
         if(dst<48 && src<20){buf[dst]=digits[src];}
     }
-    append(context,PacketField(placement,u32(dataset),NameBytes(address_of(buf[0]),u64(len+count))));
+    return PacketField(placement,arg_index,u32(dataset),len+count,buf);
 }
 
 const usize NO_LAUNCH_GUARD=0xffffffffffffffffu64;
@@ -364,10 +364,10 @@ PacketFieldMode packet_field_mode(PacketArgument argument,bool owns_position) on
     return argument.borrowed!=0 ? PacketFieldMode::Read : PacketFieldMode::Value;
 }
 
-WaitExtent pack_arguments(address context,Node reference,Host ir,cfn<PacketArgument,address> next,
-    cfn<void,address,PacketField> append,address ranks,
+WaitExtent pack_arguments(address arguments,usize argument_count,address out_fields,inout usize field,
+    Node reference,Host ir,address ranks,
     address output,inout PlanInput cursor,inout TaskPlan plan,PlanHost planning) on cpu
-    requires nonzero(ir.inspect) requires nonzero(next) requires nonzero(append)
+    requires nonzero(ir.inspect)
     requires nonzero(planning.fields.types.inspect) requires nonzero(planning.fields.types.child)
     requires nonzero(planning.fields.part) requires nonzero(planning.grow)
     requires nonzero(planning.same_type) requires nonzero(planning.initialize_type)
@@ -375,11 +375,10 @@ WaitExtent pack_arguments(address context,Node reference,Host ir,cfn<PacketArgum
     let frame_name="__blink_frame";
     let frame_bytes=NameBytes(address_of(frame_name[0]),13u64);
     WaitExtent extent=WaitExtent(0,1);
-    usize field=0u64;
     usize dataset=0u64;
-    while(true) {
-        let argument=next(context);
-        if(argument.value.data==address()) { break; }
+    usize arg_index=0u64;
+    while(arg_index<argument_count) {
+        let argument=unsafe_position<PacketArgument>(unsafe_address(address_bits(arguments)+arg_index*size_of<PacketArgument>()));
         let value=ir.inspect(argument.value);
         let position=value.tag==1;
         let ty=ir.inspect(position ? reference : value.right);
@@ -387,7 +386,7 @@ WaitExtent pack_arguments(address context,Node reference,Host ir,cfn<PacketArgum
         if(frame && cursor.argument==0u64){cursor.input=0u64;}
         let source=position ? Input(address(),2u64) : Input(value.right.data,ty.second.count);
         plan_argument(source,cursor,output,plan,planning);
-        if(frame){continue;}
+        if(frame){ arg_index+=1u64; continue; }
         let alignment=u32(ty.b);
         if(alignment==0) { return WaitExtent(0,0); }
         let placement=place(extent.size,extent.alignment,u32(ty.a),alignment);
@@ -411,10 +410,11 @@ WaitExtent pack_arguments(address context,Node reference,Host ir,cfn<PacketArgum
             let found=ordered_tree_seek(ranks,size_of<LaunchGuardCell>(),address_of(key),c_function(compare_launch_guards));
             if(found.entry!=address()) { guard=unsafe_position<LaunchGuardRow>(found.entry).index; }
         }
-        append_packet_field(context,append,PacketPlacement(u32(placement.offset),u32(cleanup),field,guard),
-                            mode,borrowed,ordinal);
+        unsafe_position<PacketField>(unsafe_address(address_bits(out_fields)+field*size_of<PacketField>()))=
+            format_packet_field(PacketPlacement(u32(placement.offset),u32(cleanup),field,guard),arg_index,mode,borrowed,ordinal);
         field+=1u64;
         if(borrowed) { dataset+=1u64; }
+        arg_index+=1u64;
     }
     let alignment=extent.alignment;
     if(alignment==0) { return WaitExtent(0,0); }
@@ -422,10 +422,10 @@ WaitExtent pack_arguments(address context,Node reference,Host ir,cfn<PacketArgum
     return size>0xffffffffu64 ? WaitExtent(0,0) : WaitExtent(u32(size),extent.alignment);
 }
 
-extern "C" PackedArguments pack_task_arguments(address context,address guards,usize guard_count,Node reference,
-    Host ir,cfn<PacketArgument,address> next,cfn<void,address,PacketField> append,
+extern "C" PackedArguments pack_task_arguments(address arguments,usize argument_count,address out_fields,
+    address guards,usize guard_count,Node reference,Host ir,
     address output,PlanLayout layout,PlanHost planning) on cpu
-    requires nonzero(ir.inspect) requires nonzero(next) requires nonzero(append)
+    requires nonzero(ir.inspect)
     requires nonzero(planning.fields.types.inspect) requires nonzero(planning.fields.types.child)
     requires nonzero(planning.fields.part) requires nonzero(planning.grow)
     requires nonzero(planning.same_type) requires nonzero(planning.initialize_type)
@@ -447,27 +447,28 @@ extern "C" PackedArguments pack_task_arguments(address context,address guards,us
     }
     TaskPlan plan=TaskPlan(TaskSlots(address(),0u64),layout,0u64);
     PlanInput cursor=PlanInput(2u64,0u64);
-    let extent=pack_arguments(context,reference,ir,next,append,tree,output,cursor,plan,planning);
+    usize fields=0u64;
+    let extent=pack_arguments(arguments,argument_count,out_fields,fields,reference,ir,tree,output,cursor,plan,planning);
     fact_tree_clear(tree);
-    return PackedArguments(extent,PlanCounts(cursor.input,plan.count));
+    return PackedArguments(extent,PlanCounts(cursor.input,plan.count),fields);
 }
 
-extern "C" u64 layout_launch_outputs(LaunchOutputSpace space,usize count,address context,
-    cfn<u64,address,usize> inspect,cfn<void,address,usize,u32,u32> append) on cpu
-    requires nonzero(space.alignment) requires nonzero(inspect) requires nonzero(append) {
+extern "C" u64 layout_launch_outputs(LaunchOutputSpace space,address owners,usize count,
+    address out_placements) on cpu requires nonzero(space.alignment) {
     u32 tail=space.tail;
     usize index=0u64;
     while(index<count) {
-        let owners=inspect(context,index);
-        if(owners!=~0u64) {
+        let owner_count=unsafe_position<u64>(unsafe_address(address_bits(owners)+index*size_of<u64>()));
+        let slot=unsafe_address(address_bits(out_placements)+index*size_of<LaunchOutputPlacement>());
+        if(owner_count!=~0u64) {
             let begin=natural_size(tail,space.alignment);
-            if(begin>0xffffffffu64 || owners>0xffffffffu64) { return 0x100000000u64; }
-            let width=u64(space.width)*owners;
+            if(begin>0xffffffffu64 || owner_count>0xffffffffu64) { return 0x100000000u64; }
+            let width=u64(space.width)*owner_count;
             if(width>0xffffffffu64-begin) { return 0x100000000u64; }
             tail=u32(begin+width);
-            append(context,index,u32(begin),1);
+            unsafe_position<LaunchOutputPlacement>(slot)=LaunchOutputPlacement(u32(begin),1);
         } else {
-            append(context,index,0,0);
+            unsafe_position<LaunchOutputPlacement>(slot)=LaunchOutputPlacement(0,0);
         }
         index+=1u64;
     }

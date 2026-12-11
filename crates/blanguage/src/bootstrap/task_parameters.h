@@ -63,22 +63,28 @@ struct PacketArgument {
     usize parameter;
 };
 struct PacketPlacement { u32 offset; u32 cleanup; usize field; usize guard; };
-struct PacketField { PacketPlacement placement; u32 dataset; NameBytes name; };
+struct PacketField {
+    PacketPlacement placement;
+    usize arg_index;
+    u32 dataset;
+    u32 name_len;
+    array<u8,48> name;
+};
 struct LaunchGuard { usize parameter; u32 applicable; };
-struct PackedArguments { WaitExtent extent; PlanCounts completions; };
-extern "C" PackedArguments pack_task_arguments(address context,address guards,usize guard_count,Node reference,
-    Host ir,cfn<PacketArgument,address> next,cfn<void,address,PacketField> append,
+struct PackedArguments { WaitExtent extent; PlanCounts completions; usize fields; };
+extern "C" PackedArguments pack_task_arguments(address arguments,usize argument_count,address out_fields,
+    address guards,usize guard_count,Node reference,Host ir,
     address output,PlanLayout layout,PlanHost planning) on cpu
-    requires nonzero(ir.inspect) requires nonzero(next) requires nonzero(append)
+    requires nonzero(ir.inspect)
     requires nonzero(planning.fields.types.inspect) requires nonzero(planning.fields.types.child)
     requires nonzero(planning.fields.part) requires nonzero(planning.grow)
     requires nonzero(planning.same_type) requires nonzero(planning.initialize_type)
     requires nonzero(planning.word) requires nonzero(planning.result);
 
 struct LaunchOutputSpace { u32 tail; u32 alignment; u32 width; };
-extern "C" u64 layout_launch_outputs(LaunchOutputSpace space,usize count,address context,
-    cfn<u64,address,usize> inspect,cfn<void,address,usize,u32,u32> append) on cpu
-    requires nonzero(space.alignment) requires nonzero(inspect) requires nonzero(append);
+struct LaunchOutputPlacement { u32 base; u32 guarded; };
+extern "C" u64 layout_launch_outputs(LaunchOutputSpace space,address owners,usize count,
+    address out_placements) on cpu requires nonzero(space.alignment);
 
 enum TaskSnapshotNames:u32 { Output=0; Parameter=1; };
 extern "C" void bind_task_snapshot_names(address snapshots,address bindings,TaskSnapshotNames role) on cpu;
