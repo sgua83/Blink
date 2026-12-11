@@ -1,5 +1,6 @@
 //! 运算规则由B统一决定；这里借原Ty、形成原结果与诊断。
 use super::*;
+use crate::names::Bytes;
 use std::ffi::c_void;
 
 pub(super) use crate::codec::types::SourceMath as MathSignature;
@@ -37,20 +38,11 @@ impl UsizeSlice {
 struct Operand { components: u64, rows: u64, columns: u64, scalar: u32, flags: u32 }
 #[repr(u32)]
 #[derive(Clone, Copy)]
-enum Status {
-    Valid=0, Mismatch=124, NotNumeric=146, MixedNumeric=148, VectorShape=149,
-    BooleanOperator=150, IntegerOperator=151, UnaryOperator=177, BinaryOperator=178,
-    EnumOperator=268, VariantOperator=269,
-    CFunctionOperator=1471, AddressOperator=1472, HandleOperator=1473, AggregateOperator=1474,
-    MatrixRight=2371, MatrixLeft=2372, MatrixShape=2373,
-}
-#[repr(u32)]
-#[derive(Clone, Copy)]
 pub(super) enum Kind { Numeric, Identity, Handle, Elements, Product, MatrixScalar, ScalarMatrix, MatrixVector, VectorMatrix }
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct Plan {
-    status: Status, pub(super) kind: Kind, scalar: u32,
+    status: u32, pub(super) kind: Kind, scalar: u32,
     pub(super) cast_left: u32, pub(super) cast_right: u32, comparison: u32, operation: u32,
     rows: u64, inner: u64, columns: u64, count: u64,
 }
@@ -83,32 +75,30 @@ unsafe extern "C" {
     fn source_binary(op:*const u8,length:u64,a:Operand,a_literal:u32,b:Operand,b_literal:u32,same:u32)->Plan;
     #[link_name="bootstrap.operator_types::unary"]
     fn source_unary(op:*const u8,length:u64,value:Operand)->Plan;
+    #[link_name="bootstrap.operator_diagnostics::format_operator_diagnostic"]
+    fn format_operator_diagnostic(domain:u32,status:u32,first:Bytes,second:Bytes,third:Bytes,value:u64,
+        context:*mut (u32,String),emit:unsafe extern "C" fn(*mut (u32,String),u32,Bytes));
 }
-fn finish<T>(plan:Plan,source:&Source,span:Span,op:&str,mismatch:impl FnOnce()->String,apply:impl FnOnce(Plan)->T)->Result<T> {
-    let (code,message)=match plan.status {
-        Status::Valid=>return Ok(apply(plan)),
-        Status::Mismatch=>return source.fail(span,"B124",mismatch()),
-        Status::NotNumeric=>("B146","数值一元运算需要数值类型"),
-        Status::MixedNumeric=>("B148","不同数值类型必须显式转换"),
-        Status::VectorShape=>("B149","向量维度不匹配"),
-        Status::BooleanOperator=>("B150","bool 只支持逻辑或相等运算"),
-        Status::IntegerOperator=>("B151","位运算与取余需要整数"),
-        Status::UnaryOperator=>("B177","当前类型不支持该一元运算"),
-        Status::BinaryOperator=>return source.fail(span,"B178",format!("未知二元运算 {op}")),
-        Status::EnumOperator=>("B268","编号枚举只直接比较同类型值；数值运算先显式取得声明的整数表示"),
-        Status::VariantOperator=>("B269","结果值的运算先通过 match 或 try 取得对应载荷"),
-        Status::CFunctionOperator=>("B147","C函数地址只比较同签名的完整身份，不参与数值运算或次序比较"),
-        Status::AddressOperator=>("B147","address只比较完整地址身份；数值运算须显式取得address_bits"),
-        Status::HandleOperator=>("B147","不透明身份只支持完整身份的相等或不等比较"),
-        Status::AggregateOperator=>("B147","结构体和资源视图不能作为数值进行运算"),
-        Status::MatrixRight=>("B237","矩阵运算需要相容矩阵、f32 标量或匹配列数的 float 向量"),
-        Status::MatrixLeft=>("B237","左侧需要 f32 标量或匹配行数的 float 向量，且只支持乘法"),
-        Status::MatrixShape=>("B237","矩阵维度或运算不相容；乘法使用行列内积"),
+unsafe extern "C" fn record_diagnostic(out:*mut (u32,String),code:u32,message:Bytes) {
+    unsafe { *out=(code,message.text().into()); }
+}
+fn operator_error(source:&Source,span:Span,domain:u32,status:u32,first:&str,second:&str,third:&str,value:u64)->Diagnostic {
+    let mut out=(0u32,String::new());
+    unsafe { format_operator_diagnostic(domain,status,Bytes::new(first),Bytes::new(second),Bytes::new(third),value,&mut out,record_diagnostic); }
+    let code=match out.0 {
+        124=>"B124",141=>"B141",146=>"B146",147=>"B147",148=>"B148",149=>"B149",
+        150=>"B150",151=>"B151",153=>"B153",154=>"B154",157=>"B157",158=>"B158",
+        177=>"B177",178=>"B178",179=>"B179",185=>"B185",195=>"B195",196=>"B196",
+        197=>"B197",200=>"B200",214=>"B214",215=>"B215",216=>"B216",217=>"B217",
+        224=>"B224",237=>"B237",238=>"B238",268=>"B268",269=>"B269",_=>unreachable!(),
     };
-    source.fail(span,code,message)
+    Diagnostic { source:source.clone(), span, code, message:out.1 }
+}
+fn finish<T>(plan:Plan,source:&Source,span:Span,first:&str,second:&str,third:&str,apply:impl FnOnce(Plan)->T)->Result<T> {
+    if plan.status==0 { Ok(apply(plan)) } else { Err(operator_error(source,span,0,plan.status,first,second,third,0)) }
 }
 pub(super) fn same(a:&Ty,b:&Ty,source:&Source,span:Span)->Result<()> {
-    if a==b {Ok(())} else {source.fail(span,"B124",format!("类型不匹配：需要 {}，实际为 {}",a.name,b.name))}
+    if a==b {Ok(())} else {Err(operator_error(source,span,0,124,&a.name,&b.name,"",0))}
 }
 pub(super) struct Numeric {pub scalar:Scalar,pub cast_left:bool,pub cast_right:bool}
 fn numeric_result(plan:Plan)->Numeric {
@@ -116,14 +106,14 @@ fn numeric_result(plan:Plan)->Numeric {
 }
 pub(super) fn numeric(a:&Ty,a_literal:bool,b:&Ty,b_literal:bool,source:&Source,span:Span)->Result<Numeric> {
     let plan=unsafe {source_numeric(Operand::of(a),u32::from(a_literal),Operand::of(b),u32::from(b_literal))};
-    finish(plan,source,span,"",||format!("类型不匹配：需要 {}，实际为 {}",a.name,b.name),numeric_result)
+    finish(plan,source,span,&a.name,&b.name,"",numeric_result)
 }
 pub(super) enum Binary {
     Identity,Handle,Matrix(Plan),Numeric {operands:Numeric,comparison:bool,operation:Option<BinaryOp>},
 }
 fn binary_plan(op:&str,a:&Ty,a_literal:bool,b:&Ty,b_literal:bool,source:&Source,span:Span)->Result<Plan> {
     let plan=unsafe {source_binary(op.as_ptr(),op.len() as u64,Operand::of(a),u32::from(a_literal),Operand::of(b),u32::from(b_literal),u32::from(a==b))};
-    finish(plan,source,span,op,||format!("类型不匹配：需要 {}，实际为 {}",a.name,b.name),|plan|plan)
+    finish(plan,source,span,&a.name,&b.name,op,|plan|plan)
 }
 fn binary_result_type(plan:Plan,a:&Ty,b:&Ty)->Ty {
     let count=plan.count as usize;let rows=plan.rows as usize;let columns=plan.columns as usize;
@@ -154,7 +144,7 @@ pub(super) fn binary(op:&str,a:&Ty,a_literal:bool,b:&Ty,b_literal:bool,source:&S
 struct UnaryRule { instruction:Option<UnaryOp>,code:u32 }
 fn unary_rule(op:&str,ty:&Ty,source:&Source,span:Span)->Result<UnaryRule> {
     let plan=unsafe {source_unary(op.as_ptr(),op.len() as u64,Operand::of(ty))};
-    finish(plan,source,span,op,||format!("类型不匹配：需要 bool，实际为 {}",ty.name),|plan|UnaryRule {
+    finish(plan,source,span,"bool",&ty.name,op,|plan|UnaryRule {
         instruction:[None,Some(UnaryOp::FloatNegate),Some(UnaryOp::SignedNegate),Some(UnaryOp::UnsignedNegate),
             Some(UnaryOp::LogicalNot),Some(UnaryOp::BitNot)][plan.operation as usize],code:plan.operation,
     })
@@ -166,10 +156,8 @@ pub(super) fn unary(op:&str,ty:&Ty,source:&Source,span:Span)->Result<Option<Unar
 #[repr(u32)]
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(super) enum GeometryBuiltin { Unknown,Dot,Length,Normalize,Cross }
-#[repr(u32)]
-enum GeometryStatus { Valid,Arity,Same,DotType,LengthType,CrossType }
 #[repr(C)]
-struct GeometryOutcome { status:GeometryStatus, side:u32 }
+struct GeometryOutcome { status:u32, side:u32 }
 #[repr(C)]
 struct GeometryArg { numeric:u32, scalar:u32, width:usize, float3:u32, uniform:u32 }
 #[repr(u32)]
@@ -244,26 +232,16 @@ impl Builder<'_> {
         let same=u32::from(values.len()>=2 && values[0].ty==values[1].ty);
         let mut context=GeometryValues {builder:self,args:values,slots:std::array::from_fn(|_|None),output:None};
         let outcome=unsafe { source_geometry_value(builtin,args.as_ptr(),args.len(),same,&mut context,geometry_step) };
-        match outcome.status {
-            GeometryStatus::Valid=>{},
-            GeometryStatus::Arity=>return context.builder.fail(span,"B153",match builtin {
-                GeometryBuiltin::Dot=>"dot 需要两个向量",
-                GeometryBuiltin::Cross=>"cross 需要两个 float3",
-                _=>"length／normalize 需要一个向量",
-            }),
-            GeometryStatus::Same=>return context.builder.fail(span,"B124",format!("类型不匹配：需要 {}，实际为 {}",context.args[0].ty.name,context.args[1].ty.name)),
-            GeometryStatus::DotType=>return context.builder.fail(span,"B154","dot 需要 float 向量"),
-            GeometryStatus::LengthType=>return context.builder.fail(span,"B154","需要 float 向量"),
-            GeometryStatus::CrossType=>return context.builder.fail(span,"B124",format!("类型不匹配：需要 {}，实际为 {}",Ty::vector(Scalar::F32,3).name,context.args[outcome.side as usize].ty.name)),
+        if outcome.status!=0 {
+            let first=context.args.first().map_or("",|v|v.ty.name.as_str());
+            let second=context.args.get(1).map_or("",|v|v.ty.name.as_str());
+            return Err(operator_error(context.builder.scope.source(),span,1,outcome.status,first,second,"",((builtin as u64)<<32)|u64::from(outcome.side)));
         }
         Ok(context.output.unwrap())
     }
 }
 
 
-#[repr(u32)]
-#[derive(Clone,Copy)]
-enum ConstructStatus { Valid,CFunctionTarget,CFunctionInput,AddressTarget,AddressInput,HandleTarget,HandleInput,Variants,Enumeration,Array,Matrix,Views,MatrixInput,Components,MatrixComponents }
 #[repr(C)]
 struct ConstructArg { operand:Operand, width:usize, same:u32, scalar_identity:u32, uniform:u32 }
 #[repr(u32)]
@@ -273,7 +251,7 @@ struct ConstructStep { size:usize, control:ConstructControl, value:u32, mode:u32
 unsafe extern "C" {
     #[link_name="bootstrap.operator_types::construct_value"]
     fn source_construct_value(target:Operand,args:*const ConstructArg,count:usize,
-        context:*mut ConstructValues<'_,'_>,step:unsafe extern "C" fn(*mut ConstructValues<'_,'_>,ConstructStep)->usize)->ConstructStatus;
+        context:*mut ConstructValues<'_,'_>,step:unsafe extern "C" fn(*mut ConstructValues<'_,'_>,ConstructStep)->usize)->u32;
 }
 struct ConstructValues<'a,'w> {
     builder:&'a mut Builder<'w>,target:Option<Ty>,input:std::vec::IntoIter<Value>,
@@ -332,24 +310,7 @@ impl Builder<'_> {
         }).collect();
         let mut context=ConstructValues {builder:self,target:Some(ty),input:values.into_iter(),current:None,zero:None,output:None};
         let status=unsafe { source_construct_value(target,args.as_ptr(),args.len(),&mut context,construct_step) };
-        let error=match status {
-            ConstructStatus::Valid=>None,
-            ConstructStatus::CFunctionTarget=>Some(("B154","cfn构造只接受空值或同签名函数值；原生地址解释须显式unsafe_function")),
-            ConstructStatus::CFunctionInput=>Some(("B154","C函数地址不能转换为数值或其他身份；地址解释须显式function_address")),
-            ConstructStatus::AddressTarget=>Some(("B154","address构造只接受空值或同型地址；整数解释须显式unsafe_address")),
-            ConstructStatus::AddressInput=>Some(("B154","address不能隐式转换为数值；位模式须显式address_bits")),
-            ConstructStatus::HandleTarget=>Some(("B154","handle构造只接受空值或同类型身份；外部身份解释须显式unsafe_handle")),
-            ConstructStatus::HandleInput=>Some(("B154","不透明handle不能转换为数值或公开其载荷")),
-            ConstructStatus::Variants=>Some(("B269","结果值须先通过 match 或 try 取得对应载荷")),
-            ConstructStatus::Enumeration=>Some(("B268","枚举值只直接取回其声明的整数表示；其他数值转换在该整数上显式进行")),
-            ConstructStatus::Array=>Some(("B238","数组不能转换成数值标量／向量；先取得数组元素")),
-            ConstructStatus::Matrix=>Some(("B237","矩阵不能转换成数值标量／向量；先取得行字段")),
-            ConstructStatus::Views=>Some(("B185","view 不能转换成数值或重解释设备地址")),
-            ConstructStatus::MatrixInput=>Some(("B237","矩阵构造接收数值分量或相同类型矩阵")),
-            ConstructStatus::Components=>Some(("B157","类型构造的分量数不匹配")),
-            ConstructStatus::MatrixComponents=>Some(("B157","矩阵构造需要全部行优先分量，或一个对角标量")),
-        };
-        if let Some((code,message))=error { return context.builder.fail(span,code,message); }
+        if status!=0 { return Err(operator_error(context.builder.scope.source(),span,2,status,"","","",0)); }
         Ok(context.output.unwrap())
     }
 }
@@ -358,10 +319,8 @@ impl Builder<'_> {
 #[repr(C)]
 #[derive(Clone,Copy)]
 pub(super) struct BitcastSignature { present:u32,source:u32,target:u32,maximum:usize }
-#[repr(u32)]
-enum BitcastStatus { Valid,Arity,Type }
 #[repr(C)]
-struct BitcastPlan { status:BitcastStatus,source:u32,target:u32,width:usize }
+struct BitcastPlan { status:u32,source:u32,target:u32,width:usize }
 unsafe extern "C" {
     #[link_name="bootstrap.operator_types::source_bitcast"]
     fn source_bitcast(bytes:*const u8,length:usize)->BitcastSignature;
@@ -471,11 +430,7 @@ impl Builder<'_> {
     pub(super) fn bitcast_value(&mut self,name:&str,signature:BitcastSignature,values:Vec<Value>,span:Span)->Result<Value> {
         let (input,width)=values.first().map_or((Operand {components:0,rows:0,columns:0,scalar:u32::MAX,flags:0},0),|v|(Operand::of(&v.ty),v.regs.len()));
         let plan=unsafe { source_bitcast_plan(signature,values.len(),input,width) };
-        match plan.status {
-            BitcastStatus::Valid=>{},
-            BitcastStatus::Arity=>return self.fail(span,"B153",format!("{name} 需要一个参数")),
-            BitcastStatus::Type=>return self.fail(span,"B154",format!("{name} 需要对应位宽的数值标量；32位也接受向量")),
-        }
+        if plan.status!=0 { return Err(operator_error(self.scope.source(),span,3,plan.status,name,"","",0)); }
         Ok(self.convert_value(ConversionMode::Bitcast,values.into_iter().next().unwrap(),SCALARS[plan.target as usize]))
     }
 }
@@ -484,10 +439,8 @@ impl Builder<'_> {
 #[repr(u32)]
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(super) enum MathPath { Floating,Minimum,Maximum }
-#[repr(u32)]
-enum MathPreparationStatus { Valid,Arity,Type }
 #[repr(C)]
-struct MathPreparation { status:MathPreparationStatus,path:MathPath,pair:u32 }
+struct MathPreparation { status:u32,path:MathPath,pair:u32 }
 #[repr(u32)]
 enum MathAction { IntegerProof,IntegerConstant,KnownOrigin,CompareMinimum,CompareMaximum,Select,FloatBegin,FloatInput,FloatEnd,FloatingProof,InputPreserve,ResultPreserve }
 #[repr(C)]
@@ -572,20 +525,16 @@ impl Builder<'_> {
     pub(super) fn math_value(&mut self,name:&str,signature:MathSignature,mut args:Vec<Value>,span:Span)->Result<Value> {
         let initial:Vec<MathArg>=args.iter().map(MathArg::of).collect();
         let preparation=unsafe { prepare_math(signature.arity as usize,signature.extremum,initial.as_ptr(),initial.len()) };
-        match preparation.status {
-            MathPreparationStatus::Valid=>{},
-            MathPreparationStatus::Arity=>return self.fail(span,"B153",format!("{name} 需要 {} 个参数",signature.arity)),
-            MathPreparationStatus::Type=>return self.fail(span,"B154",format!("{name} 需要相同浮点类型；f32 向量须维度相容")),
-        }
+        if preparation.status!=0 { return Err(operator_error(self.scope.source(),span,4,preparation.status,name,"","",u64::from(signature.arity))); }
         if preparation.pair!=0 {
             let b=args.pop().unwrap();let a=args.pop().unwrap();
             let (a,b)=self.numeric_operands(a,b,span)?;args.push(a);args.push(b);
         }
         let prepared:Vec<MathArg>=args.iter().map(MathArg::of).collect();
         let shape=unsafe { source_math_shape(preparation.path,prepared.as_ptr(),prepared.len()) };
-        if shape.status!=0 { return self.fail(span,"B154",format!("{name} 需要相同浮点类型；f32 向量须维度相容")); }
+        if shape.status!=0 { return Err(operator_error(self.scope.source(),span,4,2,name,"","",0)); }
         let operation=if preparation.path==MathPath::Floating {
-            Some(signature.operation().ok_or_else(||Diagnostic {source:self.scope.source().clone(),span,code:"B179",message:format!("未知数学运算 {name}")})?)
+            Some(signature.operation().ok_or_else(||operator_error(self.scope.source(),span,4,3,name,"","",0))?)
         } else {None};
         Ok(self.expand_math_value(name,preparation.path,operation,args,SCALARS[shape.scalar as usize],shape.width))
     }
@@ -974,8 +923,8 @@ mod subgroup {
             let world = self.world;
             Some(unsafe { world.call(async {
                 let value = match input {
-                    Input::BadTarget => return self.fail(span, "B195", "subgroup 协作需要显式 on gpu，不能作为 CPU／通用 compute 语义"),
-                    Input::BadArity => return self.fail(span, "B196", "subgroup 操作参数数量不符"),
+                    Input::BadTarget => return Err(operator_error(self.scope.source(), span, 5, 1, "", "", "", 0)),
+                    Input::BadArity => return Err(operator_error(self.scope.source(), span, 5, 2, "", "", "", 0)),
                     Input::None => None,
                     Input::Operand | Input::Pair => {
                         let Some(value) = argument(self, 0).await? else { return Ok(None); };
@@ -1000,8 +949,8 @@ mod subgroup {
                     OutputShape::U32 | OutputShape::PredicateU32 => Some(Ty::scalar(Scalar::U32)),
                     OutputShape::Bool | OutputShape::PredicateBool => Some(Ty::scalar(Scalar::Bool)),
                     OutputShape::Operand => None,
-                    OutputShape::BadShape => return self.fail(span, "B197", "subgroup 数值协作需要数值标量／向量，广播与 shuffle 也支持 bool；不能传记录或资源 view"),
-                    OutputShape::BadBits => return self.fail(span, "B197", "subgroup 按位协作只接受整数标量或向量"),
+                    OutputShape::BadShape => return Err(operator_error(self.scope.source(), span, 5, 3, "", "", "", 0)),
+                    OutputShape::BadBits => return Err(operator_error(self.scope.source(), span, 5, 4, "", "", "", 0)),
                 };
                 if matches!(shape, OutputShape::PredicateU32 | OutputShape::PredicateBool) {
                     self.require_bool(value.as_ref().unwrap(), span)?;
@@ -1053,15 +1002,11 @@ pub(super) mod atomic {
 
     #[allow(dead_code)]
     #[repr(u32)]
-    enum Arity { Valid, Store, Other }
-
-    #[allow(dead_code)]
-    #[repr(u32)]
     enum Inputs { Load, Store, Update, Compare }
 
     #[repr(C)]
     struct OperationPlan {
-        arity: Arity,
+        arity: u32,
         inputs: Inputs,
         proof_value: u32,
         result: u32,
@@ -1105,11 +1050,7 @@ pub(super) mod atomic {
 
     impl Builder<'_> {
         pub(in crate::check) fn require_atomic_type(&self, ty: &Ty, span: Span) -> Result<()> {
-            if atomic_type(ty).is_some() {
-                Ok(())
-            } else {
-                self.fail(span, "B215", "原子位置只支持 u32/i32/u64/i64 标量")
-            }
+            if atomic_type(ty).is_some() { Ok(()) } else { Err(operator_error(self.scope.source(), span, 6, 8, "", "", "", 0)) }
         }
 
         fn atomic_target_plan(&self, place: &Place) -> TargetPlan {
@@ -1137,11 +1078,7 @@ pub(super) mod atomic {
         }
 
         pub(in crate::check) fn atomic_place_value(&mut self, place: Place, span: Span) -> Result<Option<Place>> {
-            if self.atomic_storage(&place) {
-                Ok(Some(place))
-            } else {
-                self.fail(span, "B214", "原子借用需要显式 atomic dataset／tile 字段或已有原子参数")
-            }
+            if self.atomic_storage(&place) { Ok(Some(place)) } else { Err(operator_error(self.scope.source(), span, 6, 10, "", "", "", 0)) }
         }
 
         pub(in crate::check) async fn atomic_position_borrows(&self, place: &Place, span: Span) -> Result<view::Borrow> {
@@ -1164,10 +1101,10 @@ pub(super) mod atomic {
             let span = target.span();
             let plan = self.atomic_target_plan(&place);
             if plan.location == Location::Invalid {
-                return self.fail(span, "B214", "原子借用需要显式 atomic dataset／tile 字段或已有原子参数");
+                return Err(operator_error(self.scope.source(), span, 6, 10, "", "", "", 0));
             }
             let Some(scalar) = atomic_type(place.ty()) else {
-                return self.fail(span, "B215", "原子目标只支持 u32/i32/u64/i64 标量字段");
+                return Err(operator_error(self.scope.source(), span, 6, 9, "", "", "", 0));
             };
             unsafe { self.world.call(self.require_place_access(&place, access, span)).await }?;
             if plan.reference_effect != 0 {
@@ -1224,7 +1161,7 @@ pub(super) mod atomic {
                 AtomicOrder::Release => Ok(MemoryOrder::Release),
                 AtomicOrder::AcquireRelease => Ok(MemoryOrder::AcquireRelease),
                 AtomicOrder::Unknown =>
-                    self.fail(args.at(index).span(), "B216", "原子内存序需要显式 relaxed、acquire、release 或 acq_rel"),
+                    Err(operator_error(self.scope.source(), args.at(index).span(), 6, 3, "", "", "", 0)),
             }
         }
 
@@ -1247,7 +1184,7 @@ pub(super) mod atomic {
                 };
                 let order = self.atomic_order(args, order_index)?;
                 if unsafe { order_allowed(builtin.kind, order as u32, 0) } == 0 {
-                    return self.fail(args.at(order_index).span(), "B216", "atomic_store 的内存序只能是 relaxed 或 release");
+                    return Err(operator_error(self.scope.source(), args.at(order_index).span(), 6, 4, "", "", "", 0));
                 }
                 return Ok(Some(AtomicOperands {
                     order, operation: AtomicOp::Store(value.regs[0]), written: Some(value),
@@ -1256,7 +1193,7 @@ pub(super) mod atomic {
             let order = self.atomic_order(args, order_index)?;
             if matches!(plan.inputs, Inputs::Load) {
                 if unsafe { order_allowed(builtin.kind, order as u32, 0) } == 0 {
-                    return self.fail(args.at(order_index).span(), "B216", "atomic_load 的内存序只能是 relaxed 或 acquire");
+                    return Err(operator_error(self.scope.source(), args.at(order_index).span(), 6, 5, "", "", "", 0));
                 }
                 return Ok(Some(AtomicOperands { order, operation: AtomicOp::Load, written: None }));
             }
@@ -1271,7 +1208,7 @@ pub(super) mod atomic {
                 };
                 let failure = self.atomic_order(args, 4)?;
                 if unsafe { order_allowed(builtin.kind, order as u32, failure as u32) } == 0 {
-                    return self.fail(args.at(4).span(), "B216", "比较交换失败序不得带 release，也不得强于成功序");
+                    return Err(operator_error(self.scope.source(), args.at(4).span(), 6, 6, "", "", "", 0));
                 }
                 let operation = AtomicOp::CompareExchange { expected: register, desired: desired.regs[0], failure };
                 return Ok(Some(AtomicOperands { order, operation, written: Some(desired) }));
@@ -1279,7 +1216,7 @@ pub(super) mod atomic {
 
             let operation = match builtin.kind {
                 AtomicSourceKind::Unknown | AtomicSourceKind::Load | AtomicSourceKind::Store | AtomicSourceKind::CompareExchange =>
-                    return self.fail(span, "B158", format!("未知原子操作 {name}")),
+                    return Err(operator_error(self.scope.source(), span, 6, 7, name, "", "", 0)),
                 AtomicSourceKind::Add => AtomicOp::Add(register),
                 AtomicSourceKind::Sub => AtomicOp::Sub(register),
                 AtomicSourceKind::Exchange => AtomicOp::Exchange(register),
@@ -1297,11 +1234,8 @@ pub(super) mod atomic {
             &mut self, builtin: AtomicBuiltin, name: &str, args: &Expressions, span: Span,
         ) -> Result<Option<Value>> {
             let plan = unsafe { atomic_operation_plan(builtin, args.len()) };
-            match plan.arity {
-                Arity::Valid => {}
-                Arity::Store => return self.fail(span, "B217", "atomic_store(目标, 值, 内存序) 需要三个参数"),
-                Arity::Other => return self.fail(span, "B217",
-                    format!("{name} 需要 {} 个参数，最后显式提供内存序；比较交换提供成功与失败两种序", builtin.arity)),
+            if plan.arity != 0 {
+                return Err(operator_error(self.scope.source(), span, 6, plan.arity, name, "", "", u64::from(builtin.arity)));
             }
 
             let Some((place, address, scalar)) =
@@ -1352,9 +1286,6 @@ pub(super) mod matrix {
     #[repr(u32)]
     #[derive(Clone,Copy,PartialEq,Eq)]
     pub(in crate::check) enum MatrixBuiltin { Unknown,Transpose,Determinant,Inverse }
-    #[repr(u32)]
-    #[derive(Clone,Copy)]
-    enum MatrixIntrinsicStatus { Valid,Arity,Matrix,Square }
     #[repr(C)]
     struct MatrixIntrinsicInput { present:u32, rows:u32, columns:u32 }
     unsafe extern "C" {
@@ -1397,7 +1328,7 @@ pub(super) mod matrix {
         fn matrix_intrinsic_value(builtin:MatrixBuiltin,count:u64,input:MatrixIntrinsicInput,
             context:*mut MatrixValues<'_,'_>,
             action:unsafe extern "C" fn(*mut MatrixValues<'_,'_>,MatrixCommand)->u64,
-            emit:unsafe extern "C" fn(*mut MatrixValues<'_,'_>,MatrixStep))->MatrixIntrinsicStatus;
+            emit:unsafe extern "C" fn(*mut MatrixValues<'_,'_>,MatrixStep))->u32;
     }
 
     enum MatrixInputs { Binary([Option<Value>;2]),Intrinsic(Vec<Value>) }
@@ -1563,12 +1494,8 @@ pub(super) mod matrix {
                 |(rows,columns)|MatrixIntrinsicInput { present:1,rows:rows as u32,columns:columns as u32 },
             );
             let mut values=MatrixValues::new(self,MatrixInputs::Intrinsic(args),None);
-            match unsafe { matrix_intrinsic_value(builtin,count,input,&mut values,matrix_action,emit_matrix) } {
-                MatrixIntrinsicStatus::Valid=>{},
-                MatrixIntrinsicStatus::Arity=>return values.builder.fail(span,"B153","矩阵内建需要一个矩阵参数"),
-                MatrixIntrinsicStatus::Matrix=>return values.builder.fail(span,"B237","矩阵内建需要 floatRxC 矩阵"),
-                MatrixIntrinsicStatus::Square=>return values.builder.fail(span,"B237","行列式和逆矩阵需要方阵"),
-            }
+            let status=unsafe { matrix_intrinsic_value(builtin,count,input,&mut values,matrix_action,emit_matrix) };
+            if status!=0 { return Err(operator_error(values.builder.scope.source(),span,7,status,"","","",0)); }
             Ok(values.result.take().unwrap())
         }
     }
@@ -1597,7 +1524,7 @@ pub(super) mod results {
                 syntax
             });
             let ty=unsafe { self.world.call(self.expected_storage(&syntax,span)).await }?;
-            let Some(index)=ty.variants.iter().position(|variant|variant.name==member) else{return self.fail(span,"B269",format!("{}没有变体分支{member}",ty.name));};
+            let Some(index)=ty.variants.iter().position(|variant|variant.name==member) else{return Err(operator_error(self.scope.source(),span,8,1,&ty.name,member,"",0));};
             Ok(Some((ty,index)))
         }
         #[inline(never)]
@@ -1622,8 +1549,8 @@ pub(super) mod results {
                 let step=unsafe {variant_build_step(cursor,facts)};cursor=step.cursor;
                 match step.need {
                     VariantBuildNeed::Payload=>facts.unit=u32::from(ty.variants[index].ty.name=="void"),
-                    VariantBuildNeed::VoidArguments=>return self.fail(span,"B269","void 结果分支不接受载荷"),
-                    VariantBuildNeed::PayloadArguments=>return self.fail(span,"B269","结果分支需要一个匹配类型的载荷"),
+                    VariantBuildNeed::VoidArguments=>return Err(operator_error(self.scope.source(),span,8,2,"","","",0)),
+                    VariantBuildNeed::PayloadArguments=>return Err(operator_error(self.scope.source(),span,8,3,"","","",0)),
                     VariantBuildNeed::Evaluate=>{value=argument.take().unwrap()(self,&ty.variants[index].ty).await?;facts.present=u32::from(value.is_some());}
                     VariantBuildNeed::Check=>self.require_same(&ty.variants[index].ty,&value.as_ref().unwrap().ty,span)?,
                     VariantBuildNeed::Build=>return Ok(Some(self.variant_value(ty,index,value))),
@@ -1709,18 +1636,18 @@ pub(super) mod results {
             let mut facts=PatternFacts {eligible:u32::from(ty.has_variants()),owner:0,found:0,duplicate:0,unit:0,binding:0,named:0,present:0,arms:arms.len(),variants:ty.variants.len()};
             let mut selected=vec![None;ty.variants.len()];let mut arm=None;let mut label=PatternLabel {qualified:0,owner:0,start:0};let mut index=0;
             loop {let step=unsafe {pattern_step(cursor,facts)};cursor=step.cursor;match step.need {
-                PatternNeed::InvalidType=>return self.fail(span,"B269","match需要带载荷变体或result值"),
-                PatternNeed::Arm=>{let current=arms.at(cursor.index);let spelling=current.variant();label=unsafe {pattern_label(PatternName::of(spelling))};facts.owner=label.qualified;arm=Some(current);},
+                PatternNeed::InvalidType=>return Err(operator_error(self.scope.source(),span,8,4,"","","",0)),
+                PatternNeed::Arm=>{let current=arms.at(cursor.index);let spelling=current.variant();label=unsafe {pattern_label(Bytes::new(spelling))};facts.owner=label.qualified;arm=Some(current);},
                 PatternNeed::Owner=>{let arm=arm.as_ref().unwrap();let mut syntax=ty.syntax();syntax.name=arm.variant()[..label.owner].into();syntax.canonical=false;let expected=unsafe {self.world.call(self.expected_storage(&syntax,arm.span())).await}?;self.require_same(ty,&expected,arm.span())?;},
-                PatternNeed::Find=>{let name=&arm.as_ref().unwrap().variant()[label.start..];let variants:Vec<PatternName>=ty.variants.iter().map(|v|PatternName::of(&v.name)).collect();index=unsafe {pattern_find(PatternName::of(name),variants.as_ptr(),variants.len())};facts.found=u32::from(index<ty.variants.len());},
-                PatternNeed::Unknown=>return self.fail(arm.as_ref().unwrap().span(),"B269",format!("{}没有变体分支{}",ty.name,&arm.as_ref().unwrap().variant()[label.start..])),
+                PatternNeed::Find=>{let name=&arm.as_ref().unwrap().variant()[label.start..];let variants:Vec<Bytes>=ty.variants.iter().map(|v|Bytes::new(&v.name)).collect();index=unsafe {pattern_find(Bytes::new(name),variants.as_ptr(),variants.len())};facts.found=u32::from(index<ty.variants.len());},
+                PatternNeed::Unknown=>return Err(operator_error(self.scope.source(),arm.as_ref().unwrap().span(),8,1,&ty.name,&arm.as_ref().unwrap().variant()[label.start..],"",0)),
                 PatternNeed::Select=>{facts.duplicate=u32::from(selected[index].replace(arm.as_ref().unwrap().clone()).is_some());},
-                PatternNeed::Duplicate=>return self.fail(arm.as_ref().unwrap().span(),"B269","同一变体分支不能重复"),
+                PatternNeed::Duplicate=>return Err(operator_error(self.scope.source(),arm.as_ref().unwrap().span(),8,5,"","","",0)),
                 PatternNeed::Inspect=>{let name=arm.as_ref().unwrap().binding();let spelling=name.unwrap_or("");facts.unit=u32::from(ty.variants[index].ty.name=="void");facts.binding=u32::from(name.is_some());facts.named=unsafe {pattern_binding(facts.binding,spelling.as_ptr(),spelling.len())};},
-                PatternNeed::MissingBinding=>return self.fail(arm.as_ref().unwrap().span(),"B269","有载荷分支需要名称或_模式"),
-                PatternNeed::UnitBinding=>return self.fail(arm.as_ref().unwrap().span(),"B269","无载荷分支没有可绑定的数据"),
+                PatternNeed::MissingBinding=>return Err(operator_error(self.scope.source(),arm.as_ref().unwrap().span(),8,6,"","","",0)),
+                PatternNeed::UnitBinding=>return Err(operator_error(self.scope.source(),arm.as_ref().unwrap().span(),8,7,"","","",0)),
                 PatternNeed::Coverage=>facts.present=u32::from(selected[cursor.index].is_some()),
-                PatternNeed::Incomplete=>return self.fail(span,"B269","match必须处理声明的全部变体分支"),
+                PatternNeed::Incomplete=>return Err(operator_error(self.scope.source(),span,8,8,"","","",0)),
                 PatternNeed::Complete=>return Ok(selected.into_iter().map(Option::unwrap).collect()),
             }}
         }
@@ -1884,15 +1811,13 @@ pub(super) mod results {
     }
 
     #[repr(C)]#[derive(Clone,Copy)]struct PatternCursor {phase:u32,index:usize}
-    #[repr(C)]#[derive(Clone,Copy)]struct PatternName {data:*const u8,length:usize}
-    impl PatternName {fn of(name:&str)->Self {Self {data:name.as_ptr(),length:name.len()}}}
     #[repr(C)]#[derive(Clone,Copy)]struct PatternLabel {qualified:u32,owner:usize,start:usize}
     #[repr(C)]#[derive(Clone,Copy)]struct PatternFacts {eligible:u32,owner:u32,found:u32,duplicate:u32,unit:u32,binding:u32,named:u32,present:u32,arms:usize,variants:usize}
     #[repr(u32)]enum PatternNeed {InvalidType,Arm,Owner,Find,Unknown,Select,Duplicate,Inspect,MissingBinding,UnitBinding,Coverage,Incomplete,Complete}
     #[repr(C)]struct PatternStep {cursor:PatternCursor,need:PatternNeed}
     unsafe extern "C" {
-     #[link_name="bootstrap.function_body::pattern_label"]fn pattern_label(spelling:PatternName)->PatternLabel;
-     #[link_name="bootstrap.function_body::pattern_find"]fn pattern_find(name:PatternName,variants:*const PatternName,count:usize)->usize;
+     #[link_name="bootstrap.function_body::pattern_label"]fn pattern_label(spelling:Bytes)->PatternLabel;
+     #[link_name="bootstrap.function_body::pattern_find"]fn pattern_find(name:Bytes,variants:*const Bytes,count:usize)->usize;
      #[link_name="bootstrap.function_body::match_binding"]fn pattern_binding(present:u32,data:*const u8,length:usize)->u32;
      #[link_name="bootstrap.function_body::pattern_step"]fn pattern_step(cursor:PatternCursor,facts:PatternFacts)->PatternStep;
     }
@@ -1917,7 +1842,11 @@ pub(super) mod records {
             let mut context=DatasetProjectionContext {builder:self,source:expr.source_view(),view:None,ty:None};
             let result=unsafe {dataset_projection(expr.signature_node(),usage,std::ptr::from_mut(&mut context).cast(),dataset_projection_step)};
             let span=Span {start:result.span.start as usize,end:result.span.end as usize};
-            match result.kind {DatasetProjectionKind::BadField=>return self.fail(span,"B141","dataset 字段不存在"),DatasetProjectionKind::BadRoot=>return self.fail(span,"B200","需要命名 dataset 或其字段"),_=>{}}
+            match result.kind {
+                DatasetProjectionKind::BadField=>return Err(operator_error(self.scope.source(),span,8,9,"","","",0)),
+                DatasetProjectionKind::BadRoot=>return Err(operator_error(self.scope.source(),span,8,10,"","","",0)),
+                _=>{},
+            }
             Ok((result,context.view,context.ty))
         }
         pub(in crate::check) fn dataset_reference(&self,expr:&Expr)->Result<Option<DatasetView>> {
@@ -1965,9 +1894,9 @@ pub(super) mod records {
                 RecordConstructNeed::Push=>values.push(value.take().unwrap()),
                 RecordConstructNeed::ReleaseBegin=>released=Some(std::mem::take(&mut held).into_iter()),
                 RecordConstructNeed::Release=>{let name=released.as_mut().unwrap().next().unwrap();self.env.remove(&name);},
-                RecordConstructNeed::Owned=>return self.fail(span,"B224","拥有资源的记录通过移动构造，不能复制为普通值"),
-                RecordConstructNeed::Variant=>return self.fail(span,"B269","结果通过 Ok／Err 构造，不能直接构造原始存储"),
-                RecordConstructNeed::BadEnum=>return self.fail(span,"B268","编号枚举构造需要一个同类型值或其声明的整数表示"),
+                RecordConstructNeed::Owned=>return Err(operator_error(self.scope.source(),span,8,11,"","","",0)),
+                RecordConstructNeed::Variant=>return Err(operator_error(self.scope.source(),span,8,12,"","","",0)),
+                RecordConstructNeed::BadEnum=>return Err(operator_error(self.scope.source(),span,8,13,"","","",0)),
                 RecordConstructNeed::EnumValue=>{value=values.pop();facts.same=u32::from(value.as_ref().unwrap().ty==ty);},
                 RecordConstructNeed::EnumType=>self.require_same(&Ty::scalar(ty.components[0].0),&value.as_ref().unwrap().ty,span)?,
                 RecordConstructNeed::EnumReturn=>{let mut value=value.take().unwrap();value.ty=ty;value.literal=false;return Ok(Some(value));},
@@ -1997,10 +1926,7 @@ pub(super) mod records {
             let result = unsafe { pack_aggregate(input, std::ptr::from_mut(&mut context).cast(), aggregate_action) };
             let AggregateContext { proof, registers, constant, error, .. } = context;
             match result.status {
-                AggregateStatus::BadCount => self.fail(span,"B157",match kind {
-                    AggregateKind::Record => "记录构造需要按声明顺序提供每个字段",
-                    AggregateKind::Array => "array 构造需要全部元素，或一个填充值",
-                }),
+                AggregateStatus::BadCount => Err(operator_error(self.scope.source(), span, 8, 14, "", "", "", kind as u64)),
                 AggregateStatus::BadType => Err(error.unwrap()),
                 AggregateStatus::Value => Ok(Value {
                     ty, proof, regs: registers, literal: false,

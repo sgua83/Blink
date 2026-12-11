@@ -116,7 +116,7 @@ c	s	ast_storage	bootstrap/ast_storage.b
 c	s	parser	bootstrap/parser.b	unicode_scalar;lexer;ast_storage	
 c	s	source_parse	bootstrap/source_parse.b	parser;lexer;ast_storage	
 c	s	signatures	bootstrap/signatures.b	native_rows	
-c	s	type_families	bootstrap/type_families.b	active_types	
+c	s	type_families	bootstrap/type_families.b	native_rows;active_types	
 c	s	type_layout	bootstrap/type_layout.b	native_rows	
 c	s	integer_ranges	bootstrap/integer_ranges.b	scalar_values;scalar_ranges;known_bits	
 c	s	known_bits	bootstrap/known_bits.b	scalar_values;scalar_ranges;builtin_type;fact_key;proof_facts	
@@ -255,6 +255,7 @@ c	s	operator_types_matrix	bootstrap/operator_types_matrix.b	operator_types_core;
 c	s	operator_types_builtins	bootstrap/operator_types_builtins.b	operator_types_core;ir_dataflow;shared_ir_dataflow	
 c	s	operator_types_values	bootstrap/operator_types_values.b	operator_types_core;ir_dataflow;shared_ir_dataflow;scalar_fold;scalar_values;builtin_type;shared_type_layout	
 c	s	operator_types	bootstrap/operator_types.b	ir_dataflow;shared_ir_dataflow;scalar_fold;operator_types_core;operator_types_dataset;operator_types_matrix;operator_types_builtins;operator_types_values	
+c	s	operator_diagnostics	bootstrap/operator_diagnostics.b	native_rows;names	
 c	s	contract_condition	bootstrap/contract_condition.b	native_rows;scalar_values	
 c	s	ownership_position	bootstrap/ownership_position.b	native_rows;fact_key	
 c	s	ownership_output	bootstrap/ownership_output.b	native_rows;ownership_position	

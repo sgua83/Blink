@@ -1,9 +1,6 @@
 module bootstrap.type_families;
+import blink.windows.native_rows;
 import bootstrap.active_types;
-
-extern "C" address malloc(usize size) on cpu from "ucrtbase.dll";
-extern "C" void free(address data) on cpu from "ucrtbase.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
 
 const u32 FLOATING = 1;
 const u32 INTEGER = 2;
@@ -139,8 +136,7 @@ extern "C" u64 finish_named_members(u64 count, address context,
     cfn<NameBytes,address,u64> name, cfn<void,address,u64,u64> swap) on cpu
     requires nonzero(name) requires nonzero(swap) {
     if (count == 0u64) { return 0u64; }
-    let rows = malloc(count * size_of<NamedMemberOrder>());
-    if (rows == address()) { abort(); return 0u64; }
+    let rows = alloc_bytes(count * size_of<NamedMemberOrder>());
     u64 member_index = 0u64;
     while (member_index < count) {
         unsafe_position<NamedMemberOrder>(named_member_at(rows, member_index)) = NamedMemberOrder(name(context, member_index), member_index);
@@ -178,6 +174,6 @@ extern "C" u64 finish_named_members(u64 count, address context,
         }
         target += 1u64;
     }
-    free(rows);
+    free_bytes(rows);
     return unique;
 }
