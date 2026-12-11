@@ -3,14 +3,38 @@
 //! runtime initialization flag or a second resource owner.
 use super::*;
 use application::Ownership;
+use crate::names::Bytes;
 use owned_presence::Presence;
 use returns::Returned;
 #[path="outputs/contract_condition.rs"]
 mod contract_condition;
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.output_diagnostics::format_output_diagnostic"]
+    fn format_output_diagnostic(
+        domain: u32, status: u32, name: Bytes, context: *mut std::ffi::c_void,
+        emit: unsafe extern "C" fn(*mut std::ffi::c_void, u32, Bytes),
+    );
+}
+unsafe extern "C" fn record_output_diagnostic(raw: *mut std::ffi::c_void, code: u32, message: Bytes) {
+    unsafe { *raw.cast::<(u32, String)>() = (code, message.text().into()); }
+}
+fn output_error(source: &Source, span: Span, domain: u32, status: u32, name: &str) -> Diagnostic {
+    let mut out = (0u32, String::new());
+    unsafe {
+        format_output_diagnostic(domain, status, Bytes::new(name), std::ptr::from_mut(&mut out).cast(), record_output_diagnostic);
+    }
+    let code = match out.0 {
+        121 => "B121", 122 => "B122", 123 => "B123", 152 => "B152",
+        180 => "B180", 224 => "B224", 225 => "B225", 229 => "B229",
+        _ => unreachable!(),
+    };
+    Diagnostic { source: source.clone(), span, code, message: out.1 }
+}
 mod task_snapshots {
     //! Blink owns named task input snapshots. Types and Builder operations retain their native owners.
     use super::*;
-    use super::contract_condition::{Bytes, SnapshotRoot, TaskWord, visit_input_names};
+    use super::contract_condition::{SnapshotRoot, TaskWord, visit_input_names};
     use crate::codec::contracts::task_guard::{drop_type, keep_type, SnapshotOperand};
     use std::ffi::c_void;
     use std::ptr;
@@ -74,9 +98,9 @@ mod task_snapshots {
             unsafe extern "C" fn next(context: Address) -> SnapshotInput {
                 let state = unsafe { &mut *context.cast::<Capture<'_>>() };
                 match state.input.next() {
-                    Some((key, value)) => SnapshotInput { key: Bytes::of(key), value, ty: &value.ty,
+                    Some((key, value)) => SnapshotInput { key: Bytes::new(key), value, ty: &value.ty,
                         components: value.regs.len(), literal: u32::from(value.constant.is_some()) },
-                    None => SnapshotInput { key: Bytes { data: ptr::null(), count: 0 }, value: ptr::null(),
+                    None => SnapshotInput { key: Bytes::absent(), value: ptr::null(),
                         ty: ptr::null(), components: 0, literal: 0 },
                 }
             }
@@ -411,7 +435,7 @@ pub(super) async fn validate_named<'a>(world: &World, instance: &crate::generics
         }
         let ContractPredicate::Initialized { value, condition } = &contract.predicate else { continue; };
         if contract.kind != ContractKind::Ensures || definition.function.kind() != FunctionKind::Value {
-            return definition.source.fail(contract.span, "B225", "initialized 是普通函数的 ensures 输出合同");
+            return Err(output_error(&definition.source, contract.span, 2, 1, ""));
         }
         let condition = unsafe { world.call(normalize(world, Contract::from(instance).condition_scope(), result_name, condition, contract.span)).await }?;
         unsafe { world.call(validate_output(world,value, &condition, &input, returned, &definition.source, contract.span)).await }?;
@@ -584,12 +608,7 @@ pub(super) async fn expression<'input>(
     builder.source_site = builder.source_at(span, SourceSyntax::Expression);
     let result = async {
         let result = unsafe { builder.world.call(contract_condition::lower(builder, definition, condition, inputs.into(), returned, span)).await };
-        let value = result?.ok_or_else(|| Diagnostic {
-            source: builder.scope.source().clone(),
-            span,
-            code: "B225",
-            message: "输出条件必须产生bool值".into(),
-        })?;
+        let value = result?.ok_or_else(|| output_error(builder.scope.source(), span, 2, 2, ""))?;
         if let Some(expected) = expected { builder.require_same(expected, &value.ty, span)?; }
         Ok(value)
     }.await;
@@ -727,7 +746,7 @@ impl TaskGuard {
         let source=builder.scope.source().clone();
         let definition=Contract::signature(&source,"",&crate::names::Imports::EMPTY,0,&[],span);
         let Some(inputs)=self.inputs.materialize(builder,map) else {
-            return builder.fail(span,"B224","任务条件输出所引用的实际输入快照未交接");
+            return Err(output_error(builder.scope.source(), span, 2, 3, ""));
         };
         let clauses=self.clauses.iter().map(|(parts,condition)|(parts.as_slice(),condition,span));
         unsafe { builder.world.call(evaluate_guards(builder,definition,&self.ty,clauses,ConditionInputs::Task(&inputs),returned)).await }
@@ -773,7 +792,7 @@ pub(super) async fn range_constants(
             || value.constant.is_none()
             || builder.code[first..].iter().any(|inst| !matches!(&inst.kind, InstKind::Constant(..)))
         {
-            return definition.source.fail(span, "B225", "range端点必须完全编译期求值，且为选中分量同类型的数值标量");
+            return Err(output_error(definition.source, span, 2, 4, ""));
         }
         Ok(OutputConstant { ty: value.ty, bits: value.constant.unwrap(),
             generated_origin: builder.code.last().and_then(|inst| inst.generated_origin.clone()) })
@@ -792,17 +811,14 @@ async fn normalize(world: &World, definition: ConditionScope<'_>, returned: &Typ
 ) -> Result<OutputCondition> {
     let value = unsafe { world.call(bind_constants(world, definition, value, span)).await }?;
     let path = async |value: &OutputCondition| {
-        let path = ConditionPath::new(value).ok_or_else(|| Diagnostic {
-            source: definition.source.clone(), span, code: "B225", message: "输出条件的字段来自输入或returned".into(),
-        })?;
+        let path = ConditionPath::new(value).ok_or_else(|| output_error(definition.source, span, 1, 6, ""))?;
         let name = path.name();
         if path.returned() && (returned.name == "void" || returned.is_never()) {
-            return definition.source.fail(span, "B225", "无返回值的函数没有returned输入");
+            return Err(output_error(definition.source, span, 1, 7, ""));
         }
         let syntax = if path.returned() { Some(Cow::Borrowed(returned)) }
             else { unsafe { world.call(definition.parameter_type(world,name,span)).await }? };
-        let syntax = syntax.ok_or_else(|| Diagnostic { source: definition.source.clone(), span, code: "B225",
-            message: format!("输出条件没有输入{name}") })?;
+        let syntax = syntax.ok_or_else(|| output_error(definition.source, span, 1, 8, name))?;
         let mut fields = Vec::new();
         path.fields(PathMode::Declaration, false, &mut fields, |_| None, |fields, _, field| {
             fields.push(field);
@@ -830,7 +846,7 @@ pub(crate) async fn bind_function_contracts(
                 bound.insert(ContractPredicate::Initialized { value: value.clone(),
                     condition: unsafe { world.call(normalize(world, contract, result, condition, span)).await }? });
             }
-            _ => return source.fail(span, "B225", "cfn合同使用requires nonzero、ensures initialized及ensures memory"),
+            _ => return Err(output_error(source, span, 2, 5, "")),
         }
     }
     Ok(bound.into_iter().collect())
@@ -838,18 +854,17 @@ pub(crate) async fn bind_function_contracts(
 fn typed_path<'a>(value: &OutputCondition, input: &impl Fn(&str) -> Option<(Access, &'a Ty)>,
     returned: Option<&'a Ty>, source: &Source, span: Span) -> Result<Cow<'a, Ty>> {
     let Some(path) = ConditionPath::new(value) else {
-        return source.fail(span, "B225", "输出条件的字段来自输入或returned");
+        return Err(output_error(source, span, 1, 6, ""));
     };
     let name = path.name();
     let ty = if path.returned() {
-        returned.ok_or_else(|| Diagnostic { source: source.clone(), span, code: "B225",
-            message: "无返回值的函数没有returned输入".into() })?
+        returned.ok_or_else(|| output_error(source, span, 1, 7, ""))?
     } else {
         let Some((access, ty)) = input(name) else {
-            return source.fail(span, "B225", format!("输出条件没有输入{name}"));
+            return Err(output_error(source, span, 1, 8, name));
         };
         if access != Access::Value && ty.dataset.is_none() {
-            return source.fail(span, "B225", "输出条件只引用按值输入快照、资源长度和实际returned");
+            return Err(output_error(source, span, 1, 9, ""));
         }
         ty
     };
@@ -860,7 +875,7 @@ fn typed_path<'a>(value: &OutputCondition, input: &impl Fn(&str) -> Option<(Acce
             PathField::Length => Cow::Owned(Ty::scalar(Scalar::U32)),
             PathField::Variant => {
                 if ty.declared_variant(field).is_none() {
-                    return source.fail(span, "B225", "输出条件使用声明的返回变体名称");
+                    return Err(output_error(source, span, 1, 5, ""));
                 }
                 Cow::Owned(Ty::scalar(Scalar::Bool))
             }
@@ -878,7 +893,7 @@ async fn validate_output<'a>(world:&World,value: &str, condition: &OutputConditi
     let mut fields = value.split('.');
     let root = fields.next().unwrap();
     let Some((Access::Write | Access::InOut, ty)) = input(root) else {
-        return source.fail(span, "B225", "initialized需要实际write／inout参数或字段");
+        return Err(output_error(source, span, 2, 6, ""));
     };
     // Dataset output positions describe initialized elements; input/return
     // conditions consume the original handle/length storage type.
@@ -908,7 +923,7 @@ pub(crate) async fn validate_function_contracts(
             ContractPredicate::Nonzero(path) => contracts::validate_nonzero_input(path, &input, source, span)?,
             ContractPredicate::Initialized { value, condition } => unsafe { world.call(validate_output(world,value, condition, &input, result, source, span)).await }?,
             ContractPredicate::Memory(_) => {},
-            _ => return source.fail(span, "B225", "cfn合同使用requires nonzero、ensures initialized及ensures memory"),
+            _ => return Err(output_error(source, span, 2, 5, "")),
         }
     }
     Ok(())
@@ -1036,7 +1051,7 @@ impl Builder<'_> {
             }
         }
         if !found {
-            return self.fail(span, "B229", "条件dataset输出没有可交接的原初始化所有者");
+            return Err(output_error(self.scope.source(), span, 2, 7, ""));
         }
         self.initialized.extend(data.ty.components.iter().map(|(_,word)|scope.application_word(None,*word)));
         data.initialization = Some(initialization);
@@ -1107,42 +1122,34 @@ where A:FnMut(K,usize,&mut F)->Result<()> {
 struct WrittenFacts {kind:u32,initialized:u32,deferred:u32,available:u32,variants:u32,fields:u64}
 #[repr(u32)]
 enum WrittenOp {Binding,Resolve,Prepare,Available,Place,Initialized,Defer,Register,Plain}
-#[repr(u32)]
-enum WrittenNeed {BadInit,BadAvailable,Load,ReturnedInitialized,Complete}
 
 #[repr(C)]
 #[derive(Default)]
 struct ConditionalFacts {kind:u32,possible:u32,initialized:u32,deferred:u32,guards:u64,fields:u64}
 #[repr(u32)]
 enum ConditionalOp {Binding,Place,Path,Guard,Snapshot,Prepare,Selected,Initialized,Defer,RestoreInitialization,RestorePath,Model,Register,Plain,Rebind}
-#[repr(u32)]
-enum ConditionalNeed {BadInit,Resources,Complete}
 
 #[repr(C)]
 #[derive(Default)]
 struct DataFacts {resources:u32,nonzero:u32,possible:u32,initialized:u32,deferred:u32,fields:u64,guards:u64}
 #[repr(u32)]
 enum DataOp {Path,FieldPath,Initialized,Defer,Restore}
-#[repr(u32)]
-enum DataNeed {BadInit,Elements,Resources,Complete}
 
 #[repr(C)]
 #[derive(Default)]
 struct ResourceFacts {kind:u32,cleanup:u32,possible:u32,available:u32,may_own:u32,present:u32,moved:u32,children:u64}
 #[repr(u32)]
 enum ResourceOp {Inspect,Guard,TruePath,ResolveData,AvailableData,FalsePath,MayOwnData,AvailableValue,MayOwnValue,Child,MarkAbsent}
-#[repr(u32)]
-enum ResourceNeed {RequireData,BadData,BadDataAbsent,BadValue,BadValueAbsent,Recurse,Complete}
 
 unsafe extern "C" {
     #[link_name="bootstrap.written_output::written_advance"]
-    fn written_advance(cursor:*mut OutputCursor,facts:*mut WrittenFacts,context:*mut std::ffi::c_void,apply:OutputApply<WrittenOp,WrittenFacts>)->WrittenNeed;
+    fn written_advance(cursor:*mut OutputCursor,facts:*mut WrittenFacts,context:*mut std::ffi::c_void,apply:OutputApply<WrittenOp,WrittenFacts>)->u32;
     #[link_name="bootstrap.written_output::conditional_advance"]
-    fn conditional_advance(cursor:*mut OutputCursor,facts:*mut ConditionalFacts,context:*mut std::ffi::c_void,apply:OutputApply<ConditionalOp,ConditionalFacts>)->ConditionalNeed;
+    fn conditional_advance(cursor:*mut OutputCursor,facts:*mut ConditionalFacts,context:*mut std::ffi::c_void,apply:OutputApply<ConditionalOp,ConditionalFacts>)->u32;
     #[link_name="bootstrap.written_output::data_advance"]
-    fn data_advance(cursor:*mut OutputCursor,facts:*mut DataFacts,context:*mut std::ffi::c_void,apply:OutputApply<DataOp,DataFacts>)->DataNeed;
+    fn data_advance(cursor:*mut OutputCursor,facts:*mut DataFacts,context:*mut std::ffi::c_void,apply:OutputApply<DataOp,DataFacts>)->u32;
     #[link_name="bootstrap.written_output::resource_advance"]
-    fn resource_advance(cursor:*mut OutputCursor,facts:*mut ResourceFacts,context:*mut std::ffi::c_void,apply:OutputApply<ResourceOp,ResourceFacts>)->ResourceNeed;
+    fn resource_advance(cursor:*mut OutputCursor,facts:*mut ResourceFacts,context:*mut std::ffi::c_void,apply:OutputApply<ResourceOp,ResourceFacts>)->u32;
 }
 
 fn written_place<'a>(binding:&'a Option<Binding>,place:&'a Option<Place>)->&'a Place{
@@ -1179,11 +1186,10 @@ impl Builder<'_> {
      Ok(())
    })?;
    match request {
-    WrittenNeed::BadInit=>return self.fail(span,"B229",format!("返回前没有完整初始化独占参数 {name}")),
-    WrittenNeed::BadAvailable=>return self.fail(span,"B229",format!("返回前没有归还独占参数 {name} 的全部活动拥有资源")),
-    WrittenNeed::Load=>{let Returned::OwnedValue(value)=model.as_mut().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};unsafe{world.call(self.load_owned_value(value,span)).await}?;}
-    WrittenNeed::ReturnedInitialized=>unsafe{world.call(self.require_returned_initialized(model.as_mut().unwrap(),span)).await}?,
-    WrittenNeed::Complete=>return Ok(model.take().unwrap()),
+    0..=1=>return Err(output_error(self.scope.source(),span,3,request+1,name)),
+    2=>{let Returned::OwnedValue(value)=model.as_mut().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};unsafe{world.call(self.load_owned_value(value,span)).await}?;}
+    3=>unsafe{world.call(self.require_returned_initialized(model.as_mut().unwrap(),span)).await}?,
+    _=>return Ok(model.take().unwrap()),
    }
   }
  }
@@ -1221,9 +1227,9 @@ impl Builder<'_> {
      Ok(())
    })?;
    match request {
-    ConditionalNeed::BadInit=>return self.fail(span,"B229",format!("返回分支没有满足 {name} 的条件输出初始化合同")),
-    ConditionalNeed::Resources=>unsafe{world.call(Self::check_output_resources(self,model.as_mut().unwrap(),place.as_ref().unwrap().ty(),0,guards,path.as_ref().unwrap(),span)).await}?,
-    ConditionalNeed::Complete=>return Ok(model.take().unwrap()),
+    0=>return Err(output_error(self.scope.source(),span,3,3,name)),
+    1=>unsafe{world.call(Self::check_output_resources(self,model.as_mut().unwrap(),place.as_ref().unwrap().ty(),0,guards,path.as_ref().unwrap(),span)).await}?,
+    _=>return Ok(model.take().unwrap()),
    }
   }
  }
@@ -1243,12 +1249,12 @@ impl Builder<'_> {
      Ok(())
    })?;
    match request {
-    DataNeed::BadInit=>return self.fail(span,"B229","返回分支没有满足dataset字段的条件初始化合同"),
-    DataNeed::Elements=>{
+    0=>return Err(output_error(self.scope.source(),span,3,4,"")),
+    1=>{
      self.path=path.as_ref().unwrap().clone();model=Some(unsafe{world.call(self.element_model(&data.ty,&data.elements,(&data.residency,&[]),span)).await}?);
     }
-    DataNeed::Resources=>unsafe{world.call(Self::check_output_resources(self,model.as_deref_mut().unwrap(),&data.ty,0,guards,path.as_ref().unwrap(),span)).await}?,
-    DataNeed::Complete=>return Ok(()),
+    2=>unsafe{world.call(Self::check_output_resources(self,model.as_deref_mut().unwrap(),&data.ty,0,guards,path.as_ref().unwrap(),span)).await}?,
+    _=>return Ok(()),
    }
   }
  }
@@ -1280,20 +1286,17 @@ impl Builder<'_> {
      Ok(())
    })?;
    match request {
-    ResourceNeed::RequireData=>{
+    0=>{
      let Returned::Dataset(data)=selected.as_ref().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};
      unsafe{world.call(builder.require_application_initialized(data,span)).await}?;selected=None;
     }
-    ResourceNeed::BadData=>return builder.fail(span,"B229","条件输出分支没有实际拥有所声明的资源"),
-    ResourceNeed::BadDataAbsent=>return builder.fail(span,"B229","未交付分支仍拥有输出资源；按实际返回关系交付，或由原所有者释放"),
-    ResourceNeed::BadValue=>return builder.fail(span,"B229","条件输出分支没有实际构造用户拥有值"),
-    ResourceNeed::BadValueAbsent=>return builder.fail(span,"B229","未交付分支仍拥有用户资源；按实际返回关系交付或由原所有者释放"),
-    ResourceNeed::Recurse=>{
+    1..=4=>return Err(output_error(builder.scope.source(),span,3,request+4,"")),
+    5=>{
      let Returned::OwnedValue(value)=model else{unsafe{std::hint::unreachable_unchecked()}};
      let at=if value.value.ty.has_variants(){value.value.ty.variant_payload_offset()}else{value.value.ty.aggregate_part(cursor.index as usize).0};
      unsafe{world.call(Self::check_output_resources(builder,value.payloads[cursor.index as usize].as_deref_mut().unwrap(),root,offset+at,guards,path,span)).await}?;
     }
-    ResourceNeed::Complete=>return Ok(()),
+    _=>return Ok(()),
    }
   }
  }

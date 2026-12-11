@@ -4,16 +4,6 @@ use super::*;
 use crate::codec::types::{Condition, condition as node};
 use std::{ffi::c_void, marker::PhantomData, mem::MaybeUninit, ptr};
 type Address = *mut c_void;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct Bytes { pub(super) data: *const u8, pub(super) count: u64 }
-impl Bytes {
-    pub(super) fn of(text: &str) -> Self { Self { data: text.as_ptr(), count: text.len() as u64 } }
-    pub(super) unsafe fn text<'a>(self) -> &'a str {
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.data, self.count as usize)) }
-    }
-}
 #[repr(C)]
 #[derive(Default)]
 struct TypeResult { ty: Address, literal: u32, ok: u32 }
@@ -158,8 +148,6 @@ unsafe fn binding_context<'a>(value: Address) -> &'a mut BindingContext<'a> {
     unsafe { &mut *value.cast() }
 }
 fn address<T>(value: &T) -> Address { ptr::from_ref(value).cast_mut().cast() }
-const SCALARS: [Scalar; 11] = [Scalar::F32, Scalar::U32, Scalar::I32, Scalar::Bool,
-    Scalar::U64, Scalar::I64, Scalar::F64, Scalar::U8, Scalar::I8, Scalar::U16, Scalar::I16];
 
 unsafe extern "C" fn constant(value: Address) -> Constant {
     let value = unsafe { borrowed::<OutputConstant>(value) };
@@ -207,8 +195,8 @@ unsafe extern "C" fn lookup(ctx: Address, name: Bytes) -> Lookup {
 fn find_condition_constant(world: &World, definition: ConditionScope<'_>, name: &str) -> Lookup {
     let found = world.resolve(name, definition.module, definition.imports, true).unique();
     if let Some((key, definition)) = found.as_ref().and_then(|key| world.functions.get_key_value(key)) {
-        Lookup { key: Bytes::of(key), found: 1, constant: u32::from(definition.function.kind() == FunctionKind::Constant), is_public: u32::from(definition.public) }
-    } else { Lookup { key: Bytes::of(""), found: 0, constant: 0, is_public: 0 } }
+        Lookup { key: Bytes::new(key), found: 1, constant: u32::from(definition.function.kind() == FunctionKind::Constant), is_public: u32::from(definition.public) }
+    } else { Lookup { key: Bytes::absent(), found: 0, constant: 0, is_public: 0 } }
 }
 unsafe extern "C" fn variant(ty: Address, field: Bytes) -> Variant {
     let ty = unsafe { borrowed::<Ty>(ty) };
@@ -278,23 +266,8 @@ unsafe extern "C" fn same_type(ctx: Address, a: Address, b: Address) -> u32 {
     }
 }
 unsafe extern "C" fn fail(ctx: Address, kind: u32, text: Bytes) {
-    let ctx = unsafe { context(ctx) }; let text = unsafe { text.text() };
-    let (code, message) = match kind {
-        1 => ("B225", format!("输出条件没有编译期常量 {text}")),
-        2 => ("B225", "公开输出条件的模块常量必须在接口中可见".into()),
-        3 => ("B225", "输出条件使用声明的变体名称".into()),
-        4 => ("B152", "整数除数的每个分量都必须是非零常量或在当前作用域已证明非零的值".into()),
-        _ => {
-            let scalar = SCALARS[((kind - 100) % 16) as usize];
-            match (kind - 100) / 16 {
-                1 => ("B123", format!("非法 {} 常量 {text}", scalar.name())),
-                2 => ("B121", format!("非法 {} 常量 {text}", scalar.name())),
-                3 => ("B122", format!("浮点常量超出有限 {} 范围", scalar.name())),
-                _ => ("B180", "负整数字面量超出其有符号类型范围".into()),
-            }
-        }
-    };
-    ctx.error = Some(Diagnostic { source: ctx.source.clone(), span: ctx.span, code, message });
+    let ctx = unsafe { context(ctx) };
+    ctx.error = Some(output_error(ctx.source, ctx.span, 0, kind, unsafe { text.text() }));
 }
 const HOST: Host = Host {
     node, constant, type_info, copy_node, copy_type, drop_node, drop_type, scalar_type,
@@ -345,12 +318,8 @@ pub(super) fn add_input_names(condition: &OutputCondition, names: &mut BTreeSet<
 #[derive(Clone, Copy)]
 struct PathStart { name: Bytes, base: Address, length: Address, kind: u32 }
 
-#[repr(u32)]
-#[derive(Clone, Copy)]
-enum PathValueKind { Snapshot, CapturedLength, Constant, MissingInput, UnknownName, PrivateConstant }
-
 #[repr(C)]
-struct PathValueRoot { value: Address, key: Bytes, kind: PathValueKind }
+struct PathValueRoot { value: Address, key: Bytes, kind: u32 }
 
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -419,7 +388,7 @@ impl<'a> ConditionPath<'a> {
 }
 
 pub(super) fn output_root(value: &str, name: &str) -> bool {
-    unsafe { b_output_root(Bytes::of(value), Bytes::of(name)) != 0 }
+    unsafe { b_output_root(Bytes::new(value), Bytes::new(name)) != 0 }
 }
 
 #[repr(C)]
@@ -463,8 +432,8 @@ where I: Iterator<Item = FunctionContract> {
             }
         });
         match &state.current {
-            Some((name, _, _)) => GuardDeclaration { target: Bytes::of(name), present: 1 },
-            None => GuardDeclaration { target: Bytes::of(""), present: 0 },
+            Some((name, _, _)) => GuardDeclaration { target: Bytes::new(name), present: 1 },
+            None => GuardDeclaration { target: Bytes::absent(), present: 0 },
         }
     }
 
@@ -493,7 +462,7 @@ where I: Iterator<Item = FunctionContract> {
 
     let mut state = Selection { source, root, clauses, current: None, layout: None,
         selected: Vec::new(), error: None, output: Vec::new() };
-    unsafe { b_select_guard_clauses(Bytes::of(name), root.components.len(), ptr::from_mut(&mut state).cast(),
+    unsafe { b_select_guard_clauses(Bytes::new(name), root.components.len(), ptr::from_mut(&mut state).cast(),
         next::<I>, member::<I>, finish::<I>) };
     if let Some(error) = state.error { return Err(error); }
     Ok(state.output)
@@ -509,7 +478,7 @@ async fn path(
     span: Span,
 ) -> Result<Value> {
     let Some(path) = ConditionPath::new(value) else {
-        return builder.fail(span, "B225", "输出条件的字段选择来自输入或 returned 的声明布局");
+        return Err(output_error(builder.scope.source(), span, 1, 1, ""));
     };
     #[repr(C)]
     struct Roots<'a> {
@@ -538,32 +507,24 @@ async fn path(
     let root = unsafe { path_value_root(path.start, returned.map_or(ptr::null_mut(), address),
         u32::from(definition.public), address(&roots), input, parameter, lookup) };
     let value = match root.kind {
-        PathValueKind::Snapshot | PathValueKind::CapturedLength => unsafe { borrowed::<Value>(root.value) }.clone(),
-        PathValueKind::Constant => {
+        0 | 1 => unsafe { borrowed::<Value>(root.value) }.clone(),
+        2 => {
             let key = unsafe { root.key.text() };
             let constant = unsafe { builder.world.call(constant::evaluate(builder.world, key, &[])).await }?;
             let (ty, bits, origin) = constant.value.clone();
             builder.evaluated_constant(ty, bits, origin)
         }
-        PathValueKind::MissingInput => {
-            return definition.source.fail(span, "B225", "输出条件只引用按值输入快照、资源长度和实际 returned");
-        }
-        PathValueKind::UnknownName => {
-            return definition.source.fail(span, "B225", format!("输出条件没有输入或编译期常量 {}", path.name()));
-        }
-        PathValueKind::PrivateConstant => {
-            return definition.source.fail(span, "B225", "公开输出条件的模块常量必须在接口中可见");
-        }
+        _ => return Err(output_error(definition.source, span, 1, root.kind - 1, path.name())),
     };
     let mut current = Some(value);
-    path.fields(PathMode::Value, matches!(root.kind, PathValueKind::CapturedLength), &mut current,
+    path.fields(PathMode::Value, root.kind == 1, &mut current,
         |current| current.as_ref().map(|value| &value.ty), |current, action, field| {
             let value = current.take().unwrap();
             *current = Some(match action {
                 PathField::Length => builder.value_component(&value, 1),
                 PathField::Variant => {
                     let Some(discriminant) = value.ty.declared_variant(field) else {
-                        return builder.fail(span, "B225", "输出条件使用声明的返回变体名称");
+                        return Err(output_error(builder.scope.source(), span, 1, 5, ""));
                     };
                     let tag = builder.value_component(&value, 0);
                     let expected = builder.constant(tag.ty.components[0].0, Bits::from(discriminant));
@@ -735,7 +696,7 @@ async fn bind_node(world: &World, definition: ConditionScope<'_>, value: &Output
     };
     let mut slots = BindingSlots::default();
     let mut cursor = BindingCursor {
-        source: address(value), request: ptr::null_mut(), constant_name: Bytes::of(""),
+        source: address(value), request: ptr::null_mut(), constant_name: Bytes::absent(),
         stage: 0, is_public: u32::from(definition.public),
     };
     let mut received = ptr::null_mut();

@@ -258,6 +258,7 @@ c	s	operator_types_values	bootstrap/operator_types_values.b	operator_types_core;
 c	s	operator_types	bootstrap/operator_types.b	ir_dataflow;shared_ir_dataflow;scalar_fold;operator_types_core;operator_types_dataset;operator_types_matrix;operator_types_builtins;operator_types_values	
 c	s	operator_diagnostics	bootstrap/operator_diagnostics.b	native_rows;names	
 c	s	contract_condition	bootstrap/contract_condition.b	native_rows;scalar_values	
+c	s	output_diagnostics	bootstrap/output_diagnostics.b	native_rows;names	
 c	s	ownership_position	bootstrap/ownership_position.b	native_rows;fact_key	
 c	s	ownership_output	bootstrap/ownership_output.b	native_rows;ownership_position	
 c	s	ownership_path	bootstrap/ownership_path.b	native_rows	
