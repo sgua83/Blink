@@ -176,7 +176,6 @@ enum ValueKind {
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 enum Shape {
-    Selection = 1,
     Region = 2,
     Relation = 3,
     ElementRange = 4,
@@ -191,7 +190,6 @@ enum Shape {
     ParameterArgument = 25,
     ValueArgument = 26,
     ReferenceArgument = 27,
-    Local = 112,
     ValueCode = 113,
     Function = 114,
     ReductionSpec = 116,
@@ -206,14 +204,11 @@ enum Shape {
     Compact = 125,
     StableSort = 126,
     Tile = 128,
-    TileInput = 129,
-    TilePublished = 130,
     Stage = 131,
     ReductionKernel = 132,
     TextureBinding = 133,
     Program = 135,
     Resources = 136,
-    ResourceProgram = 137,
     Application = 138,
     Module = 139,
     SourceOrigin = 140,
@@ -222,7 +217,6 @@ enum Shape {
     DomainSite = 143,
     SourceSite = 144,
     ValueCodeEntry = 145,
-    OriginCapture = 146,
     OperationOrigin = 147,
     StageForBound = 148,
     StageForIteration = 149,
@@ -673,6 +667,7 @@ unsafe extern "C" {
     fn write_named_report(functions: Value, name: Text, out: ArtifactSink, host: Host) -> u32;
 }
 
+#[repr(C)]
 struct Local<'a> {
     end: usize,
     ty: &'a Ty,
@@ -685,6 +680,7 @@ struct ParameterInput<'a> {
 }
 
 #[cfg(feature = "compiler")]
+#[repr(C)]
 struct ResourceProgram<'a> {
     target: &'a crate::ast::Target,
     program: &'a Program,
@@ -720,6 +716,7 @@ enum OriginProtocol {
 }
 
 #[cfg(feature = "compiler")]
+#[repr(C)]
 struct OriginCapture<'a> {
     parameter: usize,
     site: Option<&'a SourceSite>,
@@ -763,10 +760,6 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
         #[cfg(feature = "compiler")]
         Record::ValueCodeEntry => {
             describe_value_code_entry(unsafe { value.get::<ValueCodeEntry>() })
-        }
-        #[cfg(feature = "compiler")]
-        Record::OriginCapture => {
-            describe_origin_capture(unsafe { value.get::<OriginCapture<'_>>() })
         }
         #[cfg(feature = "compiler")]
         Record::OperationOrigin => {
@@ -814,7 +807,6 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
         Record::GenerationAnchor => {
             describe_generation_anchor(unsafe { value.get::<GenerationAnchor>() })
         }
-        Record::Selection => describe_selection(unsafe { value.get::<super::Selection>() }),
         Record::Region => describe_region(unsafe { value.get::<(u32, u32)>() }),
         Record::Relation => describe_relation(unsafe { value.get::<PrefixRelation>() }),
         Record::Fact => describe_fact(unsafe { value.get::<ElementFact>() }),
@@ -833,7 +825,6 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
             describe_argument_origin(unsafe { value.get::<ArgumentOrigin>() })
         }
         Record::Argument => describe_argument(unsafe { value.get::<CallArgument>() }),
-        Record::Local => describe_local(unsafe { value.get::<Local<'_>>() }),
         Record::ValueCode => describe_value_code(unsafe { value.get::<ValueCode>() }),
         Record::Function => describe_function(unsafe { value.get::<FunctionBody>() }),
         Record::ReductionSpec => describe_reduction_spec(unsafe { value.get::<ReductionSpec>() }),
@@ -842,7 +833,6 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
         }
         Record::Operation => describe_operation(unsafe { value.get::<Operation>() }),
         Record::Tile => describe_tile(unsafe { value.get::<Tile>() }),
-        Record::TileBinding => describe_tile_binding(unsafe { value.get::<TileSource>() }),
         Record::Stage => describe_stage(unsafe { value.get::<Stage>() }),
         #[cfg(feature = "compiler")]
         Record::ReductionKernel => {
@@ -859,18 +849,15 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
             describe_resources(unsafe { value.get::<crate::application::Resources>() })
         }
         #[cfg(feature = "compiler")]
-        Record::ResourceProgram => {
-            describe_resource_program(unsafe { value.get::<ResourceProgram<'_>>() })
-        }
-        #[cfg(feature = "compiler")]
         Record::Application => {
             describe_application(unsafe { value.get::<crate::application::Application>() })
         }
         #[cfg(feature = "compiler")]
         Record::Module => describe_module(unsafe { value.get::<crate::module::Module>() }),
-        Record::Prefix | Record::Reference | Record::Reduction | Record::SortKey => unreachable!(),
+        Record::Prefix | Record::Selection | Record::Reference | Record::Local
+        | Record::Reduction | Record::SortKey | Record::TileBinding => unreachable!(),
         #[cfg(feature = "compiler")]
-        Record::SameLength => unreachable!(),
+        Record::SameLength | Record::ResourceProgram | Record::OriginCapture => unreachable!(),
     }
 }
 
@@ -978,11 +965,6 @@ fn parameter_fields(value: &CallParameter, origin: Value, registers: Value) -> R
             ],
         ),
     }
-}
-
-fn describe_selection(value: &super::Selection) -> Row {
-    let v = value;
-    Row::new(Shape::Selection, [number!(v.binding), number!(v.word)])
 }
 
 fn describe_region(value: &(u32, u32)) -> Row {
@@ -1139,11 +1121,6 @@ unsafe extern "C" fn instruction(value: *const Inst) -> InstructionDetails {
     }
 }
 
-fn describe_local(value: &Local<'_>) -> Row {
-    let v = value;
-    Row::new(Shape::Local, [number!(v.end), Value::raw(v.ty)])
-}
-
 fn describe_value_code(value: &ValueCode) -> Row {
     let v = value;
     Row::new(
@@ -1277,15 +1254,6 @@ fn describe_tile(value: &Tile) -> Row {
     )
 }
 
-fn describe_tile_binding(value: &TileSource) -> Row {
-    match value {
-        TileSource::Input { binding, word } => {
-            Row::new(Shape::TileInput, [number!(*binding), number!(*word)])
-        }
-        TileSource::Published => Row::new(Shape::TilePublished, []),
-    }
-}
-
 fn describe_stage(value: &Stage) -> Row {
     let v = value;
     Row::new(
@@ -1385,15 +1353,6 @@ fn describe_resources(value: &crate::application::Resources) -> Row {
             Value::raws(&v.types),
             Value::iterator(List::ResourcePrograms, v),
         ],
-    )
-}
-
-#[cfg(feature = "compiler")]
-fn describe_resource_program(value: &ResourceProgram<'_>) -> Row {
-    let v = value;
-    Row::new(
-        Shape::ResourceProgram,
-        [label!(Label::Target, *v.target), Value::node(v.program)],
     )
 }
 
@@ -1585,18 +1544,6 @@ fn describe_value_code_entry(value: &ValueCodeEntry) -> Row {
             number!(0),
             number!(v.capture_parameter_start()),
             Value::iterator(List::OriginCaptures, v),
-        ],
-    )
-}
-
-#[cfg(feature = "compiler")]
-fn describe_origin_capture(value: &OriginCapture<'_>) -> Row {
-    let v = value;
-    Row::new(
-        Shape::OriginCapture,
-        [
-            number!(v.parameter),
-            v.site.map_or(Value::NULL, Value::node),
         ],
     )
 }
@@ -2174,26 +2121,11 @@ pub(super) use program_summary::describe as describe_summary;
 #[cfg(feature = "compiler")]
 mod program_summary {
     use super::{ArtifactBuffer, ArtifactSink, Host, Text, Value, host};
-    use crate::ir::{Access, Program, Target, TileSource, dataflow};
+    use crate::ir::{
+        Access, Program,
+        layout::{self, LayoutField, LayoutInterface, LayoutNode},
+    };
     use std::{ffi::c_void, ptr};
-
-    #[repr(C)]
-    struct Buffer {
-        name: Text,
-        type_name: Text,
-        fields: usize,
-        access: Access,
-        stride: u32,
-        count: u32,
-        fixed_count: u32,
-    }
-
-    #[repr(C)]
-    struct Field {
-        name: Text,
-        type_name: Text,
-        offset: u32,
-    }
 
     #[repr(C)]
     struct Texture {
@@ -2205,61 +2137,22 @@ mod program_summary {
         access: Access,
     }
 
-    #[repr(C)]
-    struct Relation {
-        domain: Text,
-        counter: Text,
-        offset: u32,
-        bytes: u32,
-        word: u32,
-    }
-
-    #[repr(C)]
-    struct Stage {
-        domain: Text,
-        reads_data: *const usize,
-        reads_count: usize,
-        writes_data: *const usize,
-        writes_count: usize,
-        registers: dataflow::Span,
-        locals: usize,
-        prefix_binding: usize,
-        prefix_word: u32,
-        prefix_present: u32,
-        selection_binding: usize,
-        selection_word: u32,
-        selection_present: u32,
-        operation: Value,
-        code: dataflow::Span,
-        tile_count: usize,
-    }
-
-    #[repr(C)]
-    struct Tile {
-        binding: Text,
-        type_name: Text,
-        index: usize,
-        word: u32,
-        from_input: u32,
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.program_description::describe_program"]
         fn describe_program(
-            name: Text, source_stages: usize, stages: usize, buffers: usize, uniforms: usize,
-            accelerations: usize, textures: usize, requirements: usize, guarantees: usize,
-            target: Target, uniform_bytes: u32, subgroup: u32,
+            program_value: Value,
+            layout_program: *const c_void,
+            layout_interface: LayoutInterface,
+            layout_node: unsafe extern "C" fn(*const c_void) -> LayoutNode,
+            layout_field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
+            subgroup_flags: u32,
             context: *const c_void,
-            buffer: unsafe extern "C" fn(*const c_void, usize) -> Buffer,
-            field: unsafe extern "C" fn(*const c_void, usize, usize) -> Field,
-            uniform: unsafe extern "C" fn(*const c_void, usize) -> Field,
             acceleration: unsafe extern "C" fn(*const c_void, usize) -> Text,
             texture: unsafe extern "C" fn(*const c_void, usize) -> Texture,
-            relation: unsafe extern "C" fn(*const c_void, u32, usize) -> Relation,
-            stage: unsafe extern "C" fn(*const c_void, usize) -> Stage,
-            tile_budget: unsafe extern "C" fn(*const c_void, usize, *mut u32) -> u64,
-            tile: unsafe extern "C" fn(*const c_void, usize, usize) -> Tile,
-            sink: ArtifactSink, host: Host,
+            tile_budget: unsafe extern "C" fn(*const c_void, usize, u32) -> u64,
+            stage_locals: unsafe extern "C" fn(*const c_void, usize) -> usize,
+            sink: ArtifactSink,
+            host: Host,
         );
     }
 
@@ -2275,39 +2168,22 @@ mod program_summary {
         let mut output = ArtifactBuffer::default();
         unsafe {
             describe_program(
-                program.name.as_str().into(), program.source_stages, program.stages.len(),
-                program.buffers.len(), program.uniforms.len(), program.accelerations.len(),
-                program.textures.len(), program.prefix_requirements.len(), program.prefix_guarantees.len(),
-                program.target, program.uniform_bytes, subgroup, ptr::from_ref(program).cast(),
-                buffer, field, uniform, acceleration, texture, relation, stage, tile_budget, tile,
-                output.sink(), host(),
+                Value::node(program),
+                ptr::from_ref(&program).cast(),
+                LayoutInterface::for_program::<Program>(),
+                layout::node,
+                layout::field,
+                subgroup,
+                ptr::from_ref(program).cast(),
+                acceleration,
+                texture,
+                tile_budget,
+                stage_locals,
+                output.sink(),
+                host(),
             );
         }
         output.into_text()
-    }
-
-    unsafe extern "C" fn buffer(program: *const c_void, index: usize) -> Buffer {
-        let value = &unsafe { &*program.cast::<Program>() }.buffers[index];
-        Buffer {
-            name: value.name.as_str().into(),
-            type_name: value.ty.name.as_str().into(),
-            fields: value.ty.fields.len(),
-            access: value.access,
-            stride: value.stride,
-            count: value.count.unwrap_or_default(),
-            fixed_count: u32::from(value.count.is_some()),
-        }
-    }
-
-    unsafe extern "C" fn field(program: *const c_void, index: usize, field: usize) -> Field {
-        let value = &unsafe { &*program.cast::<Program>() }.buffers[index];
-        let (name, offset, ty) = &value.ty.fields[field];
-        Field { name: name.as_str().into(), type_name: ty.name.as_str().into(), offset: *offset }
-    }
-
-    unsafe extern "C" fn uniform(program: *const c_void, index: usize) -> Field {
-        let value = &unsafe { &*program.cast::<Program>() }.uniforms[index];
-        Field { name: value.name.as_str().into(), type_name: value.ty.name.as_str().into(), offset: value.offset }
     }
 
     unsafe extern "C" fn acceleration(program: *const c_void, index: usize) -> Text {
@@ -2326,60 +2202,12 @@ mod program_summary {
         }
     }
 
-    unsafe extern "C" fn relation(program: *const c_void, guarantee: u32, index: usize) -> Relation {
-        let program = unsafe { &*program.cast::<Program>() };
-        let values = if guarantee == 0 { &program.prefix_requirements } else { &program.prefix_guarantees };
-        let value = &values[index];
-        let (offset, bytes) = value.domain_layout(&program.buffers);
-        Relation {
-            domain: program.buffers[value.domain].name.as_str().into(),
-            counter: program.buffers[value.count.binding].name.as_str().into(),
-            offset,
-            bytes,
-            word: value.count.word,
-        }
+    unsafe extern "C" fn tile_budget(program: *const c_void, index: usize, width: u32) -> u64 {
+        unsafe { &*program.cast::<Program>() }.stages[index].tile_data_bytes_for(width)
     }
 
-    unsafe extern "C" fn stage(program: *const c_void, index: usize) -> Stage {
-        let program = unsafe { &*program.cast::<Program>() };
-        let value = &program.stages[index];
-        let (prefix_binding, prefix_word, prefix_present) = value.prefix.map_or((0, 0, 0), |p| (p.binding, p.word, 1));
-        let (selection_binding, selection_word, selection_present) = value.selection.map_or((0, 0, 0), |s| (s.binding, s.word, 1));
-        Stage {
-            domain: program.buffers[value.domain].name.as_str().into(),
-            reads_data: value.reads.as_ptr(),
-            reads_count: value.reads.len(),
-            writes_data: value.writes.as_ptr(),
-            writes_count: value.writes.len(),
-            registers: dataflow::Span::slice(&value.registers),
-            locals: value.locals.len(),
-            prefix_binding,
-            prefix_word,
-            prefix_present,
-            selection_binding,
-            selection_word,
-            selection_present,
-            operation: Value::node(&value.operation),
-            code: dataflow::Span::slice(&value.code),
-            tile_count: value.tiles.len(),
-        }
-    }
-
-    unsafe extern "C" fn tile_budget(program: *const c_void, index: usize, out_width: *mut u32) -> u64 {
-        let stage = &unsafe { &*program.cast::<Program>() }.stages[index];
-        let width = stage.tiles[0].width;
-        unsafe { *out_width = width; }
-        stage.tile_data_bytes_for(width)
-    }
-
-    unsafe extern "C" fn tile(program: *const c_void, stage: usize, index: usize) -> Tile {
-        let program = unsafe { &*program.cast::<Program>() };
-        let value = &program.stages[stage].tiles[index];
-        let (binding, word, from_input) = match value.source {
-            TileSource::Input { binding, word } => (program.buffers[binding].name.as_str(), word, 1),
-            TileSource::Published => ("", 0, 0),
-        };
-        Tile { binding: binding.into(), type_name: value.ty.name.as_str().into(), index, word, from_input }
+    unsafe extern "C" fn stage_locals(program: *const c_void, index: usize) -> usize {
+        unsafe { &*program.cast::<Program>() }.stages[index].locals.len()
     }
 }
 

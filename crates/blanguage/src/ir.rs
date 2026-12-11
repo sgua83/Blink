@@ -563,7 +563,7 @@ pub(crate) mod layout {
     }
 
     #[repr(C)]
-    struct LayoutNode {
+    pub(crate) struct LayoutNode {
         name: Text,
         cleanup: Text,
         array: *const c_void,
@@ -582,7 +582,7 @@ pub(crate) mod layout {
     }
 
     #[repr(C)]
-    struct LayoutField {
+    pub(crate) struct LayoutField {
         name: Text,
         offset: u32,
         value: *const c_void,
@@ -798,7 +798,7 @@ pub(crate) mod layout {
             .unwrap_or(Part { kind: PartKind::Done, value: ptr::null(), index: 0 })
     }
 
-    unsafe extern "C" fn node(value: *const c_void) -> LayoutNode {
+    pub(crate) unsafe extern "C" fn node(value: *const c_void) -> LayoutNode {
         let ty = unsafe { &*value.cast::<Ty>() };
         let flags = u32::from(ty.dataset.is_some())
             | (u32::from(ty.view.is_some()) << 1)
@@ -831,7 +831,7 @@ pub(crate) mod layout {
         }
     }
 
-    unsafe extern "C" fn field(value: *const c_void, index: usize) -> LayoutField {
+    pub(crate) unsafe extern "C" fn field(value: *const c_void, index: usize) -> LayoutField {
         let ty = unsafe { &*value.cast::<Ty>() };
         match ty.fields.get(index) {
             Some((name, offset, field)) => LayoutField {
@@ -4482,6 +4482,7 @@ impl PrefixRelation {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct Selection {
     pub binding: usize,
     pub word: u32,
@@ -4516,6 +4517,7 @@ pub struct Tile {
     pub width: u32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C, u32)]
 pub enum TileSource {
     Input { binding: usize, word: u32 },
     Published,

@@ -2,8 +2,15 @@ module bootstrap.program_description;
 import codec.type_layout;
 import bootstrap.ordered_tree;
 
+struct SummaryPrefix { usize binding; u32 word; };
+struct SummaryTileSource { u32 tag; usize binding; u32 word; };
+
 void text(ReportSink sink,ReportText value) on cpu requires nonzero(sink.append) {
     sink.append(sink.context,value.data,value.length);
+}
+
+void layout_text(ReportSink sink,LayoutText value) on cpu requires nonzero(sink.append) {
+    sink.append(sink.context,value.bytes,value.length);
 }
 
 void literal<const N:u32>(ReportSink sink,read array<u8,N> value) on cpu requires nonzero(sink.append) {
@@ -49,13 +56,14 @@ void dimension(ReportSink sink,u32 count,u32 specified) on cpu requires nonzero(
     literal(sink,")");
 }
 
-void section_index(ReportSink sink,u64 binding,u32 word,u32 present,u32 kind) on cpu requires nonzero(sink.append) {
-    if (present == 0) { literal(sink,"None"); return; }
+void section_index(ReportSink sink,IrValue value,u32 kind) on cpu requires nonzero(sink.append) {
+    if (value.kind != ValueKind::Record) { literal(sink,"None"); return; }
+    let entry = unsafe_position<SummaryPrefix>(value.data);
     if (kind == 0) { literal(sink,"Some(PrefixCount { binding: "); }
     else { literal(sink,"Some(Selection { binding: "); }
-    number(sink,binding);
+    number(sink,entry.binding);
     literal(sink,", word: ");
-    number(sink,u64(word));
+    number(sink,u64(entry.word));
     literal(sink," })");
 }
 
@@ -70,27 +78,48 @@ void numbers(ReportSink sink,address data,u64 count) on cpu requires nonzero(sin
     literal(sink,"]");
 }
 
-void field(ReportSink sink,ReportField row) on cpu requires nonzero(sink.append) {
-    text(sink,row.name);
+void field_line(ReportSink sink,LayoutText name,LayoutText type_name,u32 offset) on cpu requires nonzero(sink.append) {
+    layout_text(sink,name);
     literal(sink,": ");
-    text(sink,row.type_name);
+    layout_text(sink,type_name);
     literal(sink," @ ");
-    number(sink,u64(row.offset));
+    number(sink,u64(offset));
     literal(sink,"\n");
 }
 
-void prefix_relation(ReportSink sink,ReportRelation row) on cpu requires nonzero(sink.append) {
-    literal(sink," prefix(");
-    text(sink,row.domain);
-    literal(sink," region (");
-    number(sink,u64(row.offset));
-    literal(sink,", ");
-    number(sink,u64(row.bytes));
-    literal(sink,"), ");
-    text(sink,row.counter);
-    literal(sink," word ");
-    number(sink,u64(row.word));
-    literal(sink,")\n");
+void write_relations(IrValue list,u32 guarantee,address layout_program,LayoutInterface layout_interface,
+    cfn<LayoutNode,address> layout_node,ReportSink sink,IrHost host) on cpu
+    requires nonzero(sink.append) requires nonzero(layout_interface.buffer)
+    requires nonzero(layout_node) requires nonzero(host.project) {
+    u64 index = 0u64;
+    while (index < list.word) {
+        if (guarantee == 0) { literal(sink,"  requires"); }
+        else { literal(sink,"  ensures"); }
+        let item = unsafe_address(address_bits(list.data) + index * list.detail);
+        let rel = host.project(IrValue(item,0u64,0u64,ValueKind::Record,list.role));
+        let domain_buf = layout_interface.buffer(layout_program,rel.values[0].word);
+        u32 offset = 0;
+        u32 bytes = layout_node(domain_buf.element).size;
+        if (rel.values[1].kind == ValueKind::Record) {
+            let region = host.project(rel.values[1]);
+            offset = u32(region.values[0].word);
+            bytes = u32(region.values[1].word);
+        }
+        let count = unsafe_position<SummaryPrefix>(rel.values[2].data);
+        let counter_buf = layout_interface.buffer(layout_program,count.binding);
+        literal(sink," prefix(");
+        layout_text(sink,domain_buf.name);
+        literal(sink," region (");
+        number(sink,u64(offset));
+        literal(sink,", ");
+        number(sink,u64(bytes));
+        literal(sink,"), ");
+        layout_text(sink,counter_buf.name);
+        literal(sink," word ");
+        number(sink,u64(count.word));
+        literal(sink,")\n");
+        index += 1u64;
+    }
 }
 
 void subgroup(ReportSink sink,u32 flags) on cpu requires nonzero(sink.append) {
@@ -120,21 +149,6 @@ void describe_tile_group(ReportSink sink,u64 shared_values,u64 phases,u64 bytes,
     number(sink,bytes);
     literal(sink,", collective_scratch_bytes=");
     number(sink,scratch);
-    literal(sink,"\n");
-}
-
-void describe_tile(ReportSink sink,ReportTile row) on cpu requires nonzero(sink.append) {
-    if (row.from_input != 0) {
-        literal(sink,"      input ");
-        text(sink,row.binding);
-        literal(sink," word ");
-        number(sink,u64(row.word));
-    } else {
-        literal(sink,"      publication ");
-        number(sink,row.index);
-    }
-    literal(sink," : ");
-    text(sink,row.type_name);
     literal(sink,"\n");
 }
 
@@ -168,89 +182,121 @@ u64 report_tile_phases(Span code,Host host) on cpu requires nonzero(host.inspect
     return phases;
 }
 
-void describe_stage_tiles(address context,cfn<u64,address,u64,address> tile_budget,
-    cfn<ReportTile,address,u64,u64> tile,ReportSink sink,Host host,u64 stage,ReportStage row) on cpu
-    requires nonzero(sink.append) requires nonzero(host.inspect)
-    requires nonzero(tile_budget) requires nonzero(tile) {
+void describe_stage_tiles(address context,cfn<u64,address,u64,u32> tile_budget,
+    address layout_program,LayoutInterface layout_interface,cfn<LayoutNode,address> layout_node,
+    ReportSink sink,IrHost host,u64 stage,Span code,Span registers,IrValue tiles) on cpu
+    requires nonzero(sink.append) requires nonzero(host.ir.inspect) requires nonzero(host.project)
+    requires nonzero(layout_interface.buffer) requires nonzero(layout_node) requires nonzero(tile_budget) {
     OrderedTree used = OrderedTree(address(),0u64,0u64,0u64);
     let owner = address_of(used);
-    let present = tile_uses(row.code,u32(row.tile_count != 0u64),host,owner,c_function(include_report_tile));
+    let present = tile_uses(code,u32(tiles.word != 0u64),host.ir,owner,c_function(include_report_tile));
     if (present != 0) {
-        u32 width = 0;
-        let bytes = tile_budget(context,stage,address_of(width));
-        let scratch = tile_scratch_bytes(width,row.code,row.registers,host);
-        describe_tile_group(sink,used.count,report_tile_phases(row.code,host),bytes + scratch,scratch,width);
+        let first_tile = host.project(IrValue(tiles.data,0u64,0u64,ValueKind::Record,tiles.role));
+        let width = u32(first_tile.values[2].word);
+        let bytes = tile_budget(context,stage,width);
+        let scratch = tile_scratch_bytes(width,code,registers,host.ir);
+        describe_tile_group(sink,used.count,report_tile_phases(code,host.ir),bytes + scratch,scratch,width);
         let cursor = ordered_tree_cursor(owner,REPORT_TILE_STRIDE);
         address entry = ordered_tree_step(owner,REPORT_TILE_STRIDE,address_of(cursor),0);
         while (entry != address()) {
             let item = unsafe_position<u64>(entry);
-            describe_tile(sink,tile(context,stage,item));
+            let tile_ptr = unsafe_address(address_bits(tiles.data) + item * tiles.detail);
+            let tile_fields = host.project(IrValue(tile_ptr,0u64,0u64,ValueKind::Record,tiles.role));
+            let source = unsafe_position<SummaryTileSource>(tile_fields.values[0].data);
+            if (source.tag == 0) {
+                literal(sink,"      input ");
+                layout_text(sink,layout_interface.buffer(layout_program,source.binding).name);
+                literal(sink," word ");
+                number(sink,u64(source.word));
+            } else {
+                literal(sink,"      publication ");
+                number(sink,item);
+            }
+            literal(sink," : ");
+            layout_text(sink,layout_node(tile_fields.values[1].data).name);
+            literal(sink,"\n");
             entry = ordered_tree_step(owner,REPORT_TILE_STRIDE,address_of(cursor),0);
         }
     }
     fact_tree_clear(owner);
 }
 
-extern "C" void describe_program(ReportText name,u64 source_stages,u64 stages,u64 buffers,u64 uniforms,
-    u64 accelerations,u64 textures,u64 requirements,u64 guarantees,u32 target,u32 uniform_bytes,u32 subgroup_flags,
+extern "C" void describe_program(
+    IrValue program_value,
+    address layout_program,
+    LayoutInterface layout_interface,
+    cfn<LayoutNode,address> layout_node,
+    cfn<LayoutField,address,u64> layout_field,
+    u32 subgroup_flags,
     address context,
-    cfn<ReportBuffer,address,u64> buffer,cfn<ReportField,address,u64,u64> field_fn,
-    cfn<ReportField,address,u64> uniform,cfn<ReportText,address,u64> acceleration,
-    cfn<ReportTexture,address,u64> texture,cfn<ReportRelation,address,u32,u64> relation,
-    cfn<ReportStage,address,u64> stage,cfn<u64,address,u64,address> tile_budget,
-    cfn<ReportTile,address,u64,u64> tile,
-    ReportSink sink,IrHost host) on cpu
+    cfn<ReportText,address,u64> acceleration,
+    cfn<ReportTexture,address,u64> texture,
+    cfn<u64,address,u64,u32> tile_budget,
+    cfn<u64,address,u64> stage_locals,
+    ReportSink sink,
+    IrHost host) on cpu
     requires nonzero(sink.append)
-    requires nonzero(buffer) requires nonzero(field_fn)
-    requires nonzero(uniform) requires nonzero(acceleration) requires nonzero(texture)
-    requires nonzero(relation) requires nonzero(stage)
-    requires nonzero(tile_budget) requires nonzero(tile)
+    requires nonzero(layout_interface.owner) requires nonzero(layout_interface.buffer) requires nonzero(layout_interface.uniform)
+    requires nonzero(layout_node) requires nonzero(layout_field)
+    requires nonzero(acceleration) requires nonzero(texture)
+    requires nonzero(tile_budget) requires nonzero(stage_locals)
     requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw)
     requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
+    let header = layout_interface.owner(layout_program);
+    let prog = host.project(program_value);
+    let source_stages = prog.values[1].word;
+    let accelerations = prog.values[4].word;
+    let textures = prog.values[5].word;
+    let requirements = prog.values[6];
+    let guarantees = prog.values[7];
+    let stages = prog.values[11];
+
     literal(sink,"program ");
-    text(sink,name);
+    layout_text(sink,header.name);
     literal(sink," on ");
-    target_name(sink,target);
+    target_name(sink,header.target);
     literal(sink,"\npush_constants=");
-    number(sink,u64(uniform_bytes));
+    number(sink,u64(header.uniform_bytes));
     literal(sink," bytes, source_stages=");
     number(sink,source_stages);
     literal(sink,", executable_stages=");
-    number(sink,stages);
+    number(sink,stages.word);
     literal(sink,"\n");
 
     u64 index = 0u64;
-    while (index < buffers) {
-        ReportBuffer row = buffer(context,index);
+    while (index < header.buffers) {
+        let buf = layout_interface.buffer(layout_program,index);
+        let ty = layout_node(buf.element);
         literal(sink,"  binding ");
         number(sink,index);
         literal(sink,": ");
-        access(sink,row.access);
+        access(sink,buf.access);
         literal(sink," ");
-        text(sink,row.name);
+        layout_text(sink,buf.name);
         literal(sink," : ");
-        text(sink,row.type_name);
+        layout_text(sink,ty.name);
         literal(sink,", stride=");
-        number(sink,u64(row.stride));
+        number(sink,u64(buf.stride));
         literal(sink,", shape=");
-        dimension(sink,row.count,row.fixed_count);
+        dimension(sink,buf.count,buf.count_present);
         literal(sink,"\n");
         u64 member = 0u64;
-        while (member < row.fields) {
+        while (member < ty.fields) {
+            let member_field = layout_field(buf.element,member);
             literal(sink,"    ");
-            field(sink,field_fn(context,index,member));
+            field_line(sink,member_field.name,layout_node(member_field.value).name,member_field.offset);
             member += 1u64;
         }
         index += 1u64;
     }
 
     index = 0u64;
-    while (index < uniforms) {
-        ReportField row = uniform(context,index);
+    while (index < header.uniforms) {
+        let row = layout_interface.uniform(layout_program,index);
         literal(sink,"  uniform ");
-        text(sink,row.name);
+        layout_text(sink,row.name);
         literal(sink," : ");
-        text(sink,row.type_name);
+        layout_text(sink,layout_node(row.value).name);
         literal(sink," @ ");
         number(sink,u64(row.offset));
         literal(sink,"\n");
@@ -260,7 +306,7 @@ extern "C" void describe_program(ReportText name,u64 source_stages,u64 stages,u6
     index = 0u64;
     while (index < accelerations) {
         literal(sink,"  binding ");
-        number(sink,buffers + index);
+        number(sink,header.buffers + index);
         literal(sink,": read acceleration ");
         text(sink,acceleration(context,index));
         literal(sink,"\n");
@@ -271,7 +317,7 @@ extern "C" void describe_program(ReportText name,u64 source_stages,u64 stages,u6
     while (index < textures) {
         ReportTexture row = texture(context,index);
         literal(sink,"  texture ");
-        number(sink,buffers + accelerations + index);
+        number(sink,header.buffers + accelerations + index);
         literal(sink,": ");
         access(sink,row.access);
         literal(sink," ");
@@ -292,43 +338,40 @@ extern "C" void describe_program(ReportText name,u64 source_stages,u64 stages,u6
         index += 1u64;
     }
 
-    index = 0u64;
-    while (index < requirements) {
-        literal(sink,"  requires");
-        prefix_relation(sink,relation(context,0,index));
-        index += 1u64;
-    }
-    index = 0u64;
-    while (index < guarantees) {
-        literal(sink,"  ensures");
-        prefix_relation(sink,relation(context,1,index));
-        index += 1u64;
-    }
+    write_relations(requirements,0,layout_program,layout_interface,layout_node,sink,host);
+    write_relations(guarantees,1,layout_program,layout_interface,layout_node,sink,host);
     if ((subgroup_flags & 1) != 0) { subgroup(sink,subgroup_flags); }
 
     index = 0u64;
-    while (index < stages) {
-        ReportStage row = stage(context,index);
+    while (index < stages.word) {
+        let stage_ptr = unsafe_address(address_bits(stages.data) + index * stages.detail);
+        let st = host.project(IrValue(stage_ptr,0u64,0u64,ValueKind::Record,stages.role));
+        let regs_val = st.values[7];
+        let code_val = st.values[9];
+        let reads_val = st.values[10];
+        let writes_val = st.values[11];
+        let registers = Span(regs_val.data,regs_val.word,regs_val.detail);
+        let code = Span(code_val.data,code_val.word,code_val.detail);
         literal(sink,"  stage ");
         number(sink,index);
         literal(sink,": ");
-        write_report(row.operation,IrSink(sink.context,sink.append),host);
+        write_report(st.values[3],IrSink(sink.context,sink.append),host);
         literal(sink,", domain=");
-        text(sink,row.domain);
+        layout_text(sink,layout_interface.buffer(layout_program,st.values[0].word).name);
         literal(sink,", reads=");
-        numbers(sink,row.reads_data,row.reads_count);
+        numbers(sink,reads_val.data,reads_val.word);
         literal(sink,", writes=");
-        numbers(sink,row.writes_data,row.writes_count);
+        numbers(sink,writes_val.data,writes_val.word);
         literal(sink,", scalar_values=");
-        number(sink,row.registers.count);
+        number(sink,registers.count);
         literal(sink,", locals=");
-        number(sink,row.locals);
+        number(sink,stage_locals(context,index));
         literal(sink,", prefix=");
-        section_index(sink,row.prefix_binding,row.prefix_word,row.prefix_present,0);
+        section_index(sink,st.values[1],0);
         literal(sink,", selection=");
-        section_index(sink,row.selection_binding,row.selection_word,row.selection_present,1);
+        section_index(sink,st.values[2],1);
         literal(sink,"\n");
-        describe_stage_tiles(context,tile_budget,tile,sink,host.ir,index,row);
+        describe_stage_tiles(context,tile_budget,layout_program,layout_interface,layout_node,sink,host,index,code,registers,st.values[15]);
         index += 1u64;
     }
 }

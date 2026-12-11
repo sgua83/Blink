@@ -360,7 +360,11 @@ IrFields atomic_row(View v) on cpu {
 }
 
 struct NativePrefix { usize binding; u32 word; };
+struct NativeLocal { usize end; address ty; };
 struct NativeReduction { usize source; u32 source_word; usize target; u32 target_word; };
+struct NativeTileSource { u32 tag; usize binding; u32 word; };
+struct NativeResourceProgram { address target; address program_ptr; };
+struct NativeOriginCapture { usize parameter; address site; };
 const u32 N_BINARY_OP=33;
 const u32 N_SORT_KEY=42;
 
@@ -374,9 +378,9 @@ IrFields indexed_row(View v) on cpu {
 IrFields project_record(IrValue value,IrHost host) on cpu
     requires nonzero(host.project) requires nonzero(host.ir.inspect) {
     let role=value.role;
-    if(role==0){
+    if(role==0||role==1){
         let p=unsafe_position<NativePrefix>(value.data);
-        return row(0,array<IrValue,2>(number(p.binding),number(u64(p.word))));
+        return row(role,array<IrValue,2>(number(p.binding),number(u64(p.word))));
     }
     if(role==6){
         let v=codec.ir_dataflow::inspect_c_node(Node(value.data,N_MEMORY_ALIAS));
@@ -429,6 +433,10 @@ IrFields project_record(IrValue value,IrHost host) on cpu
         if(v.tag==0){return row(60,array<IrValue,1>(hex_value(v.a)));}
         return row(61,array<IrValue,1>(number(v.a)));
     }
+    if(role==26){
+        let local=unsafe_position<NativeLocal>(value.data);
+        return row(112,array<IrValue,2>(number(local.end),raw_type(Node(local.ty,0))));
+    }
     if(role==29){
         let red=unsafe_position<NativeReduction>(value.data);
         return row(115,array<IrValue,4>(number(red.source),number(u64(red.source_word)),number(red.target),number(u64(red.target_word))));
@@ -437,9 +445,23 @@ IrFields project_record(IrValue value,IrHost host) on cpu
         let v=host.ir.inspect(Node(value.data,N_SORT_KEY));
         return row(127,array<IrValue,3>(number(v.a),enumeration(0,u64(v.tag)),enumeration(9,v.d)));
     }
+    if(role==35){
+        let ts=unsafe_position<NativeTileSource>(value.data);
+        if(ts.tag==0){return row(129,array<IrValue,2>(number(ts.binding),number(u64(ts.word))));}
+        return empty_row(130);
+    }
     if(role==39){
         let v=host.ir.inspect(Node(value.data,N_LENGTH_RELATION));
         return row(134,array<IrValue,2>(number(v.a),number(v.b)));
+    }
+    if(role==42){
+        let rp=unsafe_position<NativeResourceProgram>(value.data);
+        return row(137,array<IrValue,2>(enumeration(10,u64(unsafe_position<u32>(rp.target))),record(Node(rp.program_ptr,0),40)));
+    }
+    if(role==51){
+        let oc=unsafe_position<NativeOriginCapture>(value.data);
+        if(oc.site==address()){return row(146,array<IrValue,2>(number(oc.parameter),nil()));}
+        return row(146,array<IrValue,2>(number(oc.parameter),record(Node(oc.site,0),49)));
     }
     return host.project(value);
 }
