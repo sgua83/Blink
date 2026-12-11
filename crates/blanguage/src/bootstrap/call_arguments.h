@@ -168,11 +168,6 @@ extern "C" void project_borrow_fields(
     requires nonzero(drop.calls) requires nonzero(drop.reads)
     requires nonzero(take_source) requires nonzero(reserve)
     requires nonzero(emit) requires nonzero(emit_pending);
-extern "C" void bind_call_borrow_source(CallSourceShape source, CallSourceHost host) on cpu
-    requires nonzero(host.lookup) requires nonzero(host.borrow) requires nonzero(host.identity)
-    requires nonzero(host.index) requires nonzero(host.task) requires nonzero(host.finish);
-extern "C" void bind_output_borrow_source(CallSourceShape source,address bindings,OutputSourceHost host) on cpu
-    requires nonzero(host.identity) requires nonzero(host.rename) requires nonzero(host.child) requires nonzero(host.task);
 extern "C" i32 compare_loop_borrow_key(address left,address right) on cpu;
 extern "C" void copy_loop_borrow_key(address source,address output) on cpu;
 extern "C" void union_selected_borrow_sources(BorrowEdgeGroup source,BorrowEdgeMerge host,

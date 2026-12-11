@@ -9,28 +9,21 @@ enum CallSourceKind:u32 {
 };
 enum CallSourceTaskPart:u32 { Captures=0; Initialized=1; Output=2; Completion=3; Guard=4; };
 struct CallSourceShape { CallSourceKind kind; usize indices; usize outputs; usize completions; usize guards; };
-struct CallSourceHost {
-    address context;
-    cfn<u32,address> lookup;
-    cfn<u32,address> borrow;
-    cfn<u32,address> identity;
-    cfn<void,address,usize> index;
-    cfn<void,address,CallSourceTaskPart,usize> task;
-    cfn<void,address,CallSourceKind> finish;
-};
-void impl_bind_call_borrow_source(CallSourceShape source, CallSourceHost host) on cpu
-    requires nonzero(host.lookup) requires nonzero(host.borrow) requires nonzero(host.identity)
-    requires nonzero(host.index) requires nonzero(host.task) requires nonzero(host.finish);
+extern "C" void impl_bind_call_borrow_source(
+    CallSourceShape source, address context,
+    cfn<u32,address> lookup, cfn<u32,address> borrow, cfn<u32,address> identity,
+    cfn<void,address,usize> at_index, cfn<void,address,CallSourceTaskPart,usize> task,
+    cfn<void,address,CallSourceKind> finish) on cpu
+    requires nonzero(lookup) requires nonzero(borrow) requires nonzero(identity)
+    requires nonzero(at_index) requires nonzero(task) requires nonzero(finish);
 enum OutputSourcePart:u32 { Root=0; Index=1; TaskResult=2; };
-struct OutputSourceHost {
-    address context;
-    cfn<address,address,OutputSourcePart,usize> identity;
-    cfn<void,address,OutputSourcePart,usize,address> rename;
-    cfn<void,address,CallSourceKind> child;
-    cfn<void,address,CallSourceTaskPart,usize> task;
-};
-void impl_bind_output_borrow_source(CallSourceShape source,address bindings,OutputSourceHost host) on cpu
-    requires nonzero(host.identity) requires nonzero(host.rename) requires nonzero(host.child) requires nonzero(host.task);
+extern "C" void impl_bind_output_borrow_source(
+    CallSourceShape source, address bindings, address context,
+    cfn<address,address,OutputSourcePart,usize> identity,
+    cfn<void,address,OutputSourcePart,usize,address> rename,
+    cfn<void,address,CallSourceKind> child,
+    cfn<void,address,CallSourceTaskPart,usize> task) on cpu
+    requires nonzero(identity) requires nonzero(rename) requires nonzero(child) requires nonzero(task);
 struct BorrowLoopInput { usize level; usize index; };
 i32 impl_compare_loop_borrow_key(address left,address right) on cpu;
 void impl_copy_loop_borrow_key(address source,address output) on cpu;

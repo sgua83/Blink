@@ -2525,7 +2525,7 @@ impl Builder<'_> {
                 base=element_layout.clone();words=actual.clone();
                 Root::Resource{borrow:resource.clone(),index:None}
             }
-            _=>return self.fail(span,"B264","address_of需要CPU普通值的实际连续位置"),
+            _=>return self.body_fail(span,13,0,""),
         };
         let positions=self.positions(place);
         let initialized=if positions.len()==layout.parts.len(){
@@ -2726,12 +2726,12 @@ impl Builder<'_> {
         let mut cursor=AddressPhase{phase:0};let mut facts=TakeAddressFacts{cpu:u32::from(self.program.target==Target::Cpu),arguments:args.len()as u64,..TakeAddressFacts::default()};
         let mut place:Option<Place>=None;let mut origin:Option<Origin>=None;let mut address=None;let mut dst=None;let mut ty=None;let mut numeric=None;let mut identity=None;let mut proof=None;
         loop{let step=unsafe{take_address_step(cursor,TakeAddressFacts{..facts})};cursor=step.cursor;match step.need{
-            TakeAddressNeed::BadTarget=>return self.fail(span,"B265","address_of只取得本进程CPU位置"),
-            TakeAddressNeed::BadCount=>return self.fail(span,"B153","address_of需要一个实际位置"),
+            TakeAddressNeed::BadTarget=>return self.body_fail(span,13,1,""),
+            TakeAddressNeed::BadCount=>return self.body_fail(span,13,2,""),
             TakeAddressNeed::Place=>{place=unsafe{self.world.call(self.place(&args.at(0))).await}?;facts.present=u32::from(place.is_some());},
             TakeAddressNeed::Empty=>return Ok(None),
             TakeAddressNeed::Layout=>{let ty=place.as_ref().unwrap().ty();facts.owns=u32::from(ty.owns_resources());facts.views=u32::from(ty.contains_views());facts.empty=u32::from(ty.components.is_empty());},
-            TakeAddressNeed::BadLayout=>return self.fail(span,"B263","address_of需要非空普通值位置，资源通过原拥有者或借用接口交接"),
+            TakeAddressNeed::BadLayout=>return self.body_fail(span,13,3,""),
             TakeAddressNeed::Origin=>{origin=Some(unsafe{self.world.call(self.position_origin(place.as_ref().unwrap(),span)).await}?);facts.writable=u32::from(origin.as_ref().unwrap().writable);},
             TakeAddressNeed::Reference=>address=Some(unsafe{self.world.call(self.external_reference(place.as_ref().unwrap(),step.access,step.access.writes(),span)).await}?),
             TakeAddressNeed::Register=>{dst=Some(self.reg(Scalar::U64));ty=Some(Ty::builtin("address").unwrap());},
@@ -2756,12 +2756,12 @@ impl Builder<'_> {
         let mut cursor=AddressPhase{phase:0};let mut facts=ExternalPositionFacts{cpu:u32::from(self.program.target==Target::Cpu),explicit_type:match explicit{[GenericArgument::Type(name)]=>if name.dataset{2}else{1},_=>0},arguments:count as u64,..ExternalPositionFacts::default()};
         let mut argument=Some(argument);let mut ty:Option<Ty>=None;let mut value=None;let mut borrow:Option<view::Borrow>=None;let mut identity=None;let mut bits=None;let mut low=None;let mut high=None;
         let external=loop{let step=unsafe{external_position_step(cursor,ExternalPositionFacts{..facts})};cursor=step.cursor;match step.need{
-            ExternalPositionNeed::BadTarget=>return self.fail(span,"B265","unsafe_position只解释本进程CPU地址"),
-            ExternalPositionNeed::BadArguments=>return self.fail(span,"B153","unsafe_position<T>需要一个明确普通类型和一个address实参"),
+            ExternalPositionNeed::BadTarget=>return self.body_fail(span,13,4,""),
+            ExternalPositionNeed::BadArguments=>return self.body_fail(span,13,5,""),
             ExternalPositionNeed::Type=>{let[GenericArgument::Type(name)]=explicit else{unsafe{std::hint::unreachable_unchecked()}};let name = if name.name == "atomic" && !name.canonical && !name.dataset && !name.view && !name.tile
                     && name.count.is_none() && name.contracts.is_none() {
                     let [GenericArgument::Type(scalar)] = name.arguments.as_slice() else {
-                        return self.fail(span,"B215","外部原子位置需要 atomic<T> 中的一个明确标量类型");
+                        return self.body_fail(span,13,6,"");
                     };
                     external_atomic = true;
                     scalar
@@ -2773,8 +2773,8 @@ impl Builder<'_> {
                     self.require_atomic_type(&actual, span)?;
                 }
                 facts.owns=u32::from(actual.owns_resources());facts.views=u32::from(actual.contains_views());facts.empty=u32::from(actual.components.is_empty());ty=Some(actual);},
-            ExternalPositionNeed::Owned=>return self.fail(span,"B224","外部地址位置不能创建Blink拥有资源"),
-            ExternalPositionNeed::BadLayout=>return self.fail(span,"B263","外部地址位置需要非空普通值布局，不能解释Blink资源引用"),
+            ExternalPositionNeed::Owned=>return self.body_fail(span,13,7,""),
+            ExternalPositionNeed::BadLayout=>return self.body_fail(span,13,8,""),
             ExternalPositionNeed::Argument=>{value=argument.take().unwrap()(self).await?;facts.present=u32::from(value.is_some());},
             ExternalPositionNeed::Empty=>return Ok(None),
             ExternalPositionNeed::RequireAddress=>self.require_same(&Ty::builtin("address").unwrap(),&value.as_ref().unwrap().ty,argument_span)?,

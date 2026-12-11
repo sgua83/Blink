@@ -501,12 +501,8 @@ impl Builder<'_> {
             let (name, pair) = match need {
                 LoopBackedgeNeed::Done => break,
                 LoopBackedgeNeed::Compare => scan.selected.unwrap(),
-                LoopBackedgeNeed::AggregateOwnership => return self.fail(
-                    span, "B227", "循环继续前须保有入口的结果所有权，不能在回边重复消费",
-                ),
-                LoopBackedgeNeed::DatasetOwnership => return self.fail(
-                    span, "B227", "循环继续前须保有入口的 dataset 所有权，不能在回边重复消费",
-                ),
+                LoopBackedgeNeed::AggregateOwnership => return self.body_fail(span, 11, 0, ""),
+                LoopBackedgeNeed::DatasetOwnership => return self.body_fail(span, 11, 1, ""),
             };
             // Only the requested pair crosses the mutable Builder call.
             after = Some(name.to_owned());
@@ -517,13 +513,13 @@ impl Builder<'_> {
                     if !unsafe { self.world.call(before.loop_compatible(
                         &result, self, span, path, inputs,
                     )).await }? {
-                        return self.fail(span,"B266","循环回边尚未能合流结果载荷的分支与CPU／GPU存储位置；需要相同的资源生命周期");
+                        return self.body_fail(span, 11, 2, "");
                     }
                 }
                 LoopBackedgePair::Dataset(before, data) => {
                     let (before, data) = (before.clone(), data.clone());
                     if !unsafe { self.world.call(before.loop_compatible(&data, self, span, path, inputs)).await }? {
-                        return self.fail(span,"B266","循环继续前须归还入口及其拥有子资源相同的 CPU／GPU 存储位置；在循环内完成配对的显式传输");
+                        return self.body_fail(span, 11, 3, "");
                     }
                 }
             }
@@ -1869,7 +1865,7 @@ impl Builder<'_> {
   loop {
    let step=unsafe {for_input_step(cursor,facts)};cursor=step.cursor;
    match step.need {
-    ForInputNeed::Collision=>return self.fail(span,"B125","循环变量不能覆盖已有绑定"),
+    ForInputNeed::Collision=>return self.body_fail(span,11,4,""),
     ForInputNeed::RangeBegin=>{
      begin=unsafe {self.world.call(self.temporary_scope(start.span(),async |builder|Ok((unsafe {builder.world.call(builder.expr(start)).await}?,view::Borrow::default())))).await}?;facts.present=u32::from(begin.is_some());
     },
@@ -1895,8 +1891,8 @@ impl Builder<'_> {
     ForInputNeed::Dataset=>{let v=dataset.take().unwrap();limit=Some(self.data_length(&v));data=Some(CursorSource::Data(v));},
     ForInputNeed::Tile=>{let v=tile.take().unwrap();limit=Some(self.tile_length(v.length.clone()));data=Some(CursorSource::Tile(v));},
     ForInputNeed::ViewExpression=>{value=unsafe {self.world.call(self.expr(start)).await}?;facts.present=u32::from(value.is_some());facts.view=u32::from(value.as_ref().is_some_and(|v|v.ty.view.is_some()));},
-    ForInputNeed::InvalidAccess=>return self.fail(start.span(),"B128","只读顺序遍历需要 read／inout 或 atomic 数据集；atomic 游标仍须显式原子访问"),
-    ForInputNeed::InvalidSource=>return self.fail(start.span(),"B127","顺序遍历需要 dataset、tile 或不可变 view"),
+    ForInputNeed::InvalidAccess=>return self.body_fail(start.span(),11,5,""),
+    ForInputNeed::InvalidSource=>return self.body_fail(start.span(),11,6,""),
     ForInputNeed::View=>{let v=value.take().unwrap();limit=Some(Self::view_length(&v));data=Some(CursorSource::View(v));},
     ForInputNeed::Bounds=>{let a=begin.as_ref().unwrap();let b=limit.as_ref().unwrap();facts.begin_min=a.minimum();facts.begin_max=a.maximum();facts.limit_min=b.minimum();facts.limit_max=b.maximum();},
     ForInputNeed::Borrowed=>borrowed=Some(application.as_ref().unwrap().root.identity()),
@@ -1945,7 +1941,7 @@ impl Builder<'_> {
   loop {
    facts.continuing=u32::from(self.flow.continues());facts.present=u32::from(result.is_some());let step=unsafe {let_step(cursor,facts)};cursor=step.cursor;
    match step.need {
-    LetNeed::Collision=>return self.fail(span,"B125",format!("重复局部变量或覆盖参数 {name}")),
+    LetNeed::Collision=>return self.body_fail(span,11,7,name),
     LetNeed::Inspect=>match e.kind(){
      ExprKind::Call(name,args)=>{facts.kind=1;facts.publish=unsafe {local_publish(name.as_ptr(),name.len())};call=Some((name,args));},
      ExprKind::Cooperate(name,explicit,args)=>{facts.kind=2;cooperative=Some((name,explicit,args));},
@@ -1957,7 +1953,7 @@ impl Builder<'_> {
     LetNeed::Cooperate=>{let(name,explicit,args)=cooperative.as_ref().unwrap();result=unsafe {self.world.call(self.cooperate(name,explicit.as_ref(),args,e.span())).await}?.map(returns::Returned::value);},
     LetNeed::Tile=>{result=Some(returns::Returned::value(self.tile_collective(op.take().unwrap(),&call.as_ref().unwrap().1,span)?));},
     LetNeed::Evaluate=>result=unsafe {self.world.call(self.evaluate_returned(e,expected.as_ref())).await}?,
-    LetNeed::Missing=>return self.fail(span,"B228","局部绑定需要值或拥有资源"),
+    LetNeed::Missing=>return self.body_fail(span,11,8,""),
     LetNeed::CheckType=>{unsafe {self.world.call(self.check_returned_type(result.as_mut().unwrap(),expected.as_ref().unwrap(),span)).await}?;},
     LetNeed::Bind=>return self.bind_returned(name,result.take().unwrap(),span),
     LetNeed::Complete=>return Ok(()),
@@ -1968,7 +1964,7 @@ impl Builder<'_> {
  pub(super) async fn declare_statement(&mut self,annotation:&TypeName,name:&str,span:Span)->Result<()> {
   let mut cursor=LocalCursor {phase:0};let mut facts=DeclareFacts {collision:u32::from(self.env.contains_key(name)),dataset:u32::from(annotation.dataset),owns:0};let mut ty=None;
   loop {let step=unsafe {declare_step(cursor,facts)};cursor=step.cursor;match step.need {
-   DeclareNeed::Collision=>return self.fail(span,"B125",format!("重复局部变量或覆盖参数 {name}")),
+   DeclareNeed::Collision=>return self.body_fail(span,11,7,name),
    DeclareNeed::Dataset=>return unsafe {self.world.call(self.application_declare(annotation,name,span)).await},
    DeclareNeed::Type=>{let value=unsafe {self.world.call(self.world.ty(annotation,self.scope.source(),span,self.scope.module(),self.scope.imports())).await}?;facts.owns=u32::from(value.owns_resources());ty=Some(value);},
    DeclareNeed::Owned=>return unsafe {self.world.call(self.owned_value_declare(name,ty.take().unwrap(),span)).await},
@@ -1980,7 +1976,7 @@ impl Builder<'_> {
   let mut value=Some(value);let mut owner=None;let mut slots=Vec::new();let mut storage=0..0;
   loop {let step=unsafe {value_step(cursor,facts)};cursor=step.cursor;match step.need {
    ValueNeed::View=>{self.require_view_available(value.as_ref().unwrap(),&[],span)?;facts.collision=u32::from(self.env.contains_key(name));},
-   ValueNeed::Collision=>return self.fail(span,"B125",format!("重复局部变量或覆盖参数 {name}")),
+   ValueNeed::Collision=>return self.body_fail(span,11,7,name),
    ValueNeed::Mutability=>facts.mutable=u32::from(self.binding_uses.mutable(name)),
    ValueNeed::ReadOnly=>facts.readonly=u32::from(value.as_ref().unwrap().ty.contains_arrays()||self.binding_uses.needs_place(name)),
    ValueNeed::MaterializeReadOnly=>{let materialized=self.materialize_array(value.take().unwrap(),None);facts.uniform=u32::from(materialized.uniform);owner=Some(materialized);},
@@ -2081,7 +2077,7 @@ impl Builder<'_> {
   let mut facts=JumpFacts {local:u32::from(self.loop_depth!=0),breaking:u32::from(matches!(s.kind(),StmtKind::Break)),iterator:0};
   let mut slot=None;let mut next=None;
   loop {let step=unsafe {jump_step(cursor,facts)};cursor=step.cursor;match step.need {
-   JumpNeed::Outside=>return self.fail(s.span(),"B129",if facts.breaking!=0 {"break 只能用于局部顺序循环"}else{"continue 只能用于局部顺序循环"}),
+   JumpNeed::Outside=>return self.body_fail(s.span(),11,if facts.breaking!=0 {9}else{10},""),
    JumpNeed::Release=>unsafe {self.world.call(self.release_application_loop()).await}?,
    JumpNeed::Break=>{self.emit_loop_break();return Ok(());},
    JumpNeed::Iterator=>{slot=self.iterators.last().and_then(Option::as_ref).map(|(_,slot,_)|*slot);facts.iterator=u32::from(slot.is_some());},
@@ -2098,8 +2094,8 @@ impl Builder<'_> {
   let mut slot=None;let mut value=None;
   loop {let step=unsafe {seek_step(cursor,facts)};cursor=step.cursor;match step.need {
    SeekNeed::Iterator=>{if let Some(Some((iterator,local,_)))=self.iterators.last(){facts.iterator=1;facts.current=SeekName {data:iterator.as_ptr(),length:iterator.len()};slot=Some(*local);}},
-   SeekNeed::Missing=>return self.fail(span,"B164","seek 需要当前有界 for 游标"),
-   SeekNeed::WrongName=>return self.fail(span,"B165","seek 只能推进当前最内层游标"),
+   SeekNeed::Missing=>return self.body_fail(span,11,11,""),
+   SeekNeed::WrongName=>return self.body_fail(span,11,12,""),
    SeekNeed::Position=>{value=unsafe {self.world.call(self.temporary_scope(position.span(),async |builder| Ok((unsafe {builder.world.call(builder.expr(position)).await}?,view::Borrow::default())))).await}?;facts.present=u32::from(value.is_some());},
    SeekNeed::Type=>self.require_same(&Ty::scalar(Scalar::U32),&value.as_ref().unwrap().ty,position.span())?,
    SeekNeed::Release=>unsafe {self.world.call(self.release_application_loop()).await}?,

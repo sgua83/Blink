@@ -23,62 +23,75 @@ void visit_call_source_task(CallSourceShape source,address context,cfn<void,addr
         guard += 1u64;
     }
 }
-void impl_bind_call_borrow_source(CallSourceShape source, CallSourceHost host) on cpu
-    requires nonzero(host.lookup) requires nonzero(host.borrow) requires nonzero(host.identity)
-    requires nonzero(host.index) requires nonzero(host.task) requires nonzero(host.finish) {
+extern "C" void impl_bind_call_borrow_source(
+    CallSourceShape source, address context,
+    cfn<u32,address> lookup, cfn<u32,address> borrow, cfn<u32,address> identity,
+    cfn<void,address,usize> at_index, cfn<void,address,CallSourceTaskPart,usize> task,
+    cfn<void,address,CallSourceKind> finish) on cpu
+    requires nonzero(lookup) requires nonzero(borrow) requires nonzero(identity)
+    requires nonzero(at_index) requires nonzero(task) requires nonzero(finish) {
     if (source.kind == CallSourceKind::Data || source.kind == CallSourceKind::Parameter) {
-        if (host.lookup(host.context) == 0) {
-            host.finish(host.context, CallSourceKind::Missing);
+        if (lookup(context) == 0) {
+            finish(context, CallSourceKind::Missing);
             return;
         }
         if (source.kind == CallSourceKind::Parameter) {
-            usize index = 0u64;
-            while (index < source.indices) {
-                host.index(host.context, index);
-                index += 1u64;
+            usize i = 0u64;
+            while (i < source.indices) {
+                at_index(context, i);
+                i += 1u64;
             }
-            host.borrow(host.context);
-            host.finish(host.context, CallSourceKind::Parameter);
-        } else if (host.borrow(host.context) == 0 && host.identity(host.context) == 0) {
-            host.finish(host.context, CallSourceKind::Missing);
+            borrow(context);
+            finish(context, CallSourceKind::Parameter);
+        } else if (borrow(context) == 0 && identity(context) == 0) {
+            finish(context, CallSourceKind::Missing);
         }
         return;
     }
     if (source.kind == CallSourceKind::Task) {
-        visit_call_source_task(source,host.context,host.task);
+        visit_call_source_task(source, context, task);
     }
-    host.finish(host.context, source.kind);
+    finish(context, source.kind);
 }
-void rename_output_source(address bindings,OutputSourceHost host,OutputSourcePart part,usize index) on cpu
-    requires nonzero(host.identity) requires nonzero(host.rename) {
-    let original = host.identity(host.context,part,index);
+void rename_output_source(
+    address bindings, address context,
+    cfn<address,address,OutputSourcePart,usize> identity,
+    cfn<void,address,OutputSourcePart,usize,address> rename,
+    OutputSourcePart part, usize index) on cpu
+    requires nonzero(identity) requires nonzero(rename) {
+    let original = identity(context, part, index);
     if (original == address()) { return; }
-    let replacement = find_output_binding(bindings,original);
-    if (replacement != address()) { host.rename(host.context,part,index,replacement); }
+    let replacement = find_output_binding(bindings, original);
+    if (replacement != address()) { rename(context, part, index, replacement); }
 }
-void impl_bind_output_borrow_source(CallSourceShape source,address bindings,OutputSourceHost host) on cpu
-    requires nonzero(host.identity) requires nonzero(host.rename) requires nonzero(host.child) requires nonzero(host.task) {
+extern "C" void impl_bind_output_borrow_source(
+    CallSourceShape source, address bindings, address context,
+    cfn<address,address,OutputSourcePart,usize> identity,
+    cfn<void,address,OutputSourcePart,usize,address> rename,
+    cfn<void,address,CallSourceKind> child,
+    cfn<void,address,CallSourceTaskPart,usize> task) on cpu
+    requires nonzero(identity) requires nonzero(rename) requires nonzero(child) requires nonzero(task) {
     if (source.kind == CallSourceKind::Keep) { return; }
     if (source.kind == CallSourceKind::Task) {
-        visit_call_source_task(source,host.context,host.task);
+        visit_call_source_task(source, context, task);
         return;
     }
     if (source.kind == CallSourceKind::Data || source.kind == CallSourceKind::Parameter) {
-        rename_output_source(bindings,host,OutputSourcePart::Root,0u64);
-        usize index = 0u64;
-        while (index < source.indices) {
-            rename_output_source(bindings,host,OutputSourcePart::Index,index);
-            index += 1u64;
+        rename_output_source(bindings, context, identity, rename, OutputSourcePart::Root, 0u64);
+        usize i = 0u64;
+        while (i < source.indices) {
+            rename_output_source(bindings, context, identity, rename, OutputSourcePart::Index, i);
+            i += 1u64;
         }
         return;
     }
-    host.child(host.context,source.kind);
+    child(context, source.kind);
     if (source.kind == CallSourceKind::Element) {
-        rename_output_source(bindings,host,OutputSourcePart::Index,0u64);
+        rename_output_source(bindings, context, identity, rename, OutputSourcePart::Index, 0u64);
     } else if (source.kind == CallSourceKind::TaskOutput) {
         usize result = 0u64;
         while (result < source.indices) {
-            rename_output_source(bindings,host,OutputSourcePart::TaskResult,result);
+            rename_output_source(bindings, context, identity, rename, OutputSourcePart::TaskResult, result);
             result += 1u64;
         }
     }

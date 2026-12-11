@@ -1336,9 +1336,6 @@ pub(super) enum Requirement {
 #[repr(C)]
 struct AddressOriginInfo { origin: *const address::Origin, valid_layout: u32, writable: u32 }
 
-#[repr(u32)]
-enum AddressViolation { None, Inactive, Layout, Atomic, ReadOnly, Uninitialized }
-
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::validate_address_requirements"]
     fn b_validate_address_requirements(
@@ -1348,13 +1345,13 @@ unsafe extern "C" {
         blink_storage: unsafe extern "C" fn(&address::Origin, &bounds::Clause) -> u32,
         initialized: unsafe extern "C" fn(&address::Origin) -> u32,
         query: unsafe extern "C" fn(&bounds::Clause) -> u32,
-    ) -> AddressViolation;
+    ) -> u32;
 }
 
 fn validate_address_requirements(
     sources: &Edges<Source>, writable: bool, initialized_req: bool, atomic: bool,
     layout: &address::Layout, call_path: Option<&bounds::Clause>,
-) -> AddressViolation {
+) -> u32 {
     unsafe extern "C" fn inspect(source: &Source, layout: &address::Layout) -> AddressOriginInfo {
         match source {
             Source::Position(origin) => AddressOriginInfo {
@@ -1400,26 +1397,20 @@ impl Requirement {
         }
     }
     pub(super) fn unresolved_diagnostic<T>(source: &crate::Source, span: Span) -> Result<T> {
-        source.fail(span, "B271", "view的实际借用来源尚未形成合同")
+        Err(body_error(source, span, 12, 0, "", ""))
     }
 
     pub fn check(&self, source: &crate::Source, call_path: Option<&bounds::Clause>) -> Result<()> {
         let applies = || call_path.is_none_or(bounds::Clause::possible);
 
         if let Self::Nonzero{value,path,span}=self {
-            return if bounds::integer_divisors(value,path).is_some(){Ok(())}else{source.fail(*span,"B152",bounds::INTEGER_DIVISOR_MESSAGE)};
+            return if bounds::integer_divisors(value,path).is_some(){Ok(())}else{Err(body_error(source,*span,12,1,"",""))};
         }
         if let Self::Address{borrow,layout,writable,initialized,external_atomic,span,..}=self {
-            let diagnostic = match validate_address_requirements(&borrow.sources, *writable, *initialized, *external_atomic, layout, call_path) {
-                AddressViolation::None => None,
-                AddressViolation::Inactive => return Ok(()),
-                AddressViolation::Layout => Some(("B263", "地址解释的布局与原自有位置不同")),
-                AddressViolation::Atomic => Some(("B214", "外部原子位置不能改变已知 Blink 位置的访问权")),
-                AddressViolation::ReadOnly => Some(("B227", "自有地址不能升级原只读位置的写权限")),
-                AddressViolation::Uninitialized => Some(("B142", "地址读取或inout需要原位置已经初始化")),
-            };
-            if let Some((code, message)) = diagnostic {
-                return source.fail(*span, code, message);
+            match validate_address_requirements(&borrow.sources, *writable, *initialized, *external_atomic, layout, call_path) {
+                0 => {}
+                1 => return Ok(()),
+                violation => return Err(body_error(source, *span, 12, violation, "", "")),
             }
         }
         if (self.borrow().is_some_and(Borrow::unresolved)
@@ -1432,27 +1423,27 @@ impl Requirement {
             });
         }
         if let Self::Initialized{read,code,span,..}=self {
-            if !read.complete(){return source.fail(*span,code,"读取或返回前没有完整初始化原位置的所需分量");}
+            if !read.complete(){return Err(Diagnostic{code,..body_error(source,*span,12,18,"","")});}
         }
         match self {
-            Self::Return{borrow,span,..} if borrow.has_local()=>source.fail(*span,"B227","地址不能返回或输出当前函数的局部存储"),
+            Self::Return{borrow,span,..} if borrow.has_local()=>Err(body_error(source,*span,12,6,"","")),
             Self::Unborrowed{resource,borrow,kind,span} => {
                 let held=match kind {
                     Exclusion::Position(access) => return if address::MemoryEffect::access_conflicts(borrow,resource,*access,&bounds::Clause::default()) {
-                        source.fail(*span,"B227","访问与运行中任务持有的位置权限冲突")
+                        Err(body_error(source,*span,12,7,"",""))
                     } else { Ok(()) },
                     Exclusion::Ownership => borrow.owners(),
                     Exclusion::Resource => borrow.resources(),
                     Exclusion::View => borrow.view_resources(),
                 };
                 let target = resource.resources();
-                if held.sources.entries().any(|(source, when)|
-                    matches!(source, Source::Data(_) | Source::Element { .. }) && target.overlaps_source(source, &when))
+                if held.sources.borrowed_entries().any(|(source, when)|
+                    matches!(source, Source::Data(_) | Source::Element { .. }) && target.overlaps_source(source, when))
                 {
-                    source.fail(*span,"B227","dataset仍被实际view消费者借用，不能写入、移动、传输或释放")
+                    Err(body_error(source,*span,12,8,"",""))
                 } else { Ok(()) }
             },
-            Self::Return{borrow,allowed,owned,span} if !owned.pending()&&borrow.owners().sources.entries().any(|(source,when)|matches!(source,Source::Data(id)if !allowed.contains(id)&&when.overlaps(&owned.owners().sources.when_absent(source))))=>source.fail(*span,"B227","返回view不能借用当前函数将释放的dataset"),
+            Self::Return{borrow,allowed,owned,span} if !owned.pending()&&borrow.owners().sources.borrowed_entries().any(|(source,when)|matches!(source,Source::Data(id)if !allowed.contains(id)&&when.overlaps(&owned.owners().sources.when_absent(source))))=>Err(body_error(source,*span,12,9,"","")),
             _=>Ok(()),
         }
     }
@@ -1512,20 +1503,17 @@ impl From<&Source> for CallSourceShape {
     }
 }
 
-#[repr(C)]
-struct CallSourceHost {
-    context: *mut std::ffi::c_void,
-    lookup: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32,
-    borrow: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32,
-    identity: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32,
-    index: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
-    task: unsafe extern "C" fn(*mut std::ffi::c_void, CallSourceTaskPart, usize),
-    finish: unsafe extern "C" fn(*mut std::ffi::c_void, CallSourceKind),
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.call_arguments::bind_call_borrow_source"]
-    fn b_bind_call_borrow_source(source: CallSourceShape, host: CallSourceHost);
+    #[link_name = "bootstrap.call_arguments_borrows::impl_bind_call_borrow_source"]
+    fn b_bind_call_borrow_source(
+        source: CallSourceShape, context: *mut std::ffi::c_void,
+        lookup: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32,
+        borrow: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32,
+        identity: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32,
+        at_index: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
+        task: unsafe extern "C" fn(*mut std::ffi::c_void, CallSourceTaskPart, usize),
+        finish: unsafe extern "C" fn(*mut std::ffi::c_void, CallSourceKind),
+    );
 }
 
 struct CallSource<'a> {
@@ -1616,9 +1604,10 @@ impl<'a> CallSource<'a> {
     fn bind(source: Source, bindings: &'a BTreeMap<ValueIdentity, bounds::Proof>) -> Borrow {
         let shape = (&source).into();
         let mut input = Self { source: Some(source), bindings, proof: None, result: Borrow::default() };
-        let host = CallSourceHost { context: std::ptr::from_mut(&mut input).cast(), lookup: Self::lookup,
-            borrow: Self::borrow, identity: Self::identity, index: Self::index, task: Self::task, finish: Self::finish };
-        unsafe { b_bind_call_borrow_source(shape, host) };
+        unsafe {
+            b_bind_call_borrow_source(shape, std::ptr::from_mut(&mut input).cast(),
+                Self::lookup, Self::borrow, Self::identity, Self::index, Self::task, Self::finish);
+        }
         input.result
     }
 }
@@ -1627,18 +1616,15 @@ impl<'a> CallSource<'a> {
 #[derive(Clone, Copy)]
 enum OutputSourcePart { Root, Index, TaskResult }
 
-#[repr(C)]
-struct OutputSourceHost {
-    context: *mut std::ffi::c_void,
-    identity: unsafe extern "C" fn(*mut std::ffi::c_void, OutputSourcePart, usize) -> *const ValueIdentity,
-    rename: unsafe extern "C" fn(*mut std::ffi::c_void, OutputSourcePart, usize, *const ValueIdentity),
-    child: unsafe extern "C" fn(*mut std::ffi::c_void, CallSourceKind),
-    task: unsafe extern "C" fn(*mut std::ffi::c_void, CallSourceTaskPart, usize),
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.call_arguments::bind_output_borrow_source"]
-    fn b_bind_output_borrow_source(source: CallSourceShape, bindings: *const bounds::OutputBindings, host: OutputSourceHost);
+    #[link_name = "bootstrap.call_arguments_borrows::impl_bind_output_borrow_source"]
+    fn b_bind_output_borrow_source(
+        source: CallSourceShape, bindings: *const bounds::OutputBindings, context: *mut std::ffi::c_void,
+        identity: unsafe extern "C" fn(*mut std::ffi::c_void, OutputSourcePart, usize) -> *const ValueIdentity,
+        rename: unsafe extern "C" fn(*mut std::ffi::c_void, OutputSourcePart, usize, *const ValueIdentity),
+        child: unsafe extern "C" fn(*mut std::ffi::c_void, CallSourceKind),
+        task: unsafe extern "C" fn(*mut std::ffi::c_void, CallSourceTaskPart, usize),
+    );
 }
 
 enum OutputIdentity<'a> {
@@ -1740,9 +1726,10 @@ impl<'a> OutputSource<'a> {
     fn bind(source: Source, bindings: &'a bounds::OutputBindings) -> Source {
         let shape = (&source).into();
         let mut input = Self { source, bindings, current: None };
-        let host = OutputSourceHost { context: std::ptr::from_mut(&mut input).cast(), identity: Self::identity,
-            rename: Self::rename, child: Self::child, task: Self::task };
-        unsafe { b_bind_output_borrow_source(shape, bindings, host) };
+        unsafe {
+            b_bind_output_borrow_source(shape, bindings, std::ptr::from_mut(&mut input).cast(),
+                Self::identity, Self::rename, Self::child, Self::task);
+        }
         input.source
     }
 }
@@ -1922,7 +1909,7 @@ impl Builder<'_> {
                     Source::Position(origin)=>available(builder,origin.owners().restricted(&when),resources,span)?,
                     Source::Task{captures,..}=>available(builder,captures.restricted(&when),resources,span)?,
                     Source::TaskOutput{task,..}=>available(builder,task.owners().restricted(&when),resources,span)?,
-                    Source::Unresolved=>return builder.fail(span,"B271","view返回的实际借用来源尚未形成合同"),
+                    Source::Unresolved=>return builder.body_fail(span,12,10,""),
                     Source::Parameter(..)|Source::Contents{..}|Source::Relation(..)|Source::Inactive|Source::External=>{},
                 }
             }
@@ -1948,10 +1935,10 @@ impl Builder<'_> {
         if self.application.is_none() && self.program.target != Target::Cpu
             || explicit.len() != 1 || !matches!(args.len(), 1 | 3)
         {
-            return self.fail(span, "B271", "CPU应用以view<T>(dataset或view[,start,end])借用现有存储");
+            return self.body_fail(span, 12, 11, "");
         }
         let GenericArgument::Type(element) = &explicit[0] else {
-            return self.fail(span, "B271", "view<T>需要元素类型");
+            return self.body_fail(span, 12, 12, "");
         };
         let mut name = element.clone();
         name.view = true;
@@ -1985,12 +1972,12 @@ impl Builder<'_> {
         let mut value = match input {
             Input::Dataset(data) => {
                 if !data.permits(Access::Read) {
-                    return self.fail(span, "B214", "原子dataset不能转换为普通只读view");
+                    return self.body_fail(span, 12, 13, "");
                 }
                 let element = ty.view.as_deref().unwrap();
                 let actual = data.element_layout().1;
                 if !element.same_layout(actual) {
-                    return self.fail(span, "B124", format!("类型不匹配：需要 {}，实际为 {}", element.name, actual.name));
+                    return Err(body_error(self.scope.source(), span, 12, 14, &element.name, &actual.name));
                 }
                 self.require_application_reference_initialized(&data, span)?;
                 let(stride,_)=self.application_reference_layout(&data);
@@ -2042,7 +2029,7 @@ impl Builder<'_> {
             let length = Self::view_length(&value);
             for (a, b) in [(&start, &end), (&end, &length)] {
                 if !(bounds::Proof::below_length((&a.component_origins(0), &a.proof.domains(0)), (&b.component_origins(0), &b.proof.domains(0)), false) || bounds::Condition::comparison(Comparison::LessEqual, a, b).truth_in(&self.path) == Some(true)) {
-                    return self.fail(span, "B137", "view区间需要证明start<=end<=原长度");
+                    return self.body_fail(span, 12, 15, "");
                 }
             }
             let borrow = value.proof.view_borrow(0);
@@ -2125,7 +2112,7 @@ impl Builder<'_> {
     pub(super) async fn view_value_at(&mut self,view:Value,span:Span,
         read_index:impl std::ops::AsyncFnOnce(&mut Self)->Result<Option<Value>>)->Result<Option<Place>> {
         if view.ty.view.is_none() {
-            return self.fail(span, "B136", "索引需要 dataset、tile 或不可变 view");
+            return self.body_fail(span, 12, 16, "");
         }
         let held = self.hold_binding(Binding::Value(view.clone()));
         let evaluated = read_index(self).await;
@@ -2141,11 +2128,7 @@ impl Builder<'_> {
             length.minimum(),
             Some(&length.proof),
         ) {
-            return self.fail(
-                span,
-                "B137",
-                "view 索引有效性无法静态证明；使用该引用值的长度条件或有界游标",
-            );
+            return self.body_fail(span, 12, 17, "");
         }
         Ok(Some(Self::view_element(&view, value.regs[0])))
     }

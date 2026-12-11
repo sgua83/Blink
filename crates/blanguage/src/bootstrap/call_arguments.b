@@ -177,11 +177,6 @@ extern "C" void project_borrow_fields(
     requires nonzero(emit) requires nonzero(emit_pending) {
     impl_project_borrow_fields(output, parent, fields, kind, move_host, drop, context, take_source, reserve, emit, emit_pending);
 }
-extern "C" void bind_call_borrow_source(CallSourceShape source, CallSourceHost host) on cpu
-    requires nonzero(host.lookup) requires nonzero(host.borrow) requires nonzero(host.identity)
-    requires nonzero(host.index) requires nonzero(host.task) requires nonzero(host.finish) { impl_bind_call_borrow_source(source, host); }
-extern "C" void bind_output_borrow_source(CallSourceShape source,address bindings,OutputSourceHost host) on cpu
-    requires nonzero(host.identity) requires nonzero(host.rename) requires nonzero(host.child) requires nonzero(host.task) { impl_bind_output_borrow_source(source, bindings, host); }
 extern "C" i32 compare_loop_borrow_key(address left,address right) on cpu { return impl_compare_loop_borrow_key(left, right); }
 extern "C" void copy_loop_borrow_key(address source,address output) on cpu { impl_copy_loop_borrow_key(source, output); }
 extern "C" void union_selected_borrow_sources(BorrowEdgeGroup source,BorrowEdgeMerge host,
