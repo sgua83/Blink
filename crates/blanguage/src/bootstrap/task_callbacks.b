@@ -16,30 +16,32 @@ extern "C" u32 callback_inputs(u32 frame,usize count,address context,
  return 0;
 }
 
-extern "C" void selection_inputs(Span components,Span registers,Node result,
- usize in_low,usize in_high,usize out_low,usize out_high,address context,Host ir,
- cfn<void,address,usize,usize,usize,u32,u8,u32> load) on cpu
- requires nonzero(ir.inspect) requires nonzero(load) {
+extern "C" SelectionCounts selection_inputs(Span components,Span registers,Node result,
+ Host ir,address snapshot_words,address returned_words) on cpu
+ requires nonzero(ir.inspect) {
  usize index=0u64;
  while(index<components.count && index<registers.count) {
   View field=ir.inspect(node_at(components,index,N_COMPONENT));
-  load(context,in_low,in_high,word_at(registers,index),u32(field.a),u8(field.c),0);
+  unsafe_position<SelectionWord>(unsafe_address(address_bits(snapshot_words)+index*size_of<SelectionWord>()))=
+   SelectionWord(word_at(registers,index),u32(field.a),u8(field.c));
   index+=1u64;
  }
+ usize snapshot=index;
  let output=ir.inspect(result);
  index=0u64;
  while(index<output.second.count) {
   View field=ir.inspect(node_at(output.second,index,N_COMPONENT));
-  load(context,out_low,out_high,index,u32(field.a),u8(field.c),1);
+  unsafe_position<SelectionWord>(unsafe_address(address_bits(returned_words)+index*size_of<SelectionWord>()))=
+   SelectionWord(index,u32(field.a),u8(field.c));
   index+=1u64;
  }
+ return SelectionCounts(snapshot,index);
 }
 
-extern "C" void selection_ready(usize owners,u32 base,u32 stride,address context,cfn<void,address,usize,u32> emit) on cpu
- requires nonzero(emit) {
+extern "C" void selection_ready(usize owners,u32 base,u32 stride,address words) on cpu {
  usize owner=0u64;
  while(owner<owners){
-  emit(context,owner,base+u32(owner)*stride);
+  unsafe_position<u32>(unsafe_address(address_bits(words)+owner*size_of<u32>()))=base+u32(owner)*stride;
   owner+=1u64;
  }
 }

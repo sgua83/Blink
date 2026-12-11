@@ -46,8 +46,9 @@ fn native_error(source: &Source, span: Span, kind: NativeDiagnostic, detail: &st
 
 unsafe extern "C" {
     #[link_name = "bootstrap.native_model::prepare_cleanup_input"]
-    fn prepare_cleanup_input(context: *mut c_void, dataset: u32, owns: u32, count: usize,
-        emit_register: unsafe extern "C" fn(*mut c_void, usize)) -> CleanupInput;
+    fn prepare_cleanup_input(context: *mut c_void, dataset: u32, owns: u32,
+        components: *const c_void, stride: usize, scalar_offset: usize, count: usize, out_regs: *mut Reg,
+        emit_register: unsafe extern "C" fn(*mut c_void, Scalar) -> Reg) -> CleanupInput;
 }
 
 struct CleanupSignature {
@@ -134,19 +135,12 @@ async fn element_drop_declaration(
     let origin = Some(Arc::new(ParameterOrigin::Parameter {
         index: 0, name: "value".into(), instance: Arc::from(name), generated: true, site: None,
     }));
-    struct Registers<'a, 'w> {
-        builder: &'a mut Builder<'w>,
-        ty: &'a Ty,
-        values: Vec<Reg>,
-    }
-    unsafe extern "C" fn append_register(context: *mut c_void, at: usize) {
-        let registers = unsafe { &mut *context.cast::<Registers<'_, '_>>() };
-        registers.values.push(registers.builder.reg(registers.ty.components[at].0));
-    }
-    let mut registers = Registers { builder: &mut builder, ty, values: Vec::with_capacity(ty.components.len()) };
+    let mut regs = vec![0; ty.components.len()];
     let input = unsafe { prepare_cleanup_input(
-        ptr::from_mut(&mut registers).cast(), u32::from(signature.parameters[0].ty.dataset),
-        u32::from(ty.owns_resources()), ty.components.len(), append_register,
+        ptr::from_mut(&mut *builder).cast(), u32::from(signature.parameters[0].ty.dataset),
+        u32::from(ty.owns_resources()), ty.components.as_ptr().cast(),
+        std::mem::size_of::<(Scalar, u32)>(), std::mem::offset_of!((Scalar, u32), 0),
+        ty.components.len(), regs.as_mut_ptr(), Builder::native_register,
     ) };
     match input {
         CleanupInput::Dataset => {
@@ -156,7 +150,6 @@ async fn element_drop_declaration(
             builder.env.insert("value".into(), Binding::ApplicationData(data));
         }
         CleanupInput::Owned | CleanupInput::Value => {
-            let regs = registers.values;
             inputs.extend(&regs);
             abi.push(CallParameter::value(ty.clone()).with_origin(origin));
             let proof = bounds::Proof::default().view_parameters(ty, &[], |index| ValueIdentity::Register(regs[index]));
@@ -202,6 +195,13 @@ mod task_callbacks {
     use view::TaskInputCompletion;
     use std::{ffi::c_void, ptr};
 
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct SelectionWord { original: Reg, word: u32, scalar: Scalar }
+
+    #[repr(C)]
+    struct SelectionCounts { snapshot: usize, returned: usize }
+
     unsafe extern "C" {
         #[link_name = "bootstrap.task_callbacks::callback_inputs"]
         fn callback_inputs(
@@ -212,18 +212,11 @@ mod task_callbacks {
         #[link_name = "bootstrap.task_callbacks::selection_inputs"]
         fn selection_inputs(
             components: crate::ir::dataflow::Span, registers: crate::ir::dataflow::Span,
-            result: crate::ir::dataflow::Node, in_low: Reg, in_high: Reg, out_low: Reg, out_high: Reg,
-            context: *mut c_void, ir: crate::ir::dataflow::Host,
-            load: unsafe extern "C" fn(*mut c_void, Reg, Reg, Reg, u32, Scalar, u32),
-        );
+            result: crate::ir::dataflow::Node, ir: crate::ir::dataflow::Host,
+            snapshot_words: *mut SelectionWord, returned_words: *mut SelectionWord,
+        ) -> SelectionCounts;
         #[link_name = "bootstrap.task_callbacks::selection_ready"]
-        fn selection_ready(
-            owners: usize,
-            base: u32,
-            stride: u32,
-            context: *mut c_void,
-            emit: unsafe extern "C" fn(*mut c_void, usize, u32),
-        );
+        fn selection_ready(owners: usize, base: u32, stride: u32, words: *mut u32);
     }
 
     struct CallbackInputs<'a, 'b> {
@@ -261,13 +254,6 @@ mod task_callbacks {
         context.abi.push(CallParameter::value(ty.clone()));
     }
 
-    struct SelectionWriter<'a, 'b> {
-        builder: &'a mut Builder<'b>,
-        zero: Reg,
-        snapshot: BTreeMap<Reg, Reg>,
-        returned_regs: Vec<Reg>,
-    }
-
     fn load_pointer_word(builder: &mut Builder<'_>, address: [Reg; 2], zero: Reg, scalar: Scalar, word: u32) -> Reg {
         let dst = builder.reg(scalar);
         builder.emit(InstKind::LoadIndexed {
@@ -277,45 +263,6 @@ mod task_callbacks {
             word,
         });
         dst
-    }
-
-    unsafe extern "C" fn selection_load(
-        context: *mut c_void, low: Reg, high: Reg, original: Reg, word: u32, scalar: Scalar, returned: u32,
-    ) {
-        let context = unsafe { &mut *context.cast::<SelectionWriter<'_, '_>>() };
-        let dst = load_pointer_word(context.builder, [low, high], context.zero, scalar, word);
-        if returned != 0 {
-            context.returned_regs.push(dst);
-        } else {
-            context.snapshot.insert(original, dst);
-        }
-    }
-
-    struct ReadyOutput<'a, 'b, 'c> {
-        builder: &'a mut Builder<'b>,
-        owners: &'a [(u32, &'c Ty)],
-        guard: &'a outputs::TaskGuard,
-        selected: &'a [owned_presence::Presence],
-        output: [Reg; 2],
-        zero: Reg,
-    }
-
-    unsafe extern "C" fn ready_output(context: *mut c_void, owner: usize, word: u32) {
-        let context = unsafe { &mut *context.cast::<ReadyOutput<'_, '_, '_>>() };
-        let offset = context.owners[owner].0;
-        let ready = outputs::resource_guard(&context.guard.ty, offset, context.selected);
-        let value = context.builder.presence_register(&ready, None);
-        context.builder.emit(InstKind::StoreIndexed {
-            source: IndexedSource::Pointer {
-                address: context.output,
-                index: context.zero,
-                stride: 1,
-                aliases: Vec::new(),
-            },
-            offset: context.zero,
-            word,
-            value,
-        });
     }
 
     impl Builder<'_> {
@@ -414,24 +361,23 @@ mod task_callbacks {
                         let [a, b, c, d] = *callback_registers else { unreachable!() };
                         let (input, output) = ([a, b], [c, d]);
                         let zero = builder.constant(Scalar::U32, 0).regs[0];
-                        let mut context = SelectionWriter {
-                            builder, zero, snapshot: BTreeMap::new(), returned_regs: Vec::new(),
-                        };
-                        selection_inputs(
+                        let mut snap_plan = Vec::with_capacity(components.len().min(registers.len()));
+                        let mut ret_plan = Vec::with_capacity(result.components.len());
+                        let counts = selection_inputs(
                             crate::ir::dataflow::Span::slice(components),
                             crate::ir::dataflow::Span::slice(registers),
-                            crate::ir::dataflow::Node::ty(result),
-                            a, b, c, d, ptr::from_mut(&mut context).cast(),
-                            crate::ir::dataflow::HOST, selection_load,
+                            crate::ir::dataflow::Node::ty(result), crate::ir::dataflow::HOST,
+                            snap_plan.as_mut_ptr(), ret_plan.as_mut_ptr(),
                         );
-                        let SelectionWriter { snapshot, returned_regs, .. } = context;
+                        snap_plan.set_len(counts.snapshot);
+                        ret_plan.set_len(counts.returned);
+                        let snapshot: BTreeMap<Reg, Reg> = snap_plan.into_iter()
+                            .map(|w| (w.original, load_pointer_word(builder, input, zero, w.scalar, w.word))).collect();
+                        let returned_regs: Vec<Reg> = ret_plan.into_iter()
+                            .map(|w| load_pointer_word(builder, output, zero, w.scalar, w.word)).collect();
                         let returned = Value {
-                            ty: result.clone(),
-                            regs: returned_regs,
-                            proof: bounds::Proof::default(),
-                            uniform: false,
-                            literal: false,
-                            constant: None,
+                            ty: result.clone(), regs: returned_regs, proof: bounds::Proof::default(),
+                            uniform: false, literal: false, constant: None,
                         };
                         for item in outputs {
                             let Some(guard) = item.location.guard else { continue };
@@ -442,12 +388,16 @@ mod task_callbacks {
                                     _ => Some(operand),
                                 },
                             )).await?;
-                            let mut context = ReadyOutput { builder, owners: &item.owners, guard,
-                                selected: &selected, output, zero };
-                            selection_ready(
-                                item.owners.len(), item.location.base, Scalar::Bool.size(),
-                                ptr::from_mut(&mut context).cast(), ready_output,
-                            );
+                            let mut words = vec![0u32; item.owners.len()];
+                            selection_ready(item.owners.len(), item.location.base, Scalar::Bool.size(), words.as_mut_ptr());
+                            for (&(offset, _), word) in item.owners.iter().zip(words) {
+                                let ready = outputs::resource_guard(&guard.ty, offset, &selected);
+                                let value = builder.presence_register(&ready, None);
+                                builder.emit(InstKind::StoreIndexed {
+                                    source: IndexedSource::Pointer { address: output, index: zero, stride: 1, aliases: Vec::new() },
+                                    offset: zero, word, value,
+                                });
+                            }
                         }
                         Ok(())
                     },
@@ -659,105 +609,55 @@ mod model {
 
     type Read = *const c_void;
     type Write = *mut c_void;
-    type Payloads = Vec<Option<Box<Returned>>>;
-    type Owner = owned_values::OwnedValuePayload;
-    type Dataset = application::DataPayload;
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Layout {
-        owner_value: usize,
-        owner_payloads: usize,
-        owner_place: usize,
-        data_root: usize,
-        data_length: usize,
-        data_place: usize,
-        data_initialization: usize,
-        data_residency: usize,
-        data_prefixes: usize,
-        data_count: usize,
-        data_elements: usize,
-        value_type: usize,
-        value_registers: usize,
-        count_bytes: usize,
-        component_stride: usize,
-        component_scalar: usize,
-        component_word: usize,
+    #[repr(u32)] enum ModelKind { Unit = 0, Value = 1, Dataset = 2, Owned = 3 }
+    #[repr(u32)] enum Rebind { Projected, Moved, Storage }
+    #[repr(C)] #[derive(Clone, Copy)] struct ComponentLayout { stride: usize, scalar: usize, word: usize }
+    #[repr(C)] #[derive(Clone, Copy)] struct Translation { bindings: Read, stored: u32, element_residency: u32 }
+    #[repr(C)] struct ModelNode { kind: ModelKind, reserved: u32, ty: Read, regs: Read, payloads: Read, payload_count: usize }
+    #[repr(u32)] #[allow(dead_code)] enum RebindAction {
+        SetValueRegs, ClearOwnerPlace, SetDatasetLength, MoveDatasetRoot,
+        ClearDatasetPlace, ClearDatasetInit, SetDatasetRoot, CaptureDatasetRoot, CaptureDatasetLength,
+    }
+    #[repr(u32)] #[allow(dead_code)] enum TranslateAction {
+        BindValue, BindDataset, Residency, ElementResidency, Prefixes, CopyCount, Elements, ClearPayload,
     }
 
-    const LAYOUT: Layout = Layout {
-        owner_value: offset_of!(Owner, value),
-        owner_payloads: offset_of!(Owner, payloads),
-        owner_place: offset_of!(Owner, place),
-        data_root: offset_of!(Dataset, root),
-        data_length: offset_of!(Dataset, length),
-        data_place: offset_of!(Dataset, place),
-        data_initialization: offset_of!(Dataset, initialization),
-        data_residency: offset_of!(Dataset, residency),
-        data_prefixes: offset_of!(Dataset, prefixes),
-        data_count: offset_of!(Dataset, count),
-        data_elements: offset_of!(Dataset, elements),
-        value_type: offset_of!(Value, ty),
-        value_registers: offset_of!(Value, regs),
-        count_bytes: size_of::<Option<u32>>(),
-        component_stride: size_of::<(Scalar, u32)>(),
-        component_scalar: offset_of!((Scalar, u32), 0),
-        component_word: offset_of!((Scalar, u32), 1),
+    const COMPONENT_LAYOUT: ComponentLayout = ComponentLayout {
+        stride: size_of::<(Scalar, u32)>(), scalar: offset_of!((Scalar, u32), 0), word: offset_of!((Scalar, u32), 1),
     };
 
     pub(super) unsafe extern "C" fn payloads(list: Read, count: *mut usize) -> *const Option<Box<Returned>> {
-        let list = unsafe { &*list.cast::<Payloads>() };
+        let list = unsafe { &*list.cast::<Vec<Option<Box<Returned>>>>() };
         unsafe { *count = list.len() };
         list.as_ptr()
-    }
-    unsafe extern "C" fn clear_child(payloads: Write, index: usize) {
-        let payloads = unsafe { &mut *payloads.cast::<Payloads>() };
-        payloads[index] = None;
-    }
-
-    #[repr(u32)]
-    enum Rebind { Projected, Moved, Storage }
-
-    #[repr(C)]
-    struct RebindHost {
-        layout: Layout,
-        fields: FieldHost,
-        payloads: unsafe extern "C" fn(Read, *mut usize) -> *const Option<Box<Returned>>,
-        components: unsafe extern "C" fn(Read, *mut usize) -> Read,
-        registers: unsafe extern "C" fn(Read) -> *const Reg,
-        take_registers: unsafe extern "C" fn(Write, Write),
-        set_registers: unsafe extern "C" fn(Write, *const Reg, usize),
-        clear_place: unsafe extern "C" fn(Write),
-        clear_initialization: unsafe extern "C" fn(Write),
-        move_root: unsafe extern "C" fn(Write, Reg),
-        capture_root: unsafe extern "C" fn(Write),
-        capture_length: unsafe extern "C" fn(Write, Read),
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Translation { bindings: Read, stored: u32, element_residency: u32 }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct TranslateHost {
-        layout: Layout,
-        payloads: unsafe extern "C" fn(Read, *mut usize) -> *const Option<Box<Returned>>,
-        clear_payload: unsafe extern "C" fn(Write, usize),
-        bind_value: unsafe extern "C" fn(Write, Read, Read),
-        capture_root: unsafe extern "C" fn(Write),
-        capture_length: unsafe extern "C" fn(Write, Read),
-        residency: unsafe extern "C" fn(Write, Read, Read),
-        element_residency: unsafe extern "C" fn(Write, Read, Read),
-        prefixes: unsafe extern "C" fn(Write, Read, Read),
-        elements: unsafe extern "C" fn(Write, Read, Translation),
     }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.native_model::rebind_model"]
-        fn rebind(value: Write, registers: Write, mode: Rebind, host: RebindHost);
+        fn rebind(value: Write, registers: *const Reg, count: usize, mode: Rebind,
+            layout: ComponentLayout, fields: FieldHost,
+            inspect: unsafe extern "C" fn(Read) -> ModelNode,
+            components: unsafe extern "C" fn(Read, *mut usize) -> Read,
+            apply: unsafe extern "C" fn(RebindAction, Write, usize, usize));
         #[link_name = "bootstrap.native_model::translate_model"]
-        fn translate(value: Write, model: Read, context: Translation, host: TranslateHost);
+        fn translate(value: Write, model: Read, context: Translation,
+            inspect: unsafe extern "C" fn(Read) -> ModelNode,
+            apply: unsafe extern "C" fn(TranslateAction, Write, Read, Translation));
+    }
+
+    unsafe extern "C" fn inspect_model(node: Read) -> ModelNode {
+        let empty = |kind| ModelNode { kind, reserved: 0, ty: ptr::null(), regs: ptr::null(), payloads: ptr::null(), payload_count: 0 };
+        match unsafe { &*node.cast::<Returned>() } {
+            Returned::Unit => empty(ModelKind::Unit),
+            Returned::Value(_) => empty(ModelKind::Value),
+            Returned::Dataset(_) => empty(ModelKind::Dataset),
+            Returned::OwnedValue(owner) => ModelNode {
+                kind: ModelKind::Owned, reserved: 0,
+                ty: ptr::from_ref(&owner.value.ty).cast(), regs: owner.value.regs.as_ptr().cast(),
+                payloads: owner.payloads.as_ptr().cast(), payload_count: owner.payloads.len(),
+            },
+        }
     }
 
     unsafe extern "C" fn components(ty: Read, count: *mut usize) -> Read {
@@ -765,116 +665,114 @@ mod model {
         unsafe { *count = list.len() };
         list.as_ptr().cast()
     }
-    unsafe extern "C" fn registers(registers: Read) -> *const Reg {
-        unsafe { &*registers.cast::<Vec<Reg>>() }.as_ptr()
-    }
-    unsafe extern "C" fn take_registers(value: Write, input: Write) {
-        unsafe { *value.cast::<Vec<Reg>>() = take(&mut *input.cast::<Vec<Reg>>()); }
-    }
-    unsafe extern "C" fn set_registers(value: Write, data: *const Reg, count: usize) {
-        let registers = unsafe { &mut *value.cast::<Vec<Reg>>() };
-        registers.clear();
-        registers.extend_from_slice(unsafe { std::slice::from_raw_parts(data, count) });
-    }
-    unsafe extern "C" fn clear<T>(value: Write) {
-        unsafe { *value.cast::<Option<T>>() = None; }
-    }
-    unsafe extern "C" fn move_root(value: Write, reg: Reg) {
-        let value = unsafe { &mut *value.cast::<Value>() };
-        let mut borrow = value.proof.view_borrow(0);
-        if borrow.empty() {
-            borrow.sources.insert(view::Source::Data(value.identity()));
-        }
-        unsafe { set_registers(ptr::from_mut(&mut value.regs).cast(), &reg, 1); }
-        value.proof = bounds::Proof::default().with_identity(ValueIdentity::Register(reg));
-        value.proof.set_view_borrow(0, borrow);
-    }
-    unsafe extern "C" fn capture_root(value: Write) {
-        let value = unsafe { &mut *value.cast::<Value>() };
-        value.proof = bounds::Proof::capture(value);
-    }
-    unsafe extern "C" fn capture_length(length: Write, root: Read) {
-        let root = unsafe { &*root.cast::<Value>() };
-        let length = unsafe { &mut *length.cast::<Value>() };
+
+    fn capture_root(root: &mut Value) { root.proof = bounds::Proof::capture(root); }
+    fn capture_length(length: &mut Value, root: &Value) {
         length.proof = bounds::Proof::capture(length)
             .with_domains(Domains::from([IndexDomain::ApplicationLength(root.identity())]));
     }
-    const REBIND: RebindHost = RebindHost {
-        layout: LAYOUT, fields: FIELD_HOST, payloads, components, registers,
-        take_registers, set_registers, clear_place: clear::<Place>,
-        clear_initialization: clear::<Position>, move_root, capture_root, capture_length,
-    };
-
-    fn rebind_with(value: &mut Returned, mut registers: Vec<Reg>, mode: Rebind) {
-        unsafe { rebind(ptr::from_mut(value).cast(), ptr::from_mut(&mut registers).cast(), mode, REBIND); }
-    }
-
-    pub(in crate::check) fn rebind_model(value: &mut Returned, registers: Vec<Reg>) {
-        rebind_with(value, registers, Rebind::Projected);
-    }
-    pub(in crate::check) fn rebind_moved_model(value: &mut Returned, registers: Vec<Reg>) {
-        rebind_with(value, registers, Rebind::Moved);
-    }
-    pub(in crate::check) fn rebind_storage_value(value: &mut Returned, registers: Vec<Reg>) {
-        rebind_with(value, registers, Rebind::Storage);
-    }
-
-    unsafe extern "C" fn bind_value(value: Write, model: Read, bindings: Read) {
-        let value = unsafe { &mut *value.cast::<Value>() };
-        let model = unsafe { model.cast::<Value>().as_ref() };
-        let proof = model.map_or(&value.proof, |original| &original.proof);
-        value.proof = proof.at_call(unsafe { &*bindings.cast::<Bindings>() });
-        if let Some(original) = model {
-            value.constant.clone_from(&original.constant);
-        }
+    fn bind_value(value: &mut Value, model: Option<&Value>, bindings: &Bindings) {
+        value.proof = model.map_or(&value.proof, |original| &original.proof).at_call(bindings);
+        if let Some(original) = model { value.constant.clone_from(&original.constant); }
         value.constant = value.constant.take().or_else(|| value.proof.known_value(&value.ty));
         value.uniform = false;
     }
-    unsafe extern "C" fn at_call(value: Write, model: Read, bindings: Read) {
-        let original = unsafe { &*model.cast::<residency::Residency>() };
-        let next = original.at_call(unsafe { &*bindings.cast::<Bindings>() });
-        unsafe { *value.cast::<residency::Residency>() = next; }
-    }
-    unsafe extern "C" fn element_indices(value: Write, model: Read, bindings: Read) {
-        let original = unsafe { &*model.cast::<residency::Residency>() };
-        let next = original.element_indices(unsafe { &*bindings.cast::<Bindings>() });
-        unsafe { *value.cast::<residency::Residency>() = next; }
-    }
-    unsafe extern "C" fn translate_prefixes(value: Write, model: Read, bindings: Read) {
-        let original = unsafe { &*model.cast::<prefix::Fields>() };
-        let bindings = unsafe { &*bindings.cast::<Bindings>() };
-        let next = original.iter().map(|(&word, fact)| (word, fact.at_call(bindings))).collect();
-        unsafe { *value.cast::<prefix::Fields>() = next; }
-    }
-    unsafe extern "C" fn translate_elements(value: Write, model: Read, context: Translation) {
-        let value = unsafe { &mut *value.cast::<application::ElementFacts>() };
-        let model = unsafe { model.cast::<application::ElementFacts>().as_ref() };
-        let bindings = unsafe { &*context.bindings.cast::<Bindings>() };
-        let elements = match model { Some(model) => model.clone(), None => take(value) };
-        *value = elements.map(
-            &mut |mut element| {
-                let scope = application::element_scope_bindings(bindings, element.register_count(), context.stored != 0);
-                let local = Translation { bindings: ptr::from_ref(&scope).cast(), stored: 1, ..context };
-                unsafe { translate(ptr::from_mut(element.as_mut()).cast(), ptr::null(), local, TRANSLATE); }
-                element
+
+    unsafe extern "C" fn apply_rebind(action: RebindAction, target: Write, a: usize, b: usize) {
+        match unsafe { &mut *target.cast::<Returned>() } {
+            Returned::Value(value) => {
+                value.regs.clear();
+                value.regs.extend_from_slice(unsafe { std::slice::from_raw_parts(a as *const Reg, b) });
+            }
+            Returned::OwnedValue(owner) => match action {
+                RebindAction::SetValueRegs => {
+                    owner.value.regs.clear();
+                    owner.value.regs.extend_from_slice(unsafe { std::slice::from_raw_parts(a as *const Reg, b) });
+                }
+                RebindAction::ClearOwnerPlace => owner.place = None,
+                _ => unreachable!(),
             },
-            &mut |condition| condition.at_call(bindings),
-        );
+            Returned::Dataset(data) => match action {
+                RebindAction::SetDatasetLength => { data.length.regs.clear(); data.length.regs.push(a); }
+                RebindAction::SetDatasetRoot => { data.root.regs.clear(); data.root.regs.push(a); }
+                RebindAction::MoveDatasetRoot => {
+                    let mut borrow = data.root.proof.view_borrow(0);
+                    if borrow.empty() { borrow.sources.insert(view::Source::Data(data.root.identity())); }
+                    data.root.regs.clear(); data.root.regs.push(a);
+                    data.root.proof = bounds::Proof::default().with_identity(ValueIdentity::Register(a));
+                    data.root.proof.set_view_borrow(0, borrow);
+                }
+                RebindAction::ClearDatasetPlace => data.place = None,
+                RebindAction::ClearDatasetInit => data.initialization = None,
+                RebindAction::CaptureDatasetRoot => capture_root(&mut data.root),
+                RebindAction::CaptureDatasetLength => capture_length(&mut data.length, &data.root),
+                _ => unreachable!(),
+            },
+            Returned::Unit => unreachable!(),
+        }
     }
 
-    const TRANSLATE: TranslateHost = TranslateHost {
-        layout: LAYOUT, payloads, clear_payload: clear_child, bind_value, capture_root, capture_length,
-        residency: at_call, element_residency: element_indices, prefixes: translate_prefixes,
-        elements: translate_elements,
-    };
+    unsafe extern "C" fn apply_translate(action: TranslateAction, target: Write, source: Read, context: Translation) {
+        let bindings = unsafe { &*context.bindings.cast::<Bindings>() };
+        let value = unsafe { &mut *target.cast::<Returned>() };
+        if matches!(action, TranslateAction::ClearPayload) {
+            let Returned::OwnedValue(owner) = value else { unreachable!() };
+            owner.payloads[source as usize] = None;
+            return;
+        }
+        let model = unsafe { source.cast::<Returned>().as_ref() };
+        match value {
+            Returned::Value(v) => bind_value(v, model.map(|m| m.view_value().unwrap()), bindings),
+            Returned::OwnedValue(o) => bind_value(&mut o.value, model.map(|m| m.view_value().unwrap()), bindings),
+            Returned::Dataset(data) => {
+                let original = model.map(|m| match m { Returned::Dataset(d) => d.as_ref(), _ => unreachable!() });
+                match action {
+                    TranslateAction::BindDataset => {
+                        bind_value(&mut data.root, original.map(|d| &d.root), bindings);
+                        bind_value(&mut data.length, original.map(|d| &d.length), bindings);
+                        capture_root(&mut data.root);
+                        capture_length(&mut data.length, &data.root);
+                    }
+                    TranslateAction::Residency => data.residency = original.map_or(&data.residency, |d| &d.residency).at_call(bindings),
+                    TranslateAction::ElementResidency => data.residency = original.map_or(&data.residency, |d| &d.residency).element_indices(bindings),
+                    TranslateAction::Prefixes => {
+                        let src = original.map_or(&data.prefixes, |d| &d.prefixes);
+                        data.prefixes = src.iter().map(|(&word, fact)| (word, fact.at_call(bindings))).collect();
+                    }
+                    TranslateAction::CopyCount => data.count = original.unwrap().count,
+                    TranslateAction::Elements => {
+                        let elements = original.map_or_else(|| take(&mut data.elements), |d| d.elements.clone());
+                        data.elements = elements.map(
+                            &mut |mut element| {
+                                let scope = application::element_scope_bindings(bindings, element.register_count(), context.stored != 0);
+                                let local = Translation { bindings: ptr::from_ref(&scope).cast(), stored: 1, ..context };
+                                unsafe { translate(ptr::from_mut(element.as_mut()).cast(), ptr::null(), local, inspect_model, apply_translate); }
+                                element
+                            },
+                            &mut |condition| condition.at_call(bindings),
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Returned::Unit => unreachable!(),
+        }
+    }
+
+    fn rebind_with(value: &mut Returned, registers: Vec<Reg>, mode: Rebind) {
+        unsafe { rebind(ptr::from_mut(value).cast(), registers.as_ptr(), registers.len(), mode, COMPONENT_LAYOUT, FIELD_HOST, inspect_model, components, apply_rebind); }
+    }
+    pub(in crate::check) fn rebind_model(value: &mut Returned, registers: Vec<Reg>) { rebind_with(value, registers, Rebind::Projected); }
+    pub(in crate::check) fn rebind_moved_model(value: &mut Returned, registers: Vec<Reg>) { rebind_with(value, registers, Rebind::Moved); }
+    pub(in crate::check) fn rebind_storage_value(value: &mut Returned, registers: Vec<Reg>) { rebind_with(value, registers, Rebind::Storage); }
 
     pub(in crate::check) fn translate_returned(value: &mut Returned, model: &Returned, bindings: &Bindings, stored: bool) {
         let context = Translation { bindings: ptr::from_ref(bindings).cast(), stored: u32::from(stored), element_residency: u32::from(stored) };
-        unsafe { translate(ptr::from_mut(value).cast(), ptr::from_ref(model).cast(), context, TRANSLATE); }
+        unsafe { translate(ptr::from_mut(value).cast(), ptr::from_ref(model).cast(), context, inspect_model, apply_translate); }
     }
     pub(in crate::check) fn translate_in_place(value: &mut Returned, bindings: &Bindings, stored: bool) {
         let context = Translation { bindings: ptr::from_ref(bindings).cast(), stored: u32::from(stored), element_residency: 0 };
-        unsafe { translate(ptr::from_mut(value).cast(), ptr::null(), context, TRANSLATE); }
+        unsafe { translate(ptr::from_mut(value).cast(), ptr::null(), context, inspect_model, apply_translate); }
     }
 }
 pub(super) use model::{rebind_model,rebind_moved_model,rebind_storage_value,translate_returned,translate_in_place};
@@ -1362,96 +1260,69 @@ mod completion_sources {
         count: usize,
         active: u32,
     }
+    #[repr(u32)] #[allow(dead_code)] enum TaskReturnAction { Begin, Restrict, Publish }
     unsafe extern "C" {
         #[link_name = "bootstrap.task_sources::select_task_return_groups"]
         fn b_select_task_return_groups(
             sources: *const ReturnSource, count: usize, context: *mut c_void, origin: Reg,
-            begin: unsafe extern "C" fn(*mut c_void, usize),
-            restrict: unsafe extern "C" fn(*mut c_void, Reg, u32),
-            publish: unsafe extern "C" fn(*mut c_void), code: NativeEmitter,
+            apply: unsafe extern "C" fn(*mut c_void, TaskReturnAction, usize, u32), code: NativeEmitter,
         ) -> u32;
     }
 
     pub(super) fn select_task_return_groups(builder: &mut Builder<'_>, origin: Reg,
         alternatives: Vec<(view::Borrow, bounds::ScalarRanges)>) -> Option<view::Borrow> {
-        struct Selection<'a> {
-            alternatives: &'a [(view::Borrow, bounds::ScalarRanges)],
-            candidate: view::Borrow,
-            selected: view::Borrow,
-        }
-        unsafe extern "C" fn begin(context: *mut c_void, index: usize) {
+        struct Selection<'a> { alternatives: &'a [(view::Borrow, bounds::ScalarRanges)], candidate: view::Borrow, selected: view::Borrow }
+        unsafe extern "C" fn apply(context: *mut c_void, action: TaskReturnAction, value: usize, present: u32) {
             let state = unsafe { &mut *context.cast::<Selection<'_>>() };
-            state.candidate = state.alternatives[index].0.clone();
-        }
-        unsafe extern "C" fn restrict(context: *mut c_void, control: Reg, present: u32) {
-            let state = unsafe { &mut *context.cast::<Selection<'_>>() };
-            state.candidate = std::mem::take(&mut state.candidate).restricted_by(&bounds::Clause::task_control(control, present != 0));
-        }
-        unsafe extern "C" fn publish(context: *mut c_void) {
-            let state = unsafe { &mut *context.cast::<Selection<'_>>() };
-            let candidate = std::mem::take(&mut state.candidate);
-            state.selected.merge_paths(std::borrow::Cow::Owned(candidate), None, None, &mut None);
+            match action {
+                TaskReturnAction::Begin => state.candidate = state.alternatives[value].0.clone(),
+                TaskReturnAction::Restrict => state.candidate = std::mem::take(&mut state.candidate)
+                    .restricted_by(&bounds::Clause::task_control(value, present != 0)),
+                TaskReturnAction::Publish => state.selected.merge_paths(std::borrow::Cow::Owned(std::mem::take(&mut state.candidate)), None, None, &mut None),
+            }
         }
         let sources: Vec<_> = alternatives.iter().map(|(borrow, ranges)| {
             let values = ranges.records();
             ReturnSource { records: values.as_ptr(), count: values.len(), active: u32::from(borrow.active()) }
         }).collect();
-        let mut state = Selection { alternatives: &alternatives,
-            candidate: view::Borrow::default(), selected: view::Borrow::default() };
+        let mut state = Selection { alternatives: &alternatives, candidate: view::Borrow::default(), selected: view::Borrow::default() };
         let mut output = std::mem::MaybeUninit::uninit();
-        let code = NativeEmitter::new(builder, output.as_mut_ptr());
         let selected = unsafe {
             b_select_task_return_groups(sources.as_ptr(), sources.len(), ptr::from_mut(&mut state).cast(),
-                origin, begin, restrict, publish, code)
+                origin, apply, NativeEmitter::new(builder, output.as_mut_ptr()))
         };
         (selected != 0).then_some(state.selected)
     }
 
-    #[repr(C)]
-    struct CompletionParent {
-        output: *const TaskCompletionOutput,
-        component: usize,
-    }
-
+    #[repr(C)] struct CompletionParent { output: *const TaskCompletionOutput, component: usize }
+    #[repr(C)] struct CompletionChain { root: *const TaskCompletionOutput, parents: *mut CompletionParent, count: usize }
     unsafe extern "C" {
-        #[link_name = "bootstrap.task_sources::replay_nested_task"]
-        fn replay_nested_task(output: *const TaskCompletionOutput, context: *mut c_void,
-            parent: unsafe extern "C" fn(*const TaskCompletionOutput) -> CompletionParent,
-            root: unsafe extern "C" fn(*mut c_void, *const TaskCompletionOutput),
-            project: unsafe extern "C" fn(*mut c_void, CompletionParent));
+        #[link_name = "bootstrap.task_sources::collect_nested_task"]
+        fn collect_nested_task(output: *const TaskCompletionOutput,
+            parent: unsafe extern "C" fn(*const TaskCompletionOutput) -> CompletionParent) -> CompletionChain;
+        #[link_name = "bootstrap.task_sources::drop_nested_task"]
+        fn drop_nested_task(parents: *mut CompletionParent);
     }
 
     pub(super) fn select_nested_task(builder: &mut Builder<'_>, output: &TaskCompletionOutput) -> view::Borrow {
-        struct Selection<'a, 'b> {
-            builder: &'a mut Builder<'b>,
-            task: view::Borrow,
-        }
-
         unsafe extern "C" fn parent(output: *const TaskCompletionOutput) -> CompletionParent {
             match &unsafe { &*output }.parent {
                 Some((parent, component)) => CompletionParent { output: Arc::as_ptr(parent), component: *component },
                 None => CompletionParent { output: ptr::null(), component: 0 },
             }
         }
-
-        unsafe extern "C" fn root(context: *mut c_void, output: *const TaskCompletionOutput) {
-            let state = unsafe { &mut *context.cast::<Selection<'_, '_>>() };
-            state.task = unsafe { &*output }.task.clone();
-        }
-
-        unsafe extern "C" fn project(context: *mut c_void, parent: CompletionParent) {
-            let state = unsafe { &mut *context.cast::<Selection<'_, '_>>() };
-            let output = unsafe { &*parent.output };
-            let part = parent.component;
-            let task = state.task.task_projection(view::TaskProjection::Returned(part, None));
-            let origin = output.return_source(state.builder, part);
-            state.task = state.builder.bind_work_task_return_sources(&task, part, origin, 0,
+        let chain = unsafe { collect_nested_task(output, parent) };
+        let mut task = unsafe { &*chain.root }.task.clone();
+        for i in 0..chain.count {
+            let p = unsafe { &*chain.parents.add(i) };
+            let output = unsafe { &*p.output };
+            let projected = task.task_projection(view::TaskProjection::Returned(p.component, None));
+            let origin = output.return_source(builder, p.component);
+            task = builder.bind_work_task_return_sources(&projected, p.component, origin, 0,
                 &|builder, word| output.payload_source(builder, word));
         }
-
-        let mut state = Selection { builder, task: view::Borrow::default() };
-        unsafe { replay_nested_task(output, ptr::from_mut(&mut state).cast(), parent, root, project) };
-        state.task
+        unsafe { drop_nested_task(chain.parents) };
+        task
     }
 
     pub(super) fn formal_completion_source(task: &view::Borrow) -> Option<TaskCompletionSource> {

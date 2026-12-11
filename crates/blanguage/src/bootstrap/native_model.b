@@ -2,28 +2,12 @@ module bootstrap.native_model;
 import blink.windows.native_rows;
 import codec.builtin_type;
 
-address model_field(address value, usize offset) on cpu {
-    return unsafe_address(address_bits(value) + offset);
+u32 component_word(address list, usize index, ComponentLayout layout) on cpu {
+    return unsafe_position<u32>(unsafe_address(address_bits(list) + index * layout.stride + layout.word));
 }
 
-NativeModelKind model_kind(address model) on cpu {
-    return unsafe_position<NativeModelKind>(model);
-}
-
-address model_payload(address model) on cpu {
-    return unsafe_position<ContractReturned>(model).payload;
-}
-
-address model_scalar(address payload, NativeModelKind kind, ModelLayout layout) on cpu {
-    return kind == NativeModelKind::Owned ? model_field(payload, layout.owner_value) : payload;
-}
-
-u32 component_word(address list, usize index, ModelLayout layout) on cpu {
-    return unsafe_position<u32>(unsafe_address(address_bits(list) + index * layout.component_stride + layout.component_word));
-}
-
-u32 component_size(address list, usize index, ModelLayout layout) on cpu {
-    u8 scalar = unsafe_position<u8>(unsafe_address(address_bits(list) + index * layout.component_stride + layout.component_scalar));
+u32 component_size(address list, usize index, ComponentLayout layout) on cpu {
+    u8 scalar = unsafe_position<u8>(unsafe_address(address_bits(list) + index * layout.stride + layout.scalar));
     return scalar_storage_bits(u32(scalar)) / 8;
 }
 
@@ -35,6 +19,12 @@ void write_register(address regs, usize index, usize value) on cpu {
     unsafe_position<usize>(unsafe_address(address_bits(regs) + index * size_of<usize>())) = value;
 }
 
+void push_address(inout Rows work, address value) on cpu {
+    if (!reserve_one(work, size_of<address>())) { abort_memory(); }
+    unsafe_position<address>(unsafe_address(address_bits(work.data) + work.count * size_of<address>())) = value;
+    work.count += 1u64;
+}
+
 void ensure_register_rows(inout Rows rows, usize needed) on cpu {
     if (needed <= rows.capacity) { return; }
     if (needed > 0xffffffffffffffffu64 / size_of<usize>()) { abort_memory(); }
@@ -44,34 +34,28 @@ void ensure_register_rows(inout Rows rows, usize needed) on cpu {
     rows.capacity = needed;
 }
 
-void rebind_dataset(address payload, usize root_reg, usize length_reg, ModelRebind mode, RebindHost host) on cpu
-    requires nonzero(host.set_registers) requires nonzero(host.clear_place)
-    requires nonzero(host.clear_initialization) requires nonzero(host.move_root)
-    requires nonzero(host.capture_root) requires nonzero(host.capture_length)
+void rebind_dataset(address value, usize root_reg, usize length_reg, ModelRebind mode,
+    cfn<void,RebindAction,address,usize,usize> apply) on cpu requires nonzero(apply)
 {
-    address root = model_field(payload, host.layout.data_root);
-    address length = model_field(payload, host.layout.data_length);
-    usize lreg = length_reg;
-    host.set_registers(model_field(length, host.layout.value_registers), address_of(lreg), 1u64);
+    apply(RebindAction::SetDatasetLength, value, length_reg, 0u64);
     if (mode == ModelRebind::Moved) {
-        host.move_root(root, root_reg);
-        host.clear_place(model_field(payload, host.layout.data_place));
-        host.capture_length(length, root);
+        apply(RebindAction::MoveDatasetRoot, value, root_reg, 0u64);
+        apply(RebindAction::ClearDatasetPlace, value, 0u64, 0u64);
+        apply(RebindAction::CaptureDatasetLength, value, 0u64, 0u64);
         return;
     }
-    usize rreg = root_reg;
-    host.set_registers(model_field(root, host.layout.value_registers), address_of(rreg), 1u64);
+    apply(RebindAction::SetDatasetRoot, value, root_reg, 0u64);
     if (mode == ModelRebind::Projected) {
-        host.clear_place(model_field(payload, host.layout.data_place));
-        host.clear_initialization(model_field(payload, host.layout.data_initialization));
+        apply(RebindAction::ClearDatasetPlace, value, 0u64, 0u64);
+        apply(RebindAction::ClearDatasetInit, value, 0u64, 0u64);
     } else {
-        host.capture_root(root);
-        host.capture_length(length, root);
+        apply(RebindAction::CaptureDatasetRoot, value, 0u64, 0u64);
+        apply(RebindAction::CaptureDatasetLength, value, 0u64, 0u64);
     }
 }
 
 usize projected_register(TypePart part, address part_components, address parent_components,
-    usize parent_count, address parent_regs, usize index, ModelLayout layout) on cpu
+    usize parent_count, address parent_regs, usize index, ComponentLayout layout) on cpu
 {
     u32 word = part.offset + component_word(part_components, index, layout);
     usize selected = 0u64;
@@ -84,150 +68,139 @@ usize projected_register(TypePart part, address part_components, address parent_
     return read_register(parent_regs, selected);
 }
 
-void rebind_children(address owner, ModelRebind mode, RebindHost host) on cpu
-    requires nonzero(host.payloads)
-    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child) requires nonzero(host.fields.part)
-    requires nonzero(host.components) requires nonzero(host.registers) requires nonzero(host.set_registers)
-    requires nonzero(host.clear_place) requires nonzero(host.clear_initialization) requires nonzero(host.move_root)
-    requires nonzero(host.capture_root) requires nonzero(host.capture_length)
+extern "C" void rebind_model(address value, address registers, usize register_count, ModelRebind mode,
+    ComponentLayout layout, FieldHost fields,
+    cfn<ModelNode,address> inspect,
+    cfn<address,address,address> components,
+    cfn<void,RebindAction,address,usize,usize> apply) on cpu
+    requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part)
+    requires nonzero(inspect) requires nonzero(components) requires nonzero(apply)
 {
-    address value = model_field(owner, host.layout.owner_value);
-    address parent = model_field(value, host.layout.value_type);
-    let shape = host.fields.types.inspect(parent);
-    usize parent_count = 0u64;
-    address parent_components = host.components(parent, address_of(parent_count));
-    address parent_regs = host.registers(model_field(value, host.layout.value_registers));
-    usize count = 0u64;
-    address list = host.payloads(model_field(owner, host.layout.owner_payloads), address_of(count));
+    ModelNode root_node = inspect(value);
+    if (root_node.kind == NativeModelKind::Unit) { return; }
+    if (root_node.kind == NativeModelKind::Dataset) {
+        rebind_dataset(value, read_register(registers, 0u64), read_register(registers, 1u64), mode, apply);
+        return;
+    }
+    apply(RebindAction::SetValueRegs, value, address_bits(registers), register_count);
+    if (root_node.kind != NativeModelKind::Owned) { return; }
+    apply(RebindAction::ClearOwnerPlace, value, 0u64, 0u64);
+    if (mode == ModelRebind::Storage) { return; }
+
+    Rows work = empty_rows();
     Rows scratch = empty_rows();
     usize empty_reg = 0u64;
-    usize index = 0u64;
-    while (index < count) {
-        address child = unsafe_position<address>(unsafe_address(address_bits(list) + index * size_of<address>()));
-        if (child != address()) {
-            NativeModelKind kind = model_kind(child);
-            if (kind != NativeModelKind::Unit) {
-                address payload = model_payload(child);
-                TypePart part = shape.variants != 0u64
-                    ? TypePart(host.fields.types.child(parent, Child::Variant, index), shape.alignment)
-                    : host.fields.part(parent, index);
-                usize fields = 0u64;
-                address part_components = host.components(part.value, address_of(fields));
-                if (kind == NativeModelKind::Dataset) {
-                    usize r0 = projected_register(part, part_components, parent_components, parent_count, parent_regs, 0u64, host.layout);
-                    usize r1 = projected_register(part, part_components, parent_components, parent_count, parent_regs, 1u64, host.layout);
-                    rebind_dataset(payload, r0, r1, mode, host);
+    push_address(work, value);
+    while (work.count != 0u64) {
+        work.count -= 1u64;
+        address owner = unsafe_position<address>(unsafe_address(address_bits(work.data) + work.count * size_of<address>()));
+        ModelNode parent_node = inspect(owner);
+        let shape = fields.types.inspect(parent_node.ty);
+        usize parent_count = 0u64;
+        address parent_components = components(parent_node.ty, address_of(parent_count));
+        usize push_start = work.count;
+        usize index = 0u64;
+        while (index < parent_node.payload_count) {
+            address child = unsafe_position<address>(unsafe_address(address_bits(parent_node.payloads) + index * size_of<address>()));
+            if (child != address()) {
+                NativeModelKind kind = inspect(child).kind;
+                if (kind != NativeModelKind::Unit) {
+                    TypePart part = shape.variants != 0u64
+                        ? TypePart(fields.types.child(parent_node.ty, Child::Variant, index), shape.alignment)
+                        : fields.part(parent_node.ty, index);
+                    usize part_count = 0u64;
+                    address part_components = components(part.value, address_of(part_count));
+                    if (kind == NativeModelKind::Dataset) {
+                        usize r0 = projected_register(part, part_components, parent_components, parent_count, parent_node.regs, 0u64, layout);
+                        usize r1 = projected_register(part, part_components, parent_components, parent_count, parent_node.regs, 1u64, layout);
+                        rebind_dataset(child, r0, r1, mode, apply);
+                    } else {
+                        if (kind == NativeModelKind::Owned) { apply(RebindAction::ClearOwnerPlace, child, 0u64, 0u64); }
+                        ensure_register_rows(scratch, part_count);
+                        usize field = 0u64;
+                        while (field < part_count) {
+                            usize reg = projected_register(part, part_components, parent_components, parent_count, parent_node.regs, field, layout);
+                            write_register(scratch.data, field, reg);
+                            field += 1u64;
+                        }
+                        address reg_ptr = scratch.data == address() ? address_of(empty_reg) : scratch.data;
+                        apply(RebindAction::SetValueRegs, child, address_bits(reg_ptr), part_count);
+                        if (kind == NativeModelKind::Owned) { push_address(work, child); }
+                    }
+                }
+            }
+            index += 1u64;
+        }
+        usize left = push_start;
+        usize right = work.count;
+        while (left + 1u64 < right) {
+            right -= 1u64;
+            address a = unsafe_address(address_bits(work.data) + left * size_of<address>());
+            address b = unsafe_address(address_bits(work.data) + right * size_of<address>());
+            address tmp = unsafe_position<address>(a);
+            unsafe_position<address>(a) = unsafe_position<address>(b);
+            unsafe_position<address>(b) = tmp;
+            left += 1u64;
+        }
+    }
+    if (scratch.data != address()) { free_bytes(scratch.data); }
+    if (work.data != address()) { free_bytes(work.data); }
+}
+
+struct TranslatePair { address value; address model; };
+
+void push_translate(inout Rows work, TranslatePair item) on cpu {
+    if (!reserve_one(work, size_of<TranslatePair>())) { abort_memory(); }
+    unsafe_position<TranslatePair>(unsafe_address(address_bits(work.data) + work.count * size_of<TranslatePair>())) = item;
+    work.count += 1u64;
+}
+
+extern "C" void translate_model(address value, address model, Translation context,
+    cfn<ModelNode,address> inspect,
+    cfn<void,TranslateAction,address,address,Translation> apply) on cpu
+    requires nonzero(inspect) requires nonzero(apply)
+{
+    Rows work = empty_rows();
+    push_translate(work, TranslatePair(value, model));
+    while (work.count != 0u64) {
+        work.count -= 1u64;
+        TranslatePair cur = unsafe_position<TranslatePair>(unsafe_address(address_bits(work.data) + work.count * size_of<TranslatePair>()));
+        ModelNode val = inspect(cur.value);
+        bool has_model = cur.model != address();
+        if (val.kind == NativeModelKind::Unit) { continue; }
+        ModelNode src = val;
+        if (has_model) {
+            src = inspect(cur.model);
+            if (src.kind != val.kind) { continue; }
+        }
+        if (val.kind == NativeModelKind::Dataset) {
+            apply(TranslateAction::BindDataset, cur.value, cur.model, context);
+            apply(context.element_residency != 0 ? TranslateAction::ElementResidency : TranslateAction::Residency, cur.value, cur.model, context);
+            apply(TranslateAction::Prefixes, cur.value, cur.model, context);
+            if (has_model) { apply(TranslateAction::CopyCount, cur.value, cur.model, context); }
+            apply(TranslateAction::Elements, cur.value, cur.model, context);
+            continue;
+        }
+        apply(TranslateAction::BindValue, cur.value, cur.model, context);
+        if (val.kind != NativeModelKind::Owned) { continue; }
+        usize count = min(val.payload_count, src.payload_count);
+        usize index = count;
+        while (index > 0u64) {
+            index -= 1u64;
+            address child = unsafe_position<address>(unsafe_address(address_bits(val.payloads) + index * size_of<address>()));
+            if (child != address()) {
+                address original = has_model
+                    ? unsafe_position<address>(unsafe_address(address_bits(src.payloads) + index * size_of<address>()))
+                    : address();
+                if (!has_model || original != address()) {
+                    push_translate(work, TranslatePair(child, original));
                 } else {
-                    address slot = model_field(model_scalar(payload, kind, host.layout), host.layout.value_registers);
-                    if (kind == NativeModelKind::Owned) {
-                        host.clear_place(model_field(payload, host.layout.owner_place));
-                    }
-                    ensure_register_rows(scratch, fields);
-                    usize field = 0u64;
-                    while (field < fields) {
-                        usize reg = projected_register(part, part_components, parent_components, parent_count, parent_regs, field, host.layout);
-                        write_register(scratch.data, field, reg);
-                        field += 1u64;
-                    }
-                    host.set_registers(slot, scratch.data == address() ? address_of(empty_reg) : scratch.data, fields);
-                    if (kind == NativeModelKind::Owned) { rebind_children(payload, mode, host); }
+                    apply(TranslateAction::ClearPayload, cur.value, unsafe_address(index), context);
                 }
             }
         }
-        index += 1u64;
     }
-    if (scratch.data != address()) { free_bytes(scratch.data); }
-}
-
-extern "C" void rebind_model(address value, address registers, ModelRebind mode, RebindHost host) on cpu
-    requires nonzero(host.payloads)
-    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child) requires nonzero(host.fields.part)
-    requires nonzero(host.components) requires nonzero(host.registers)
-    requires nonzero(host.take_registers) requires nonzero(host.set_registers)
-    requires nonzero(host.clear_place) requires nonzero(host.clear_initialization)
-    requires nonzero(host.move_root) requires nonzero(host.capture_root) requires nonzero(host.capture_length)
-{
-    NativeModelKind kind = model_kind(value);
-    if (kind == NativeModelKind::Unit) { return; }
-    address payload = model_payload(value);
-    if (kind == NativeModelKind::Dataset) {
-        address regs = host.registers(registers);
-        rebind_dataset(payload, read_register(regs, 0u64), read_register(regs, 1u64), mode, host);
-        return;
-    }
-    host.take_registers(model_field(model_scalar(payload, kind, host.layout), host.layout.value_registers), registers);
-    if (kind == NativeModelKind::Owned) {
-        host.clear_place(model_field(payload, host.layout.owner_place));
-        if (mode != ModelRebind::Storage) { rebind_children(payload, mode, host); }
-    }
-}
-
-void translate_dataset(address value, address model, Translation context, TranslateHost host) on cpu
-    requires nonzero(host.bind_value)
-    requires nonzero(host.capture_root) requires nonzero(host.capture_length)
-    requires nonzero(host.residency) requires nonzero(host.element_residency)
-    requires nonzero(host.prefixes) requires nonzero(host.elements)
-{
-    bool has_model = model != address();
-    address source = has_model ? model : value;
-    address root = model_field(value, host.layout.data_root);
-    address length = model_field(value, host.layout.data_length);
-    host.bind_value(root, has_model ? model_field(source, host.layout.data_root) : address(), context.bindings);
-    host.bind_value(length, has_model ? model_field(source, host.layout.data_length) : address(), context.bindings);
-    host.capture_root(root);
-    host.capture_length(length, root);
-    address residency = model_field(value, host.layout.data_residency);
-    address old_residency = model_field(source, host.layout.data_residency);
-    if (context.element_residency != 0) { host.element_residency(residency, old_residency, context.bindings); }
-    else { host.residency(residency, old_residency, context.bindings); }
-    host.prefixes(model_field(value, host.layout.data_prefixes), model_field(source, host.layout.data_prefixes), context.bindings);
-    if (has_model) {
-        copy_bytes(model_field(value, host.layout.data_count), model_field(source, host.layout.data_count), host.layout.count_bytes);
-    }
-    host.elements(model_field(value, host.layout.data_elements),
-        has_model ? model_field(source, host.layout.data_elements) : address(), context);
-}
-
-extern "C" void translate_model(address value, address model, Translation context, TranslateHost host) on cpu
-    requires nonzero(host.payloads) requires nonzero(host.clear_payload)
-    requires nonzero(host.bind_value)
-    requires nonzero(host.capture_root) requires nonzero(host.capture_length)
-    requires nonzero(host.residency) requires nonzero(host.element_residency)
-    requires nonzero(host.prefixes) requires nonzero(host.elements)
-{
-    NativeModelKind kind = model_kind(value);
-    bool has_model = model != address();
-    if (kind == NativeModelKind::Unit || (has_model && model_kind(model) != kind)) { return; }
-    address payload = model_payload(value);
-    address source = has_model ? model_payload(model) : address();
-    if (kind == NativeModelKind::Dataset) {
-        translate_dataset(payload, source, context, host);
-        return;
-    }
-    host.bind_value(model_scalar(payload, kind, host.layout),
-        has_model ? model_scalar(source, kind, host.layout) : address(), context.bindings);
-    if (kind != NativeModelKind::Owned) { return; }
-    address payloads = model_field(payload, host.layout.owner_payloads);
-    usize value_count = 0u64;
-    address value_list = host.payloads(payloads, address_of(value_count));
-    usize source_count = value_count;
-    address source_list = value_list;
-    if (has_model) {
-        source_list = host.payloads(model_field(source, host.layout.owner_payloads), address_of(source_count));
-    }
-    usize count = min(value_count, source_count);
-    usize index = 0u64;
-    while (index < count) {
-        address child = unsafe_position<address>(unsafe_address(address_bits(value_list) + index * size_of<address>()));
-        if (child != address()) {
-            address original = has_model
-                ? unsafe_position<address>(unsafe_address(address_bits(source_list) + index * size_of<address>()))
-                : address();
-            if (!has_model || original != address()) { translate_model(child, original, context, host); }
-            else { host.clear_payload(payloads, index); }
-        }
-        index += 1u64;
-    }
+    if (work.data != address()) { free_bytes(work.data); }
 }
 
 bool public_type_name<const N:u32>(PublicParameter parameter,array<u8,N> pattern) on cpu {
@@ -398,15 +371,27 @@ extern "C" void project_public_contract(address roots,u64 parameters,u64 count,a
 
 extern "C" void normalize_residency_value(address normal,address residency,ResidencyNormalizationHost host) on cpu
     requires nonzero(host.origins) {
-    let tag = unsafe_position<u32>(residency);
-    let base = address_bits(residency);
-    if (tag == 1) {
-        host.origins(normal,unsafe_address(base+8u64));
-    } else if (tag == 2) {
-        normalize_condition_slot(normal,unsafe_position<address>(unsafe_address(base+8u64)));
-        normalize_residency_value(normal,unsafe_position<address>(unsafe_address(base+16u64)),host);
-        normalize_residency_value(normal,unsafe_position<address>(unsafe_address(base+24u64)),host);
+    let first_tag = unsafe_position<u32>(residency);
+    if (first_tag != 2) {
+        if (first_tag == 1) { host.origins(normal, unsafe_address(address_bits(residency) + 8u64)); }
+        return;
     }
+    Rows work = empty_rows();
+    push_address(work, residency);
+    while (work.count != 0u64) {
+        work.count -= 1u64;
+        address cur = unsafe_position<address>(unsafe_address(address_bits(work.data) + work.count * size_of<address>()));
+        let tag = unsafe_position<u32>(cur);
+        let base = address_bits(cur);
+        if (tag == 1) {
+            host.origins(normal, unsafe_address(base + 8u64));
+        } else if (tag == 2) {
+            normalize_condition_slot(normal, unsafe_position<address>(unsafe_address(base + 8u64)));
+            push_address(work, unsafe_position<address>(unsafe_address(base + 24u64)));
+            push_address(work, unsafe_position<address>(unsafe_address(base + 16u64)));
+        }
+    }
+    if (work.data != address()) { free_bytes(work.data); }
 }
 
 extern "C" void normalize_residency_arguments(address normal,address cursor,
@@ -447,13 +432,15 @@ extern "C" void normalize_residency_calls(address normal,address calls,u64 count
     }
 }
 
-extern "C" CleanupInput prepare_cleanup_input(address context,u32 dataset,u32 owns,usize count,
-    cfn<void,address,usize> emit_register) on cpu requires nonzero(emit_register)
+extern "C" CleanupInput prepare_cleanup_input(address context,u32 dataset,u32 owns,
+    address components,usize stride,usize scalar_offset,usize count,address out_regs,
+    cfn<usize,address,u8> emit_register) on cpu requires nonzero(emit_register)
 {
     if (dataset != 0) { return CleanupInput::Dataset; }
     usize component = 0u64;
     while (component < count) {
-        emit_register(context,component);
+        u8 scalar = unsafe_position<u8>(unsafe_address(address_bits(components) + component * stride + scalar_offset));
+        write_register(out_regs, component, emit_register(context, scalar));
         component += 1u64;
     }
     return owns != 0 ? CleanupInput::Owned : CleanupInput::Value;

@@ -170,15 +170,14 @@ TaskReturnMembership task_return_membership(RangeRecords ranges,u64 value) on cp
 }
 
 void emit_task_return_cases(address groups,usize stride,usize index,RangeRecords values,address context,
-    cfn<void,address,usize> begin,cfn<void,address,usize,u32> restrict,cfn<void,address> publish) on cpu
-    requires nonzero(begin) requires nonzero(restrict) requires nonzero(publish) {
+    cfn<void,address,TaskReturnAction,usize,u32> apply) on cpu requires nonzero(apply) {
     usize interval=0u64;
     while(interval<values.count) {
         let range=proof_range_record(values.records,interval);
         u64 value=range.lower;
         let end=range.upper+1u64;
         while(value<end) {
-            begin(context,index);
+            apply(context,TaskReturnAction::Begin,index,0);
             u64 next=end;
             FactCursor controls=ordered_tree_cursor(groups,stride);
             address entry=ordered_tree_step(groups,stride,address_of(controls),0);
@@ -187,11 +186,11 @@ void emit_task_return_cases(address groups,usize stride,usize index,RangeRecords
                 if(group.selected!=0) {
                     let member=task_return_membership(group.values,value);
                     next=min(next,member.next);
-                    restrict(context,group.control,member.present);
+                    apply(context,TaskReturnAction::Restrict,group.control,member.present);
                 }
                 entry=ordered_tree_step(groups,stride,address_of(controls),0);
             }
-            publish(context);
+            apply(context,TaskReturnAction::Publish,0u64,0);
             value=next;
         }
         interval+=1u64;
@@ -233,11 +232,8 @@ TaskReturnSource task_return_source_at(address sources, usize index) on cpu {
 }
 
 extern "C" u32 select_task_return_groups(address sources, usize count, address context, usize origin,
-    cfn<void, address, usize> begin,
-    cfn<void, address, usize, u32> restrict,
-    cfn<void, address> publish, NativeEmitter code) on cpu
-    requires nonzero(code.reg) requires nonzero(code.emit)
-    requires nonzero(begin) requires nonzero(restrict) requires nonzero(publish) {
+    cfn<void, address, TaskReturnAction, usize, u32> apply, NativeEmitter code) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(apply) {
     OrderedTree groups = OrderedTree(address(), 0u64, 0u64, 0u64);
     let owner = address_of(groups);
     let stride = size_of<TaskReturnGroupCell>();
@@ -283,36 +279,40 @@ extern "C" u32 select_task_return_groups(address sources, usize count, address c
     }
     index = 0u64;
     while (index < count) {
-        emit_task_return_cases(owner, stride, index, task_return_source_at(sources, index).ranges, context,
-            begin, restrict, publish);
+        emit_task_return_cases(owner, stride, index, task_return_source_at(sources, index).ranges, context, apply);
         index += 1u64;
     }
     fact_tree_clear(owner);
     return 1;
 }
 
-extern "C" void replay_nested_task(address output,address context,
-    cfn<TaskCompletionParent,address> parent_of,
-    cfn<void,address,address> root,
-    cfn<void,address,TaskCompletionParent> project) on cpu
-    requires nonzero(parent_of) requires nonzero(root) requires nonzero(project) {
+extern "C" TaskCompletionChain collect_nested_task(address output,
+    cfn<TaskCompletionParent,address> parent_of) on cpu requires nonzero(parent_of) {
     TraversalStack chain=TraversalStack(address(),0u64,0u64);
     let stride=size_of<TaskCompletionParent>();
     address current=output;
     TaskCompletionParent parent=parent_of(current);
     while(parent.output!=address()) {
         if(chain.length==chain.capacity) { grow_traversal_stack(chain,stride); }
-        let slot=unsafe_address(address_bits(chain.records)+chain.length*stride);
-        unsafe_position<TaskCompletionParent>(slot)=parent;
+        unsafe_position<TaskCompletionParent>(unsafe_address(address_bits(chain.records)+chain.length*stride))=parent;
         chain.length+=1u64;
         current=parent.output;
         parent=parent_of(current);
     }
-    root(context,current);
-    while(chain.length!=0u64) {
-        chain.length-=1u64;
-        let slot=unsafe_address(address_bits(chain.records)+chain.length*stride);
-        project(context,unsafe_position<TaskCompletionParent>(slot));
+    usize left=0u64;
+    usize right=chain.length;
+    while(left+1u64<right) {
+        right-=1u64;
+        address a=unsafe_address(address_bits(chain.records)+left*stride);
+        address b=unsafe_address(address_bits(chain.records)+right*stride);
+        TaskCompletionParent tmp=unsafe_position<TaskCompletionParent>(a);
+        unsafe_position<TaskCompletionParent>(a)=unsafe_position<TaskCompletionParent>(b);
+        unsafe_position<TaskCompletionParent>(b)=tmp;
+        left+=1u64;
     }
-    traversal_stack_drop(chain);
+    return TaskCompletionChain(current,chain.records,chain.length);
+}
+
+extern "C" void drop_nested_task(address parents) on cpu {
+    if(parents!=address()) { free_bytes(parents); }
 }

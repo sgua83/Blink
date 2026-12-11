@@ -9,17 +9,14 @@ struct TaskReturnSource {
     RangeRecords ranges;
     u32 active;
 };
+enum TaskReturnAction:u32 { Begin=0; Restrict=1; Publish=2; };
 extern "C" u32 select_task_return_groups(address sources, usize count, address context, usize origin,
-    cfn<void, address, usize> begin,
-    cfn<void, address, usize, u32> restrict,
-    cfn<void, address> publish, NativeEmitter code) on cpu
-    requires nonzero(code.reg) requires nonzero(code.emit)
-    requires nonzero(begin) requires nonzero(restrict) requires nonzero(publish);
+    cfn<void, address, TaskReturnAction, usize, u32> apply, NativeEmitter code) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(apply);
 
 struct TaskCompletionParent { address output; usize component; };
+struct TaskCompletionChain { address root; address parents; usize count; };
 // Every output and its source are borrowed until this synchronous replay returns.
-extern "C" void replay_nested_task(address output,address context,
-    cfn<TaskCompletionParent,address> parent_of,
-    cfn<void,address,address> root,
-    cfn<void,address,TaskCompletionParent> project) on cpu
-    requires nonzero(parent_of) requires nonzero(root) requires nonzero(project);
+extern "C" TaskCompletionChain collect_nested_task(address output,
+    cfn<TaskCompletionParent,address> parent_of) on cpu requires nonzero(parent_of);
+extern "C" void drop_nested_task(address parents) on cpu;

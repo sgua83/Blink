@@ -8,58 +8,42 @@ import codec.type_layout;
 enum NativeModelKind:u32 { Unit=0; Value=1; Dataset=2; Owned=3; };
 enum ModelRebind:u32 { Projected=0; Moved=1; Storage=2; };
 
-struct ModelLayout {
-    usize owner_value; usize owner_payloads; usize owner_place;
-    usize data_root; usize data_length; usize data_place; usize data_initialization;
-    usize data_residency; usize data_prefixes; usize data_count; usize data_elements;
-    usize value_type; usize value_registers;
-    usize count_bytes; usize component_stride; usize component_scalar; usize component_word;
+struct ComponentLayout { usize stride; usize scalar; usize word; };
+
+struct ModelNode {
+    NativeModelKind kind;
+    u32 reserved;
+    address ty;
+    address regs;
+    address payloads;
+    usize payload_count;
 };
 
-struct RebindHost {
-    ModelLayout layout;
-    FieldHost fields;
-    cfn<address,address,address> payloads;
-    cfn<address,address,address> components;
-    cfn<address,address> registers;
-    cfn<void,address,address> take_registers;
-    cfn<void,address,address,usize> set_registers;
-    cfn<void,address> clear_place;
-    cfn<void,address> clear_initialization;
-    cfn<void,address,usize> move_root;
-    cfn<void,address> capture_root;
-    cfn<void,address,address> capture_length;
+enum RebindAction:u32 {
+    SetValueRegs=0; ClearOwnerPlace=1; SetDatasetLength=2; MoveDatasetRoot=3;
+    ClearDatasetPlace=4; ClearDatasetInit=5; SetDatasetRoot=6;
+    CaptureDatasetRoot=7; CaptureDatasetLength=8;
 };
 
-extern "C" void rebind_model(address value, address registers, ModelRebind mode, RebindHost host) on cpu
-    requires nonzero(host.payloads)
-    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child) requires nonzero(host.fields.part)
-    requires nonzero(host.components) requires nonzero(host.registers)
-    requires nonzero(host.take_registers) requires nonzero(host.set_registers)
-    requires nonzero(host.clear_place) requires nonzero(host.clear_initialization)
-    requires nonzero(host.move_root) requires nonzero(host.capture_root) requires nonzero(host.capture_length);
+extern "C" void rebind_model(address value, address registers, usize register_count, ModelRebind mode,
+    ComponentLayout layout, FieldHost fields,
+    cfn<ModelNode,address> inspect,
+    cfn<address,address,address> components,
+    cfn<void,RebindAction,address,usize,usize> apply) on cpu
+    requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part)
+    requires nonzero(inspect) requires nonzero(components) requires nonzero(apply);
 
 struct Translation { address bindings; u32 stored; u32 element_residency; };
 
-struct TranslateHost {
-    ModelLayout layout;
-    cfn<address,address,address> payloads;
-    cfn<void,address,usize> clear_payload;
-    cfn<void,address,address,address> bind_value;
-    cfn<void,address> capture_root;
-    cfn<void,address,address> capture_length;
-    cfn<void,address,address,address> residency;
-    cfn<void,address,address,address> element_residency;
-    cfn<void,address,address,address> prefixes;
-    cfn<void,address,address,Translation> elements;
+enum TranslateAction:u32 {
+    BindValue=0; BindDataset=1; Residency=2; ElementResidency=3;
+    Prefixes=4; CopyCount=5; Elements=6; ClearPayload=7;
 };
 
-extern "C" void translate_model(address value, address model, Translation context, TranslateHost host) on cpu
-    requires nonzero(host.payloads) requires nonzero(host.clear_payload)
-    requires nonzero(host.bind_value)
-    requires nonzero(host.capture_root) requires nonzero(host.capture_length)
-    requires nonzero(host.residency) requires nonzero(host.element_residency)
-    requires nonzero(host.prefixes) requires nonzero(host.elements);
+extern "C" void translate_model(address value, address model, Translation context,
+    cfn<ModelNode,address> inspect,
+    cfn<void,TranslateAction,address,address,Translation> apply) on cpu
+    requires nonzero(inspect) requires nonzero(apply);
 
 enum PublicProjectionPhase:u32 { Describe=0; Normalize=1; };
 struct PublicContractModel {
@@ -143,5 +127,6 @@ extern "C" void normalize_residency_calls(address normal,address calls,u64 count
     requires nonzero(host.arguments) requires nonzero(host.bindings);
 
 enum CleanupInput:u32 {Dataset=0; Owned=1; Value=2;};
-extern "C" CleanupInput prepare_cleanup_input(address context,u32 dataset,u32 owns,usize count,
-    cfn<void,address,usize> emit_register) on cpu requires nonzero(emit_register);
+extern "C" CleanupInput prepare_cleanup_input(address context,u32 dataset,u32 owns,
+    address components,usize stride,usize scalar_offset,usize count,address out_regs,
+    cfn<usize,address,u8> emit_register) on cpu requires nonzero(emit_register);
