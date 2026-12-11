@@ -346,7 +346,7 @@ extern "C" void call_emit_b(address context, address clause) on cpu {
     unsafe_position<CallClauseContext>(context).emitted = ctx.emitted + 1u64;
 }
 
-extern "C" void project_call_clauses(
+void project_call_clauses_inner(
     address scope,
     address roots,
     usize root_count,
@@ -375,6 +375,177 @@ extern "C" void project_call_clauses(
     } else {
         project_call_graph(span, address_of(ctx), shared, host);
     }
+}
+
+extern "C" void project_call_clauses(
+    address scope,
+    address roots,
+    usize root_count,
+    u32 shared,
+    CallLookupState state,
+    address cache,
+    u32 numeric_mode,
+    address numeric_other,
+    address out_clauses
+) on cpu requires nonzero(state.lookup) {
+    project_call_clauses_inner(
+        scope, roots, root_count, shared, state, cache,
+        numeric_mode, numeric_other, 0, address(), out_clauses
+    );
+}
+
+struct PublicGuardEntry {
+    address payload;
+    OrderedTree facts;
+    address projected;
+    u32 has_possible;
+    u32 possible;
+    u32 has_facts;
+    u32 pad;
+};
+
+struct PublicGuardTable {
+    HashTable index;
+    TraversalStack entries;
+};
+
+extern "C" address create_public_guard_table() on cpu {
+    address table = alloc_bytes(size_of<PublicGuardTable>());
+    unsafe_position<PublicGuardTable>(table) = PublicGuardTable(
+        HashTable(address(), 0u64, 0u64),
+        TraversalStack(address(), 0u64, 0u64)
+    );
+    return table;
+}
+
+extern "C" void drop_public_guard_table(address table_ptr) on cpu {
+    if (table_ptr == address()) { return; }
+    PublicGuardTable table = unsafe_position<PublicGuardTable>(table_ptr);
+    usize i = 0u64;
+    while (i < table.entries.length) {
+        address ep = stack_slot(table.entries.records, i, size_of<PublicGuardEntry>());
+        PublicGuardEntry entry = unsafe_position<PublicGuardEntry>(ep);
+        if (entry.has_facts != 0) {
+            OrderedTree f = entry.facts;
+            fact_tree_clear(address_of(f));
+        }
+        if (entry.projected != address()) { clause_release(entry.projected); }
+        clause_release_identity(entry.payload);
+        i += 1u64;
+    }
+    traversal_stack_drop(table.entries);
+    hash_table_drop(address_of(table.index));
+    free_bytes(table_ptr);
+}
+
+u64 public_guard_slot(address table_ptr, address payload) on cpu {
+    u64 key = address_bits(payload);
+    PublicGuardTable table = unsafe_position<PublicGuardTable>(table_ptr);
+    u64 slot_1 = hash_table_find(address_of(table.index), key);
+    if (slot_1 == 0u64) {
+        clause_retain_identity(payload);
+        address ep = traversal_append(table.entries, size_of<PublicGuardEntry>());
+        unsafe_position<PublicGuardEntry>(ep) = PublicGuardEntry(
+            payload, OrderedTree(address(), 0u64, 0u64, 0u64), address(), 0, 0, 0, 0
+        );
+        slot_1 = table.entries.length;
+        hash_table_bind(address_of(table.index), key, slot_1);
+        unsafe_position<PublicGuardTable>(table_ptr) = table;
+    }
+    return slot_1;
+}
+
+address public_guard_at(address table_ptr, u64 slot_1) on cpu {
+    return stack_slot(
+        unsafe_position<PublicGuardTable>(table_ptr).entries.records,
+        slot_1 - 1u64,
+        size_of<PublicGuardEntry>()
+    );
+}
+
+u32 compute_guard_facts(address cache, address source_slot, address out_facts) on cpu {
+    OrderedTree empty = OrderedTree(address(), 0u64, 0u64, 0u64);
+    RequiredResult req = RequiredResult(empty, empty);
+    if (clause_required_result(cache, source_slot, address_of(empty), address_of(req)) != RequiredAnswer::Possible) {
+        return 0;
+    }
+    fact_tree_clear(address_of(req.roots));
+    unsafe_position<OrderedTree>(out_facts) = req.facts;
+    return 1;
+}
+
+extern "C" u32 public_guard_possible(address table_ptr, address source_slot, address cache) on cpu {
+    address payload = unsafe_position<address>(source_slot);
+    StoredClauseKind kind = unsafe_position<StoredClause>(payload).kind;
+    if (kind == StoredClauseKind::Impossible) { return 0; }
+    if (kind == StoredClauseKind::Facts) { return 1; }
+    if (table_ptr == address()) {
+        OrderedTree empty = OrderedTree(address(), 0u64, 0u64, 0u64);
+        return u32(clause_required_result(cache, source_slot, address_of(empty), address()) == RequiredAnswer::Possible);
+    }
+    u64 slot_1 = public_guard_slot(table_ptr, payload);
+    address ep = public_guard_at(table_ptr, slot_1);
+    PublicGuardEntry entry = unsafe_position<PublicGuardEntry>(ep);
+    if (entry.has_possible != 0) { return entry.possible; }
+    OrderedTree computed = OrderedTree(address(), 0u64, 0u64, 0u64);
+    u32 possible = compute_guard_facts(cache, source_slot, address_of(computed));
+    ep = public_guard_at(table_ptr, slot_1);
+    entry = unsafe_position<PublicGuardEntry>(ep);
+    if (possible != 0) {
+        entry.facts = computed;
+        entry.has_facts = 1;
+    }
+    entry.possible = possible;
+    entry.has_possible = 1;
+    unsafe_position<PublicGuardEntry>(ep) = entry;
+    return possible;
+}
+
+extern "C" address public_guard_project(
+    address table_ptr, address source_slot, CallLookupState state, address cache
+) on cpu requires nonzero(state.lookup) {
+    address root_ref = source_slot;
+    address projected = address();
+    if (table_ptr == address()) {
+        project_call_clauses_inner(
+            address(), address_of(root_ref), 1u64, 1, state, cache,
+            1, source_slot, 0, address(), address_of(projected)
+        );
+        return projected;
+    }
+    address payload = unsafe_position<address>(source_slot);
+    u64 slot_1 = public_guard_slot(table_ptr, payload);
+    address ep = public_guard_at(table_ptr, slot_1);
+    PublicGuardEntry entry = unsafe_position<PublicGuardEntry>(ep);
+    if (entry.projected != address()) {
+        clause_retain(entry.projected);
+        return entry.projected;
+    }
+    u32 pre_mode = 0;
+    address pre_facts = address();
+    OrderedTree local_facts = OrderedTree(address(), 0u64, 0u64, 0u64);
+    bool had_facts = entry.has_facts != 0;
+    if (entry.has_possible != 0 && entry.possible == 0) {
+        pre_mode = 2;
+    } else if (had_facts) {
+        local_facts = entry.facts;
+        entry.facts = OrderedTree(address(), 0u64, 0u64, 0u64);
+        entry.has_facts = 0;
+        unsafe_position<PublicGuardEntry>(ep) = entry;
+        pre_mode = 1;
+        pre_facts = address_of(local_facts);
+    }
+    project_call_clauses_inner(
+        address(), address_of(root_ref), 1u64, 1, state, cache,
+        1, source_slot, pre_mode, pre_facts, address_of(projected)
+    );
+    if (had_facts) { fact_tree_clear(address_of(local_facts)); }
+    ep = public_guard_at(table_ptr, slot_1);
+    entry = unsafe_position<PublicGuardEntry>(ep);
+    clause_retain(projected);
+    entry.projected = projected;
+    unsafe_position<PublicGuardEntry>(ep) = entry;
+    return projected;
 }
 
 void project_proof_conditions(
@@ -409,7 +580,7 @@ void project_proof_conditions(
         }
         comp += 1u64;
     }
-    project_call_clauses(address(), roots, total_roots, 1, state, cache, 0, address(), 0, address(), outs);
+    project_call_clauses_inner(address(), roots, total_roots, 1, state, cache, 0, address(), 0, address(), outs);
     at = 0u64;
     comp = 0u64;
     while (comp < cond_w) {

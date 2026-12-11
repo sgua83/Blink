@@ -612,7 +612,7 @@ extern "C" KnownProofValue proof_known_boolean(address condition,
     return proof_known_value(u32(BuiltinScalar::Bool), address(), 0u64, condition, possible);
 }
 
-extern "C" void proof_merge_inherited_slot(address exact, address output, usize component) on cpu {
+void merge_inherited_slot(address exact, address output, usize component) on cpu {
     BitRange full = BitRange(0u64, 18446744073709551615u64);
     address full_addr = unsafe_address(address_bits(address_of(full)));
     ProofRecordColumns ec = proof_record_columns(exact);
@@ -636,6 +636,158 @@ extern "C" void proof_merge_inherited_slot(address exact, address output, usize 
         }
         domain_tree_append(domain_row_at(exact, 0u64), out_dom);
     }
+}
+
+void drop_proof_record(address proof, ProofStorageRows host) on cpu
+    requires nonzero(host.views.stride) requires nonzero(host.views.empty) requires nonzero(host.views.drop)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop) {
+    ProofRecordColumns cols = proof_record_columns(proof);
+    origin_rows_clear(cols.origins);
+    condition_slots_clear(cols.conditions);
+    proof_range_column_clear(cols.ranges);
+    proof_column_clear(cols.nonzero, ProofColumnKind::Nonzero);
+    proof_column_clear(cols.domains, ProofColumnKind::Domains);
+    proof_owned_column_clear(cols.views, host.views);
+    proof_owned_column_clear(cols.addresses, host.addresses);
+}
+
+extern "C" void proof_apply_inherited_origins(address output, ValueProofSource left, ValueProofSource right,
+    usize count, address origins, ProofStorageRows host) on cpu
+    requires nonzero(host.views.stride) requires nonzero(host.views.copy)
+    requires nonzero(host.views.empty) requires nonzero(host.views.drop)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.copy)
+    requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop) {
+    usize component = 0u64;
+    while (component < count) {
+        u8 orig = unsafe_position<u8>(slot_ptr(origins, component, size_of<u8>()));
+        if (orig == u8(1) || orig == u8(2)) {
+            ValueProofSource src = orig == u8(1) ? left : right;
+            if (src.registers_count != 0u64) {
+                usize src_idx = component % src.registers_count;
+                ProofRecord exact;
+                address exact_addr = unsafe_address(address_bits(address_of(exact)));
+                capture_value_proof(
+                    ValueProofCapture(src, exact_addr, address_of(src_idx), 1u64, 0u64),
+                    ValueCaptureKind::Projected, 0, host
+                );
+                merge_inherited_slot(exact_addr, output, component);
+                impl_move_proof_fields(output, exact_addr, address_of(component), 1u64, count, 0, host);
+                drop_proof_record(exact_addr, host);
+            }
+        }
+        component += 1u64;
+    }
+}
+
+bool application_sources_alias(address left, usize left_count, address right, usize right_count) on cpu {
+    usize i = 0u64;
+    while (i < left_count) {
+        address lhs = slot_ptr(left, i, size_of<IdentityKey>());
+        usize j = 0u64;
+        while (j < right_count) {
+            if (order_identity(lhs, slot_ptr(right, j, size_of<IdentityKey>())) == 0) { return true; }
+            j += 1u64;
+        }
+        i += 1u64;
+    }
+    return false;
+}
+
+bool application_word_in(address changed, usize changed_count, u32 word) on cpu {
+    usize i = 0u64;
+    while (i < changed_count) {
+        if (unsafe_position<u32>(slot_ptr(changed, i, size_of<u32>())) == word) { return true; }
+        i += 1u64;
+    }
+    return false;
+}
+
+extern "C" void proof_forget_application_writes(address sources, usize source_count,
+    address changed, usize changed_count, address targets, usize target_count,
+    ProofStorageRows host) on cpu
+    requires nonzero(host.views.stride) requires nonzero(host.views.empty) requires nonzero(host.views.drop)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop) {
+    if (source_count == 0u64 || changed_count == 0u64 || target_count == 0u64) { return; }
+    TraversalStack components = TraversalStack(address(), 0u64, 0u64);
+    usize t = 0u64;
+    while (t < target_count) {
+        ApplicationWriteTarget target = unsafe_position<ApplicationWriteTarget>(
+            slot_ptr(targets, t, size_of<ApplicationWriteTarget>())
+        );
+        if (application_sources_alias(target.sources, target.source_count, sources, source_count)) {
+            components.length = 0u64;
+            usize c = 0u64;
+            while (c < target.word_count) {
+                u32 word = unsafe_position<u32>(slot_ptr(target.words, c, size_of<u32>()));
+                if (application_word_in(changed, changed_count, word)) {
+                    unsafe_position<usize>(traversal_append(components, size_of<usize>())) = c;
+                }
+                c += 1u64;
+            }
+            if (components.length != 0u64) {
+                impl_forget_proof_fields(target.proof, components.records, components.length, target.width, host);
+                unsafe_position<u8>(target.uniform) = u8(0);
+            }
+        }
+        t += 1u64;
+    }
+    traversal_stack_drop(components);
+}
+
+ProofConditionCases constant_condition_cases(bool truth) on cpu {
+    OrderedTree empty = OrderedTree(address(), 0u64, 0u64, 0u64);
+    address ok = clause_facts(address_of(empty));
+    address imp = clause_impossible();
+    return truth ? ProofConditionCases(imp, ok) : ProofConditionCases(ok, imp);
+}
+
+ProofConditionCases logical_condition_cases(ProofConditionCases left, ProofConditionCases right, u32 any) on cpu {
+    if (any != 0) {
+        return ProofConditionCases(combine_clause_both(left.no, right.no), combine_clause_either(left.yes, right.yes));
+    }
+    return ProofConditionCases(combine_clause_either(left.no, right.no), combine_clause_both(left.yes, right.yes));
+}
+
+extern "C" ProofConditionCases proof_condition_logical(address left, address right, u32 any) on cpu {
+    return logical_condition_cases(
+        unsafe_position<ProofConditionCases>(left),
+        unsafe_position<ProofConditionCases>(right),
+        any
+    );
+}
+
+extern "C" ProofConditionCases proof_nonzero_value_condition(ValueProofSource value, u32 is_numeric_or_cfn) on cpu {
+    if (proof_is_nonzero(value, is_numeric_or_cfn)) { return constant_condition_cases(true); }
+    usize i = 0u64;
+    while (i < value.registers_count) {
+        u8 sc = scalar_u8_at(value, i);
+        u64 zero = inspect_fact_scalar(address_of(sc)).bias;
+        ProofRangeStorage r = empty_range_storage();
+        address r_addr = unsafe_address(address_bits(address_of(r)));
+        proof_value_component_ranges(value, i, false, r_addr);
+        ProofRangeSpan sp = proof_range_span(r_addr);
+        bool is_zero = sp.count == 1u64;
+        if (is_zero) {
+            BitRange item = proof_range_record(sp.rows, 0u64);
+            is_zero = item.lower == zero && item.upper == zero;
+        }
+        proof_range_drop(r_addr);
+        if (is_zero) { return constant_condition_cases(false); }
+        i += 1u64;
+    }
+    ProofConditionCases acc = constant_condition_cases(true);
+    i = 0u64;
+    while (i < value.registers_count) {
+        ProjectionCases comp = capture_value_cases(value, i);
+        ProofConditionCases next = logical_condition_cases(acc, ProofConditionCases(comp.no, comp.yes), 0);
+        clause_release(acc.no);
+        clause_release(acc.yes);
+        clause_release(comp.no);
+        clause_release(comp.yes);
+        acc = next;
+        i += 1u64;
+    }
+    return acc;
 }
 
 extern "C" void proof_bind_output(address source_proof, u32 has_value, ValueProofSource value,

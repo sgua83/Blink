@@ -274,6 +274,53 @@ extern "C" void rename_condition_slots(address output,address original,address b
     finish_output_renaming(renaming);
 }
 
+extern "C" void rebind_join_conditions(address alias_slot,address slot_ptrs,usize slot_count,address bindings) on cpu {
+    if(unsafe_position<OrderedTree>(bindings).count==0u64){return;}
+    OutputRenaming renaming=begin_output_renaming();
+    address orig_alias=unsafe_position<address>(alias_slot);
+    address bound_alias=rename_graph_root(orig_alias,bindings,renaming);
+    // Keep original slot owners alive until the shared memo finishes.
+    TraversalStack renamed=TraversalStack(address(),0u64,0u64);
+    usize s=0u64;
+    while(s<slot_count){
+        address owner=unsafe_position<address>(unsafe_address(address_bits(slot_ptrs)+s*size_of<address>()));
+        usize width=unsafe_position<OrderedTree>(owner).count;
+        usize c=0u64;
+        while(c<width){
+            address payload=unsafe_position<address>(condition_slot_at(owner,c));
+            if(payload!=address()){
+                ProofConditionCases cases=borrowed_condition_cases(payload);
+                address next_cond=rename_output_pair(renaming,cases.no,cases.yes,bindings);
+                unsafe_position<address>(traversal_append(renamed,size_of<address>()))=next_cond;
+            }
+            c+=1u64;
+        }
+        s+=1u64;
+    }
+    finish_output_renaming(renaming);
+    address combined=combine_clause_both(orig_alias,bound_alias);
+    clause_release(orig_alias);
+    clause_release(bound_alias);
+    unsafe_position<address>(alias_slot)=combined;
+    usize out_i=0u64;
+    s=0u64;
+    while(s<slot_count){
+        address owner=unsafe_position<address>(unsafe_address(address_bits(slot_ptrs)+s*size_of<address>()));
+        usize width=unsafe_position<OrderedTree>(owner).count;
+        usize c=0u64;
+        while(c<width){
+            if(unsafe_position<address>(condition_slot_at(owner,c))!=address()){
+                address next_cond=unsafe_position<address>(stack_slot(renamed.records,out_i,size_of<address>()));
+                condition_slots_set(owner,c,next_cond);
+                out_i+=1u64;
+            }
+            c+=1u64;
+        }
+        s+=1u64;
+    }
+    traversal_stack_drop(renamed);
+}
+
 address share_condition_cases(ProofConditionCases cases) on cpu {
     clause_retain(cases.no);
     clause_retain(cases.yes);

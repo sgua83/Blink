@@ -41,6 +41,16 @@ impl ProofScalarRows {
     }
 }
 #[repr(C)]
+struct ApplicationWriteTarget {
+    sources: *const ValueIdentity,
+    source_count: usize,
+    words: *const u32,
+    word_count: usize,
+    width: usize,
+    proof: *mut Proof,
+    uniform: *mut u8,
+}
+#[repr(C)]
 struct BranchTarget {
     proof: *mut Proof,
     scalars: *const Scalar,
@@ -77,7 +87,7 @@ unsafe extern "C" {
     fn b_proof_written_integer_bits(proof: *const Proof, component: usize, scalar: u32, mask: u64, kept: u64, ordered: u64, output: *mut Proof);
     #[link_name = "bootstrap.proof_arithmetic::proof_float_arithmetic"]
     fn b_proof_float_arithmetic(
-        op_code: u32, scalar: u32, count: usize, left: ValueProofSource, right: ValueProofSource,
+        op_ptr: *const u8, op_len: usize, scalar: u32, count: usize, left: ValueProofSource, right: ValueProofSource,
         below_ctx: *const std::ffi::c_void,
         below_fn: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void, *const std::ffi::c_void, *const std::ffi::c_void) -> bool,
         output: *mut Proof,
@@ -85,7 +95,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.proof_integer_ops::proof_same_component"]
     fn b_proof_same_component(left: ValueProofSource, left_index: usize, right: ValueProofSource, right_index: usize) -> bool;
     #[link_name = "bootstrap.proof_integer_ops::proof_integer_arithmetic"]
-    fn b_proof_integer_arithmetic(op_code: u32, op_ptr: *const u8, op_len: usize, left: ValueProofSource, right: ValueProofSource, count: usize, origins_out: *mut u8, output: *mut Proof);
+    fn b_proof_integer_arithmetic(op_ptr: *const u8, op_len: usize, left: ValueProofSource, right: ValueProofSource, count: usize, origins_out: *mut u8, output: *mut Proof);
     #[link_name = "bootstrap.proof_integer_ops::proof_tile_sum"]
     fn b_proof_tile_sum(input: *const Proof, length_proof: *const Proof, scalar_fields: *const Scalar, scalar_stride: usize, width: usize, nonzero_ctx: *const std::ffi::c_void, nonzero_fn: unsafe extern "C" fn(*const std::ffi::c_void, usize, u32) -> TileNonzeroOption, output: *mut Proof);
     #[link_name = "bootstrap.proof_integer_ops::proof_numeric_intervals"]
@@ -126,8 +136,16 @@ unsafe extern "C" {
     fn b_proof_known_component(proof: *const Proof, scalar: u32, component: usize, possible: unsafe extern "C" fn(*const std::ffi::c_void, u32) -> bool) -> KnownProofValue;
     #[link_name = "bootstrap.proof_value_ops::proof_known_boolean"]
     fn b_proof_known_boolean(condition: *const std::ffi::c_void, possible: unsafe extern "C" fn(*const std::ffi::c_void, u32) -> bool) -> KnownProofValue;
-    #[link_name = "bootstrap.proof_value_ops::proof_merge_inherited_slot"]
-    fn b_proof_merge_inherited_slot(exact: *mut Proof, output: *const Proof, component: usize);
+    #[link_name = "bootstrap.proof_value_ops::proof_apply_inherited_origins"]
+    fn b_proof_apply_inherited_origins(output: *mut Proof, left: ValueProofSource, right: ValueProofSource, count: usize, origins: *const u8, host: ProofFieldHost);
+    #[link_name = "bootstrap.proof_value_ops::proof_forget_application_writes"]
+    fn b_proof_forget_application_writes(sources: *const ValueIdentity, source_count: usize, changed: *const u32, changed_count: usize, targets: *const ApplicationWriteTarget, target_count: usize, host: ProofFieldHost);
+    #[link_name = "bootstrap.proof_value_ops::proof_nonzero_value_condition"]
+    fn b_proof_nonzero_value_condition(value: ValueProofSource, is_numeric_or_cfn: u32) -> Condition;
+    #[link_name = "bootstrap.proof_value_ops::proof_condition_logical"]
+    fn b_proof_condition_logical(left: &Condition, right: &Condition, any: u32) -> Condition;
+    #[link_name = "bootstrap.condition_slots::rebind_join_conditions"]
+    fn b_rebind_join_conditions(alias: &mut Clause, slots: *const *mut ConditionSlots, slot_count: usize, bindings: &OutputBindings);
     #[link_name = "bootstrap.proof_value_ops::proof_resource_length_lower"]
     fn b_proof_resource_length_lower(target: &IndexDomain, initial: u32, sources: *const ValueProofSource, source_count: usize) -> u32;
     #[link_name = "bootstrap.proof_value_ops::proof_resource_length_upper"]
@@ -192,8 +210,16 @@ unsafe extern "C" {
     fn b_project_call_clauses(
         scope: *mut std::ffi::c_void, roots: *const &Clause, root_count: usize, shared: u32,
         state: CallLookupState, cache: *mut std::ffi::c_void, numeric_mode: u32, numeric_other: *const Clause,
-        precomputed_mode: u32, precomputed_facts: *const Facts, out_clauses: *mut NonNull<StoredClause>,
+        out_clauses: *mut NonNull<StoredClause>,
     );
+    #[link_name = "bootstrap.call_proof::create_public_guard_table"]
+    fn b_create_public_guard_table() -> NonNull<std::ffi::c_void>;
+    #[link_name = "bootstrap.call_proof::drop_public_guard_table"]
+    fn b_drop_public_guard_table(table: *mut std::ffi::c_void);
+    #[link_name = "bootstrap.call_proof::public_guard_possible"]
+    fn b_public_guard_possible(table: *mut std::ffi::c_void, source: &Clause, cache: *mut std::ffi::c_void) -> u32;
+    #[link_name = "bootstrap.call_proof::public_guard_project"]
+    fn b_public_guard_project(table: *mut std::ffi::c_void, source: &Clause, state: CallLookupState, cache: *mut std::ffi::c_void) -> NonNull<std::ffi::c_void>;
     #[link_name = "bootstrap.call_proof::project_call_proof"]
     fn b_project_call_proof(source: &Proof, components: *const usize, component_count: usize, output: *mut Proof, state: CallLookupState, cache: *mut std::ffi::c_void);
     #[link_name = "bootstrap.call_proof::project_proof_addresses"]
@@ -221,7 +247,7 @@ struct LengthProofPath { facts: *const Facts, roots: *const OutputBindings }
 pub(in crate::check) type IntegerWide = [u64; 2];
 use crate::compiled_facts::conditions as codec;
 pub(super) use codec::{Clause, Condition, RelationPath, SharedCondition};
-use codec::{ClauseIdentity, ClauseNode, StoredClause};
+use codec::{ClauseNode, StoredClause};
 pub(super) use crate::compiled_facts::contract::Normalizer;
 use std::{borrow::Cow, mem::{ManuallyDrop, MaybeUninit, offset_of, size_of}, ptr::{self, NonNull}};
 
@@ -1283,10 +1309,18 @@ unsafe extern "C" {
         query: unsafe extern "C" fn(&Clause) -> u32) -> u32;
 }
 
+struct PublicGuardTable(NonNull<std::ffi::c_void>);
+
+impl Drop for PublicGuardTable {
+    fn drop(&mut self) {
+        unsafe { b_drop_public_guard_table(self.0.as_ptr()) };
+    }
+}
+
 // One stored-output pass has one fixed public binding and owns its guard results.
 pub(super) struct PublicGuards<'a> {
     pub(super) bindings: &'a BTreeMap<ValueIdentity, Proof>,
-    results: Option<std::cell::RefCell<std::collections::HashMap<usize, PublicGuard>>>,
+    results: Option<PublicGuardTable>,
     relation: Option<std::cell::OnceCell<RelationGuards<'static>>>,
 }
 
@@ -1314,7 +1348,7 @@ pub(super) struct RelationGuards<'a> {
 
 fn project_call_clauses<P: CallBindings>(
     scope: Option<&condition_graph::CallProjectionScope>, roots: &[&Clause], bindings: &P, shared: bool,
-    numeric_mode: u32, numeric_other: *const Clause, precomputed_mode: u32, precomputed_facts: *const Facts,
+    numeric_mode: u32, numeric_other: *const Clause,
 ) -> Vec<Clause> {
     if roots.is_empty() { return Vec::new(); }
     let mut raw = Vec::<NonNull<StoredClause>>::with_capacity(roots.len());
@@ -1322,7 +1356,7 @@ fn project_call_clauses<P: CallBindings>(
         b_project_call_clauses(
             scope.map_or(ptr::null_mut(), condition_graph::CallProjectionScope::raw),
             roots.as_ptr(), roots.len(), u32::from(shared), lookup_state(bindings), cache,
-            numeric_mode, numeric_other, precomputed_mode, precomputed_facts, raw.as_mut_ptr(),
+            numeric_mode, numeric_other, raw.as_mut_ptr(),
         );
         raw.set_len(roots.len());
     });
@@ -1337,35 +1371,21 @@ impl<'a> RelationGuards<'a> {
     pub(super) fn edge(&self, source: &RelationPath) -> Clause {
         let bindings = self.bindings.as_ref();
         match source {
-            RelationPath::Guard(path) => project_call_clauses(Some(&self.scope), &[path], bindings, true, 1, path, 0, ptr::null()).pop().unwrap(),
-            RelationPath::Cases(value) => project_call_clauses(Some(&self.scope), &[&value.cases[1]], bindings, true, 2, &value.cases[0], 0, ptr::null()).pop().unwrap(),
+            RelationPath::Guard(path) => project_call_clauses(Some(&self.scope), &[path], bindings, true, 1, path).pop().unwrap(),
+            RelationPath::Cases(value) => project_call_clauses(Some(&self.scope), &[&value.cases[1]], bindings, true, 2, &value.cases[0]).pop().unwrap(),
         }
     }
 
     pub(super) fn condition(&self, source: &Condition) -> Condition {
-        let mut cases = project_call_clauses(Some(&self.scope), &source.cases.each_ref(), self.bindings.as_ref(), true, 0, ptr::null(), 0, ptr::null()).into_iter();
+        let mut cases = project_call_clauses(Some(&self.scope), &source.cases.each_ref(), self.bindings.as_ref(), true, 0, ptr::null()).into_iter();
         Condition { cases: [cases.next().unwrap(), cases.next().unwrap()] }
     }
 
     pub(super) fn substitute_condition(&self, source: &Condition) -> Condition {
         let lookup = |id| self.bindings.get(&id);
         let bindings = Substitution(&lookup);
-        let mut cases = project_call_clauses(Some(&self.scope), &source.cases.each_ref(), &bindings, true, 0, ptr::null(), 0, ptr::null()).into_iter();
+        let mut cases = project_call_clauses(Some(&self.scope), &source.cases.each_ref(), &bindings, true, 0, ptr::null()).into_iter();
         Condition { cases: [cases.next().unwrap(), cases.next().unwrap()] }
-    }
-}
-
-struct PublicGuard {
-    // Keep the source address unique for this pass without retaining its condition graph.
-    _source: ClauseIdentity,
-    possible: Option<bool>,
-    facts: Option<Facts>,
-    projected: Option<Clause>,
-}
-
-impl PublicGuard {
-    fn new(source: &Clause) -> Self {
-        Self { _source: source.retain_identity(), possible: None, facts: None, projected: None }
     }
 }
 
@@ -1377,7 +1397,7 @@ impl<'a> PublicGuards<'a> {
     pub(super) fn stored(bindings: &'a BTreeMap<ValueIdentity, Proof>) -> Self {
         Self {
             bindings,
-            results: Some(std::cell::RefCell::new(std::collections::HashMap::new())),
+            results: Some(PublicGuardTable(unsafe { b_create_public_guard_table() })),
             relation: Some(std::cell::OnceCell::new()),
         }
     }
@@ -1388,38 +1408,20 @@ impl<'a> PublicGuards<'a> {
         }))
     }
 
+    fn table(&self) -> *mut std::ffi::c_void {
+        self.results.as_ref().map_or(ptr::null_mut(), |table| table.0.as_ptr())
+    }
+
     pub(super) fn possible(&self, source: &Clause) -> bool {
-        let Some(results) = &self.results else { return source.possible(); };
-        if !matches!(source.view(), ClauseNode::Compound) {
-            return source.possible();
-        }
-        let mut results = results.borrow_mut();
-        let result = results.entry(source.key()).or_insert_with(|| PublicGuard::new(source));
-        if let Some(possible) = result.possible {
-            return possible;
-        }
-        result.facts = source.required();
-        let possible = result.facts.is_some();
-        result.possible = Some(possible);
-        possible
+        condition_graph::with_required_cache(|cache| unsafe {
+            b_public_guard_possible(self.table(), source, cache) != 0
+        })
     }
 
     pub(super) fn project(&self, source: &Clause) -> Clause {
-        let Some(results) = &self.results else { return source.project_guard(self.bindings); };
-        let mut results = results.borrow_mut();
-        let result = results.entry(source.key()).or_insert_with(|| PublicGuard::new(source));
-        if let Some(projected) = &result.projected {
-            return projected.clone();
-        }
-        let (mode, facts_ptr) = match (result.possible, result.facts.as_ref()) {
-            (Some(false), _) => (2u32, ptr::null()),
-            (_, Some(f)) => (1u32, ptr::from_ref(f)),
-            _ => (0u32, ptr::null()),
-        };
-        let projected = project_call_clauses(None, &[source], self.bindings, true, 1, source, mode, facts_ptr).pop().unwrap();
-        result.facts = None;
-        result.projected = Some(projected.clone());
-        projected
+        condition_graph::with_required_cache(|cache| unsafe {
+            Clause::from_raw(b_public_guard_project(self.table(), source, lookup_state(self.bindings), cache))
+        })
     }
 }
 
@@ -1442,7 +1444,7 @@ impl<'a> GuardProjection<'a> {
 }
 impl Clause {
     pub(super) fn project_guard(&self, bindings: &BTreeMap<ValueIdentity, Proof>) -> Self {
-        project_call_clauses(None, &[self], bindings, true, 1, self, 0, ptr::null()).pop().unwrap()
+        project_call_clauses(None, &[self], bindings, true, 1, self).pop().unwrap()
     }
 
     pub(super) fn project_guard_paths<'a>(
@@ -1450,7 +1452,7 @@ impl Clause {
         bindings: &BTreeMap<ValueIdentity, Proof>,
     ) -> Vec<Self> {
         let roots = roots.into_iter().collect::<Vec<_>>();
-        project_call_clauses(None, &roots, bindings, false, 1, ptr::null(), 0, ptr::null())
+        project_call_clauses(None, &roots, bindings, false, 1, ptr::null())
     }
     pub(super) fn values<'a>(values:impl IntoIterator<Item=(Scalar,ValueIdentity,&'a Proof)>)->Self {
         let mut facts=Facts::new();
@@ -1459,7 +1461,7 @@ impl Clause {
     }
     pub(super) fn substitute_values(&self, values: &BTreeMap<ValueIdentity, Proof>) -> Self {
         let lookup = |id| values.get(&id);
-        project_call_clauses(None, &[self], &Substitution(&lookup), true, 1, self, 0, ptr::null()).pop().unwrap()
+        project_call_clauses(None, &[self], &Substitution(&lookup), true, 1, self).pop().unwrap()
     }
 
     pub(super) fn output_bound(&self, bindings: &OutputBindings) -> Self {
@@ -1577,13 +1579,13 @@ impl Condition {
         }).collect();
         self.output_bound(&names)
     }
-    pub(super) fn nonzero_value(value:&Value)->Self {
-        if value.is_nonzero(){return Self::constant(true);}
-        if (0..value.regs.len()).any(|i| {
-            let zero = value.ty.components[i].0.order_bias();
-            value.component_ranges(i).0.as_slice() == [BitRange { lower: zero, upper: zero }]
-        }) { return Self::constant(false); }
-        (0..value.regs.len()).fold(Self::constant(true),|condition,i|condition.logical(Self::component(value,i),false))
+    pub(super) fn nonzero_value(value: &Value) -> Self {
+        unsafe {
+            b_proof_nonzero_value_condition(
+                ValueProofSource::borrow(value),
+                u32::from(value.ty.is_numeric() || value.ty.is_c_function()),
+            )
+        }
     }
     pub(super) fn nonzero_proof(proof:&Proof,component:usize)->Self {
         match proof.known_identity(component){Some(id)=>Self::guard(Clause::facts([Fact::NonZero(id)].into())),None=>Self::default()}
@@ -1649,7 +1651,7 @@ impl Condition {
     }
     pub(super) fn projected_case(&self, truth: bool, bindings: &BTreeMap<ValueIdentity, Proof>) -> Clause {
         let index = usize::from(truth);
-        project_call_clauses(None, &[&self.cases[index]], bindings, true, 2, &self.cases[1 - index], 0, ptr::null()).pop().unwrap()
+        project_call_clauses(None, &[&self.cases[index]], bindings, true, 2, &self.cases[1 - index]).pop().unwrap()
     }
 
     pub(super) fn guaranteed_at_call(&self, bindings: &BTreeMap<ValueIdentity, Proof>) -> Self {
@@ -1670,7 +1672,7 @@ impl Condition {
     }
     pub(super) fn unconstrained(&self)->bool{self.cases.iter().all(|case|matches!(case.view(),ClauseNode::Facts(facts)if facts.is_empty()))}
     pub(super) fn at_call(&self,bindings:&impl CallBindings)->Self{
-        let mut cases=project_call_clauses(None, &self.cases.each_ref(), bindings, true, 0, ptr::null(), 0, ptr::null()).into_iter();
+        let mut cases=project_call_clauses(None, &self.cases.each_ref(), bindings, true, 0, ptr::null()).into_iter();
         Self{cases:[cases.next().unwrap(),cases.next().unwrap()]}
     }
     pub(super) fn output_bound(&self,bindings:&OutputBindings)->Self{
@@ -1697,7 +1699,9 @@ impl Condition {
     pub(super) fn selected(index: ownership::ApplicationIndex, element: usize) -> Self {
         unsafe { b_aggregate_index_condition(ownership::position_index(Some(&index)), element) }
     }
-    pub(super) fn logical(self,other:Self,any:bool)->Self{if any{Self{cases:[Clause::both(&self.cases[0],&other.cases[0]),Clause::either(&self.cases[1],&other.cases[1])]}}else{Self{cases:[Clause::either(&self.cases[0],&other.cases[0]),Clause::both(&self.cases[1],&other.cases[1])]}}}
+    pub(super) fn logical(self, other: Self, any: bool) -> Self {
+        unsafe { b_proof_condition_logical(&self, &other, u32::from(any)) }
+    }
     pub(super) fn boolean_constant(&self) -> Option<bool> {
         match self
             .cases
@@ -1766,43 +1770,31 @@ pub(super) fn math(op: MathOp, args: &[Value]) -> Proof {
 pub(super) fn arithmetic(builder: &Builder<'_>, op: &str, a: &Value, b: &Value) -> Proof {
     let count = a.regs.len().max(b.regs.len());
     let scalar = a.ty.components[0].0;
+    let mut out = MaybeUninit::<Proof>::uninit();
     if scalar.is_float() {
-        let op_code = match op { "+" => 0, "-" => 1, "*" => 2, "/" => 3, _ => 4 };
-        let mut out = std::mem::MaybeUninit::<Proof>::uninit();
         unsafe {
             b_proof_float_arithmetic(
-                op_code, scalar as u32, count,
+                op.as_ptr(), op.len(), scalar as u32, count,
                 ValueProofSource::borrow(a), ValueProofSource::borrow(b),
-                std::ptr::from_ref(builder).cast(), float_arithmetic_origin_below, out.as_mut_ptr(),
+                ptr::from_ref(builder).cast(), float_arithmetic_origin_below, out.as_mut_ptr(),
             );
             return out.assume_init();
         }
     }
-    let op_code = match op {
-        "+" => 0, "-" => 1, "*" => 2, "/" => 3, "%" => 4, "&" => 5, "|" => 6,
-        "^" => 7, "<<" => 8, ">>" => 9, "min" => 10, "max" => 11, _ => 12,
-    };
     let mut origins = vec![0u8; count];
-    let mut out = std::mem::MaybeUninit::<Proof>::uninit();
     let mut proof = unsafe {
         b_proof_integer_arithmetic(
-            op_code, op.as_ptr(), op.len(),
+            op.as_ptr(), op.len(),
             ValueProofSource::borrow(a), ValueProofSource::borrow(b),
             count, origins.as_mut_ptr(), out.as_mut_ptr(),
         );
         out.assume_init()
     };
-    for (component, origin) in origins.into_iter().enumerate() {
-        let inherited = match origin {
-            1 => Some((a, component % a.regs.len())),
-            2 => Some((b, component % b.regs.len())),
-            _ => None,
-        };
-        if let Some((value, source)) = inherited {
-            let mut exact = value.projected_proof(&[source]);
-            unsafe { b_proof_merge_inherited_slot(&mut exact, &proof, component); }
-            proof.assign(&[component], count, exact);
-        }
+    unsafe {
+        b_proof_apply_inherited_origins(
+            &mut proof, ValueProofSource::borrow(a), ValueProofSource::borrow(b),
+            count, origins.as_ptr(), PROOF_FIELD_HOST,
+        );
     }
     proof
 }
@@ -2171,25 +2163,12 @@ impl Builder<'_> {
                 for(&component,&reg)in components.iter().zip(&regs){proof.origins[component].push(ValueIdentity::Register(reg));}
             }
         }
-        for((environment,names),alias)in [&mut self.env,&mut other].into_iter().zip(&names).zip(&mut aliases){
-            let slots=environment.values_mut().filter_map(|binding|match binding{
-                Binding::Value(value)=>Some(&mut value.proof.conditions),
-                binding=>binding.proof_storage().map(|(proof,_,_)|&mut proof.conditions),
-            }).collect::<Vec<_>>();
-            // The original slot owners remain alive for the shared output walk.
-            let cases=slots.iter().flat_map(|slots| slots.iter().flatten())
-                .flat_map(|condition| condition.cases.iter().cloned());
-            let roots=std::iter::once(alias.clone()).chain(cases).collect::<Vec<_>>();
-            let mut bound=bounds::Clause::output_bounds(&roots,names).into_iter();
-            *alias=bounds::Clause::both(alias,&bound.next().unwrap());
-            for slots in slots {
-                for component in 0..slots.len() {
-                    if slots[component].is_some() {
-                        let cases=std::array::from_fn(|_| bound.next().unwrap());
-                        slots.set(component, Some(bounds::Condition { cases }.shared()));
-                    }
-                }
-            }
+        for ((environment, names), alias) in [&mut self.env, &mut other].into_iter().zip(&names).zip(&mut aliases) {
+            let slots: Vec<*mut ConditionSlots> = environment.values_mut().filter_map(|binding| match binding {
+                Binding::Value(value) => Some(&raw mut value.proof.conditions),
+                binding => binding.proof_storage().map(|(proof, _, _)| &raw mut proof.conditions),
+            }).collect();
+            unsafe { b_rebind_join_conditions(alias, slots.as_ptr(), slots.len(), names); }
         }
         if !bounds::Condition::paths(aliases[0].clone(),aliases[1].clone()).unconstrained(){
             self.path=bounds::Clause::both(&self.path,&bounds::Clause::either(&choice.assume(&aliases[0],true),&choice.assume(&aliases[1],false)));
@@ -2354,65 +2333,22 @@ impl Builder<'_> {
     pub(super) async fn update_application_contents(
         &mut self, data: &application::DataReference, changed: &[u32], update: application::ElementUpdate<'_>,
     ) -> Result<()> {
-        use std::ffi::c_void;
-
-        #[derive(Default)]
-        #[repr(C)]
-        struct WriteSpan { items: *const c_void, count: usize }
-
-        impl WriteSpan {
-            fn from_slice<T>(items: &[T]) -> Self {
-                Self { items: items.as_ptr().cast(), count: items.len() }
-            }
-        }
-
-        #[derive(Default)]
-        #[repr(C)]
-        struct WriteSlot { sources: WriteSpan, words: WriteSpan, width: usize, present: u32 }
-
-        struct Scan<'a> {
-            slots: std::collections::btree_map::ValuesMut<'a, String, Binding>,
-            current: Option<(&'a mut Proof, &'a mut bool)>,
-        }
-
-        unsafe extern "C" fn next(context: *mut c_void) -> WriteSlot {
-            let scan = unsafe { &mut *context.cast::<Scan<'_>>() };
-            for binding in scan.slots.by_ref() {
-                let Some((proof, uniform, owner)) = binding.proof_storage_ref() else { continue; };
-                let Place::ApplicationElement { sources, words, .. } = owner.storage() else { continue; };
-                scan.current = Some((proof, uniform));
-                return WriteSlot {
-                    sources: WriteSpan::from_slice(sources), words: WriteSpan::from_slice(words),
-                    width: owner.ty().components.len(), present: 1,
-                };
-            }
-            WriteSlot::default()
-        }
-
-        unsafe extern "C" fn forget(context: *mut c_void, components: *const usize, count: usize, width: usize) {
-            let scan = unsafe { &mut *context.cast::<Scan<'_>>() };
-            let (proof, uniform) = scan.current.take().unwrap();
-            proof.forget_value(unsafe { std::slice::from_raw_parts(components, count) }, width);
-            *uniform = false;
-        }
-
-        unsafe extern "C" {
-            #[link_name = "bootstrap.source_writes_loop::impl_forget_application_writes"]
-            fn forget_application_writes(
-                sources: WriteSpan, changed: WriteSpan, context: *mut c_void,
-                next_slot: unsafe extern "C" fn(*mut c_void) -> WriteSlot,
-                forget_slot: unsafe extern "C" fn(*mut c_void, *const usize, usize, usize),
-            );
-        }
-
         unsafe { self.world.call(self.update_application_elements(
             &data.sources, &view::resource_borrow(&data.data), changed, update,
         )).await }?;
-        let mut scan = Scan { slots: self.env.values_mut(), current: None };
+        let targets: Vec<ApplicationWriteTarget> = self.env.values_mut().filter_map(|binding| {
+            let (proof, uniform, owner) = binding.proof_storage_ref()?;
+            let Place::ApplicationElement { sources, words, .. } = owner.storage() else { return None; };
+            Some(ApplicationWriteTarget {
+                sources: sources.as_ptr(), source_count: sources.len(),
+                words: words.as_ptr(), word_count: words.len(),
+                width: owner.ty().components.len(), proof, uniform: ptr::from_mut(uniform).cast(),
+            })
+        }).collect();
         unsafe {
-            forget_application_writes(
-                WriteSpan::from_slice(&data.sources), WriteSpan::from_slice(changed),
-                std::ptr::from_mut(&mut scan).cast(), next, forget,
+            b_proof_forget_application_writes(
+                data.sources.as_ptr(), data.sources.len(), changed.as_ptr(), changed.len(),
+                targets.as_ptr(), targets.len(), PROOF_FIELD_HOST,
             );
         }
         Ok(())

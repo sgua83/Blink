@@ -4,6 +4,8 @@ import bootstrap.value_proof_capture;
 import bootstrap.prefix_facts_fields;
 import bootstrap.integer_ranges;
 import bootstrap.scalar_fold;
+import bootstrap.proof_columns;
+import bootstrap.condition_slot_fields;
 
 extern "C" bool proof_is_nonzero(ValueProofSource value, u32 is_numeric_or_cfn) on cpu;
 extern "C" bool proof_nonzero_bytes(ValueProofSource value, address offsets, u32 offset, u32 size,
@@ -32,7 +34,28 @@ extern "C" KnownProofValue proof_known_component(address proof, u32 scalar, usiz
     cfn<bool, address, u32> possible) on cpu requires nonzero(possible);
 extern "C" KnownProofValue proof_known_boolean(address condition,
     cfn<bool, address, u32> possible) on cpu requires nonzero(possible);
-extern "C" void proof_merge_inherited_slot(address exact, address output, usize component) on cpu;
+extern "C" void proof_apply_inherited_origins(address output, ValueProofSource left, ValueProofSource right,
+    usize count, address origins, ProofStorageRows host) on cpu
+    requires nonzero(host.views.stride) requires nonzero(host.views.copy)
+    requires nonzero(host.views.empty) requires nonzero(host.views.drop)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.copy)
+    requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop);
+struct ApplicationWriteTarget {
+    address sources;
+    usize source_count;
+    address words;
+    usize word_count;
+    usize width;
+    address proof;
+    address uniform;
+};
+extern "C" void proof_forget_application_writes(address sources, usize source_count,
+    address changed, usize changed_count, address targets, usize target_count,
+    ProofStorageRows host) on cpu
+    requires nonzero(host.views.stride) requires nonzero(host.views.empty) requires nonzero(host.views.drop)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop);
+extern "C" ProofConditionCases proof_nonzero_value_condition(ValueProofSource value, u32 is_numeric_or_cfn) on cpu;
+extern "C" ProofConditionCases proof_condition_logical(address left, address right, u32 any) on cpu;
 extern "C" void proof_bind_output(address source_proof, u32 has_value, ValueProofSource value,
     address bindings, address output_proof) on cpu;
 extern "C" u32 proof_resource_length_lower(address target, u32 initial, address sources, usize source_count) on cpu;

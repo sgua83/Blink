@@ -11,9 +11,14 @@ extern "C" void project_call_clauses(
     address cache,
     u32 numeric_mode,
     address numeric_other,
-    u32 precomputed_mode,
-    address precomputed_facts,
     address out_clauses
+) on cpu requires nonzero(state.lookup);
+
+extern "C" address create_public_guard_table() on cpu;
+extern "C" void drop_public_guard_table(address table_ptr) on cpu;
+extern "C" u32 public_guard_possible(address table_ptr, address source_slot, address cache) on cpu;
+extern "C" address public_guard_project(
+    address table_ptr, address source_slot, CallLookupState state, address cache
 ) on cpu requires nonzero(state.lookup);
 
 extern "C" void project_call_proof(

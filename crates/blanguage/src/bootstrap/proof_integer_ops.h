@@ -17,7 +17,6 @@ extern "C" bool proof_component_nonzero(
 ) on cpu;
 
 extern "C" void proof_integer_arithmetic(
-    u32 op_code,
     address op_ptr,
     usize op_len,
     ValueProofSource left,

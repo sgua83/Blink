@@ -29,8 +29,6 @@ mod slots {
         fn clear(owner: &mut ConditionSlots);
         #[link_name = "bootstrap.clause_storage::condition_slots_copy"]
         fn copy(original: &ConditionSlots, output: &mut ConditionSlots);
-        #[link_name = "bootstrap.clause_storage::condition_slots_set"]
-        fn set(owner: &mut ConditionSlots, index: usize, payload: *mut c_void);
         #[link_name = "bootstrap.condition_slot_fields::condition_slots_rows"]
         fn rows(owner: &ConditionSlots, count: &mut usize) -> *const Option<SharedCondition>;
         #[link_name = "bootstrap.condition_order::equal_condition_slots"]
@@ -47,11 +45,6 @@ mod slots {
             unsafe { push(self, payload) }
         }
 
-        pub(crate) fn set(&mut self, index: usize, condition: Option<SharedCondition>) {
-            assert!(index < self.count);
-            let payload = condition.map_or(std::ptr::null_mut(), SharedCondition::into_raw);
-            unsafe { set(self, index, payload) }
-        }
     }
 
     impl Default for ConditionSlots {
@@ -318,17 +311,6 @@ impl Drop for SharedCondition {
     }
 }
 
-pub(crate) struct ClauseIdentity(*mut std::ffi::c_void);
-
-// A pin keeps only the allocation address unique while a cache uses it.
-unsafe impl Send for ClauseIdentity {}
-unsafe impl Sync for ClauseIdentity {}
-impl Drop for ClauseIdentity {
-    fn drop(&mut self) {
-        unsafe { clause_release_identity(self.0) };
-    }
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.clause_storage::clause_impossible"]
     fn clause_impossible() -> *mut StoredClause;
@@ -341,10 +323,6 @@ unsafe extern "C" {
     ) -> *mut StoredClause;
     #[link_name = "bootstrap.clause_storage::clause_retain"]
     fn clause_retain(payload: *mut std::ffi::c_void);
-    #[link_name = "bootstrap.clause_storage::clause_retain_identity"]
-    fn clause_retain_identity(payload: *mut std::ffi::c_void);
-    #[link_name = "bootstrap.clause_storage::clause_release_identity"]
-    fn clause_release_identity(payload: *mut std::ffi::c_void);
     #[link_name = "bootstrap.clause_storage::clause_release"]
     fn clause_release(payload: *mut std::ffi::c_void);
 }
@@ -495,20 +473,12 @@ impl Clause {
     pub(crate) fn same_node(&self, other: &Self) -> bool {
         self.raw() == other.raw()
     }
-    pub(crate) fn retain_identity(&self) -> ClauseIdentity {
-        let payload = self.raw();
-        unsafe { clause_retain_identity(payload) };
-        ClauseIdentity(payload)
-    }
 
     pub(crate) fn negate(&self) -> Self { Self(unsafe { negate_graph(self) }) }
     pub(crate) fn impossible() -> Self {
         Self(unsafe { std::ptr::NonNull::new_unchecked(clause_impossible()) })
     }
 
-    pub(crate) fn key(&self) -> usize {
-        self.raw() as usize
-    }
     pub(crate) fn canonical(&self) -> Self { Self(unsafe { canonical_clause(self) }) }
     pub(crate) fn facts(value: Facts) -> Clause {
         let mut owner = ManuallyDrop::new(value);

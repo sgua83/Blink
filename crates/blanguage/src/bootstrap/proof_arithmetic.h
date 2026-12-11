@@ -47,7 +47,8 @@ extern "C" void proof_written_integer_bits(
 ) on cpu;
 
 extern "C" void proof_float_arithmetic(
-    u32 op_code,
+    address op_ptr,
+    usize op_len,
     u32 scalar,
     usize count,
     ValueProofSource left,

@@ -15,17 +15,6 @@ enum LoopWriteKind:u32 { Move=0; Position=1; Contents=2; Memory=3; External=4; }
 enum StorageWriteKind:u32 { Descendants=0; Frame=1; Bytes=2; };
 struct LoopBytes { u64 begin; u64 end; };
 struct StorageWrite { usize root; LoopBytes range; StorageWriteKind kind; };
-struct ApplicationWriteSpan { address items; usize count; };
-struct ApplicationWriteSlot {
-    ApplicationWriteSpan sources;
-    ApplicationWriteSpan words;
-    usize width;
-    u32 present;
-};
-extern "C" void impl_forget_application_writes(ApplicationWriteSpan sources, ApplicationWriteSpan changed,
-    address context, cfn<ApplicationWriteSlot,address> next_slot,
-    cfn<void,address,address,usize,usize> forget_slot) on cpu
-    requires nonzero(next_slot) requires nonzero(forget_slot);
 struct LoopStorageSite { usize root; u32 descendants; u32 declared; u32 stride; };
 struct LoopStoragePart { u32 word; u32 width; };
 extern "C" void impl_project_loop_storage(inout LoopStorage output, address locations, usize count,

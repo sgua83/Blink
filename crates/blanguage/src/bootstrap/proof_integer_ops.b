@@ -351,8 +351,34 @@ void apply_shift_known_bits(ValueProofSource left, ValueProofSource right, u32 s
     }
 }
 
+u32 parse_integer_op(address op_ptr, usize op_len) on cpu {
+    if (op_ptr == address()) { return 12; }
+    if (op_len == 1u64) {
+        u8 b = unsafe_position<u8>(op_ptr);
+        if (b == u8(43)) { return 0; }
+        if (b == u8(45)) { return 1; }
+        if (b == u8(42)) { return 2; }
+        if (b == u8(47)) { return 3; }
+        if (b == u8(37)) { return 4; }
+        if (b == u8(38)) { return 5; }
+        if (b == u8(124)) { return 6; }
+        if (b == u8(94)) { return 7; }
+    } else if (op_len == 2u64) {
+        u8 b0 = unsafe_position<u8>(op_ptr);
+        u8 b1 = unsafe_position<u8>(offset_ptr(op_ptr, 1u64));
+        if (b0 == u8(60) && b1 == u8(60)) { return 8; }
+        if (b0 == u8(62) && b1 == u8(62)) { return 9; }
+    } else if (op_len == 3u64) {
+        u8 b0 = unsafe_position<u8>(op_ptr);
+        u8 b1 = unsafe_position<u8>(offset_ptr(op_ptr, 1u64));
+        u8 b2 = unsafe_position<u8>(offset_ptr(op_ptr, 2u64));
+        if (b0 == u8(109) && b1 == u8(105) && b2 == u8(110)) { return 10; }
+        if (b0 == u8(109) && b1 == u8(97) && b2 == u8(120)) { return 11; }
+    }
+    return 12;
+}
+
 extern "C" void proof_integer_arithmetic(
-    u32 op_code,
     address op_ptr,
     usize op_len,
     ValueProofSource left,
@@ -363,6 +389,7 @@ extern "C" void proof_integer_arithmetic(
 ) on cpu {
     initialize_proof_record(output);
     if (left.registers_count == 0u64 || right.registers_count == 0u64 || count == 0u64) { return; }
+    u32 op_code = parse_integer_op(op_ptr, op_len);
     u32 scalar = scalar_at(left, 0u64);
     ScalarEncoding enc = scalar_encoding(scalar);
     bool is_signed = enc.kind == ScalarKind::Signed;

@@ -317,8 +317,30 @@ extern "C" void proof_written_integer_bits(
     }
 }
 
+u32 parse_integer_binary_op(address op_ptr, usize op_len) on cpu {
+    if (op_ptr == address()) { return 99; }
+    if (op_len == 1u64) {
+        u8 b = unsafe_position<u8>(op_ptr);
+        if (b == u8(43)) { return 0; }
+        if (b == u8(45)) { return 1; }
+        if (b == u8(42)) { return 2; }
+        if (b == u8(47)) { return 3; }
+        if (b == u8(37)) { return 4; }
+        if (b == u8(38)) { return 5; }
+        if (b == u8(124)) { return 6; }
+        if (b == u8(94)) { return 7; }
+    } else if (op_len == 2u64) {
+        u8 b0 = unsafe_position<u8>(op_ptr);
+        u8 b1 = unsafe_position<u8>(unsafe_address(address_bits(op_ptr) + 1u64));
+        if (b0 == u8(60) && b1 == u8(60)) { return 8; }
+        if (b0 == u8(62) && b1 == u8(62)) { return 9; }
+    }
+    return 99;
+}
+
 extern "C" void proof_float_arithmetic(
-    u32 op_code,
+    address op_ptr,
+    usize op_len,
     u32 scalar,
     usize count,
     ValueProofSource left,
@@ -329,6 +351,7 @@ extern "C" void proof_float_arithmetic(
 ) on cpu requires nonzero(below_fn) {
     initialize_proof_record(output);
     if (left.registers_count == 0u64 || right.registers_count == 0u64) { return; }
+    u32 op_code = parse_integer_binary_op(op_ptr, op_len);
     ProofRecordColumns out_cols = proof_record_columns(output);
     bool tracks_domains = scalar == u32(BuiltinScalar::F32);
     if (op_code > 3) {
@@ -535,27 +558,6 @@ extern "C" void proof_observe_integer_binary(
         c += 1u64;
     }
     project_fact_source(facts_out, ProofFactSource(result, 0u64, result.registers_count, address(), ProofFactsMode::Value, 1));
-}
-
-u32 parse_integer_binary_op(address op_ptr, usize op_len) on cpu {
-    if (op_ptr == address()) { return 99; }
-    if (op_len == 1u64) {
-        u8 b = unsafe_position<u8>(op_ptr);
-        if (b == u8(43)) { return 0; }
-        if (b == u8(45)) { return 1; }
-        if (b == u8(42)) { return 2; }
-        if (b == u8(47)) { return 3; }
-        if (b == u8(37)) { return 4; }
-        if (b == u8(38)) { return 5; }
-        if (b == u8(124)) { return 6; }
-        if (b == u8(94)) { return 7; }
-    } else if (op_len == 2u64) {
-        u8 b0 = unsafe_position<u8>(op_ptr);
-        u8 b1 = unsafe_position<u8>(unsafe_address(address_bits(op_ptr) + 1u64));
-        if (b0 == u8(60) && b1 == u8(60)) { return 8; }
-        if (b0 == u8(62) && b1 == u8(62)) { return 9; }
-    }
-    return 99;
 }
 
 extern "C" void proof_observe_integer_binary_op(
