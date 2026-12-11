@@ -953,7 +953,7 @@ pub(super) mod storage {
     }
     pub(in crate::check) fn dataset_storage_type(data:&Data)->Ty{
      let layout=unsafe{dataset_layout(data.root.ty.size,data.root.ty.align,data.length.ty.size,data.length.ty.align)};
-     let mut ty=Ty::owned_dataset(data.ty.syntax(),data.count);ty.components=vec![(data.root.ty.components[0].0,0),(Scalar::U32,layout.length_offset)];ty.align=layout.alignment;ty.size=layout.size;ty
+     let mut ty=Ty::owned_dataset(data.ty.syntax(),data.count);ty.components=crate::ir::OriginList::from([(data.root.ty.components[0].0,0),(Scalar::U32,layout.length_offset)]);ty.align=layout.alignment;ty.size=layout.size;ty
     }
     impl Builder<'_>{
      pub(in crate::check) fn dataset_storage_value(data:&Data)->Value {

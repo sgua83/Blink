@@ -372,7 +372,7 @@ extern "C" void optimize_stage(PipelineStageHost host,u32 has_tiles) on cpu
   StageCode source=host.select_source(host.context);
   u32 changed=0;
    if(has_tiles!=0){
-    impl_release_tile_uses(words.data);
+    origin_rows_free_buffer(words.data);
     Span code=native_list_span(source.code,host.selection.inst_stride);
     TileUsageInput input=TileUsageInput(code,StorageHost(source.tiles,source.input.registers,host.ir),address(),-i64(1));
     TileUsageResult usage=impl_collect_tile_usage(input);
@@ -386,7 +386,7 @@ extern "C" void optimize_stage(PipelineStageHost host,u32 has_tiles) on cpu
    StageCode final_source=host.select_source(host.context);
    pipeline_commit_bindings(final_source,words,host);
   }
-  impl_release_tile_uses(words.data);
+  origin_rows_free_buffer(words.data);
  host.compact(host.context);
 }
 

@@ -523,74 +523,107 @@ extern "C" void write_interface(LayoutOutput output, address owner,
 
 struct SlotHost {
     cfn<LayoutNode,address> shape;
-    cfn<SlotChild,address,SlotChildKind,usize> child;
-    cfn<void,address,usize,usize> prepare;
-    cfn<void,address,address,u32> copy;
-    cfn<void,address,u32> payload_word;
+    cfn<LayoutField,address,u64> field;
+    cfn<LayoutVariant,address,u64> variant;
+    SlotLayout layout;
 };
 
+void push_component_slot(address ty_addr, SlotLayout layout, u8 scalar, u32 offset) on cpu
+    requires nonzero(layout.slot_stride) {
+    address rows_addr = unsafe_address(address_bits(ty_addr) + layout.components_offset);
+    Rows rows = unsafe_position<Rows>(rows_addr);
+    if (!reserve_one(rows, layout.slot_stride)) { abort_memory(); }
+    address slot = unsafe_address(address_bits(rows.data) + rows.count * layout.slot_stride);
+    zero_bytes(slot, layout.slot_stride);
+    unsafe_position<u8>(unsafe_address(address_bits(slot) + layout.scalar_offset)) = scalar;
+    unsafe_position<u32>(unsafe_address(address_bits(slot) + layout.offset_offset)) = offset;
+    rows.count += 1u64;
+    unsafe_position<Rows>(rows_addr) = rows;
+}
+
+void truncate_component_slots(address ty_addr, SlotLayout layout, usize keep) on cpu {
+    address rows_addr = unsafe_address(address_bits(ty_addr) + layout.components_offset);
+    Rows rows = unsafe_position<Rows>(rows_addr);
+    if (keep < rows.count) {
+        rows.count = keep;
+        unsafe_position<Rows>(rows_addr) = rows;
+    }
+}
+
+void copy_component_slots(address dst_ty, address src_ty, u32 base, SlotLayout layout) on cpu
+    requires nonzero(layout.slot_stride) {
+    Rows src = unsafe_position<Rows>(unsafe_address(address_bits(src_ty) + layout.components_offset));
+    usize i = 0u64;
+    while (i < src.count) {
+        u64 sbase = address_bits(src.data) + i * layout.slot_stride;
+        u8 scalar = unsafe_position<u8>(unsafe_address(sbase + layout.scalar_offset));
+        u32 off = unsafe_position<u32>(unsafe_address(sbase + layout.offset_offset));
+        push_component_slot(dst_ty, layout, scalar, base + off);
+        i += 1u64;
+    }
+}
+
 void fill_value_slots_inner(address value, u32 complete, SlotHost host) on cpu
-    requires nonzero(host.shape) requires nonzero(host.child) requires nonzero(host.prepare)
-    requires nonzero(host.copy) requires nonzero(host.payload_word) {
+    requires nonzero(host.shape) requires nonzero(host.field) requires nonzero(host.variant)
+    requires nonzero(host.layout.slot_stride) {
     LayoutNode ty = host.shape(value);
     if (complete != 0) {
         usize i = 0u64;
         while (i < ty.arguments) {
-            fill_value_slots_inner(host.child(value, SlotChildKind::Argument, i).value, complete, host);
+            fill_value_slots_inner(layout_argument(ty, i), complete, host);
             i += 1u64;
         }
         i = 0u64;
         while (i < ty.fields) {
-            fill_value_slots_inner(host.child(value, SlotChildKind::Field, i).value, complete, host);
+            fill_value_slots_inner(host.field(value, i).value, complete, host);
             i += 1u64;
         }
         i = 0u64;
         while (i < ty.variants) {
-            fill_value_slots_inner(host.child(value, SlotChildKind::Variant, i).value, complete, host);
+            fill_value_slots_inner(host.variant(value, i).value, complete, host);
             i += 1u64;
         }
     }
 
     if ((ty.flags & LAYOUT_ARRAY) != 0) {
         u32 count = layout_value(ty, 0u64);
-        address item = host.child(value, SlotChildKind::Element, 0u64).value;
+        address item = ty.array;
         if (complete != 0) { fill_value_slots_inner(item, complete, host); }
         LayoutNode element = host.shape(item);
-        host.prepare(value, 0u64, usize(count) * element.components.count);
+        truncate_component_slots(value, host.layout, 0u64);
         if (element.components.count != 0u64) {
             u32 mask = element.align - 1;
             u32 stride = (element.size + mask) & ~mask;
             u32 i = 0;
             while (i < count) {
-                host.copy(value, item, i * stride);
+                copy_component_slots(value, item, i * stride, host.layout);
                 i += 1;
             }
         }
     } else if (ty.variants != 0u64) {
-        host.prepare(value, 1u64, 0u64);
+        truncate_component_slots(value, host.layout, 1u64);
         usize offset = usize(ty.align);
         while (offset < usize(ty.size)) {
-            host.payload_word(value, u32(offset));
+            push_component_slot(value, host.layout, u8(1), u32(offset));
             offset += 4u64;
         }
     } else if (ty.fields != 0u64) {
-        host.prepare(value, 0u64, 0u64);
+        truncate_component_slots(value, host.layout, 0u64);
         usize i = 0u64;
         while (i < ty.fields) {
-            SlotChild field = host.child(value, SlotChildKind::Field, i);
-            host.copy(value, field.value, field.offset);
+            LayoutField field = host.field(value, i);
+            copy_component_slots(value, field.value, field.offset, host.layout);
             i += 1u64;
         }
     }
 }
 
 extern "C" void fill_value_slots(address value, u32 complete,
-    cfn<LayoutNode,address> shape, cfn<SlotChild,address,SlotChildKind,usize> child,
-    cfn<void,address,usize,usize> prepare, cfn<void,address,address,u32> copy,
-    cfn<void,address,u32> payload_word) on cpu
-    requires nonzero(shape) requires nonzero(child) requires nonzero(prepare)
-    requires nonzero(copy) requires nonzero(payload_word) {
-    fill_value_slots_inner(value, complete, SlotHost(shape, child, prepare, copy, payload_word));
+    cfn<LayoutNode,address> shape, cfn<LayoutField,address,u64> field,
+    cfn<LayoutVariant,address,u64> variant, SlotLayout layout) on cpu
+    requires nonzero(shape) requires nonzero(field) requires nonzero(variant)
+    requires nonzero(layout.slot_stride) {
+    fill_value_slots_inner(value, complete, SlotHost(shape, field, variant, layout));
 }
 
 bool same_layout_name(LayoutText left, LayoutText right) on cpu {

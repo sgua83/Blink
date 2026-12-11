@@ -4,8 +4,6 @@
 use super::*;
 use crate::ir::layout::ScalarCode;
 use std::{ffi::c_void, mem::size_of, ptr, slice};
-#[cfg(feature = "compiler")]
-use std::ops::Deref;
 
 #[derive(Clone, Copy)]
 #[repr(u32)]
@@ -535,22 +533,10 @@ mod compiler {
     #[derive(Clone, Copy)]
     pub(crate) struct TileInputFragment { binding: usize, byte: u32, unit: ScalarCode }
 
-    #[repr(C)]
-    pub(crate) struct InputFragments { data: *const TileInputFragment, count: usize }
-    impl Default for InputFragments { fn default() -> Self { Self { data: ptr::null(), count: 0 } } }
-    impl Deref for InputFragments {
-        type Target = [TileInputFragment];
-        fn deref(&self) -> &[TileInputFragment] { if self.count == 0 { &[] } else { unsafe { slice::from_raw_parts(self.data, self.count) } } }
-    }
-    impl Drop for InputFragments { fn drop(&mut self) { unsafe { b_release_tile_input_fragments(self.data.cast()); } } }
+    pub(crate) type InputFragments = crate::ir::OriginList<TileInputFragment>;
 
     pub(crate) fn input_snapshot_words(fragments: &[TileInputFragment]) -> BTreeSet<(usize, u32)> {
         fragments.iter().map(|fragment| (fragment.binding, fragment.byte & !3)).collect()
-    }
-
-    unsafe extern "C" {
-        #[link_name = "bootstrap.ir_tiles::release_tile_input_fragments"]
-        fn b_release_tile_input_fragments(data: *const c_void);
     }
 
     #[derive(Clone, Copy)]

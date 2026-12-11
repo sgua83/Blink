@@ -366,13 +366,21 @@ extern "C" TypePart field(address value, Text path, address words, usize word_co
 }
 
 
-extern "C" void linear_positions(u32 base, u32 stride, u64 count, address context,
-    cfn<void,address,u64,u32> emit) on cpu requires nonzero(emit) {
-    u64 index = 0u64;
+extern "C" void append_linear_slots(address rows_addr, u32 base, BuiltinScalar scalar, u32 scalar_size,
+    usize count, usize slot_stride, usize scalar_offset, usize offset_offset) on cpu
+    requires nonzero(slot_stride) {
+    Rows rows = unsafe_position<Rows>(rows_addr);
+    usize index = 0u64;
     while (index < count) {
-        emit(context, index, base + u32(index) * stride);
+        if (!reserve_one(rows, slot_stride)) { abort_memory(); }
+        address slot = unsafe_address(address_bits(rows.data) + rows.count * slot_stride);
+        zero_bytes(slot, slot_stride);
+        unsafe_position<u8>(unsafe_address(address_bits(slot) + scalar_offset)) = u8(u32(scalar));
+        unsafe_position<u32>(unsafe_address(address_bits(slot) + offset_offset)) = base + u32(index) * scalar_size;
+        rows.count += 1u64;
         index += 1u64;
     }
+    unsafe_position<Rows>(rows_addr) = rows;
 }
 
 void store_label<const N:u32 in {2,3,4,5,6,7}>(address data, read array<u8,N> name) on cpu {
@@ -444,26 +452,23 @@ VectorLayout lane_layout(BuiltinScalar scalar, usize count) on cpu {
 }
 
 void emit_numeric(address value, Text name, BuiltinScalar scalar, usize count, ValueLayoutSink sink) on cpu
-    requires nonzero(sink.begin) requires nonzero(sink.scalar) {
+    requires nonzero(sink.begin) requires nonzero(sink.slot_stride) {
     VectorLayout shape = lane_layout(scalar, count);
     sink.begin(value, name, u32(shape.size), shape.alignment);
     u32 bytes = scalar_storage_bits(u32(scalar)) / 8;
-    usize index = 0u64;
-    while (index < count) {
-        sink.scalar(value, scalar, u32(index) * bytes);
-        index += 1u64;
-    }
+    append_linear_slots(unsafe_address(address_bits(value) + sink.components_offset), 0, scalar, bytes,
+        count, sink.slot_stride, sink.scalar_offset, sink.offset_offset);
 }
 
 void emit_vector(address value, BuiltinScalar scalar, usize count, ValueLayoutSink sink) on cpu
-    requires nonzero(sink.begin) requires nonzero(sink.scalar) {
+    requires nonzero(sink.begin) requires nonzero(sink.slot_stride) {
     array<u8,32> label = array<u8,32>(u8(0));
     address name = address_of(label[0]);
     emit_numeric(value, Text(name, vector_label(name, scalar, count)), scalar, count, sink);
 }
 
 void emit_matrix(address value, usize rows, usize columns, ValueLayoutSink sink) on cpu
-    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field) {
+    requires nonzero(sink.begin) requires nonzero(sink.field) requires nonzero(sink.slot_stride) {
     array<u8,48> label = array<u8,48>(u8(0));
     address name = address_of(label[0]);
     store_label(name, "float");
@@ -486,7 +491,7 @@ void emit_matrix(address value, usize rows, usize columns, ValueLayoutSink sink)
 
 void ray_field<const N:u32 in {6,7,8,9,11,15}>(address value, ValueLayoutSink sink,
     read array<u8,N> name, u32 offset, BuiltinScalar scalar, u32 rows, u32 columns) on cpu
-    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field) {
+    requires nonzero(sink.begin) requires nonzero(sink.field) requires nonzero(sink.slot_stride) {
     address field = sink.field(value, Text(address_of(name[0]), u64(N)), offset);
     if (rows == 1) {
         emit_vector(field, scalar, u64(columns), sink);
@@ -496,7 +501,7 @@ void ray_field<const N:u32 in {6,7,8,9,11,15}>(address value, ValueLayoutSink si
 }
 
 void emit_ray_hit(address value, ValueLayoutSink sink) on cpu
-    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field) {
+    requires nonzero(sink.begin) requires nonzero(sink.field) requires nonzero(sink.slot_stride) {
     array<u8,6> label = "RayHit";
     sink.begin(value, Text(address_of(label[0]), 6u64), 176, 16);
     ray_field(value, sink, "exists", 0, BuiltinScalar::Bool, 1, 1);
@@ -513,7 +518,7 @@ void emit_ray_hit(address value, ValueLayoutSink sink) on cpu
 
 extern "C" u32 intrinsic_value(BuiltinLayout layout, BuiltinScalar scalar, usize rows, usize columns,
     address value, ValueLayoutSink sink) on cpu
-    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field) {
+    requires nonzero(sink.begin) requires nonzero(sink.field) requires nonzero(sink.slot_stride) {
     if (layout == BuiltinLayout::None) { return 0; }
     if (layout == BuiltinLayout::Matrix) {
         emit_matrix(value, rows, columns, sink);

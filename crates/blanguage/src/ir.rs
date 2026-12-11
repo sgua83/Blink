@@ -38,11 +38,15 @@ impl<T> Default for OriginList<T> {
 pub type InstList = OriginList<Inst>;
 pub(crate) unsafe extern "C" fn drop_slot<T>(slot: *mut c_void) { unsafe { slot.cast::<T>().drop_in_place(); } }
 impl<T> OriginList<T> {
-    #[cfg(feature = "compiler")]
     pub(crate) fn push(&mut self, value: T) {
         let value = std::mem::ManuallyDrop::new(value);
         unsafe { origin_rows_push(std::ptr::from_mut(self).cast(), std::ptr::from_ref(&*value).cast(), size_of::<T>()); }
     }
+    pub(crate) fn truncate(&mut self, len: usize) {
+        unsafe { origin_rows_truncate(std::ptr::from_mut(self).cast(), len, size_of::<T>(), drop_slot::<T>); }
+    }
+    pub(crate) fn clear(&mut self) { self.truncate(0); }
+    pub(crate) fn as_slice(&self) -> &[T] { self }
     #[cfg(feature = "compiler")]
     pub(crate) fn append(&mut self, other: &mut Self) {
         unsafe { origin_rows_append(std::ptr::from_mut(self).cast(), std::ptr::from_mut(other).cast(), size_of::<T>()); }
@@ -54,10 +58,6 @@ impl<T> OriginList<T> {
         Self { data: raw.data.cast(), count: raw.count, capacity: raw.capacity }
     }
     #[cfg(feature = "compiler")]
-    pub(crate) fn truncate(&mut self, len: usize) {
-        unsafe { origin_rows_truncate(std::ptr::from_mut(self).cast(), len, size_of::<T>(), drop_slot::<T>); }
-    }
-    #[cfg(feature = "compiler")]
     pub(crate) fn into_vec(mut self) -> Vec<T> {
         let len = self.count;
         let mut out: Vec<T> = Vec::with_capacity(len);
@@ -65,19 +65,38 @@ impl<T> OriginList<T> {
         out
     }
 }
-#[cfg(feature = "compiler")]
 impl<T: Clone> OriginList<T> {
-    pub(crate) fn extend_from_slice(&mut self, values: &[T]) {
-        for item in values { self.push(item.clone()); }
-    }
+    #[cfg(feature = "compiler")]
+    pub(crate) fn extend_from_slice(&mut self, values: &[T]) { for item in values { self.push(item.clone()); } }
 }
-#[cfg(feature = "compiler")]
 impl<T> FromIterator<T> for OriginList<T> {
-    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
-        let mut out = Self::default();
-        for item in iter { out.push(item); }
-        out
-    }
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self { let mut out = Self::default(); out.extend(iter); out }
+}
+impl<T> Extend<T> for OriginList<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) { for item in iter { self.push(item); } }
+}
+impl<T, const N: usize> From<[T; N]> for OriginList<T> {
+    fn from(values: [T; N]) -> Self { values.into_iter().collect() }
+}
+impl<T> From<Vec<T>> for OriginList<T> {
+    fn from(values: Vec<T>) -> Self { values.into_iter().collect() }
+}
+impl<T: PartialEq> PartialEq for OriginList<T> { fn eq(&self, other: &Self) -> bool { **self == **other } }
+impl<T: PartialEq, const N: usize> PartialEq<[T; N]> for OriginList<T> { fn eq(&self, other: &[T; N]) -> bool { **self == other[..] } }
+impl<T: Eq> Eq for OriginList<T> {}
+impl<T: PartialOrd> PartialOrd for OriginList<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { (**self).partial_cmp(&**other) }
+}
+impl<T: Ord> Ord for OriginList<T> { fn cmp(&self, other: &Self) -> std::cmp::Ordering { (**self).cmp(&**other) } }
+impl<'a, T> IntoIterator for &'a OriginList<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
+impl<'a, T> IntoIterator for &'a mut OriginList<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter { self.iter_mut() }
 }
 #[cfg(feature = "compiler")]
 impl OriginList<u8> {
@@ -1002,57 +1021,36 @@ pub(crate) mod layout {
         LayoutUniform { name: uniform.name.as_str().into(), offset: uniform.offset, value: ptr::from_ref(&uniform.ty).cast() }
     }
 
-    #[repr(u32)]
-    #[allow(dead_code, reason = "The shared B layout supplies the ABI tags.")]
-    enum SlotChildKind { Argument, Field, Variant, Element }
-
     #[repr(C)]
-    struct SlotChild { value: *mut c_void, offset: u32 }
+    #[derive(Clone, Copy)]
+    pub(super) struct SlotLayout {
+        pub(super) components_offset: usize,
+        pub(super) slot_stride: usize,
+        pub(super) scalar_offset: usize,
+        pub(super) offset_offset: usize,
+    }
+
+    pub(super) const SLOT_LAYOUT: SlotLayout = SlotLayout {
+        components_offset: std::mem::offset_of!(Ty, components),
+        slot_stride: std::mem::size_of::<(Scalar, u32)>(),
+        scalar_offset: std::mem::offset_of!((Scalar, u32), 0),
+        offset_offset: std::mem::offset_of!((Scalar, u32), 1),
+    };
 
     unsafe extern "C" {
         #[link_name = "codec.layout::fill_value_slots"]
         fn b_fill_value_slots(value: *mut c_void, complete: u32,
             shape: unsafe extern "C" fn(*const c_void) -> LayoutNode,
-            child: unsafe extern "C" fn(*mut c_void, SlotChildKind, usize) -> SlotChild,
-            prepare: unsafe extern "C" fn(*mut c_void, usize, usize),
-            copy: unsafe extern "C" fn(*mut c_void, *const c_void, u32),
-            payload_word: unsafe extern "C" fn(*mut c_void, u32));
+            field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
+            variant: unsafe extern "C" fn(*const c_void, usize) -> LayoutVariant,
+            layout: SlotLayout);
     }
 
     pub(super) fn fill_value_slots(value: &mut Ty, complete: bool) {
         unsafe {
             b_fill_value_slots(ptr::from_mut(value).cast(), u32::from(complete),
-                node, slot_child, prepare_slots, copy_slots, append_payload_word)
+                node, field, variant, SLOT_LAYOUT)
         };
-    }
-
-    unsafe extern "C" fn slot_child(value: *mut c_void, kind: SlotChildKind, index: usize) -> SlotChild {
-        let ty = unsafe { &mut *value.cast::<Ty>() };
-        match kind {
-            SlotChildKind::Argument => SlotChild { value: ptr::from_mut(&mut ty.arguments[index]).cast(), offset: 0 },
-            SlotChildKind::Field => {
-                let (_, offset, field) = &mut ty.fields[index];
-                SlotChild { value: ptr::from_mut(field.as_mut()).cast(), offset: *offset }
-            }
-            SlotChildKind::Variant => SlotChild { value: ptr::from_mut(ty.variants[index].ty.as_mut()).cast(), offset: 0 },
-            SlotChildKind::Element => SlotChild { value: ptr::from_mut(ty.array.as_deref_mut().unwrap()).cast(), offset: 0 },
-        }
-    }
-
-    unsafe extern "C" fn prepare_slots(value: *mut c_void, keep: usize, additional: usize) {
-        let slots = unsafe { &mut (*value.cast::<Ty>()).components };
-        slots.truncate(keep);
-        slots.reserve(additional);
-    }
-
-    unsafe extern "C" fn copy_slots(value: *mut c_void, child: *const c_void, base: u32) {
-        let slots = unsafe { &mut (*value.cast::<Ty>()).components };
-        let child_slots = unsafe { &(*child.cast::<Ty>()).components };
-        slots.extend(child_slots.iter().map(|&(scalar, offset)| (scalar, base + offset)));
-    }
-
-    unsafe extern "C" fn append_payload_word(value: *mut c_void, offset: u32) {
-        unsafe { &mut (*value.cast::<Ty>()).components }.push((super::Scalar::U32, offset));
     }
 
     unsafe extern "C" {
@@ -1182,8 +1180,8 @@ pub(crate) mod layout {
     #[repr(C)]
     struct IntrinsicSink {
         begin: unsafe extern "C" fn(*mut c_void, Text, u32, u32),
-        scalar: unsafe extern "C" fn(*mut c_void, ScalarCode, u32),
         field: unsafe extern "C" fn(*mut c_void, Text, u32) -> *mut c_void,
+        slots: SlotLayout,
     }
 
     unsafe extern "C" {
@@ -1201,10 +1199,6 @@ pub(crate) mod layout {
         output.align = align;
     }
 
-    unsafe extern "C" fn intrinsic_scalar(output: *mut c_void, scalar: ScalarCode, offset: u32) {
-        unsafe { &mut *output.cast::<Ty>() }.components.push((scalar.into(), offset));
-    }
-
     unsafe extern "C" fn intrinsic_field(output: *mut c_void, name: Text, offset: u32) -> *mut c_void {
         let mut field = Box::new(Ty::unit());
         let slot = ptr::from_mut(field.as_mut());
@@ -1215,11 +1209,7 @@ pub(crate) mod layout {
     fn write_intrinsic(
         layout: BuiltinLayout, scalar: ScalarCode, rows: usize, columns: usize, output: &mut Ty,
     ) -> bool {
-        let sink = IntrinsicSink {
-            begin: intrinsic_begin,
-            scalar: intrinsic_scalar,
-            field: intrinsic_field,
-        };
+        let sink = IntrinsicSink { begin: intrinsic_begin, field: intrinsic_field, slots: SLOT_LAYOUT };
         let ok = unsafe { intrinsic_value(layout, scalar, rows, columns, ptr::from_mut(output).cast(), sink) != 0 };
         if ok { fill_value_slots(output, true); }
         ok
@@ -1238,7 +1228,7 @@ pub(crate) mod layout {
         pub parts: std::sync::Arc<[(Scalar, u32)]>,
     }
     impl AddressLayout {
-        pub fn of(ty: &Ty) -> Self { Self { size: ty.size, align: ty.align, parts: ty.components.clone().into() } }
+        pub fn of(ty: &Ty) -> Self { Self { size: ty.size, align: ty.align, parts: std::sync::Arc::from(&*ty.components) } }
     }
 
     crate::codec::contracts::projected_record!(AddressLayout,
@@ -1526,9 +1516,9 @@ pub(crate) mod properties {
         #[link_name = "codec.type_layout::field_layout_at"]
         fn b_field_layout_at(value: *const c_void, offset: u32, expected: *const c_void, host: PathHost,
             equal: unsafe extern "C" fn(*const c_void, *const c_void) -> u32) -> *const c_void;
-        #[link_name = "codec.type_layout::linear_positions"]
-        fn linear_positions(base: u32, stride: u32, count: u64, context: *mut c_void,
-            emit: unsafe extern "C" fn(*mut c_void, u64, u32));
+        #[link_name = "codec.type_layout::append_linear_slots"]
+        fn b_append_linear_slots(rows_addr: *mut c_void, base: u32, scalar: super::layout::ScalarCode,
+            scalar_size: u32, count: usize, slot_stride: usize, scalar_offset: usize, offset_offset: usize);
     }
 
     #[cfg(feature = "compiler")]
@@ -2072,24 +2062,18 @@ pub(crate) mod properties {
         unsafe { found.cast::<Ty>().as_ref() }
     }
 
-    pub(super) fn vector_slots(scalar: Scalar, count: usize) -> Vec<(Scalar, u32)> {
-        let mut result = Vec::with_capacity(count);
+    pub(super) fn vector_slots(scalar: Scalar, count: usize) -> super::OriginList<(Scalar, u32)> {
+        let mut result = super::OriginList::default();
         append_linear_slots(&mut result, 0, scalar, count);
         result
     }
 
-    pub(super) fn append_linear_slots(result: &mut Vec<(Scalar, u32)>, base: u32, scalar: Scalar, count: usize) {
-        struct Slots<'a> {
-            scalar: Scalar,
-            result: &'a mut Vec<(Scalar, u32)>,
+    pub(super) fn append_linear_slots(result: &mut super::OriginList<(Scalar, u32)>, base: u32, scalar: Scalar, count: usize) {
+        let s = super::layout::SLOT_LAYOUT;
+        unsafe {
+            b_append_linear_slots(ptr::from_mut(result).cast(), base, scalar.into(),
+                scalar.size(), count, s.slot_stride, s.scalar_offset, s.offset_offset);
         }
-        unsafe extern "C" fn append(context: *mut c_void, _: u64, offset: u32) {
-            let slots = unsafe { &mut *context.cast::<Slots<'_>>() };
-            slots.result.push((slots.scalar, offset));
-        }
-
-        let mut slots = Slots { scalar, result };
-        unsafe { linear_positions(base, scalar.size(), count as u64, ptr::from_mut(&mut slots).cast(), append) };
     }
 
     #[repr(C)]
@@ -3372,6 +3356,7 @@ impl Scalar {
         ((bits << shift) as i64) >> shift
     }
 }
+#[repr(C)]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Variant {
     pub name: String,
@@ -3419,17 +3404,17 @@ unsafe extern "C" {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Ty {
     pub name: String,
-    pub arguments: Vec<Ty>,
-    pub values: Vec<u32>,
+    pub arguments: OriginList<Ty>,
+    pub values: OriginList<u32>,
     pub size: u32,
     pub align: u32,
-    pub components: Vec<(Scalar, u32)>,
-    pub fields: Vec<(String, u32, Box<Ty>)>,
+    pub components: OriginList<(Scalar, u32)>,
+    pub fields: OriginList<(String, u32, Box<Ty>)>,
     pub view: Option<Box<Ty>>,
     pub array: Option<Box<Ty>>,
     pub enumeration: bool,
     pub result: bool,
-    pub variants: Vec<Variant>,
+    pub variants: OriginList<Variant>,
     pub dataset: Option<Box<crate::ast::TypeName>>,
     pub cleanup: Option<String>,
     pub function: Option<Box<CFunctionType>>,
@@ -3469,7 +3454,6 @@ impl Ty {
         let size=u32::try_from(size).ok()?;
         let mut ty=self.clone();
         ty.size=size;
-        ty.components.reserve(sources);
         properties::append_linear_slots(&mut ty.components, self.size, Scalar::U32, sources);
         Some(ty)
     }
@@ -3539,10 +3523,10 @@ impl Ty {
         let offset = ty.place_field_layout(&input)?;
         ty.components.clear();
         ty.finish_record_layout()?;
-        ty.fields = vec![
+        ty.fields = OriginList::from([
             ("code".into(), 0, Box::new(Self::scalar(Scalar::U32))),
             ("input".into(), offset, Box::new(input.clone())),
-        ];
+        ]);
         ty.arguments.push(input);
         Some(ty)
     }
@@ -3586,7 +3570,7 @@ impl Ty {
         }
     }
     pub fn owned(payload: Self, cleanup: String) -> Self {
-        Self {name:format!("owned<{},{}>",payload.name,cleanup),arguments:vec![payload.clone()],values:Vec::new(),size:payload.size,align:payload.align,components:payload.components.clone(),fields:vec![("value".into(),0,Box::new(payload))],view:None,array:None,enumeration:false,result:false,variants:Vec::new(),dataset:None,cleanup:Some(cleanup),function:None}
+        Self {name:format!("owned<{},{}>",payload.name,cleanup),arguments:OriginList::from([payload.clone()]),values:OriginList::default(),size:payload.size,align:payload.align,components:payload.components.clone(),fields:OriginList::from([("value".into(),0,Box::new(payload))]),view:None,array:None,enumeration:false,result:false,variants:OriginList::default(),dataset:None,cleanup:Some(cleanup),function:None}
     }
     pub fn owned_dataset(element: crate::ast::TypeName, count: Option<u32>) -> Self {
         Self {
@@ -3595,17 +3579,17 @@ impl Ty {
                 crate::ast::type_name(&element),
                 count.map(|v| format!(",{v}")).unwrap_or_default()
             ),
-            arguments: Vec::new(),
+            arguments: OriginList::default(),
             values: count.into_iter().collect(),
             size: 8,
             align: 4,
-            components: vec![(Scalar::U32, 0), (Scalar::U32, 4)],
-            fields: Vec::new(),
+            components: OriginList::from([(Scalar::U32, 0), (Scalar::U32, 4)]),
+            fields: OriginList::default(),
             view: None,
             array: None,
             enumeration: false,
             result: false,
-            variants: Vec::new(),
+            variants: OriginList::default(),
             dataset: Some(Box::new(element)), cleanup: None, function: None,
         }
     }
@@ -3623,23 +3607,23 @@ impl Ty {
     #[cfg(feature = "compiler")]
     pub(crate) fn result_with_extent(ok: Self, error: Self, size: u32, align: u32) -> Self {
         let name = format!("result<{},{}>", ok.name, error.name);
-        let arguments = vec![ok.clone(), error.clone()];
-        let variants = vec![
+        let arguments = OriginList::from([ok.clone(), error.clone()]);
+        let variants = OriginList::from([
             Variant { name: "Ok".into(), discriminant: 0, ty: Box::new(ok) },
             Variant { name: "Err".into(), discriminant: 1, ty: Box::new(error) },
-        ];
-        let mut ty = Self::variant_with_extent(name, arguments, Vec::new(), Scalar::Bool, variants, size, align);
+        ]);
+        let mut ty = Self::variant_with_extent(name, arguments, OriginList::default(), Scalar::Bool, variants, size, align);
         ty.result = true;
         ty
     }
     #[cfg(feature = "compiler")]
-    pub fn variant(name: String, arguments: Vec<Self>, values: Vec<u32>, tag: Scalar, variants: Vec<Variant>) -> Option<Self> {
+    pub fn variant(name: String, arguments: OriginList<Self>, values: OriginList<u32>, tag: Scalar, variants: OriginList<Variant>) -> Option<Self> {
         let mut ty = Self::variant_layout(name, arguments, values, tag, variants)?;
         ty.fill_components();
         Some(ty)
     }
     #[cfg(feature = "compiler")]
-    pub(crate) fn variant_layout(name: String, arguments: Vec<Self>, values: Vec<u32>, tag: Scalar, variants: Vec<Variant>) -> Option<Self> {
+    pub(crate) fn variant_layout(name: String, arguments: OriginList<Self>, values: OriginList<u32>, tag: Scalar, variants: OriginList<Variant>) -> Option<Self> {
         let (payload_size, payload_alignment) = variants.iter().fold((0, 0), |(size, align), variant| {
             (size.max(variant.ty.size), align.max(variant.ty.align))
         });
@@ -3648,12 +3632,12 @@ impl Ty {
             u32::try_from(layout.size).ok()?, layout.alignment))
     }
     #[cfg(feature = "compiler")]
-    pub(crate) fn variant_with_extent(name: String, arguments: Vec<Self>, values: Vec<u32>,
-        tag: Scalar, variants: Vec<Variant>, size: u32, align: u32) -> Self {
+    pub(crate) fn variant_with_extent(name: String, arguments: OriginList<Self>, values: OriginList<u32>,
+        tag: Scalar, variants: OriginList<Variant>, size: u32, align: u32) -> Self {
         Self {
             name, arguments, values, size, align,
-            components: vec![(tag, 0)],
-            fields: Vec::new(), view: None, array: None, enumeration: false, result: false,
+            components: OriginList::from([(tag, 0)]),
+            fields: OriginList::default(), view: None, array: None, enumeration: false, result: false,
             variants, dataset: None, cleanup: None, function: None,
         }
     }
@@ -3684,34 +3668,34 @@ impl Ty {
     pub fn unit() -> Self {
         Self {
             name: "void".into(),
-            arguments: Vec::new(),
-            values: Vec::new(),
+            arguments: OriginList::default(),
+            values: OriginList::default(),
             size: 0,
             align: 1,
-            components: Vec::new(),
-            fields: Vec::new(),
+            components: OriginList::default(),
+            fields: OriginList::default(),
             view: None,
             array: None,
             enumeration: false,
             result: false,
-            variants: Vec::new(),
+            variants: OriginList::default(),
             dataset: None, cleanup: None, function: None,
         }
     }
     pub fn scalar(s: Scalar) -> Self {
         Self {
             name: s.name().into(),
-            arguments: Vec::new(),
-            values: Vec::new(),
+            arguments: OriginList::default(),
+            values: OriginList::default(),
             size: s.size(),
             align: s.align(),
-            components: vec![(s, 0)],
-            fields: Vec::new(),
+            components: OriginList::from([(s, 0)]),
+            fields: OriginList::default(),
             view: None,
             array: None,
             enumeration: false,
             result: false,
-            variants: Vec::new(),
+            variants: OriginList::default(),
             dataset: None, cleanup: None, function: None,
         }
     }
@@ -5452,54 +5436,24 @@ mod tile {
     }
 
     #[cfg(feature = "compiler")]
-    pub(crate) struct TileLayout { data: *mut dataflow::TilePlacedWord, count: usize }
-    #[cfg(feature = "compiler")]
-    impl Default for TileLayout { fn default() -> Self { Self { data: std::ptr::null_mut(), count: 0 } } }
-    #[cfg(feature = "compiler")]
-    impl std::ops::Deref for TileLayout {
-        type Target = [dataflow::TilePlacedWord];
-        fn deref(&self) -> &[dataflow::TilePlacedWord] { if self.count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.data, self.count) } } }
-    }
-    #[cfg(feature = "compiler")]
-    impl std::ops::DerefMut for TileLayout {
-        fn deref_mut(&mut self) -> &mut [dataflow::TilePlacedWord] { if self.count == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(self.data, self.count) } } }
-    }
-    #[cfg(feature = "compiler")]
-    impl Drop for TileLayout { fn drop(&mut self) { unsafe { release_placed_words(self.data.cast()); } } }
+    pub(crate) type TileLayout = OriginList<dataflow::TilePlacedWord>;
 
     #[cfg(feature = "compiler")]
-    pub(crate) struct TileUses { data: *mut dataflow::TileUse, count: usize }
-    #[cfg(feature = "compiler")]
-    impl Default for TileUses { fn default() -> Self { Self { data: std::ptr::null_mut(), count: 0 } } }
-    #[cfg(feature = "compiler")]
-    impl std::ops::Deref for TileUses {
-        type Target = [dataflow::TileUse];
-        fn deref(&self) -> &[dataflow::TileUse] { if self.count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.data, self.count) } } }
-    }
-    #[cfg(feature = "compiler")]
-    impl std::ops::DerefMut for TileUses {
-        fn deref_mut(&mut self) -> &mut [dataflow::TileUse] { if self.count == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(self.data, self.count) } } }
-    }
-    #[cfg(feature = "compiler")]
-    impl Drop for TileUses { fn drop(&mut self) { unsafe { release_tile_uses(self.data.cast()); } } }
+    pub(crate) type TileUses = OriginList<dataflow::TileUse>;
 
     #[cfg(feature = "compiler")]
     #[repr(C)]
     struct TileLayoutResult {
         extents: TileExtents,
-        words: *mut dataflow::TilePlacedWord,
-        count: usize,
+        words: TileLayout,
         inputs: dataflow::InputFragments,
-        uses: *mut dataflow::TileUse,
-        use_count: usize,
+        uses: TileUses,
     }
 
     #[cfg(feature = "compiler")]
     unsafe extern "C" {
         #[link_name = "bootstrap.stage_fusion_tiles::impl_place_stage_tile_layout"]
         fn place_stage_tile_layout(code: dataflow::Span, source: StorageHost, wide: u32, publish: u32) -> TileLayoutResult;
-        #[link_name = "bootstrap.stage_fusion_tiles::impl_release_placed_words"]
-        fn release_placed_words(words: *mut c_void);
     }
 
 
@@ -5630,9 +5584,6 @@ mod tile {
     unsafe extern "C" {
         #[link_name = "codec.type_layout::storage_facts"]
         fn b_storage_facts(code: dataflow::Span, host: StorageHost, phase: i64, output: StorageOutput) -> StorageFacts;
-        #[cfg(feature = "compiler")]
-        #[link_name = "bootstrap.stage_fusion_tiles::impl_release_tile_uses"]
-        fn release_tile_uses(uses: *mut c_void);
     }
 
     fn storage_host(stage: &Stage) -> StorageHost {
@@ -5704,8 +5655,7 @@ mod tile {
                 place_stage_tile_layout(dataflow::Span::slice(&self.code), storage_host(self),
                     u32::from(wide), u32::from(publish))
             };
-            (PlacedTiles { words: TileLayout { data: result.words, count: result.count }, extents: result.extents },
-                result.inputs, TileUses { data: result.uses, count: result.use_count })
+            (PlacedTiles { words: result.words, extents: result.extents }, result.inputs, result.uses)
         }
 
 

@@ -97,15 +97,18 @@ extern "C" void write_interface(LayoutOutput output, address owner,
     requires nonzero(node) requires nonzero(field) requires nonzero(variant) requires nonzero(dataset_name)
     requires nonzero(declaration.owner) requires nonzero(declaration.buffer) requires nonzero(declaration.uniform);
 
-enum SlotChildKind : u32 { Argument=0; Field=1; Variant=2; Element=3; };
-struct SlotChild { address value; u32 offset; };
+struct SlotLayout {
+    usize components_offset;
+    usize slot_stride;
+    usize scalar_offset;
+    usize offset_offset;
+};
 
 extern "C" void fill_value_slots(address value, u32 complete,
-    cfn<LayoutNode,address> shape, cfn<SlotChild,address,SlotChildKind,usize> child,
-    cfn<void,address,usize,usize> prepare, cfn<void,address,address,u32> copy,
-    cfn<void,address,u32> payload_word) on cpu
-    requires nonzero(shape) requires nonzero(child) requires nonzero(prepare)
-    requires nonzero(copy) requires nonzero(payload_word);
+    cfn<LayoutNode,address> shape, cfn<LayoutField,address,u64> field,
+    cfn<LayoutVariant,address,u64> variant, SlotLayout layout) on cpu
+    requires nonzero(shape) requires nonzero(field) requires nonzero(variant)
+    requires nonzero(layout.slot_stride);
 
 extern "C" u32 same_layout(address left, address right,
     cfn<LayoutNode,address> shape, cfn<LayoutField,address,usize> field,

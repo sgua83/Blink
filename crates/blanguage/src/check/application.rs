@@ -838,8 +838,8 @@ mod sdk_resources {
                     ty.name = format!("array<{},{}>", element.name, arg.packet.count);
                     ty.size = arg.packet.size;
                     ty.align = element.align;
-                    ty.values = vec![arg.packet.count];
-                    ty.arguments = vec![element.clone()];
+                    ty.values = crate::ir::OriginList::from([arg.packet.count]);
+                    ty.arguments = crate::ir::OriginList::from([element.clone()]);
                     ty.array = Some(Box::new(element));
                     ty.fill_components();
                     let len = arg.packet.components;

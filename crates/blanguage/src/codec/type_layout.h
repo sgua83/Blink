@@ -142,16 +142,20 @@ bool same_name(Text a, Text b) on cpu;
 PathEntry named_entry(address value, Text name, Child kind, usize count,
     cfn<PathEntry,address,Child,usize> ensures memory(read) entry) on cpu requires nonzero(entry);
 
-extern "C" void linear_positions(u32 base, u32 stride, u64 count, address context,
-    cfn<void,address,u64,u32> emit) on cpu requires nonzero(emit);
+extern "C" void append_linear_slots(address rows_addr, u32 base, BuiltinScalar scalar, u32 scalar_size,
+    usize count, usize slot_stride, usize scalar_offset, usize offset_offset) on cpu
+    requires nonzero(slot_stride);
 struct ValueLayoutSink {
     cfn<void,address,Text,u32,u32> begin;
-    cfn<void,address,BuiltinScalar,u32> scalar;
     cfn<address,address,Text,u32> field;
+    usize components_offset;
+    usize slot_stride;
+    usize scalar_offset;
+    usize offset_offset;
 };
 extern "C" u32 intrinsic_value(BuiltinLayout layout, BuiltinScalar scalar, usize rows, usize columns,
     address value, ValueLayoutSink sink) on cpu
-    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field);
+    requires nonzero(sink.begin) requires nonzero(sink.field) requires nonzero(sink.slot_stride);
 
 extern "C" address field_layout_at(address value, u32 offset, address expected, PathHost host,
     cfn<u32,address,address> ensures memory(read) equal) on cpu

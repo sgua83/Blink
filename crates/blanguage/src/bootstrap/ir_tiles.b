@@ -100,10 +100,9 @@ extern "C" TileInputFragments tile_input_words(Span tiles,Host host,Span uses) o
   }
   index+=1u64;
  }
- return TileInputFragments(rows.data,rows.count);
+ return TileInputFragments(rows.data,rows.count,rows.capacity);
 }
 
-extern "C" void release_tile_input_fragments(address data) on cpu { free_bytes(data); }
 TileKey tile_key_for_view(View tile, usize index, u32 byte) on cpu {
     return tile.tag == 0 ? TileKey(0u64, tile.a, u32(tile.b) + byte) : TileKey(1u64, index, byte);
 }

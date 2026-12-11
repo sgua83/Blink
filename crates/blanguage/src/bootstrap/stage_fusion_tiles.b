@@ -16,7 +16,7 @@ struct TilePlacement { i64 begin; i64 end; u64 first; u64 count; u64 width; u32 
 struct TileCell { u32 byte; u32 bytes; };
 struct TileCellRow { TileKey key; TileCell cell; u64 ordinal; };
 struct TilePlan { ReadList rows; ReadList members; Span cells; Span publication_phases; };
-struct TileLayoutResult { TileExtents extents; address words; u64 count; };
+struct TileLayoutResult { TileExtents extents; address words; u64 count; u64 capacity; };
 struct TileLayoutInput {
     Span tiles;
     Span groups;
@@ -77,10 +77,8 @@ TileUsageResult impl_collect_tile_usage(TileUsageInput input) on cpu
         row = ordered_tree_next(tree, size_of<TileReadNode>(), row);
     }
     fact_tree_clear(owner);
-    return TileUsageResult(storage, uses.data, uses.count);
+    return TileUsageResult(storage, uses.data, uses.count, uses.capacity);
 }
-
-extern "C" void impl_release_tile_uses(address uses) on cpu { free_bytes(uses); }
 
 void tile_push<T>(inout ReadList rows, T value) on cpu {
     unsafe_position<T>(append_read(rows,size_of<T>())) = value;
@@ -365,7 +363,7 @@ TileLayoutResult tile_place_rows(TilePlan plan, bool wide, bool publish) on cpu 
     u64 count = publish ? tile_order_output(Span(output.data, output.count, size_of<TilePlacedWord>()), order) : 0u64;
     release_reads(wide_plane);
     release_reads(narrow_order);
-    return TileLayoutResult(placed, output.data, count);
+    return TileLayoutResult(placed, output.data, count, output.capacity);
 }
 
 TileLayoutResult impl_place_tile(TileLayoutInput input, Host ir) on cpu
@@ -413,7 +411,7 @@ extern "C" StageTileLayoutResult impl_place_stage_tile_layout(Span code, Storage
     TileUsageResult usage = impl_collect_tile_usage(TileUsageInput(code, source, phases.data, i64(0)));
     TileInputFragments inputs = (publish != 0 && usage.count != 0u64)
         ? tile_input_words(source.tiles, source.fields, Span(usage.uses, usage.count, size_of<TileUse>()))
-        : TileInputFragments(address(), 0u64);
+        : TileInputFragments(address(), 0u64, 0u64);
     TileLayoutResult layout = impl_place_tile(TileLayoutInput(
         source.tiles,
         Span(usage.storage.groups, usage.storage.group_count, size_of<TileGroup>()),
@@ -422,7 +420,5 @@ extern "C" StageTileLayoutResult impl_place_stage_tile_layout(Span code, Storage
     ), source.fields);
     release_tile_groups(usage.storage.groups);
     release_reads(phases);
-    return StageTileLayoutResult(layout.extents, layout.words, layout.count, inputs, usage.uses, usage.count);
+    return StageTileLayoutResult(layout.extents, layout.words, layout.count, layout.capacity, inputs, usage.uses, usage.count, usage.capacity);
 }
-
-extern "C" void impl_release_placed_words(address words) on cpu { free_bytes(words); }

@@ -19,10 +19,9 @@ void private_spans(Span code,Host host,address context,
  requires nonzero(host.inspect) requires nonzero(emit);
 
 // Borrow the Stage tiles and used words for this call and return sorted, deduplicated input fragments.
-struct TileInputFragments { address data; usize count; };
+struct TileInputFragments { address data; usize count; usize capacity; };
 extern "C" TileInputFragments tile_input_words(Span tiles,Host host,Span uses) on cpu
  requires nonzero(host.inspect);
-extern "C" void release_tile_input_fragments(address data) on cpu;
 
 // Borrow the typed component spans, allocate pure-B row storage, and publish once.
 extern "C" void write_tile_words(Span fields,Span projection,address output) on cpu;

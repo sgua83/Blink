@@ -916,17 +916,17 @@ pub(crate) mod reading {
     pub(crate) fn empty_type() -> ir::Ty {
         ir::Ty {
             name: String::new(),
-            arguments: Vec::new(),
-            values: Vec::new(),
+            arguments: ir::OriginList::default(),
+            values: ir::OriginList::default(),
             size: 0,
             align: 0,
-            components: Vec::new(),
-            fields: Vec::new(),
+            components: ir::OriginList::default(),
+            fields: ir::OriginList::default(),
             view: None,
             array: None,
             enumeration: false,
             result: false,
-            variants: Vec::new(),
+            variants: ir::OriginList::default(),
             dataset: None,
             cleanup: None,
             function: None,
@@ -1006,18 +1006,14 @@ pub(crate) mod reading {
         }
     }
     unsafe extern "C" fn push_u32(output: Slot, value: u32) {
-        unsafe { &mut *output.cast::<Vec<u32>>() }.push(value);
+        unsafe { &mut *output.cast::<ir::OriginList<u32>>() }.push(value);
     }
     unsafe extern "C" fn push_u64(output: Slot, value: u64) {
         unsafe { &mut *output.cast::<Vec<u64>>() }.push(value);
     }
     unsafe extern "C" fn push_component(output: Slot, value: u32, word: u32) {
-        const SCALARS: [ir::Scalar; 11] = [
-            ir::Scalar::F32, ir::Scalar::U32, ir::Scalar::I32, ir::Scalar::Bool,
-            ir::Scalar::U64, ir::Scalar::I64, ir::Scalar::F64,
-            ir::Scalar::U8, ir::Scalar::I8, ir::Scalar::U16, ir::Scalar::I16,
-        ];
-        unsafe { &mut *output.cast::<Vec<(ir::Scalar, u32)>>() }.push((SCALARS[value as usize], word));
+        unsafe { &mut *output.cast::<ir::OriginList<(ir::Scalar, u32)>>() }
+            .push((unsafe { std::mem::transmute::<u8, ir::Scalar>(value as u8) }, word));
     }
 
 
@@ -1165,6 +1161,12 @@ pub(crate) mod reading {
         values.last_mut().unwrap()
     }
 
+    unsafe fn append_origin<'a, T>(output: Slot, value: T) -> &'a mut T {
+        let values = unsafe { &mut *output.cast::<ir::OriginList<T>>() };
+        values.push(value);
+        values.last_mut().unwrap()
+    }
+
     pub(crate) unsafe extern "C" fn append_interval(output: Slot) -> IntervalSlots {
         let (lower, upper) = unsafe { append(output, (empty_condition(), empty_condition())) };
         IntervalSlots { lower: slot(lower), upper: slot(upper) }
@@ -1172,13 +1174,13 @@ pub(crate) mod reading {
 
     unsafe extern "C" fn append_row(output: Slot, kind: RowKind) -> ReadRow {
         match kind {
-            RowKind::Type => ReadRow { first: slot(unsafe { append(output, empty_type()) }), ..ReadRow::default() },
+            RowKind::Type => ReadRow { first: slot(unsafe { append_origin(output, empty_type()) }), ..ReadRow::default() },
             RowKind::Field => {
-                let (name, word, ty) = unsafe { append(output, (String::new(), 0u32, Box::new(empty_type()))) };
+                let (name, word, ty) = unsafe { append_origin(output, (String::new(), 0u32, Box::new(empty_type()))) };
                 ReadRow { first: slot(name), second: slot(word), third: slot(ty.as_mut()) }
             }
             RowKind::Variant => {
-                let value = unsafe { append(output, ir::Variant { name: String::new(), discriminant: 0, ty: Box::new(empty_type()) }) };
+                let value = unsafe { append_origin(output, ir::Variant { name: String::new(), discriminant: 0, ty: Box::new(empty_type()) }) };
                 ReadRow { first: slot(&mut value.name), second: slot(&mut value.discriminant), third: slot(value.ty.as_mut()) }
             }
             RowKind::Parameter => {
