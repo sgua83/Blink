@@ -5169,53 +5169,20 @@ fn bind_element_origins(bindings: &mut ElementBindings, proof: &bounds::Proof,
     };
 }
 
+#[repr(C)]
+struct ElementWritePlan {
+    coverage: u32,
+    parents: u32,
+    index: u32,
+    unknown: u32,
+    when: u32,
+    length: u32,
+}
+
 unsafe extern "C" {
-    #[link_name = "bootstrap.source_writes::begin_element_write"]
-    fn begin_element_write(unique: u32, exact: u32, whole: u32, singleton: u32,
-        index: *const c_void, when: *const c_void, context: *mut c_void,
-        select: unsafe extern "C" fn(*mut c_void, u32, *const c_void)) -> u32;
-    #[link_name = "bootstrap.source_writes::finish_element_write"]
-    fn finish_element_write(coverage: u32, one: *const c_void,
-        when: *const c_void, context: *mut c_void,
-        include: unsafe extern "C" fn(*mut c_void, u32, *const c_void),
-        complete: unsafe extern "C" fn(*const c_void) -> u32) -> u32;
-}
-
-unsafe extern "C" fn select_element_write_term<F: FnMut(u32, *const c_void)>(
-    context: *mut c_void, term: u32, payload: *const c_void,
-) {
-    unsafe { (&mut *context.cast::<F>())(term, payload) };
-}
-
-fn prepare_element_write<F: FnMut(u32, *const c_void)>(unique: bool, exact: bool, whole: bool,
-    singleton: bool, index: *const bounds::Operand, when: *const bounds::Condition,
-    mut select: F) -> u32 {
-    unsafe {
-        begin_element_write(u32::from(unique), u32::from(exact), u32::from(whole), u32::from(singleton),
-            index.cast(), when.cast(), ptr::from_mut(&mut select).cast(),
-            select_element_write_term::<F>)
-    }
-}
-
-struct ElementCoverageQuery<'a> {
-    condition: bounds::Condition,
-    length: &'a Value,
-    path: &'a bounds::Clause,
-}
-
-unsafe extern "C" fn include_element_coverage(context: *mut c_void, term: u32, payload: *const c_void) {
-    let query = unsafe { &mut *context.cast::<ElementCoverageQuery<'_>>() };
-    let next = if term == 0 {
-        bounds::Condition::comparison(Comparison::Equal, query.length, unsafe { &*payload.cast::<Value>() })
-    } else {
-        unsafe { &*payload.cast::<bounds::Condition>() }.clone()
-    };
-    query.condition = query.condition.clone().logical(next, false);
-}
-
-unsafe extern "C" fn element_coverage_complete(context: *const c_void) -> u32 {
-    let query = unsafe { &*context.cast::<ElementCoverageQuery<'_>>() };
-    u32::from(query.condition.truth_in(query.path) == Some(true))
+    #[link_name = "bootstrap.source_writes_walk::impl_plan_element_write"]
+    fn plan_element_write(unique: u32, exact: u32, whole: u32, singleton: u32,
+        has_index: u32, has_when: u32) -> ElementWritePlan;
 }
 
 #[allow(dead_code)]
@@ -5240,7 +5207,7 @@ struct DatasetWriteFacts {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.source_writes::application_dataset_write_step"]
+    #[link_name = "bootstrap.source_writes_walk::impl_application_dataset_write_step"]
     fn application_dataset_write_step(previous: DatasetWriteCursor, facts: DatasetWriteFacts) -> DatasetWriteCursor;
 }
 
@@ -6016,33 +5983,31 @@ impl Builder<'_> {
         let range=index.map(|(_,range)|range);
         let one=(range==Some((0,0))).then(||self.constant(Scalar::U32,1));
         let operand = index.map(|(index, _)| index);
-        let operand = operand.as_ref().map_or(ptr::null(), ptr::from_ref);
-        let predicate = when.map_or(ptr::null(), ptr::from_ref);
         for name in names{
             let mut binding=self.env[&name].clone();
             for resource_index in 0..binding_element_count(&binding){
                 let Some(data)=binding_element_data_mut(&mut binding,resource_index)else{continue;};
                 let scopes=self.application_element_scopes(sources,resource,data,(&self.path,&self.env));let unique=scopes.len()==1;
                 for(scope,complete_scope,parents)in scopes {
-                    let mut selected: Option<bounds::Condition> = None;
-                    let coverage = prepare_element_write(unique, complete_scope,
-                        matches!(update, ElementUpdate::WholeFacts(_)), one.is_some(),
-                        operand, predicate, |term, payload| {
-                            let term = match term {
-                                0 => parents.scope_element_indices(1),
-                                1 => bounds::Condition::element_index(0,
-                                    self.element_index_operand(unsafe { *payload.cast::<bounds::Operand>() },
-                                        (&self.path, &self.env))),
-                                2 => bounds::Condition::default(),
-                                _ => unsafe { &*payload.cast::<bounds::Condition>() }.clone(),
-                            };
-                            selected = Some(match selected.take() {
-                                Some(condition) => condition.logical(term, false),
-                                None => term,
-                            });
+                    let plan = unsafe {
+                        plan_element_write(u32::from(unique), u32::from(complete_scope),
+                            u32::from(matches!(update, ElementUpdate::WholeFacts(_))),
+                            u32::from(one.is_some()), u32::from(operand.is_some()), u32::from(when.is_some()))
+                    };
+                    let mut selected = (plan.parents != 0).then(|| parents.scope_element_indices(1));
+                    let mut include = |term: bounds::Condition| {
+                        selected = Some(match selected.take() {
+                            Some(condition) => condition.logical(term, false),
+                            None => term,
                         });
-                    let mut complete = bounds::Condition::constant(coverage != 0);
-                    let singleton = one.as_ref().filter(|_| coverage == 2);
+                    };
+                    if plan.index != 0 {
+                        include(bounds::Condition::element_index(0, self.element_index_operand(operand.unwrap(), (&self.path, &self.env))));
+                    }
+                    if plan.unknown != 0 { include(bounds::Condition::default()); }
+                    if plan.when != 0 { include(when.unwrap().clone()); }
+                    let mut complete = bounds::Condition::constant(plan.coverage != 0);
+                    let singleton = one.as_ref().filter(|_| plan.length != 0);
                     let mut selected_data = Some(&mut *data);
                     for fields in scope {
                         let Some(parent) = selected_data else { break; };
@@ -6122,15 +6087,11 @@ impl Builder<'_> {
                     if let ElementUpdate::WholeFacts(proof)=&update {
                         updated.proof.assign_elements(&components,old.regs.len(),proof);
                     }
-                    let mut query = ElementCoverageQuery {
-                        condition: complete, length: &data.length, path: &self.path,
-                    };
-                    let keep_old = unsafe {
-                        finish_element_write(coverage, one.as_ref().map_or(ptr::null(), ptr::from_ref).cast(),
-                            predicate.cast(), ptr::from_mut(&mut query).cast(),
-                            include_element_coverage, element_coverage_complete)
-                    } != 0;
-                    if keep_old {
+                    if let Some(one) = singleton {
+                        complete = complete.logical(bounds::Condition::comparison(Comparison::Equal, &data.length, one), false);
+                    }
+                    if plan.when != 0 { complete = complete.logical(when.unwrap().clone(), false); }
+                    if complete.truth_in(&self.path) != Some(true) {
                         let mut proof=updated.proof.project(&components,old.regs.len());
                         proof.join_condition(&previous.project(&components,old.regs.len()),components.len(),selected.as_ref());
                         updated.proof.assign(&components,old.regs.len(),proof);

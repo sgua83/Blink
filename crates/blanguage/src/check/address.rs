@@ -2125,7 +2125,7 @@ pub(super) fn resource_metadata(ty:&Ty,resources:Vec<Vec<usize>>)->Vec<std::ops:
     }).collect()
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.source_writes::select_write_components"]
+    #[link_name = "bootstrap.source_writes_loop::impl_select_write_components"]
     fn b_select_write_components(components: *const std::ffi::c_void, count: usize, stride: usize, word_offset: usize,
         words: *const u32, word_count: usize, memory: u32, context: *mut std::ffi::c_void,
         written: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> u32,

@@ -21,7 +21,7 @@ NumericTransfer numeric_kind(NumericKind kind, u32 flags) on cpu {
     IntegerWide zero = wide(0u64);
     return NumericTransfer(kind, flags, zero, zero, zero, zero);
 }
-NumericTransfer impl_numeric_shift(u32 amount, u32 subtract) on cpu {
+extern "C" NumericTransfer impl_numeric_shift(u32 amount, u32 subtract) on cpu {
     IntegerWide zero = wide(0u64);
     IntegerWide step = wide(u64(amount));
     if (subtract != 0) {
@@ -33,17 +33,17 @@ NumericTransfer impl_numeric_shift(u32 amount, u32 subtract) on cpu {
 bool is_zero(IntegerWide value) on cpu {
     return value.low == 0u64 && value.high == 0u64;
 }
-bool impl_numeric_zero_delta(NumericTransfer effect) on cpu {
+extern "C" bool impl_numeric_zero_delta(NumericTransfer effect) on cpu {
     return effect.kind == NumericKind::Shift && is_zero(effect.low) && is_zero(effect.high);
 }
-bool impl_numeric_identity(NumericTransfer effect) on cpu {
+extern "C" bool impl_numeric_identity(NumericTransfer effect) on cpu {
     return impl_numeric_zero_delta(effect)
         && is_zero(effect.least) && is_zero(effect.most);
 }
 NumericTransfer numeric_ordered(u32 flags) on cpu {
     return numeric_kind(flags == 0 ? NumericKind::Unknown : NumericKind::Ordered, flags);
 }
-NumericCombination impl_numeric_then(NumericTransfer left, NumericTransfer right) on cpu {
+extern "C" NumericCombination impl_numeric_then(NumericTransfer left, NumericTransfer right) on cpu {
     NumericTransfer unknown = numeric_kind(NumericKind::Unknown, 0);
     if (right.kind == NumericKind::Assign) { return NumericCombination(right, NumericProofAction::Right); }
     if ((left.kind == NumericKind::Assign || left.kind == NumericKind::Reflect || left.kind == NumericKind::Ordered)
@@ -79,7 +79,7 @@ NumericCombination impl_numeric_then(NumericTransfer left, NumericTransfer right
 bool numeric_join_identity(NumericTransfer effect) on cpu {
     return effect.kind == NumericKind::Assign || effect.kind == NumericKind::Ordered || effect.kind == NumericKind::Reflect;
 }
-NumericCombination impl_numeric_join(NumericTransfer left, NumericTransfer right) on cpu {
+extern "C" NumericCombination impl_numeric_join(NumericTransfer left, NumericTransfer right) on cpu {
     if (left.kind == NumericKind::Missing) { return NumericCombination(right, NumericProofAction::Right); }
     if (right.kind == NumericKind::Missing) { return NumericCombination(left, NumericProofAction::Left); }
     if (left.kind == NumericKind::Assign && right.kind == NumericKind::Assign) {
@@ -112,7 +112,7 @@ u32 numeric_order(bool lower, bool upper) on cpu {
 u32 numeric_shift_order(NumericTransfer effect) on cpu {
     return numeric_order(!range_less(effect.low, wide(0u64)), !range_less(wide(0u64), effect.high));
 }
-NumericTransfer impl_numeric_nested_order(NumericTransfer effect, NumericRange guard, NumericRange assigned) on cpu {
+extern "C" NumericTransfer impl_numeric_nested_order(NumericTransfer effect, NumericRange guard, NumericRange assigned) on cpu {
     if (effect.kind == NumericKind::Missing) { return numeric_ordered(3); }
     if (effect.kind == NumericKind::Ordered) { return effect; }
     if (effect.kind == NumericKind::Assign) {
@@ -143,7 +143,7 @@ NumericIterations numeric_iterations(NumericTransfer effect, NumericRange input,
     }
     return NumericIterations(1, integer_wide_unsigned_divide(wide(u64(distance)), divisor).quotient.low + 1u64);
 }
-NumericIterations impl_numeric_loop_limit(NumericIterations limit, NumericTransfer effect,
+extern "C" NumericIterations impl_numeric_loop_limit(NumericIterations limit, NumericTransfer effect,
     NumericRange input, NumericRange guard, NumericLimitUse consumer) on cpu {
     NumericIterations candidate = effect.kind == NumericKind::Missing && consumer == NumericLimitUse::Write
         ? NumericIterations(1, 1u64)
@@ -191,7 +191,7 @@ NumericRetention numeric_retention(NumericTransfer effect, NumericRange input, N
     }
     return NumericRetention(0, NumericProofAction::None);
 }
-NumericBounds impl_numeric_loop_bounds(NumericTransfer effect, NumericRange input,
+extern "C" NumericBounds impl_numeric_loop_bounds(NumericTransfer effect, NumericRange input,
     NumericRange guard, NumericIterations limit) on cpu {
     NumericRanges ranges = numeric_ranges(effect, input, limit);
     return NumericBounds(ranges, numeric_retention(effect, input, guard, ranges.present));
@@ -251,7 +251,7 @@ NumericCandidate numeric_write_candidate(inout usize index,EffectBindingTable lo
     }
     return NumericCandidate(NumericCandidateKind::Finish,index,NameBytes(address(),0u64),address(),ExprRef(0u64),Slice(0u64,0u64));
 }
-NumericPreparationNeed impl_prepare_numeric_write(inout NumericPreparation cursor,inout NumericWriteSet writes,
+extern "C" NumericPreparationNeed impl_prepare_numeric_write(inout NumericPreparation cursor,inout NumericWriteSet writes,
     read NumericPreparationResult result,EffectBindingTable locals,address ambient,usize ambient_count) on cpu {
     let previous = cursor.need;
     cursor.need = NumericPreparationNeed::Next;
@@ -284,7 +284,7 @@ void record_numeric_write(inout NumericWriteSet writes,read NumericPreparation c
         NumericWriteBound(cursor.candidate.name,effect,cursor.input);
     writes.limit = limit;
 }
-NumericWriteSelection impl_numeric_write_selection(read NumericWriteSet writes,
+extern "C" NumericWriteSelection impl_numeric_write_selection(read NumericWriteSet writes,
     bootstrap.c_function::Text name, address guard) on cpu {
     let limit = writes.limit;
     let guard_only = NumericWriteSelection(guard == address()
@@ -307,7 +307,7 @@ NumericWriteSelection impl_numeric_write_selection(read NumericWriteSet writes,
     }
     return guard_only;
 }
-EvaluatedCondition impl_numeric_write_condition(NumericWriteSelection selection, address guard,
+extern "C" EvaluatedCondition impl_numeric_write_condition(NumericWriteSelection selection, address guard,
     NumericTransfer observed) on cpu {
     if (selection.kind == NumericWriteSelectionKind::None) { return EvaluatedCondition(address(), address()); }
     if (selection.kind == NumericWriteSelectionKind::Never || observed.kind == NumericKind::Missing) {
@@ -351,7 +351,7 @@ bool numeric_expression_contains(StorageView storage, ExprRef root, ExprRef sele
     }
     return false;
 }
-bool impl_numeric_contains_expression(SignatureNode root, SignatureNode selected) on cpu {
+extern "C" bool impl_numeric_contains_expression(SignatureNode root, SignatureNode selected) on cpu {
     return address_bits(root.storage.nodes) == address_bits(selected.storage.nodes)
         && numeric_expression_contains(root.storage, ExprRef(root.offset), ExprRef(selected.offset));
 }
@@ -397,7 +397,7 @@ bool numeric_statement_contains(StorageView storage, StmtRef root, ExprRef selec
     }
     return false;
 }
-bool impl_numeric_contains_statement(SignatureNode root, SignatureNode selected) on cpu {
+extern "C" bool impl_numeric_contains_statement(SignatureNode root, SignatureNode selected) on cpu {
     return address_bits(root.storage.nodes) == address_bits(selected.storage.nodes)
         && numeric_statement_contains(root.storage, StmtRef(root.offset), ExprRef(selected.offset));
 }
@@ -408,7 +408,7 @@ NumericPathStep numeric_value(NumericPathStep step, NumericPathAction action, Ex
     updated.observe = observe;
     return updated;
 }
-NumericPathStep impl_numeric_path_step(StorageView storage, Slice block, NumericPathCursor cursor,
+extern "C" NumericPathStep impl_numeric_path_step(StorageView storage, Slice block, NumericPathCursor cursor,
     Truth truth, u32 reaches, Optional<SignatureNode> point,inout LoopStorage locals,usize outer) on cpu {
     bootstrap.ast_storage::Text empty = bootstrap.ast_storage::Text(0, Span(0u64, 0u64));
     let none = ExprRef(0u64);
@@ -531,7 +531,7 @@ NumericPathStep impl_numeric_path_step(StorageView storage, Slice block, Numeric
     }
     return step;
 }
-NumericRhsStep impl_numeric_rhs_step(SignatureNode source, u32 phase, u32 accepted,
+extern "C" NumericRhsStep impl_numeric_rhs_step(SignatureNode source, u32 phase, u32 accepted,
     u32 length, u32 same_name) on cpu {
     StorageView storage = source.storage;
     match (node<StmtNode>(storage, source.offset).kind) {

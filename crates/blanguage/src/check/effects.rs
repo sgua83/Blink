@@ -88,12 +88,12 @@ unsafe extern "C" {
     #[link_name = "bootstrap.predicate_cases::apply_index_comparison"]
     fn apply_index_comparison(equality: u32, reverse: u32, strict: u32, negate: u32,
         left: &bounds::IndexConditionInput, right: &bounds::IndexConditionInput) -> bounds::Condition;
-    #[link_name = "bootstrap.source_writes::snapshot_source"]
+    #[link_name = "bootstrap.source_writes_walk::impl_snapshot_source"]
     fn snapshot_source(source: SignatureNode, locals: EffectBindingTable, bindings: crate::generics::BindingView<'_>,
         ordinal: crate::names::Bytes, uses: ExpressionBindings) -> SnapshotSource;
-    #[link_name = "bootstrap.source_writes::snapshot_root"]
+    #[link_name = "bootstrap.source_writes_walk::impl_snapshot_root"]
     fn snapshot_root(source: ProjectionSource, locals: EffectBindingTable) -> SnapshotRoot;
-    #[link_name = "bootstrap.source_writes::write_boolean"]
+    #[link_name = "bootstrap.source_writes_walk::impl_write_boolean"]
     fn write_boolean(left: Option<&bounds::Condition>, right: Option<&bounds::Condition>, any: u32) -> WriteCondition;
 }
 
@@ -116,7 +116,7 @@ pub(super) struct DataProjection<'a> {
 struct WriteCondition { no: *mut std::ffi::c_void, yes: *mut std::ffi::c_void }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.source_writes::release_write_condition"]
+    #[link_name = "bootstrap.source_writes_core::impl_release_write_condition"]
     fn release_write_condition(value: &WriteCondition);
 }
 
@@ -160,7 +160,7 @@ struct FactoryInstance {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.source_writes::can_close_factory_effect"]
+    #[link_name = "bootstrap.source_writes_calls::impl_can_close_factory_effect"]
     fn can_close_factory_effect(declaration: SignatureNode) -> u32;
 }
 
@@ -426,11 +426,11 @@ impl Drop for LoopSlots {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.source_writes::has_loop_slot"]
+    #[link_name = "bootstrap.source_writes_loop::impl_has_loop_slot"]
     fn has_loop_slot(slots: &LoopSlots, slot: usize) -> u32;
-    #[link_name = "bootstrap.source_writes::insert_loop_slot"]
+    #[link_name = "bootstrap.source_writes_loop::impl_insert_loop_slot"]
     fn insert_loop_slot(slots: &mut LoopSlots, slot: usize);
-    #[link_name = "bootstrap.source_writes::drop_loop_storage"]
+    #[link_name = "bootstrap.source_writes_core::impl_drop_loop_storage"]
     fn drop_loop_storage(storage: *mut std::ffi::c_void);
 }
 // Immutable output of the existing loop write preanalysis, not memory state.
@@ -1045,9 +1045,9 @@ unsafe extern "C" {
     #[link_name = "bootstrap.source_call::effect_local_write"]
     fn effect_local_write(table: EffectBindingTable, place: ProjectionSource,
         bindings: crate::generics::BindingView<'_>) -> Optional<EffectLocalSlot>;
-    #[link_name = "bootstrap.source_writes::parallel_effect_binding"]
+    #[link_name = "bootstrap.source_writes_walk::impl_parallel_effect_binding"]
     fn parallel_effect_binding(rows: &mut LoopStorage<StatementBinding>, domain: SignatureNode, name: Text);
-    #[link_name = "bootstrap.source_writes::copy_effect_bindings"]
+    #[link_name = "bootstrap.source_writes_walk::impl_copy_effect_bindings"]
     fn copy_effect_bindings(table: EffectBindingTable) -> LoopStorage<StatementBinding>;
 }
 
@@ -1567,20 +1567,20 @@ struct CallStep {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.source_writes::expression_step"]
+    #[link_name = "bootstrap.source_writes_walk::impl_expression_step"]
     fn expression_step(source: SignatureNode, cursor: &mut ExpressionCursor, access: Access,
         bindings: ExpressionBindings, loop_scope: u32, previous: WriteCondition, fact: u32) -> ExpressionStep;
-    #[link_name = "bootstrap.source_writes::restrict_write_position"]
+    #[link_name = "bootstrap.source_writes_walk::impl_restrict_write_position"]
     fn restrict_write_position(previous: &mut WriteCondition, condition: WriteCondition);
-    #[link_name = "bootstrap.source_writes::restrict_write_path"]
+    #[link_name = "bootstrap.source_writes_walk::impl_restrict_write_path"]
     fn restrict_write_path(path: WritePath, previous: &mut bounds::Condition, predicate: Option<&bounds::Condition>);
-    #[link_name = "bootstrap.source_writes::statement_step"]
+    #[link_name = "bootstrap.source_writes_walk::impl_statement_step"]
     fn statement_step(storage: StorageView, body: Slice, cursor: &mut StatementCursor,
         current: u32, previous: WriteCondition, present: u32,
         locals: &mut LoopStorage<StatementBinding>, outer: usize) -> StatementStep;
-    #[link_name = "bootstrap.source_writes::start_call"]
+    #[link_name = "bootstrap.source_writes_calls::impl_start_call"]
     fn start_call(source: SignatureNode) -> CallCursor;
-    #[link_name = "bootstrap.source_writes::call_step"]
+    #[link_name = "bootstrap.source_writes_calls::impl_call_step"]
     fn call_step(source: SignatureNode, cursor: &mut CallCursor, previous: u32,
         signature: IndirectSignature, host: EffectCallHost<'_>) -> CallStep;
 }
@@ -1604,12 +1604,12 @@ enum RouteAction { Done, Range, Element }
 struct RoutePosition<'a> { action: RouteAction, route: Option<&'a WriteRoute<'a>> }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.source_writes::route_move"]
+    #[link_name = "bootstrap.source_writes_walk::impl_route_move"]
     fn route_move(when: &mut bounds::Condition, next: Option<&WriteRoute<'_>>);
-    #[link_name = "bootstrap.source_writes::route_position"]
+    #[link_name = "bootstrap.source_writes_walk::impl_route_position"]
     fn route_position<'a>(next: &mut Option<&'a WriteRoute<'a>>, condition: Option<&mut WriteCondition>,
         source: ProjectionSource) -> RoutePosition<'a>;
-    #[link_name = "bootstrap.source_writes::dataset_write_index"]
+    #[link_name = "bootstrap.source_writes_walk::impl_dataset_write_index"]
     fn dataset_write_index(expression: SignatureNode, dataset: u32, selected: crate::names::Bytes) -> Optional<crate::names::Bytes>;
 }
 
@@ -1659,11 +1659,11 @@ struct DeferredWrites {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.source_writes::append_deferred_write"]
+    #[link_name = "bootstrap.source_writes_walk::impl_append_deferred_write"]
     fn append_deferred_write(writes: &mut DeferredWrites, width: usize) -> *mut std::ffi::c_void;
-    #[link_name = "bootstrap.source_writes::take_deferred_write"]
+    #[link_name = "bootstrap.source_writes_walk::impl_take_deferred_write"]
     fn take_deferred_write(writes: &mut DeferredWrites, width: usize) -> *mut std::ffi::c_void;
-    #[link_name = "bootstrap.source_writes::drop_deferred_writes"]
+    #[link_name = "bootstrap.source_writes_walk::impl_drop_deferred_writes"]
     fn drop_deferred_writes(writes: &mut DeferredWrites, width: usize, release: unsafe extern "C" fn(*mut std::ffi::c_void));
 }
 
@@ -2006,13 +2006,13 @@ struct NumericPreparation {
 struct NumericPreparationResult { present: u32, transfer: NumericTransfer, range: NumericRange }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.source_writes::prepare_numeric_write"]
+    #[link_name = "bootstrap.source_writes_numeric::impl_prepare_numeric_write"]
     fn prepare_numeric_write(cursor: &mut NumericPreparation, writes: &mut NumericWriteSet, result: &NumericPreparationResult,
         locals: EffectBindingTable, ambient: *const NumericAmbient, ambient_count: usize) -> NumericPreparationNeed;
-    #[link_name = "bootstrap.source_writes::numeric_write_selection"]
+    #[link_name = "bootstrap.source_writes_numeric::impl_numeric_write_selection"]
     fn numeric_write_selection(writes: &NumericWriteSet, name: crate::names::Bytes,
         guard: Option<&bounds::Condition>) -> NumericWriteSelection;
-    #[link_name = "bootstrap.source_writes::numeric_write_condition"]
+    #[link_name = "bootstrap.source_writes_numeric::impl_numeric_write_condition"]
     fn numeric_write_condition(selection: NumericWriteSelection, guard: Option<&bounds::Condition>,
         observed: NumericTransfer) -> WriteCondition;
 }
@@ -2577,33 +2577,33 @@ enum NumericRhsAction { Unknown, Preserve, Relative, Shift, Subtract, Reflect, V
 struct NumericRhsStep { phase: u32, action: NumericRhsAction, value: ExprRef }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.source_writes::numeric_shift"]
+    #[link_name = "bootstrap.source_writes_numeric::impl_numeric_shift"]
     fn numeric_shift(amount: u32, subtract: u32) -> NumericTransfer;
-    #[link_name = "bootstrap.source_writes::numeric_identity"]
+    #[link_name = "bootstrap.source_writes_numeric::impl_numeric_identity"]
     fn numeric_identity(effect: NumericTransfer) -> bool;
-    #[link_name = "bootstrap.source_writes::numeric_zero_delta"]
+    #[link_name = "bootstrap.source_writes_numeric::impl_numeric_zero_delta"]
     fn numeric_zero_delta(effect: NumericTransfer) -> bool;
-    #[link_name = "bootstrap.source_writes::numeric_then"]
+    #[link_name = "bootstrap.source_writes_numeric::impl_numeric_then"]
     fn numeric_then(left: NumericTransfer, right: NumericTransfer) -> NumericCombination;
-    #[link_name = "bootstrap.source_writes::numeric_join"]
+    #[link_name = "bootstrap.source_writes_numeric::impl_numeric_join"]
     fn numeric_join(left: NumericTransfer, right: NumericTransfer) -> NumericCombination;
-    #[link_name = "bootstrap.source_writes::numeric_nested_order"]
+    #[link_name = "bootstrap.source_writes_numeric::impl_numeric_nested_order"]
     fn numeric_nested_order(effect: NumericTransfer, guard: NumericRange, assigned: NumericRange) -> NumericTransfer;
-    #[link_name = "bootstrap.source_writes::numeric_loop_limit"]
-    fn numeric_loop_limit(limit: NumericIterations, effect: NumericTransfer, input: NumericRange, guard: NumericRange) -> NumericIterations;
-    #[link_name = "bootstrap.source_writes::numeric_loop_bounds"]
+    #[link_name = "bootstrap.source_writes_numeric::impl_numeric_loop_limit"]
+    fn numeric_loop_limit(limit: NumericIterations, effect: NumericTransfer, input: NumericRange, guard: NumericRange, consumer: u32) -> NumericIterations;
+    #[link_name = "bootstrap.source_writes_numeric::impl_numeric_loop_bounds"]
     fn numeric_loop_bounds(effect: NumericTransfer, input: NumericRange, guard: NumericRange, limit: NumericIterations) -> NumericBounds;
-    #[link_name = "bootstrap.source_writes::numeric_contains_expression"]
+    #[link_name = "bootstrap.source_writes_numeric::impl_numeric_contains_expression"]
     fn numeric_contains_expression(root: SignatureNode, selected: SignatureNode) -> bool;
-    #[link_name = "bootstrap.source_writes::numeric_contains_statement"]
+    #[link_name = "bootstrap.source_writes_numeric::impl_numeric_contains_statement"]
     fn numeric_contains_statement(root: SignatureNode, selected: SignatureNode) -> bool;
-    #[link_name = "bootstrap.source_writes::numeric_loop_control"]
+    #[link_name = "bootstrap.source_writes_core::impl_numeric_loop_control"]
     fn numeric_loop_control(storage: StorageView, body: Slice, seek: u32) -> bool;
-    #[link_name = "bootstrap.source_writes::numeric_path_step"]
+    #[link_name = "bootstrap.source_writes_numeric::impl_numeric_path_step"]
     fn numeric_path_step(storage: StorageView, block: Slice, cursor: NumericPathCursor, truth: NumericTruth,
         reaches: u32, point: Optional<SignatureNode>, locals: &mut LoopStorage<StatementBinding>,
         outer: usize) -> NumericPathStep;
-    #[link_name = "bootstrap.source_writes::numeric_rhs_step"]
+    #[link_name = "bootstrap.source_writes_numeric::impl_numeric_rhs_step"]
     fn numeric_rhs_step(source: SignatureNode, phase: u32, accepted: u32, length: u32, same_name: u32) -> NumericRhsStep;
 }
 
@@ -2682,7 +2682,7 @@ impl NumericEffect {
 
 impl NumericIterations {
     fn include(&mut self, effect: Option<&NumericEffect>, input: &bounds::Proof, guard: NumericRange) {
-        *self = unsafe { numeric_loop_limit(*self, transfer_path(effect), input.into(), guard) };
+        *self = unsafe { numeric_loop_limit(*self, transfer_path(effect), input.into(), guard, 0) };
     }
 
     fn is_zero(self) -> bool {

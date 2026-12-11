@@ -53,9 +53,9 @@ struct CallStep {
     u32 contents;
     u32 local;
 };
-u32 impl_can_close_factory_effect(SignatureNode declaration) on cpu;
-CallCursor impl_start_call(SignatureNode source) on cpu;
-CallStep impl_call_step(SignatureNode source,inout CallCursor cursor,u32 previous,
+extern "C" u32 impl_can_close_factory_effect(SignatureNode declaration) on cpu;
+extern "C" CallCursor impl_start_call(SignatureNode source) on cpu;
+extern "C" CallStep impl_call_step(SignatureNode source,inout CallCursor cursor,u32 previous,
     IndirectSignature signature, EffectCallHost host) on cpu
     requires nonzero(host.declared_type) requires nonzero(host.function)
     requires nonzero(host.parameter) requires nonzero(host.uses.mutable_name) requires nonzero(host.empty_extent);

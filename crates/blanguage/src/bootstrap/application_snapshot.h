@@ -1,7 +1,6 @@
 module bootstrap.application_snapshot;
 import bootstrap.ir_dataflow;
 import codec.ir_dataflow;
-import bootstrap.source_writes;
 import bootstrap.source_writes_loop;
 import bootstrap.source_writes_core;
 

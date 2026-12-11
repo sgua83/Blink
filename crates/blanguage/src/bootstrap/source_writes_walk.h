@@ -26,17 +26,17 @@ struct SnapshotSource {
     Slice types;
     WriteComparison comparison;
 };
-SnapshotSource impl_snapshot_source(SignatureNode source,EffectBindingTable locals,BindingView bindings,
+extern "C" SnapshotSource impl_snapshot_source(SignatureNode source,EffectBindingTable locals,BindingView bindings,
     NameBytes ordinal,ExpressionBindings uses) on cpu requires nonzero(uses.mutable_name);
 enum SnapshotRootKind:u32 { Missing=0; Current=1; Element=2; };
 struct SnapshotRoot { SnapshotRootKind kind; NameBytes name; NameBytes element; };
-SnapshotRoot impl_snapshot_root(bootstrap.ownership_projection::Source source,EffectBindingTable locals) on cpu;
-EvaluatedCondition impl_write_boolean(address left,address right,u32 any) on cpu;
-ExpressionStep impl_expression_step(SignatureNode source,inout ExpressionCursor cursor,
+extern "C" SnapshotRoot impl_snapshot_root(bootstrap.ownership_projection::Source source,EffectBindingTable locals) on cpu;
+extern "C" EvaluatedCondition impl_write_boolean(address left,address right,u32 any) on cpu;
+extern "C" ExpressionStep impl_expression_step(SignatureNode source,inout ExpressionCursor cursor,
     Access access,ExpressionBindings bindings,u32 loop_scope,EvaluatedCondition previous,u32 fact)
     on cpu requires nonzero(bindings.mutable_name);
-void impl_restrict_write_position(inout EvaluatedCondition previous,EvaluatedCondition condition) on cpu;
-void impl_restrict_write_path(WritePath path,inout EvaluatedCondition previous,address predicate) on cpu;
+extern "C" void impl_restrict_write_position(inout EvaluatedCondition previous,EvaluatedCondition condition) on cpu;
+extern "C" void impl_restrict_write_path(WritePath path,inout EvaluatedCondition previous,address predicate) on cpu;
 enum StatementAction:u32 { Finish=0; Expression=1; Block=2; MemoryQuery=3; Memory=4; Position=5; WhileBounds=6; Drain=7; Range=8; };
 enum StatementFeedback:u32 { Discard=0; Branch=1; Range=2; Routed=3; };
 struct StatementCursor {
@@ -54,23 +54,25 @@ struct StatementStep {
     WriteComparison comparison;
 };
 struct DeferredWrites { LoopStorage storage; usize next; };
-address impl_append_deferred_write(inout DeferredWrites writes,usize width) on cpu requires nonzero(width);
-address impl_take_deferred_write(inout DeferredWrites writes,usize width) on cpu;
-void impl_drop_deferred_writes(inout DeferredWrites writes,usize width,cfn<void,address> release) on cpu
+extern "C" address impl_append_deferred_write(inout DeferredWrites writes,usize width) on cpu requires nonzero(width);
+extern "C" address impl_take_deferred_write(inout DeferredWrites writes,usize width) on cpu;
+extern "C" void impl_drop_deferred_writes(inout DeferredWrites writes,usize width,cfn<void,address> release) on cpu
     requires nonzero(release);
-void impl_parallel_effect_binding(inout LoopStorage rows,SignatureNode domain,bootstrap.ast_storage::Text name) on cpu;
-LoopStorage impl_copy_effect_bindings(EffectBindingTable table) on cpu;
-StatementStep impl_statement_step(StorageView storage,Slice body,inout StatementCursor cursor,
+extern "C" void impl_parallel_effect_binding(inout LoopStorage rows,SignatureNode domain,bootstrap.ast_storage::Text name) on cpu;
+extern "C" LoopStorage impl_copy_effect_bindings(EffectBindingTable table) on cpu;
+extern "C" StatementStep impl_statement_step(StorageView storage,Slice body,inout StatementCursor cursor,
     u32 current,EvaluatedCondition previous,u32 present,inout LoopStorage locals,usize outer) on cpu;
-enum ElementWriteTerm:u32 { Parents=0; Index=1; Unknown=2; When=3; };
 enum ElementWriteCoverage:u32 { Partial=0; Whole=1; Singleton=2; };
-ElementWriteCoverage impl_begin_element_write(u32 unique, u32 exact, u32 whole, u32 singleton,
-    address index, address when, address context, cfn<void,address,ElementWriteTerm,address> select) on cpu
-    requires nonzero(select);
-enum ElementCoverageTerm:u32 { Length=0; When=1; };
-u32 impl_finish_element_write(ElementWriteCoverage coverage, address one, address when, address context,
-    cfn<void,address,ElementCoverageTerm,address> include, cfn<u32,address> complete) on cpu
-    requires nonzero(include) requires nonzero(complete);
+struct ElementWritePlan {
+    ElementWriteCoverage coverage;
+    u32 parents;
+    u32 index;
+    u32 unknown;
+    u32 when;
+    u32 length;
+};
+extern "C" ElementWritePlan impl_plan_element_write(u32 unique, u32 exact, u32 whole, u32 singleton,
+    u32 has_index, u32 has_when) on cpu;
 enum DatasetModelAction:u32 { Replace=0; Project=1; Merge=2; };
 enum DatasetWriteNeed:u32 {
     Start=0; Binding=1; Resource=2; Scope=3; Descend=4; Publish=5; Commit=6; Complete=7; Discard=8;
@@ -95,7 +97,7 @@ struct DatasetWriteFacts {
     u32 maximum;
     u32 present;
 };
-DatasetWriteCursor impl_application_dataset_write_step(DatasetWriteCursor previous,
+extern "C" DatasetWriteCursor impl_application_dataset_write_step(DatasetWriteCursor previous,
     DatasetWriteFacts facts) on cpu;
 struct WriteRoute {
     address parent;
@@ -108,7 +110,7 @@ struct WriteRoute {
 };
 enum RouteAction:u32 { Done=0; Range=1; Element=2; };
 struct RoutePosition { RouteAction action; address route; };
-void impl_route_move(inout EvaluatedCondition when,address next) on cpu;
-RoutePosition impl_route_position(inout address next,address condition,
+extern "C" void impl_route_move(inout EvaluatedCondition when,address next) on cpu;
+extern "C" RoutePosition impl_route_position(inout address next,address condition,
     bootstrap.ownership_projection::Source source) on cpu;
-Optional<NameBytes> impl_dataset_write_index(SignatureNode expression,u32 dataset,NameBytes selected) on cpu;
+extern "C" Optional<NameBytes> impl_dataset_write_index(SignatureNode expression,u32 dataset,NameBytes selected) on cpu;

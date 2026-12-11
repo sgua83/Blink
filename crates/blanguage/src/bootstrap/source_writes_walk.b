@@ -12,7 +12,7 @@ bool spelling<const N:u32>(StorageView storage, bootstrap.ast_storage::Text text
     }
     return true;
 }
-LoopStorage impl_copy_effect_bindings(EffectBindingTable table) on cpu {
+extern "C" LoopStorage impl_copy_effect_bindings(EffectBindingTable table) on cpu {
     LoopStorage rows = LoopStorage(address(),0u64,0u64);
     reserve_loop_rows(rows,table.count,size_of<StatementBinding>());
     usize index = 0u64;
@@ -35,7 +35,7 @@ WriteComparison snapshot_comparison(EffectOperator operation) on cpu {
     return ordered_write_comparison(u32(operation==EffectOperator::Above || operation==EffectOperator::AtLeast),
         u32(operation==EffectOperator::Below || operation==EffectOperator::Above));
 }
-SnapshotSource impl_snapshot_source(SignatureNode source,EffectBindingTable locals,BindingView bindings,
+extern "C" SnapshotSource impl_snapshot_source(SignatureNode source,EffectBindingTable locals,BindingView bindings,
     NameBytes ordinal,ExpressionBindings uses) on cpu requires nonzero(uses.mutable_name) {
     let syntax=effect_expression(source);
     SnapshotSource result=SnapshotSource(SnapshotNeed::Place,0,locals.count,syntax.left,syntax.right,
@@ -94,7 +94,7 @@ SnapshotSource impl_snapshot_source(SignatureNode source,EffectBindingTable loca
     }
     return result;
 }
-SnapshotRoot impl_snapshot_root(bootstrap.ownership_projection::Source source,EffectBindingTable locals) on cpu {
+extern "C" SnapshotRoot impl_snapshot_root(bootstrap.ownership_projection::Source source,EffectBindingTable locals) on cpu {
     let root=bootstrap.ownership_projection::place_root(source);
     let name=NameBytes(root.name.data,root.name.count);
     let absent=NameBytes(address(),0u64);
@@ -108,10 +108,10 @@ SnapshotRoot impl_snapshot_root(bootstrap.ownership_projection::Source source,Ef
     }
     return SnapshotRoot(SnapshotRootKind::Missing,name,absent);
 }
-address impl_append_deferred_write(inout DeferredWrites writes,usize width) on cpu requires nonzero(width) {
+extern "C" address impl_append_deferred_write(inout DeferredWrites writes,usize width) on cpu requires nonzero(width) {
     return append_loop_row(writes.storage,width);
 }
-address impl_take_deferred_write(inout DeferredWrites writes,usize width) on cpu {
+extern "C" address impl_take_deferred_write(inout DeferredWrites writes,usize width) on cpu {
     if (writes.next==writes.storage.count) { return address(); }
     let row=unsafe_address(address_bits(writes.storage.data)+writes.next*width);
     writes.next+=1u64;
@@ -121,7 +121,7 @@ address impl_take_deferred_write(inout DeferredWrites writes,usize width) on cpu
     }
     return row;
 }
-void impl_drop_deferred_writes(inout DeferredWrites writes,usize width,cfn<void,address> release) on cpu
+extern "C" void impl_drop_deferred_writes(inout DeferredWrites writes,usize width,cfn<void,address> release) on cpu
     requires nonzero(release) {
     address item=impl_take_deferred_write(writes,width);
     while(item!=address()) {
@@ -163,7 +163,7 @@ EvaluatedCondition write_path_condition(WritePath path,address predicate) on cpu
     let condition = retained_write_condition(predicate);
     return negative ? EvaluatedCondition(condition.yes,condition.no) : condition;
 }
-void impl_restrict_write_position(inout EvaluatedCondition previous,EvaluatedCondition condition) on cpu {
+extern "C" void impl_restrict_write_position(inout EvaluatedCondition previous,EvaluatedCondition condition) on cpu {
     if (previous.no == address()) {
         previous = condition;
         return;
@@ -173,10 +173,10 @@ void impl_restrict_write_position(inout EvaluatedCondition previous,EvaluatedCon
     impl_release_write_condition(condition);
     previous = restricted;
 }
-void impl_restrict_write_path(WritePath path,inout EvaluatedCondition previous,address predicate) on cpu {
+extern "C" void impl_restrict_write_path(WritePath path,inout EvaluatedCondition previous,address predicate) on cpu {
     impl_restrict_write_position(previous,write_path_condition(path,predicate));
 }
-EvaluatedCondition impl_write_boolean(address left,address right,u32 any) on cpu {
+extern "C" EvaluatedCondition impl_write_boolean(address left,address right,u32 any) on cpu {
     let absent = EvaluatedCondition(address(), address());
     if (left == address() && right == address()) { return absent; }
     let empty=left==address() || right==address() ? empty_write_clause() : address();
@@ -192,7 +192,7 @@ EvaluatedCondition impl_write_boolean(address left,address right,u32 any) on cpu
     }
     return combined;
 }
-ExpressionStep impl_expression_step(SignatureNode source,inout ExpressionCursor cursor,
+extern "C" ExpressionStep impl_expression_step(SignatureNode source,inout ExpressionCursor cursor,
     Access access,ExpressionBindings bindings,u32 loop_scope,EvaluatedCondition previous,u32 fact)
     on cpu requires nonzero(bindings.mutable_name) {
     if (cursor.capture == Capture::Control) {
@@ -289,11 +289,11 @@ ExpressionStep impl_expression_step(SignatureNode source,inout ExpressionCursor 
     }
     return finished;
 }
-void impl_parallel_effect_binding(inout LoopStorage rows,SignatureNode domain,bootstrap.ast_storage::Text name) on cpu {
+extern "C" void impl_parallel_effect_binding(inout LoopStorage rows,SignatureNode domain,bootstrap.ast_storage::Text name) on cpu {
     let dataset = node<ParallelNode>(domain.storage, domain.offset).dataset;
     push_effect_binding(rows,parallel_scope_binding(name,dataset));
 }
-StatementStep impl_statement_step(StorageView storage,Slice body,inout StatementCursor cursor,
+extern "C" StatementStep impl_statement_step(StorageView storage,Slice body,inout StatementCursor cursor,
     u32 current,EvaluatedCondition previous,u32 present,inout LoopStorage locals,usize outer) on cpu {
     if (cursor.feedback == StatementFeedback::Branch) {
         impl_release_write_condition(cursor.condition);
@@ -458,28 +458,20 @@ StatementStep next_statement_write(StorageView storage,Slice body,inout Statemen
     return StatementStep(StatementAction::Finish, WritePath::Direct, Access::Value,
         none, no_body, empty, current,ordered_write_comparison(0,0));
 }
-ElementWriteCoverage impl_begin_element_write(u32 unique, u32 exact, u32 whole, u32 singleton,
-    address index, address when, address context, cfn<void,address,ElementWriteTerm,address> select) on cpu
-    requires nonzero(select) {
+extern "C" ElementWritePlan impl_plan_element_write(u32 unique, u32 exact, u32 whole, u32 singleton,
+    u32 has_index, u32 has_when) on cpu {
     let scoped = unique != 0 && exact != 0;
-    if (scoped) {
-        select(context, ElementWriteTerm::Parents, address());
-        select(context, index != address() ? ElementWriteTerm::Index : ElementWriteTerm::Unknown, index);
-    } else if (when != address()) {
-        select(context, ElementWriteTerm::Unknown, address());
-    }
-    if (when != address()) { select(context, ElementWriteTerm::When, when); }
-
-    if (!scoped) { return ElementWriteCoverage::Partial; }
-    if (whole != 0) { return ElementWriteCoverage::Whole; }
-    return singleton != 0 ? ElementWriteCoverage::Singleton : ElementWriteCoverage::Partial;
-}
-u32 impl_finish_element_write(ElementWriteCoverage coverage, address one, address when, address context,
-    cfn<void,address,ElementCoverageTerm,address> include, cfn<u32,address> complete) on cpu
-    requires nonzero(include) requires nonzero(complete) {
-    if (coverage == ElementWriteCoverage::Singleton) { include(context, ElementCoverageTerm::Length, one); }
-    if (when != address()) { include(context, ElementCoverageTerm::When, when); }
-    return complete(context) == 0 ? 1 : 0;
+    let coverage = !scoped ? ElementWriteCoverage::Partial
+        : whole != 0 ? ElementWriteCoverage::Whole
+        : singleton != 0 ? ElementWriteCoverage::Singleton : ElementWriteCoverage::Partial;
+    return ElementWritePlan(
+        coverage,
+        u32(scoped),
+        u32(scoped && has_index != 0),
+        u32((scoped && has_index == 0) || (!scoped && has_when != 0)),
+        u32(has_when != 0),
+        u32(coverage == ElementWriteCoverage::Singleton)
+    );
 }
 DatasetWriteCursor next_dataset_write_resource(DatasetWriteCursor previous, usize resources) on cpu {
     DatasetWriteCursor cursor = previous;
@@ -487,7 +479,7 @@ DatasetWriteCursor next_dataset_write_resource(DatasetWriteCursor previous, usiz
     cursor.need = cursor.resource < resources ? DatasetWriteNeed::Resource : DatasetWriteNeed::Commit;
     return cursor;
 }
-DatasetWriteCursor impl_application_dataset_write_step(DatasetWriteCursor previous,
+extern "C" DatasetWriteCursor impl_application_dataset_write_step(DatasetWriteCursor previous,
         DatasetWriteFacts facts) on cpu {
     DatasetWriteCursor cursor = previous;
     if (cursor.need == DatasetWriteNeed::Start || cursor.need == DatasetWriteNeed::Commit) {
@@ -527,7 +519,7 @@ DatasetWriteCursor impl_application_dataset_write_step(DatasetWriteCursor previo
     cursor.need = cursor.parent < facts.parents ? DatasetWriteNeed::Descend : DatasetWriteNeed::Publish;
     return cursor;
 }
-Optional<NameBytes> impl_dataset_write_index(SignatureNode expression,u32 dataset,NameBytes selected) on cpu {
+extern "C" Optional<NameBytes> impl_dataset_write_index(SignatureNode expression,u32 dataset,NameBytes selected) on cpu {
     if (dataset!=0) {
         let index = effect_expression(expression);
         if (index.kind == EffectExprKind::Name) {
@@ -539,7 +531,7 @@ Optional<NameBytes> impl_dataset_write_index(SignatureNode expression,u32 datase
     }
     return Optional<NameBytes>(0,NameBytes(address(),0u64));
 }
-void impl_route_move(inout EvaluatedCondition when,address next) on cpu {
+extern "C" void impl_route_move(inout EvaluatedCondition when,address next) on cpu {
     address pending = next;
     while (pending != address()) {
         let route = unsafe_position<WriteRoute>(pending);
@@ -547,7 +539,7 @@ void impl_route_move(inout EvaluatedCondition when,address next) on cpu {
         pending = route.parent;
     }
 }
-RoutePosition impl_route_position(inout address next,address condition,
+extern "C" RoutePosition impl_route_position(inout address next,address condition,
     bootstrap.ownership_projection::Source source) on cpu {
     while (next != address()) {
         let current = next;

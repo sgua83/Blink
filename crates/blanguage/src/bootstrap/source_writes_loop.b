@@ -23,10 +23,10 @@ LoopSlotSearch find_loop_slot(OrderedTree tree, usize slot) on cpu {
     }
     return LoopSlotSearch(parent, order);
 }
-u32 impl_has_loop_slot(address slots, usize slot) on cpu {
+extern "C" u32 impl_has_loop_slot(address slots, usize slot) on cpu {
     return u32(find_loop_slot(unsafe_position<OrderedTree>(slots), slot).order == 0);
 }
-void impl_insert_loop_slot(inout OrderedTree slots, usize slot) on cpu {
+extern "C" void impl_insert_loop_slot(inout OrderedTree slots, usize slot) on cpu {
     let selected = find_loop_slot(slots, slot);
     if (selected.order == 0) { return; }
     let owner = unsafe_address(address_bits(address_of(slots)));
@@ -37,11 +37,16 @@ void impl_insert_loop_slot(inout OrderedTree slots, usize slot) on cpu {
 void push_loop_storage(inout LoopStorage storage, StorageWrite written) on cpu {
     unsafe_position<StorageWrite>(append_loop_row(storage,size_of<StorageWrite>())) = written;
 }
-void impl_project_loop_storage(inout LoopStorage output, address locations, usize count,
+void push_loop_index(inout LoopStorage storage, usize value) on cpu {
+    unsafe_position<usize>(append_loop_row(storage, size_of<usize>())) = value;
+}
+void push_loop_row_pair(inout LoopStorage storage, usize row, usize selected) on cpu {
+    unsafe_position<LoopRowPair>(append_loop_row(storage, size_of<LoopRowPair>())) = LoopRowPair(row, selected);
+}
+extern "C" void impl_project_loop_storage(inout LoopStorage output, address locations, usize count,
     cfn<LoopStorageSite,address,usize> ensures memory(read) site,
-    cfn<u32,address,usize> ensures memory(read) stride,
     address parts, usize part_count, u32 constant_index, u32 index) on cpu
-    requires nonzero(site) requires nonzero(stride) {
+    requires nonzero(site) {
     usize location = 0u64;
     while (location < count) {
         let info = site(locations, location);
@@ -50,9 +55,8 @@ void impl_project_loop_storage(inout LoopStorage output, address locations, usiz
         } else if (info.declared == 0 || constant_index == 0) {
             push_loop_storage(output, StorageWrite(info.root, LoopBytes(0u64, 0u64), StorageWriteKind::Frame));
         } else {
-            let step = stride(locations, location);
             // All terms are u32. Their product has room for both additions.
-            let element = u64(index) * u64(step);
+            let element = u64(index) * u64(info.stride);
             usize at = 0u64;
             while (at < part_count) {
                 let part = unsafe_position<LoopStoragePart>(unsafe_address(address_bits(parts) + at * size_of<LoopStoragePart>()));
@@ -83,40 +87,45 @@ bool loop_part_matches(address source, usize source_index, address target, usize
         && component_word_at(source, source_index, stride, word_offset)
         == component_word_at(target, target_index, stride, word_offset) + offset;
 }
-void impl_loop_field_rows(address indices, usize count, address context,
-    cfn<void,address,usize,usize> append) on cpu requires nonzero(append) {
+extern "C" LoopStorage impl_loop_field_rows(address indices, usize count) on cpu {
+    LoopStorage output = LoopStorage(address(), 0u64, 0u64);
+    reserve_loop_rows(output, count, size_of<LoopRowPair>());
     usize row = 0u64;
     while (row < count) {
         let selected = unsafe_position<usize>(unsafe_address(address_bits(indices) + row * size_of<usize>()));
-        append(context, row, selected);
+        push_loop_row_pair(output, row, selected);
         row += 1u64;
     }
+    return output;
 }
-void impl_loop_array_rows(u32 length, usize width, u32 exact, u32 index, address context,
-    cfn<void,address,usize,usize> append) on cpu requires nonzero(append) {
+extern "C" LoopStorage impl_loop_array_rows(u32 length, usize width, u32 exact, u32 index) on cpu {
+    LoopStorage output = LoopStorage(address(), 0u64, 0u64);
     let elements = loop_array_elements(u64(length), exact, index);
     usize row = 0u64;
     while (row < width) {
         u64 element = elements.begin;
         while (element < elements.end) {
-            append(context, row, element * width + row);
+            push_loop_row_pair(output, row, element * width + row);
             element += 1u64;
         }
         row += 1u64;
     }
+    return output;
 }
-extern "C" void loop_layout_rows(address source, address target, usize count, usize stride,
-    usize scalar_offset, usize word_offset, u32 offset, address context,
-    cfn<void,address,usize,usize> append) on cpu requires nonzero(append) {
+extern "C" LoopStorage loop_layout_rows(address source, address target, usize count, usize stride,
+    usize scalar_offset, usize word_offset, u32 offset) on cpu {
+    LoopStorage output = LoopStorage(address(), 0u64, 0u64);
+    reserve_loop_rows(output, count, size_of<usize>());
     usize row = 0u64;
     while (row < count) {
         usize selected = 0u64;
         while (!loop_part_matches(source, selected, target, row, stride, scalar_offset, word_offset, offset)) {
             selected += 1u64;
         }
-        append(context, row, selected);
+        push_loop_index(output, selected);
         row += 1u64;
     }
+    return output;
 }
 extern "C" u32 loop_layout_covers(address source, address target, usize count, usize stride,
     usize scalar_offset, usize word_offset, u32 offset,
@@ -137,7 +146,7 @@ extern "C" u32 loop_layout_covers(address source, address target, usize count, u
     }
     return 1;
 }
-LoopProjectionRequest impl_advance_loop_projection(inout LoopProjectionCursor cursor,
+extern "C" LoopProjectionRequest impl_advance_loop_projection(inout LoopProjectionCursor cursor,
     inout LoopStorage storage, usize count, address context,
     cfn<LoopWriteInfo,address,usize> write,
     cfn<LoopContentsInfo,address,usize> ensures memory(read) contents) on cpu
@@ -167,10 +176,10 @@ LoopProjectionRequest impl_advance_loop_projection(inout LoopProjectionCursor cu
     }
     return LoopProjectionRequest(0u64, LoopProjectionAction::Done);
 }
-void impl_record_loop_resource(inout LoopProjectionCursor cursor, u32 located) on cpu {
+extern "C" void impl_record_loop_resource(inout LoopProjectionCursor cursor, u32 located) on cpu {
     cursor.unknown_storage |= u32(located == 0);
 }
-LoopMemoryRequest impl_advance_loop_memory(inout LoopMemoryCursor cursor, inout LoopProjectionCursor projection,
+extern "C" LoopMemoryRequest impl_advance_loop_memory(inout LoopMemoryCursor cursor, inout LoopProjectionCursor projection,
     inout OrderedTree locals, usize origins, address context,
     cfn<LoopMemoryOrigin,address,usize> ensures memory(read) origin,
     cfn<address,address,u32> resource, cfn<LoopMemoryOwner,address> owner,
@@ -223,7 +232,7 @@ LoopMemoryRequest impl_advance_loop_memory(inout LoopMemoryCursor cursor, inout 
     }
     return LoopMemoryRequest(address(), address());
 }
-void impl_record_loop_position(inout LoopProjectionCursor cursor, LoopPosition position,
+extern "C" void impl_record_loop_position(inout LoopProjectionCursor cursor, LoopPosition position,
     u32 written, u32 has_binding, u32 direct) on cpu {
     if (has_binding == 0) {
         cursor.unknown_storage |= u32(direct == 0);
@@ -232,12 +241,15 @@ void impl_record_loop_position(inout LoopProjectionCursor cursor, LoopPosition p
         cursor.external |= u32(position == LoopPosition::Reference);
     }
 }
-LoopElementRequest impl_advance_loop_elements(inout LoopElementCursor cursor, usize count,
-    address context, cfn<LoopElementInfo,address,usize> write) on cpu requires nonzero(write) {
+LoopWriteEntry loop_write_entry(address writes, usize index) on cpu {
+    return unsafe_position<LoopWriteEntry>(unsafe_address(address_bits(writes) + index * size_of<LoopWriteEntry>()));
+}
+extern "C" LoopElementRequest impl_advance_loop_elements(inout LoopElementCursor cursor,
+    address writes, usize count) on cpu {
     while (cursor.next < count) {
         let index = cursor.next;
         cursor.next += 1u64;
-        let info = write(context, index);
+        let info = loop_write_entry(writes, index);
         if (info.kind == LoopWriteKind::Move) { continue; }
         if (info.kind == LoopWriteKind::Memory) {
             cursor.raw = 1;
@@ -317,11 +329,11 @@ extern "C" void impl_forget_application_writes(ApplicationWriteSpan sources, App
     }
     free_bytes(components);
 }
-WriteIndexRange impl_write_index_range(u32 constant, u32 index) on cpu {
+extern "C" WriteIndexRange impl_write_index_range(u32 constant, u32 index) on cpu {
     if (constant != 0) { return WriteIndexRange(index, index); }
     return WriteIndexRange(0, 0xffffffff);
 }
-usize impl_select_write_components(address components, usize count, usize stride, usize word_offset,
+extern "C" usize impl_select_write_components(address components, usize count, usize stride, usize word_offset,
     address words, usize word_count, u32 memory, address context,
     cfn<u32,address,usize> written, address out_components) on cpu
     requires nonzero(written) {
@@ -365,21 +377,19 @@ bool same_loop_name(bootstrap.c_function::Text left, bootstrap.c_function::Text 
     }
     return true;
 }
-LoopRebind impl_select_loop_rebind(LoopResourceBorrow borrowed, bootstrap.c_function::Text name,
-    usize count, address context, cfn<bootstrap.c_function::Text,address,usize> ensures memory(read) read_target) on cpu
-    requires nonzero(read_target) {
+extern "C" LoopRebind impl_select_loop_rebind(LoopResourceBorrow borrowed, bootstrap.c_function::Text name,
+    address writes, usize count) on cpu {
     if (borrowed == LoopResourceBorrow::Held) { return LoopRebind::Keep; }
     if (borrowed == LoopResourceBorrow::Check) { return LoopRebind::Borrow; }
     usize index = 0u64;
     while (index < count) {
-        if (same_loop_name(name, read_target(context, index))) { return LoopRebind::Forget; }
+        if (same_loop_name(name, loop_write_entry(writes, index).target)) { return LoopRebind::Forget; }
         index += 1u64;
     }
     return LoopRebind::Keep;
 }
-LoopComponentRequest impl_advance_loop_components(inout LoopComponentCursor cursor,
-    read LoopComponentOwner owner, usize count, address context,
-    cfn<LoopWriteKind,address,usize> kind, u32 same_element) on cpu requires nonzero(kind) {
+extern "C" LoopComponentRequest impl_advance_loop_components(inout LoopComponentCursor cursor,
+    read LoopComponentOwner owner, address writes, usize count, u32 same_element) on cpu {
     if (cursor.phase == LoopComponentPhase::Begin) {
         cursor.phase = LoopComponentPhase::Scan;
         if (owner.conditional != 0 && owner.owned != 0 && owner.unsigned_scalar != 0
@@ -396,7 +406,7 @@ LoopComponentRequest impl_advance_loop_components(inout LoopComponentCursor curs
     while (cursor.next < count) {
         let index = cursor.next;
         cursor.next += 1u64;
-        let write_kind = kind(context, index);
+        let write_kind = loop_write_entry(writes, index).kind;
         if (write_kind == LoopWriteKind::Move) { continue; }
         if (write_kind == LoopWriteKind::External) { return LoopComponentRequest(index, LoopComponentWrite::All); }
         if (write_kind == LoopWriteKind::Memory) {
@@ -412,13 +422,10 @@ LoopComponentRequest impl_advance_loop_components(inout LoopComponentCursor curs
     }
     return LoopComponentRequest(0u64, LoopComponentWrite::Done);
 }
-void impl_apply_loop_proof(u32 raw, u32 deferred, u32 scoped, u32 entry, usize count, address context,
-    cfn<void,address> on_deferred, cfn<void,address> on_external, cfn<void,address,u32> on_forget) on cpu
-    requires nonzero(on_deferred) requires nonzero(on_external) requires nonzero(on_forget) {
-    if (scoped != 0 && deferred != 0) { on_deferred(context); }
-    if (count == 0u64) { return; }
-    if (scoped == 0 && raw != 0) { on_external(context); }
-    on_forget(context, u32(scoped != 0 && entry != 0));
+extern "C" LoopProofPlan impl_loop_proof_plan(u32 raw, u32 deferred, u32 scoped, u32 entry, usize count) on cpu {
+    let run_deferred = u32(scoped != 0 && deferred != 0);
+    if (count == 0u64) { return LoopProofPlan(run_deferred, 0, 0, 0); }
+    return LoopProofPlan(run_deferred, u32(scoped == 0 && raw != 0), 1, u32(scoped != 0 && entry != 0));
 }
 usize proof_component(address components, usize index) on cpu {
     return unsafe_position<usize>(unsafe_address(address_bits(components) + index * size_of<usize>()));
@@ -481,8 +488,9 @@ extern "C" void bind_element_origins(address registers, usize width, address wri
         component += 1u64;
     }
 }
-extern "C" void loop_deferred_components(address components, usize word_count, usize stride, usize word_offset,
-    address ranges, usize range_count, address context, cfn<void,address,usize> apply) on cpu requires nonzero(apply) {
+extern "C" LoopStorage loop_deferred_components(address components, usize word_count, usize stride, usize word_offset,
+    address ranges, usize range_count) on cpu {
+    LoopStorage output = LoopStorage(address(), 0u64, 0u64);
     usize component = 0u64;
     while (component < word_count) {
         let word = u64(component_word_at(components, component, stride, word_offset));
@@ -492,12 +500,14 @@ extern "C" void loop_deferred_components(address components, usize word_count, u
             if (range.begin <= word && word < range.end) { break; }
             index += 1u64;
         }
-        if (index == range_count) { apply(context, component); }
+        if (index == range_count) { push_loop_index(output, component); }
         component += 1u64;
     }
+    return output;
 }
-extern "C" void loop_external_components(address selected, usize count, address components, usize stride, usize word_offset,
-    address fields, usize field_count, address context, cfn<void,address,usize> apply) on cpu requires nonzero(apply) {
+extern "C" LoopStorage loop_external_components(address selected, usize count, address components, usize stride, usize word_offset,
+    address fields, usize field_count) on cpu {
+    LoopStorage output = LoopStorage(address(), 0u64, 0u64);
     usize index = 0u64;
     while (index < field_count) {
         let field = unsafe_position<LoopProofField>(unsafe_address(address_bits(fields) + index * size_of<LoopProofField>()));
@@ -508,21 +518,23 @@ extern "C" void loop_external_components(address selected, usize count, address 
         usize candidate = 0u64;
         while (candidate < count) {
             if (proof_component(selected, candidate) == component) {
-                apply(context, component);
+                push_loop_index(output, component);
                 break;
             }
             candidate += 1u64;
         }
     }
+    return output;
 }
-void impl_loop_local_inputs(address selected, usize count, address slots, read OrderedTree locals,
-    address context, cfn<void,address,usize> apply) on cpu requires nonzero(apply) {
+extern "C" LoopStorage impl_loop_local_inputs(address selected, usize count, address slots, read OrderedTree locals) on cpu {
+    LoopStorage output = LoopStorage(address(), 0u64, 0u64);
     usize index = 0u64;
     while (index < count) {
         let component = proof_component(selected, index);
         if (find_loop_slot(locals, proof_component(slots, component)).order != 0) {
-            apply(context, component);
+            push_loop_index(output, component);
         }
         index += 1u64;
     }
+    return output;
 }

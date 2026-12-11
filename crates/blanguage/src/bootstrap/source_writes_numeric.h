@@ -47,26 +47,26 @@ struct NumericPreparation {
     NumericRange guard;
 };
 struct NumericPreparationResult { u32 present; NumericTransfer transfer; NumericRange range; };
-NumericPreparationNeed impl_prepare_numeric_write(inout NumericPreparation cursor,inout NumericWriteSet writes,
+extern "C" NumericPreparationNeed impl_prepare_numeric_write(inout NumericPreparation cursor,inout NumericWriteSet writes,
     read NumericPreparationResult result,EffectBindingTable locals,address ambient,usize ambient_count) on cpu;
 enum NumericWriteSelectionKind:u32 { None=0; Never=1; Guard=2; Range=3; };
 struct NumericWriteSelection { NumericWriteSelectionKind kind; NumericRange range; };
-NumericTransfer impl_numeric_shift(u32 amount, u32 subtract) on cpu;
-bool impl_numeric_identity(NumericTransfer effect) on cpu;
-bool impl_numeric_zero_delta(NumericTransfer effect) on cpu;
-NumericCombination impl_numeric_then(NumericTransfer left, NumericTransfer right) on cpu;
-NumericCombination impl_numeric_join(NumericTransfer left, NumericTransfer right) on cpu;
-NumericTransfer impl_numeric_nested_order(NumericTransfer effect, NumericRange guard, NumericRange assigned) on cpu;
-NumericIterations impl_numeric_loop_limit(NumericIterations limit, NumericTransfer effect,
+extern "C" NumericTransfer impl_numeric_shift(u32 amount, u32 subtract) on cpu;
+extern "C" bool impl_numeric_identity(NumericTransfer effect) on cpu;
+extern "C" bool impl_numeric_zero_delta(NumericTransfer effect) on cpu;
+extern "C" NumericCombination impl_numeric_then(NumericTransfer left, NumericTransfer right) on cpu;
+extern "C" NumericCombination impl_numeric_join(NumericTransfer left, NumericTransfer right) on cpu;
+extern "C" NumericTransfer impl_numeric_nested_order(NumericTransfer effect, NumericRange guard, NumericRange assigned) on cpu;
+extern "C" NumericIterations impl_numeric_loop_limit(NumericIterations limit, NumericTransfer effect,
     NumericRange input, NumericRange guard, NumericLimitUse consumer) on cpu;
-NumericBounds impl_numeric_loop_bounds(NumericTransfer effect, NumericRange input,
+extern "C" NumericBounds impl_numeric_loop_bounds(NumericTransfer effect, NumericRange input,
     NumericRange guard, NumericIterations limit) on cpu;
-NumericWriteSelection impl_numeric_write_selection(read NumericWriteSet writes,
+extern "C" NumericWriteSelection impl_numeric_write_selection(read NumericWriteSet writes,
     bootstrap.c_function::Text name, address guard) on cpu;
-EvaluatedCondition impl_numeric_write_condition(NumericWriteSelection selection, address guard,
+extern "C" EvaluatedCondition impl_numeric_write_condition(NumericWriteSelection selection, address guard,
     NumericTransfer observed) on cpu;
-bool impl_numeric_contains_expression(SignatureNode root, SignatureNode selected) on cpu;
-bool impl_numeric_contains_statement(SignatureNode root, SignatureNode selected) on cpu;
+extern "C" bool impl_numeric_contains_expression(SignatureNode root, SignatureNode selected) on cpu;
+extern "C" bool impl_numeric_contains_statement(SignatureNode root, SignatureNode selected) on cpu;
 enum NumericPathAction:u32 { Next=0; Stop=1; Expression=2; Target=3; Assignment=4; Condition=5;
     Yes=6; No=7; Arm=8; Reenter=9; Nested=10; NestedPoint=11; ObserveLoop=12; Finish=13; };
 struct NumericPathCursor { u64 index; u64 arm; u32 phase; u32 child_binding; };
@@ -78,8 +78,8 @@ struct NumericPathStep {
     Slice body;
     u32 observe;
 };
-NumericPathStep impl_numeric_path_step(StorageView storage, Slice block, NumericPathCursor cursor,
+extern "C" NumericPathStep impl_numeric_path_step(StorageView storage, Slice block, NumericPathCursor cursor,
     Truth truth, u32 reaches, Optional<SignatureNode> point,inout LoopStorage locals,usize outer) on cpu;
 enum NumericRhsAction:u32 { Unknown=0; Preserve=1; Relative=2; Shift=3; Subtract=4; Reflect=5; Value=6; Resize=7; Length=8; };
 struct NumericRhsStep { u32 phase; NumericRhsAction action; ExprRef value; };
-NumericRhsStep impl_numeric_rhs_step(SignatureNode source, u32 phase, u32 accepted, u32 length, u32 same_name) on cpu;
+extern "C" NumericRhsStep impl_numeric_rhs_step(SignatureNode source, u32 phase, u32 accepted, u32 length, u32 same_name) on cpu;

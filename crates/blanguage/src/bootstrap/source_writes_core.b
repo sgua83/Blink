@@ -82,11 +82,11 @@ StatementBinding parallel_scope_binding(bootstrap.ast_storage::Text name, bootst
     return StatementBinding(EffectLocalKind::NamedElement, name, dataset,
         Optional<TypeRef>(0, TypeRef(0u64)), ExprRef(0u64), Slice(0u64, 0u64));
 }
-void impl_drop_loop_storage(inout LoopStorage storage) on cpu {
+extern "C" void impl_drop_loop_storage(inout LoopStorage storage) on cpu {
     free_bytes(storage.data);
     storage = LoopStorage(address(), 0u64, 0u64);
 }
-bool impl_numeric_loop_control(StorageView storage, Slice body, u32 seek) on cpu {
+extern "C" bool impl_numeric_loop_control(StorageView storage, Slice body, u32 seek) on cpu {
     u64 i = 0u64; while (i < body.count) {
         match (node<StmtNode>(storage, member(storage, body, i)).kind) {
             StmtKind::Break() { if (seek == 0) { return true; } }
@@ -115,7 +115,7 @@ bool impl_numeric_loop_control(StorageView storage, Slice body, u32 seek) on cpu
     }
     return false;
 }
-void impl_release_write_condition(read EvaluatedCondition value) on cpu {
+extern "C" void impl_release_write_condition(read EvaluatedCondition value) on cpu {
     clause_release(value.no);
     clause_release(value.yes);
 }

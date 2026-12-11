@@ -65,12 +65,12 @@ EffectFunctionReference effect_function_reference(StorageView storage,ExprRef so
     }
     return EffectFunctionReference(NameBytes(address(),0u64),absent);
 }
-u32 impl_can_close_factory_effect(SignatureNode declaration) on cpu {
+extern "C" u32 impl_can_close_factory_effect(SignatureNode declaration) on cpu {
     let function=node<FunctionNode>(declaration.storage,declaration.offset);
     return u32(function.c_abi==0 && function.kind==0 && function.target==1 && function.params.count==1u64
         && declared_access(parameter(declaration,function.params,0u64))==Access::Value);
 }
-CallCursor impl_start_call(SignatureNode source) on cpu {
+extern "C" CallCursor impl_start_call(SignatureNode source) on cpu {
     let expression=effect_expression(source);
     let form=expression.kind==EffectExprKind::Invoke ? WriteCallForm::Indirect :
         expression.value==2 ? WriteCallForm::Cooperative :
@@ -78,7 +78,7 @@ CallCursor impl_start_call(SignatureNode source) on cpu {
     let syntax=WriteCallSource(form,expression.text,expression.types,expression.arguments,expression.left);
     return CallCursor(0u64,0u64,0,0,Access::Value,source,syntax,0,0);
 }
-CallStep impl_call_step(SignatureNode source,inout CallCursor cursor,u32 previous,
+extern "C" CallStep impl_call_step(SignatureNode source,inout CallCursor cursor,u32 previous,
     IndirectSignature signature, EffectCallHost host) on cpu
     requires nonzero(host.declared_type) requires nonzero(host.function)
     requires nonzero(host.parameter) requires nonzero(host.uses.mutable_name) requires nonzero(host.empty_extent) {

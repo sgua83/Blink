@@ -105,7 +105,7 @@ bool loop_local_changes(SnapshotSource source, RegisterHost host, usize first, u
     Word crossed = next_crossed_loop(source, host, scan);
     while (crossed.present != 0) {
         LoopEffects effects = host.loop_effects(source.context, crossed.value);
-        if (effects.external != 0 || has_loop_slot(effects.locals, slot) != 0) { return true; }
+        if (effects.external != 0 || impl_has_loop_slot(effects.locals, slot) != 0) { return true; }
         crossed = next_crossed_loop(source, host, scan);
     }
     return false;
@@ -988,7 +988,7 @@ bool same_dataset_frame(SnapshotSource source, RegisterHost host, StoredDatasetF
         if (frame.writes.external != 0 || frame.writes.unknown_storage != 0) { return false; }
         usize slot = 0u64;
         while (slot < frame.slots.count) {
-            if (has_loop_slot(frame.writes.locals, register_at(frame.slots, slot)) != 0) { return false; }
+            if (impl_has_loop_slot(frame.writes.locals, register_at(frame.slots, slot)) != 0) { return false; }
             slot += 1u64;
         }
         RegisterDefinition definition = application_register_definition(source, host, root);

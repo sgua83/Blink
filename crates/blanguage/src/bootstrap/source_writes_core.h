@@ -25,7 +25,7 @@ struct ExpressionStep {
 struct ExpressionBindings { address uses; cfn<u32,address,NameBytes> ensures memory(read) mutable_name; };
 struct LoopStorage { address data; usize count; usize capacity; };
 
-void impl_drop_loop_storage(inout LoopStorage storage) on cpu;
+extern "C" void impl_drop_loop_storage(inout LoopStorage storage) on cpu;
 void reserve_loop_rows(inout LoopStorage storage, usize count, usize width) on cpu requires nonzero(width);
 address append_loop_row(inout LoopStorage storage, usize width) on cpu requires nonzero(width);
 void push_effect_binding(inout LoopStorage rows,StatementBinding row) on cpu;
@@ -42,5 +42,5 @@ EvaluatedCondition literal_write_condition(bool truth) on cpu;
 EvaluatedCondition retained_write_condition(address predicate) on cpu;
 EvaluatedCondition combine_write_conditions(EvaluatedCondition a, EvaluatedCondition b, bool any) on cpu;
 StatementBinding parallel_scope_binding(bootstrap.ast_storage::Text name, bootstrap.ast_storage::Text dataset) on cpu;
-bool impl_numeric_loop_control(StorageView storage, Slice body, u32 seek) on cpu;
-void impl_release_write_condition(read EvaluatedCondition value) on cpu;
+extern "C" bool impl_numeric_loop_control(StorageView storage, Slice body, u32 seek) on cpu;
+extern "C" void impl_release_write_condition(read EvaluatedCondition value) on cpu;
