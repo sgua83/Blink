@@ -1,5 +1,6 @@
 module bootstrap.metadata_read;
 import blink.windows.coff;
+import bootstrap.host_file;
 // One borrowed input and the original sequential read position.
 struct MetaCursor {ReadBytes input;u64 position;};
 struct MetaWord {u64 value;u32 error;};
@@ -97,6 +98,15 @@ struct ManifestReadResult {
 // Consume one row from a declaration range returned by a successful manifest read.
 extern "C" CachedManifestKey next_cached_manifest_key(inout MetaCursor cursor) on cpu;
 
+struct ManifestJsonResult {
+    HostBytes json;
+    ReadBytes invalid_text;
+    u32 status;
+};
+
 // decode == 0: match expected source; decode != 0: decode flat tables into result.decoded.
 extern "C" ManifestReadResult read_manifest(ReadBytes input, u32 decode, address expected) on cpu;
 extern "C" void release_manifest_decoded(address decoded) on cpu;
+extern "C" ManifestJsonResult render_manifest_json(ReadBytes input, ReadBytes artifact_digest) on cpu;
+extern "C" HostBytes encode_manifest_bytes(ManifestExpected expected, address imports_digest,
+    address native_digest, address declarations, u64 declaration_count) on cpu;

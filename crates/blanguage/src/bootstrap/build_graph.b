@@ -100,6 +100,13 @@ bool separate_preparation(GraphUnitKind kind) on cpu {
     return kind==GraphUnitKind::Module || kind==GraphUnitKind::LinkedEntry;
 }
 
+struct GraphRange { u64 start; u64 count; };
+struct GraphSource { address rows; u64 row_count; address edges; u64 edge_count; };
+struct GraphStorage { address providers; address captures; address contracts; address interfaces; address queue; };
+struct GraphPlan {
+    address ids; u64 count; GraphStorage storage;
+    u64 units; u64 jobs; u64 entries; u64 externals; u64 status; u64 unit; u64 detail;
+};
 struct GraphUnit { GraphRange dependencies; GraphUnitKind kind; };
 struct GraphInput { address units; address edges; u64 count; };
 struct GraphShape { u64 external_edges; u64 entries; };
@@ -219,8 +226,8 @@ void fill_unit_providers(GraphPlan graph,address provider_names,GraphRange provi
     }
 }
 
-extern "C" CapturePlan plan_captures(address owner,address entry_keys,address provider_names) on cpu {
-    GraphPlan graph=unsafe_position<GraphPlan>(owner);
+extern "C" CapturePlan plan_captures(address plan,address entry_keys,address provider_names) on cpu {
+    GraphPlan graph=unsafe_position<GraphPlan>(plan);
     address indices=graph.storage.captures;
     bool grouped=graph.entries>1u64;
     handle heap=GetProcessHeap();
@@ -286,9 +293,8 @@ void put_visit(address visits,u64 index,Visit visit) on cpu {
     unsafe_position<Visit>(offset(visits,index*size_of<Visit>()))=visit;
 }
 
-GraphPlan failure(u64 status,u64 unit) on cpu {
-    GraphStorage empty=GraphStorage(address(),address(),address(),address(),address());
-    return GraphPlan(address(),0u64,empty,0u64,0u64,0u64,0u64,status,unit,0u64);
+GraphPlanHandle failure(u64 status,u64 unit) on cpu {
+    return GraphPlanHandle(address(),address(),0u64,0u64,0u64,status,unit,0u64);
 }
 
 void release_allocation(handle heap,address data) on cpu {
@@ -549,7 +555,15 @@ bool write_schedule(GraphInput input,GraphStorage output,Scratch work,Providers 
     return true;
 }
 
-extern "C" GraphPlan plan_graph(GraphSource source,u32 device) on cpu {
+void release_plan_buffers(address ids,GraphStorage storage) on cpu {
+    handle heap=GetProcessHeap();
+    release_allocation(heap,ids);
+    if (storage.queue!=address()) { release_build_queue(storage.queue); }
+    release_allocation(heap,storage.providers);
+}
+
+extern "C" GraphPlanHandle plan_graph(address rows,u64 row_count,address edges,u64 edge_count,u32 device) on cpu {
+    GraphSource source=GraphSource(rows,row_count,edges,edge_count);
     u64 modules=0u64;
     u64 unit=0u64;
     while (unit<source.row_count) {
@@ -568,7 +582,7 @@ extern "C" GraphPlan plan_graph(GraphSource source,u32 device) on cpu {
     u64 scratch=jobs*8u64+stride*3u64;
     address memory=HeapAlloc(heap,8,scratch+unit_bytes+edge_bytes+source.edge_count*8u64);
     if (memory==address()) {
-        release_plan(address(),output);
+        release_plan_buffers(address(),output);
         return failure(ERROR_NOT_ENOUGH_MEMORY,0u64);
     }
     address external_order=offset(memory,scratch+unit_bytes+edge_bytes);
@@ -578,7 +592,7 @@ extern "C" GraphPlan plan_graph(GraphSource source,u32 device) on cpu {
     PlanStatus order=dependency_order(input,work);
     if (order.status!=0u64) {
         HeapFree(heap,0,memory);
-        release_plan(address(),output);
+        release_plan_buffers(address(),output);
         return failure(order.status,order.unit);
     }
 
@@ -590,21 +604,35 @@ extern "C" GraphPlan plan_graph(GraphSource source,u32 device) on cpu {
             write_schedule(input,output,work,providers,source.edge_count,modules)) {
             HeapFree(heap,0,work.seen);
             HeapFree(heap,0,memory);
-            return GraphPlan(providers.ids,providers.count,output,source.row_count,jobs,shape.entries,externals,0u64,0u64,0u64);
+            address boxed=HeapAlloc(heap,0,size_of<GraphPlan>());
+            if (boxed!=address()) {
+                unsafe_position<GraphPlan>(boxed)=GraphPlan(providers.ids,providers.count,output,source.row_count,jobs,shape.entries,externals,0u64,0u64,0u64);
+                return GraphPlanHandle(boxed,providers.ids,source.row_count,jobs,externals,0u64,0u64,0u64);
+            }
+            release_plan_buffers(providers.ids,output);
+            return failure(ERROR_NOT_ENOUGH_MEMORY,0u64);
         }
     }
     release_allocation(heap,work.seen);
     release_allocation(heap,providers.ids);
     HeapFree(heap,0,memory);
-    release_plan(address(),output);
+    release_plan_buffers(address(),output);
     return failure(ERROR_NOT_ENOUGH_MEMORY,0u64);
 }
 
-extern "C" void release_plan(address ids,GraphStorage storage) on cpu {
-    handle heap=GetProcessHeap();
-    release_allocation(heap,ids);
-    if (storage.queue!=address()) { release_build_queue(storage.queue); }
-    release_allocation(heap,storage.providers);
+extern "C" GraphUnitSlots graph_unit_slots(address plan,u64 unit) on cpu {
+    GraphPlan graph=unsafe_position<GraphPlan>(plan);
+    GraphRange deps=range_at(graph.storage.providers,unit);
+    address dep_ptr=deps.count==0u64 ? address() : offset(graph.ids,deps.start*8u64);
+    return GraphUnitSlots(dep_ptr,deps.count,word(graph.storage.contracts,unit),
+        word(graph.storage.interfaces,unit),word(graph.storage.captures,unit));
+}
+
+extern "C" void release_plan(address plan) on cpu {
+    if (plan==address()) { return; }
+    GraphPlan graph=unsafe_position<GraphPlan>(plan);
+    release_plan_buffers(graph.ids,graph.storage);
+    HeapFree(GetProcessHeap(),0,plan);
 }
 
 extern "C" PreparationStatus register_destinations(address paths,u64 count,address replace_out) on cpu {
@@ -635,9 +663,9 @@ extern "C" PreparationStatus register_destinations(address paths,u64 count,addre
     return status;
 }
 
-extern "C" u32 run_graph(address owner,address context,u64 capacity,handle done,GraphOutput output,GraphJoin host) on cpu
+extern "C" u32 run_graph(address plan,address context,u64 capacity,handle done,GraphOutput output,GraphJoin host) on cpu
     requires nonzero(host.join) requires nonzero(host.drop_output) {
-    GraphPlan graph=unsafe_position<GraphPlan>(owner);
+    GraphPlan graph=unsafe_position<GraphPlan>(plan);
     WorkState state=WorkState(graph.storage.queue,graph.jobs,0u64,0u64,0xffffffffffffffffu64,0u64,
         output.slots,output.stride,output.error,done,graph.storage.contracts,0u64,0u64);
     // Declaration work can grow the graph after the worker scope starts.

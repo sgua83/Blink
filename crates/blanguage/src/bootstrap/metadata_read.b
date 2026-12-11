@@ -727,3 +727,36 @@ extern "C" ManifestReadResult read_manifest(ReadBytes input, u32 decode, address
     return ManifestReadResult(identity, imports_digest, native_digest, ManifestReferences(bytes, declarations),
         decoded, scan.invalid_text, u32(scan.same_source), status);
 }
+
+MetadataBytes meta_bytes(ReadBytes field) on cpu {
+    return MetadataBytes(field.bytes, field.length);
+}
+
+extern "C" ManifestJsonResult render_manifest_json(ReadBytes input, ReadBytes artifact_digest) on cpu {
+    ManifestReadResult read = read_manifest(input, 1, address());
+    if (read.status != 0) {
+        return ManifestJsonResult(HostBytes(address(), 0u64, HostReadError(0, 0)), read.invalid_text, read.status);
+    }
+    ManifestIdentity id = read.identity;
+    ManifestJsonInput request = ManifestJsonInput(
+        meta_bytes(id.path), meta_bytes(id.root), meta_bytes(id.working_directory),
+        meta_bytes(id.module_name), meta_bytes(id.compiler), id.max_parameter_bytes,
+        read.imports_digest, read.native_digest, meta_bytes(artifact_digest), read.decoded);
+    HostBytes json = encode_manifest_json(request);
+    release_manifest_decoded(read.decoded);
+    return ManifestJsonResult(json, empty(), 0);
+}
+
+extern "C" HostBytes encode_manifest_bytes(ManifestExpected expected, address imports_digest,
+    address native_digest, address declarations, u64 declaration_count) on cpu {
+    ManifestIdentity id = expected.identity;
+    ManifestSelection sel = ManifestSelection(meta_bytes(expected.selection.first),
+        meta_bytes(expected.selection.second), expected.selection.instances,
+        expected.selection.instance_count, expected.selection.tag);
+    BuildManifest request = BuildManifest(
+        meta_bytes(id.path), meta_bytes(id.root), meta_bytes(id.working_directory),
+        meta_bytes(id.module_name), meta_bytes(id.compiler), id.max_parameter_bytes,
+        sel, expected.sources, expected.source_count, expected.requirements, expected.requirement_count,
+        imports_digest, native_digest, declarations, declaration_count);
+    return encode_build_manifest(request);
+}

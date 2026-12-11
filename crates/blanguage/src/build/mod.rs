@@ -1056,17 +1056,10 @@ mod identity {
     }
 
     #[repr(C)]
-    struct ManifestJsonInput {
-        path: ByteField,
-        root: ByteField,
-        working_directory: ByteField,
-        module_name: ByteField,
-        compiler: ByteField,
-        max_parameter_bytes: u32,
-        imports_digest: *const u8,
-        native_digest: *const u8,
-        artifact_digest: ByteField,
-        decoded: *const ManifestDecoded,
+    struct ManifestJsonResult {
+        json: crate::file_bytes::FileBytes,
+        invalid_text: ByteField,
+        status: u32,
     }
 
     struct OwnedManifest(ManifestReadResult);
@@ -1087,34 +1080,18 @@ mod identity {
         requirement_count: usize,
     }
 
-    #[repr(C)]
-    struct BuildManifest {
-        path: ByteField,
-        root: ByteField,
-        working_directory: ByteField,
-        module_name: ByteField,
-        compiler: ByteField,
-        max_parameter_bytes: u32,
-        selection: ManifestSelection,
-        sources: *const ManifestSource,
-        source_count: usize,
-        requirements: *const ManifestRequirement,
-        requirement_count: usize,
-        imports_digest: *const u8,
-        native_digest: *const u8,
-        declarations: *const ManifestDeclaration,
-        declaration_count: usize,
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.metadata_read::read_manifest"]
         fn read_manifest(input: ByteField, decode: u32, expected: *const ManifestExpected) -> ManifestReadResult;
         #[link_name = "bootstrap.metadata_read::release_manifest_decoded"]
         fn release_manifest_decoded(decoded: *mut ManifestDecoded);
-        #[link_name = "bootstrap.metadata::encode_build_manifest"]
-        fn encode_build_manifest(input: BuildManifest) -> crate::file_bytes::FileBytes;
-        #[link_name = "bootstrap.metadata::encode_manifest_json"]
-        fn encode_manifest_json(input: ManifestJsonInput) -> crate::file_bytes::FileBytes;
+        #[link_name = "bootstrap.metadata_read::render_manifest_json"]
+        fn render_manifest_json(input: ByteField, artifact_digest: ByteField) -> ManifestJsonResult;
+        #[link_name = "bootstrap.metadata_read::encode_manifest_bytes"]
+        fn encode_manifest_bytes(
+            expected: ManifestExpected, imports_digest: *const u8, native_digest: *const u8,
+            declarations: *const ManifestDeclaration, declaration_count: usize,
+        ) -> crate::file_bytes::FileBytes;
     }
 
     unsafe fn own_manifest_bytes(field: &ByteField) -> Vec<u8> {
@@ -1126,19 +1103,15 @@ mod identity {
         unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(field.bytes, field.length)) }.into()
     }
 
-    fn read_manifest_raw(
-        bytes: &[u8], decode: u32, expected: Option<&ManifestExpected>,
-    ) -> Result<Option<OwnedManifest>> {
-        let expected = expected.map_or(ptr::null(), ptr::from_ref);
-        let manifest = OwnedManifest(unsafe { read_manifest(bytes.into(), decode, expected) });
-        match manifest.0.status {
-            0 => Ok(Some(manifest)),
-            1 => Ok(None),
+    fn manifest_status(status: u32, invalid_text: &ByteField) -> Result<bool> {
+        match status {
+            0 => Ok(true),
+            1 => Ok(false),
             8 => Err(Error::other("模块接口被截断").into()),
             9 => Err(Error::other("模块接口长度溢出").into()),
             10 => Err(Error::other("模块布尔值编码错误").into()),
             11 => {
-                let slice = unsafe { std::slice::from_raw_parts(manifest.0.invalid_text.bytes, manifest.0.invalid_text.length) };
+                let slice = unsafe { std::slice::from_raw_parts(invalid_text.bytes, invalid_text.length) };
                 Err(Error::other(std::str::from_utf8(slice).unwrap_err()).into())
             }
             12 => Err(Error::other("模块枚举编码错误：Selection").into()),
@@ -1146,6 +1119,14 @@ mod identity {
             15 => Err(Error::other("无法为构建清单分配内存").into()),
             _ => Err(Error::other("模块接口有未消费内容").into()),
         }
+    }
+
+    fn read_manifest_raw(
+        bytes: &[u8], decode: u32, expected: Option<&ManifestExpected>,
+    ) -> Result<Option<OwnedManifest>> {
+        let expected = expected.map_or(ptr::null(), ptr::from_ref);
+        let manifest = OwnedManifest(unsafe { read_manifest(bytes.into(), decode, expected) });
+        Ok(manifest_status(manifest.0.status, &manifest.0.invalid_text)?.then_some(manifest))
     }
 
     pub(super) fn decode(bytes: &[u8]) -> Result<Option<Inputs>> {
@@ -1216,22 +1197,11 @@ mod identity {
     }
 
     pub(super) fn decode_json(bytes: &[u8], digest: &[u8; 32]) -> Result<Option<String>> {
-        let Some(manifest) = read_manifest_raw(bytes, 1, None)? else { return Ok(None); };
-        let id = &manifest.0.identity;
-        let input = ManifestJsonInput {
-            path: ByteField { bytes: id.path.bytes, length: id.path.length },
-            root: ByteField { bytes: id.root.bytes, length: id.root.length },
-            working_directory: ByteField { bytes: id.working_directory.bytes, length: id.working_directory.length },
-            module_name: ByteField { bytes: id.module_name.bytes, length: id.module_name.length },
-            compiler: ByteField { bytes: id.compiler.bytes, length: id.compiler.length },
-            max_parameter_bytes: id.max_parameter_bytes,
-            imports_digest: manifest.0.imports_digest, native_digest: manifest.0.native_digest,
-            artifact_digest: digest.as_slice().into(), decoded: manifest.0.decoded,
-        };
-        let json = unsafe { encode_manifest_json(input) };
-        json.check()?;
+        let rendered = unsafe { render_manifest_json(bytes.into(), digest.as_slice().into()) };
+        if !manifest_status(rendered.status, &rendered.invalid_text)? { return Ok(None); }
+        rendered.json.check()?;
         // B emits ASCII JSON syntax and only borrows UTF-8 validated text.
-        Ok(Some(unsafe { String::from_utf8_unchecked(json.to_vec()) }))
+        Ok(Some(unsafe { String::from_utf8_unchecked(rendered.json.to_vec()) }))
     }
 
     pub(super) struct ReuseInputs<'a> {
@@ -1239,69 +1209,50 @@ mod identity {
         bytes: std::marker::PhantomData<&'a [u8]>,
     }
 
-    fn borrow_source_tables(source: &SourceInputs) -> (Vec<ByteField>, Vec<ManifestSource>, Vec<ManifestRequirement>) {
-        let instances = match &source.selection {
+    fn with_manifest_expected<R>(source: &SourceInputs, run: impl FnOnce(ManifestExpected) -> R) -> R {
+        let instances: Vec<ByteField> = match &source.selection {
             Selection::Module(names) => names.iter().map(|n| n.as_bytes().into()).collect(),
             _ => Vec::new(),
         };
-        let sources = source.sources.iter().map(|s| ManifestSource {
-            module_name: s.module.as_bytes().into(),
-            path: s.path.as_slice().into(),
-            scope: s.scope.as_bytes().into(),
-            fingerprint: s.fingerprint.as_ptr(),
+        let sources: Vec<ManifestSource> = source.sources.iter().map(|s| ManifestSource {
+            module_name: s.module.as_bytes().into(), path: s.path.as_slice().into(),
+            scope: s.scope.as_bytes().into(), fingerprint: s.fingerprint.as_ptr(),
         }).collect();
-        let requirements = source.requirements.iter().map(|(name, kind)| ManifestRequirement {
-            name: name.as_bytes().into(),
-            kind: kind.as_bytes().into(),
+        let requirements: Vec<ManifestRequirement> = source.requirements.iter().map(|(name, kind)| ManifestRequirement {
+            name: name.as_bytes().into(), kind: kind.as_bytes().into(),
         }).collect();
-        (instances, sources, requirements)
-    }
-
-    impl ManifestIdentity {
-        fn borrow(source: &SourceInputs) -> Self {
-            Self {
+        let (tag, first, second) = match &source.selection {
+            Selection::Application(entry) => (0, entry.as_str(), ""),
+            Selection::Module(_) => (1, "", ""),
+            Selection::Library { entry, prefix } => (2, entry.as_str(), prefix.as_str()),
+            Selection::Entry { entry, target } => (3, entry.as_str(), target.as_str()),
+        };
+        run(ManifestExpected {
+            identity: ManifestIdentity {
                 path: source.path.as_slice().into(), root: source.root.as_slice().into(),
                 working_directory: source.working_directory.as_slice().into(),
                 module_name: source.module.as_bytes().into(), compiler: source.compiler.as_bytes().into(),
                 max_parameter_bytes: source.max_parameter_bytes,
-            }
-        }
-    }
-
-    impl ManifestSelection {
-        fn borrow(selection: &Selection, instances: &[ByteField]) -> Self {
-            let (tag, first, second) = match selection {
-                Selection::Application(entry) => (0, entry.as_str(), ""),
-                Selection::Module(_) => (1, "", ""),
-                Selection::Library { entry, prefix } => (2, entry.as_str(), prefix.as_str()),
-                Selection::Entry { entry, target } => (3, entry.as_str(), target.as_str()),
-            };
-            Self {
+            },
+            selection: ManifestSelection {
                 first: first.as_bytes().into(), second: second.as_bytes().into(),
                 instances: instances.as_ptr(), instance_count: instances.len(), tag,
-            }
-        }
+            },
+            sources: sources.as_ptr(), source_count: sources.len(),
+            requirements: requirements.as_ptr(), requirement_count: requirements.len(),
+        })
     }
 
     pub(super) fn match_source<'a>(bytes: &'a [u8], source: &SourceInputs) -> Result<Option<ReuseInputs<'a>>> {
-        let (instances, sources, requirements) = borrow_source_tables(source);
-        let expected = ManifestExpected {
-            identity: ManifestIdentity::borrow(source),
-            selection: ManifestSelection::borrow(&source.selection, &instances),
-            sources: sources.as_ptr(),
-            source_count: sources.len(),
-            requirements: requirements.as_ptr(),
-            requirement_count: requirements.len(),
-        };
-        Ok(read_manifest_raw(bytes, 0, Some(&expected))?
-            .map(|manifest| ReuseInputs { manifest, bytes: std::marker::PhantomData }))
+        with_manifest_expected(source, |expected| {
+            Ok(read_manifest_raw(bytes, 0, Some(&expected))?
+                .map(|manifest| ReuseInputs { manifest, bytes: std::marker::PhantomData }))
+        })
     }
 
     pub(super) fn encode(
         source: &SourceInputs, imports: &[u8; 32], native: Option<&[u8; 32]>, declarations: &UsedDeclarations<'_>,
     ) -> Vec<u8> {
-        let identity = ManifestIdentity::borrow(source);
-        let (instances, sources, requirements) = borrow_source_tables(source);
         let mut import_names: Vec<ByteField> = Vec::new();
         let mut raw_decls: Vec<(u32, ByteField, ByteField, usize, usize)> = Vec::with_capacity(declarations.len());
         for entry in declarations.iter() {
@@ -1318,18 +1269,10 @@ mod identity {
                 import_count: count, tag,
             }
         }).collect();
-        let input = BuildManifest {
-            path: identity.path, root: identity.root, working_directory: identity.working_directory,
-            module_name: identity.module_name, compiler: identity.compiler,
-            max_parameter_bytes: identity.max_parameter_bytes,
-            selection: ManifestSelection::borrow(&source.selection, &instances),
-            sources: sources.as_ptr(), source_count: sources.len(),
-            requirements: requirements.as_ptr(), requirement_count: requirements.len(),
-            imports_digest: imports.as_ptr(),
-            native_digest: native.map_or(ptr::null(), |digest| digest.as_ptr()),
-            declarations: decls.as_ptr(), declaration_count: decls.len(),
-        };
-        let bytes = unsafe { encode_build_manifest(input) };
+        let bytes = with_manifest_expected(source, |expected| unsafe {
+            encode_manifest_bytes(expected, imports.as_ptr(), native.map_or(ptr::null(), |d| d.as_ptr()),
+                decls.as_ptr(), decls.len())
+        });
         bytes.check().expect("build manifest allocation");
         bytes.to_vec()
     }
@@ -2632,19 +2575,6 @@ enum GraphProvider<'source> {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct GraphRange {
-    start: usize,
-    count: usize,
-}
-
-impl GraphRange {
-    fn slice<T>(self, values: &[T]) -> &[T] {
-        &values[self.start..self.start + self.count]
-    }
-}
-
-#[repr(C)]
 struct CapturePath { path: ByteField, root: ByteField }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2670,42 +2600,30 @@ struct GraphEdge {
     external: usize,
 }
 
-#[repr(C)]
-struct GraphSource<'object> {
-    rows: *const GraphRow,
-    row_count: usize,
-    edges: *const GraphEdge,
-    edge_count: usize,
-    objects: PhantomData<&'object Object>,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct GraphStorage {
-    providers: *const GraphRange,
-    captures: *const usize,
-    contracts: *const usize,
-    interfaces: *const usize,
-    queue: *mut c_void,
-}
-
 const OUT_OF_RANGE: u64 = 1;
 const DEPENDENCY_CYCLE: u64 = 2;
 const ENTRY_PROVIDER: u64 = 3;
 
 #[repr(C)]
 struct GraphPlan<'object> {
+    plan: *mut c_void,
     ids: *const usize,
-    count: usize,
-    storage: GraphStorage,
     units: usize,
     jobs: usize,
-    entries: usize,
     externals: usize,
     status: u64,
     unit: usize,
     detail: usize,
     objects: PhantomData<&'object Object>,
+}
+
+#[repr(C)]
+struct GraphUnitSlots {
+    dependencies: *const usize,
+    dependency_count: usize,
+    contract: usize,
+    interface_slot: usize,
+    capture: usize,
 }
 
 #[repr(C)]
@@ -2749,15 +2667,17 @@ impl Drop for OwnedCapturePlan {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.build_graph::plan_graph"]
-    fn plan_graph<'object>(source: GraphSource<'object>, device: u32) -> GraphPlan<'object>;
+    fn plan_graph<'object>(rows: *const GraphRow, row_count: usize, edges: *const GraphEdge, edge_count: usize, device: u32) -> GraphPlan<'object>;
+    #[link_name = "bootstrap.build_graph::graph_unit_slots"]
+    fn graph_unit_slots(plan: *mut c_void, unit: usize) -> GraphUnitSlots;
     #[link_name = "bootstrap.build_graph::register_destinations"]
     fn register_destinations(paths: *const DestinationPath, count: usize, replace_out: *mut bool) -> PreparationStatus;
     #[link_name = "bootstrap.build_graph::plan_captures"]
-    fn plan_captures(owner: *mut GraphPlan<'_>, entry_keys: *const CapturePath, provider_names: *const ByteField) -> CapturePlan;
+    fn plan_captures(plan: *mut c_void, entry_keys: *const CapturePath, provider_names: *const ByteField) -> CapturePlan;
     #[link_name = "bootstrap.build_graph::release_capture_plan"]
     fn release_capture_plan(plan: CapturePlan);
     #[link_name = "bootstrap.build_graph::release_plan"]
-    fn release_dependency_plan(ids: *const usize, storage: GraphStorage);
+    fn release_dependency_plan(plan: *mut c_void);
     #[link_name = "bootstrap.build_schedule::run_worker"]
     fn run_worker(owner: *mut c_void, context: *const c_void, error: *mut c_void,
         semaphore: *mut c_void, host: WorkHost);
@@ -2766,7 +2686,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.build_schedule::fail_worker_start"]
     fn fail_worker_start(owner: *mut c_void, error: *mut c_void, host: WorkHost);
     #[link_name = "bootstrap.build_graph::run_graph"]
-    fn run_graph(owner: &GraphPlan<'_>, context: *const c_void, capacity: usize, done: *mut c_void,
+    fn run_graph(plan: *mut c_void, context: *const c_void, capacity: usize, done: *mut c_void,
         output: GraphOutput, host: GraphJoin) -> u32;
 }
 
@@ -2776,20 +2696,15 @@ unsafe extern "C" {
 unsafe impl Send for GraphPlan<'_> {}
 
 impl<'object> GraphPlan<'object> {
-    fn ids(&self) -> &[usize] {
-        if self.count == 0 {
-            &[]
-        } else {
-            // The B planner returned count initialized indices in this allocation.
-            unsafe { std::slice::from_raw_parts(self.ids, self.count) }
-        }
+    fn slots(&self, unit: usize) -> GraphUnitSlots {
+        unsafe { graph_unit_slots(self.plan, unit) }
     }
 
     fn provider(&self, id: usize, interfaces: Option<&'object crate::module::Imports>) -> GraphProvider<'object> {
         if id < self.units {
             return GraphProvider::Unit(id);
         }
-        let external = self.ids()[id - self.units];
+        let external = unsafe { *self.ids.add(id - self.units) };
         match interfaces {
             Some(interfaces) => {
                 // The graph's external index is in the original published catalog.
@@ -2804,31 +2719,18 @@ impl<'object> GraphPlan<'object> {
     }
 
     fn dependency_ids(&self, unit: usize) -> &[usize] {
-        // A successful B plan initializes one provider row per input unit.
-        let rows = unsafe { std::slice::from_raw_parts(self.storage.providers, self.units) };
-        rows[unit].slice(self.ids())
+        let slots = self.slots(unit);
+        if slots.dependency_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(slots.dependencies, slots.dependency_count) } }
     }
 
-    fn contract(&self, unit: usize) -> usize {
-        // The B planner initialized one contract position for every original unit.
-        unsafe { *self.storage.contracts.add(unit) }
-    }
-
-    fn interface(&self, unit: usize) -> usize {
-        // Modules publish a source interface before their instance contracts.
-        unsafe { *self.storage.interfaces.add(unit) }
-    }
-
-    fn capture_index(&self, unit: usize) -> usize {
-        // Workers start after B has assigned the final indices for all units.
-        let indices = unsafe { std::slice::from_raw_parts(self.storage.captures, self.units) };
-        indices[unit]
-    }
+    fn contract(&self, unit: usize) -> usize { self.slots(unit).contract }
+    fn interface(&self, unit: usize) -> usize { self.slots(unit).interface_slot }
+    fn capture_index(&self, unit: usize) -> usize { self.slots(unit).capture }
 }
 
 impl Drop for GraphPlan<'_> {
     fn drop(&mut self) {
-        unsafe { release_dependency_plan(self.ids, self.storage); }
+        unsafe { release_dependency_plan(self.plan); }
     }
 }
 
@@ -3462,10 +3364,9 @@ impl Compiler {
                 };
                 rows.push(GraphRow { edge_start, edge_count: edges.len() - edge_start, kind });
             }
-            let mut plan = unsafe { plan_graph(GraphSource {
-                rows: rows.as_ptr(), row_count: rows.len(), edges: edges.as_ptr(), edge_count: edges.len(),
-                objects: PhantomData,
-            }, u32::from(self.graph_device().is_some())) };
+            let plan = unsafe {
+                plan_graph(rows.as_ptr(), rows.len(), edges.as_ptr(), edges.len(), u32::from(self.graph_device().is_some()))
+            };
             check_graph_status(plan.status, plan.unit, plan.detail, requests.units, &[])?;
 
             let mut prepared: Vec<Prepared<'_>> = requests.units.iter().map(prepare_unit).collect::<Result<_>>()?;
@@ -3496,7 +3397,7 @@ impl Compiler {
                 GraphProvider::Interface(name, _) => name.as_bytes().into(),
             }).collect();
             let cap_plan = OwnedCapturePlan(unsafe {
-                plan_captures(&mut plan, entry_keys.as_ptr(), provider_names.as_ptr())
+                plan_captures(plan.plan, entry_keys.as_ptr(), provider_names.as_ptr())
             });
             if cap_plan.0.status != 0 {
                 return Err(io::Error::from_raw_os_error(cap_plan.0.status).into());
@@ -3546,7 +3447,7 @@ impl Compiler {
         let output = GraphOutput {
             slots: outputs.as_mut_ptr().cast(), stride: size_of::<GraphValue>(), error: error.as_mut_ptr().cast(),
         };
-        let failed = unsafe { run_graph(&graph.plan, ptr::from_ref(&graph).cast(), capacity, done,
+        let failed = unsafe { run_graph(graph.plan.plan, ptr::from_ref(&graph).cast(), capacity, done,
             output, GraphJoin { join: join_graph, drop_output },
         ) };
         if failed != 0 { return Err(unsafe { error.assume_init() }); }
