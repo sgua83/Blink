@@ -51,8 +51,7 @@ extern "C" usize project_completion_slots(Node containing,address slots,Node nes
     u32 base,address projected,Host ir) on cpu requires nonzero(ir.inspect);
 extern "C" usize completion_return_index(usize result_count,address components,
     usize count,usize component) on cpu;
-struct CompletionHeader { u32 size; u32 payload; };
-extern "C" void initialize_completion(address slots,u32 status,CompletionHeader header,NativeEmitter code) on cpu
+extern "C" void initialize_completion(address slots,u32 status,u32 size,u32 payload,NativeEmitter code) on cpu
     requires nonzero(code.reg) requires nonzero(code.emit);
 extern "C" void read_completion(Node layout,usize count,address slots,address registers,address context,
     Host ir,cfn<usize,address,u8,u32> indexed,NativeEmitter code) on cpu
@@ -74,11 +73,15 @@ struct PacketNames {
 struct PacketPlacement { u32 offset; u32 cleanup; usize field; usize guard; };
 struct PacketField { PacketPlacement placement; u32 dataset; NameBytes prefix; NameBytes access; NameBytes ordinal; };
 struct LaunchGuard { usize parameter; u32 applicable; };
+struct PacketHost {
+    Host ir;
+    cfn<PacketArgument,address> next;
+    cfn<void,address,PacketField> append;
+};
 struct PackedArguments { WaitExtent extent; PlanCounts completions; };
-extern "C" PackedArguments pack_task_arguments(address context,address guards,usize guard_count,PacketNames names,
-    Host ir,cfn<PacketArgument,address> next,cfn<void,address,PacketField> append,
+extern "C" PackedArguments pack_task_arguments(address context,address guards,usize guard_count,PacketNames names,PacketHost host,
     address output,PlanLayout layout,PlanHost planning) on cpu
-    requires nonzero(ir.inspect) requires nonzero(next) requires nonzero(append)
+    requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.append)
     requires nonzero(planning.fields.types.inspect) requires nonzero(planning.fields.types.child)
     requires nonzero(planning.fields.part) requires nonzero(planning.grow)
     requires nonzero(planning.same_type) requires nonzero(planning.initialize_type)
@@ -126,15 +129,12 @@ enum ReplaySourceKind:u32 { Unknown=0; Input=1; Returned=2; };
 struct ReplaySource { usize input; usize component; ReplaySourceKind kind; };
 struct ReplaySlot { ReplaySource source; usize input; u32 read; u32 covered; };
 struct ReplayGuard { ReplaySource source; address words; usize count; };
-struct ReplayWord { usize input; u32 local; };
 extern "C" void plan_call_replays(address slots, usize slot_count, address guards, usize guard_count,
-    address selected, cfn<ReplayWord, address, usize> word) on cpu
+    address selected, cfn<u32, address, usize, address> word) on cpu
     requires nonzero(word);
 
-struct CompletionAddress { usize low; usize high; };
-enum DestinationKind:u32 { Missing=0; Single=1; Selected=2; };
-struct DestinationCandidate { ReplaySource source; CompletionAddress location; u32 ready; };
-struct CompletionDestination { CompletionAddress location; DestinationKind kind; };
-extern "C" CompletionDestination choose_task_completion(address candidates, usize count, usize task,
-    NativeEmitter code) on cpu
+struct DestinationCandidate { ReplaySource source; usize low; usize high; u32 ready; };
+extern "C" u32 choose_task_completion(address candidates, usize count, usize task,
+    address out_words, NativeEmitter code) on cpu
     requires nonzero(code.reg) requires nonzero(code.emit);
+

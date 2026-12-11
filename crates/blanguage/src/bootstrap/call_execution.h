@@ -103,14 +103,13 @@ struct ContractReferenceSource {
     address parent;
 };
 struct ContractReferenceWord { u32 offset; u32 width; };
-struct ContractReferenceHost {
-    cfn<ContractReferenceBorrow,address> borrow;
-    cfn<ContractReferenceSource,address> source;
-    cfn<ContractReferenceWord,address,usize> word;
-};
+extern "C" u32 native_dataset_access(CallAccess wanted, CallAccess actual) on cpu;
 extern "C" bool classify_contract_access(address effects, usize count, ContractQuery query,
-    ContractReferenceHost reference) on cpu
-    requires nonzero(reference.borrow) requires nonzero(reference.source) requires nonzero(reference.word);
+    cfn<ContractReferenceBorrow,address> borrow,
+    cfn<ContractReferenceSource,address> source,
+    cfn<ContractReferenceWord,address,usize> word) on cpu
+    requires nonzero(borrow) requires nonzero(source) requires nonzero(word);
 extern "C" bool project_contract_memory(address effects, usize count,
     bool written_values, address output, cfn<bool, address, ContractEffect> project) on cpu
     requires nonzero(project);
+

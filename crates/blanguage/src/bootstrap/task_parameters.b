@@ -260,11 +260,11 @@ void store_completion_word(address slots,usize index,u32 value,NativeEmitter cod
     code.emit(code.context,code.output);
 }
 
-extern "C" void initialize_completion(address slots,u32 status,CompletionHeader header,NativeEmitter code) on cpu
+extern "C" void initialize_completion(address slots,u32 status,u32 size,u32 payload,NativeEmitter code) on cpu
     requires nonzero(code.reg) requires nonzero(code.emit) {
     store_completion_word(slots,0u64,status,code);
-    store_completion_word(slots,1u64,header.size,code);
-    store_completion_word(slots,2u64,header.payload,code);
+    store_completion_word(slots,1u64,size,code);
+    store_completion_word(slots,2u64,payload,code);
 }
 
 extern "C" void read_completion(Node layout,usize count,address slots,address registers,address context,
@@ -288,8 +288,8 @@ extern "C" void read_completion(Node layout,usize count,address slots,address re
     }
 }
 
-void append_packet_field(address context,cfn<void,address,PacketField> append,PacketNames names,PacketPlacement placement,
-    PacketFieldMode mode,bool dataset,usize ordinal) on cpu requires nonzero(append) {
+void append_packet_field(address context,PacketHost host,PacketNames names,PacketPlacement placement,
+    PacketFieldMode mode,bool dataset,usize ordinal) on cpu requires nonzero(host.append) {
     array<u8,20> digits=array<u8,20>(u8(0));
     usize value=ordinal;
     u32 start=19;
@@ -315,7 +315,7 @@ void append_packet_field(address context,cfn<void,address,PacketField> append,Pa
         else if(mode==PacketFieldMode::WriteDataset){access=NameBytes(address_of(write[0]),6u64);}
         else{access=NameBytes(address_of(inout[0]),6u64);}
     }
-    append(context,PacketField(placement,u32(dataset),prefix,access,number));
+    host.append(context,PacketField(placement,u32(dataset),prefix,access,number));
 }
 
 const usize NO_LAUNCH_GUARD=0xffffffffffffffffu64;
@@ -338,10 +338,9 @@ PacketFieldMode packet_field_mode(PacketArgument argument,bool owns_position) on
     return argument.borrowed!=0 ? PacketFieldMode::Read : PacketFieldMode::Value;
 }
 
-WaitExtent pack_arguments(address context,PacketNames names,Host ir,cfn<PacketArgument,address> next,
-    cfn<void,address,PacketField> append,address ranks,
+WaitExtent pack_arguments(address context,PacketNames names,PacketHost host,address ranks,
     address output,inout PlanInput cursor,inout TaskPlan plan,PlanHost planning) on cpu
-    requires nonzero(ir.inspect) requires nonzero(next) requires nonzero(append)
+    requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.append)
     requires nonzero(planning.fields.types.inspect) requires nonzero(planning.fields.types.child)
     requires nonzero(planning.fields.part) requires nonzero(planning.grow)
     requires nonzero(planning.same_type) requires nonzero(planning.initialize_type)
@@ -350,11 +349,11 @@ WaitExtent pack_arguments(address context,PacketNames names,Host ir,cfn<PacketAr
     usize field=0u64;
     usize dataset=0u64;
     while(true) {
-        let argument=next(context);
+        let argument=host.next(context);
         if(argument.value.data==address()) { break; }
-        let value=ir.inspect(argument.value);
+        let value=host.ir.inspect(argument.value);
         let position=value.tag==1;
-        let ty=ir.inspect(position ? names.reference : value.right);
+        let ty=host.ir.inspect(position ? names.reference : value.right);
         let frame=!position && compare_name(NameBytes(ty.first.data,ty.first.count),names.frame)==i32(0);
         if(frame && cursor.argument==0u64){cursor.input=0u64;}
         let source=position ? Input(address(),2u64) : Input(value.right.data,ty.second.count);
@@ -383,7 +382,7 @@ WaitExtent pack_arguments(address context,PacketNames names,Host ir,cfn<PacketAr
             let found=ordered_tree_seek(ranks,size_of<LaunchGuardCell>(),address_of(key),c_function(compare_launch_guards));
             if(found.entry!=address()) { guard=unsafe_position<LaunchGuardRow>(found.entry).index; }
         }
-        append_packet_field(context,append,names,PacketPlacement(u32(placement.offset),u32(cleanup),field,guard),
+        append_packet_field(context,host,names,PacketPlacement(u32(placement.offset),u32(cleanup),field,guard),
                             mode,borrowed,ordinal);
         field+=1u64;
         if(borrowed) { dataset+=1u64; }
@@ -394,10 +393,9 @@ WaitExtent pack_arguments(address context,PacketNames names,Host ir,cfn<PacketAr
     return size>0xffffffffu64 ? WaitExtent(0,0) : WaitExtent(u32(size),extent.alignment);
 }
 
-extern "C" PackedArguments pack_task_arguments(address context,address guards,usize guard_count,PacketNames names,
-    Host ir,cfn<PacketArgument,address> next,cfn<void,address,PacketField> append,
+extern "C" PackedArguments pack_task_arguments(address context,address guards,usize guard_count,PacketNames names,PacketHost host,
     address output,PlanLayout layout,PlanHost planning) on cpu
-    requires nonzero(ir.inspect) requires nonzero(next) requires nonzero(append)
+    requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.append)
     requires nonzero(planning.fields.types.inspect) requires nonzero(planning.fields.types.child)
     requires nonzero(planning.fields.part) requires nonzero(planning.grow)
     requires nonzero(planning.same_type) requires nonzero(planning.initialize_type)
@@ -419,7 +417,7 @@ extern "C" PackedArguments pack_task_arguments(address context,address guards,us
     }
     TaskPlan plan=TaskPlan(TaskSlots(address(),0u64),layout,0u64);
     PlanInput cursor=PlanInput(2u64,0u64);
-    let extent=pack_arguments(context,names,ir,next,append,tree,output,cursor,plan,planning);
+    let extent=pack_arguments(context,names,host,tree,output,cursor,plan,planning);
     fact_tree_clear(tree);
     return PackedArguments(extent,PlanCounts(cursor.input,plan.count));
 }
@@ -622,7 +620,7 @@ usize find_replay_source(address slots,usize count,ReplaySource source) on cpu {
 }
 
 extern "C" void plan_call_replays(address slots, usize slot_count, address guards, usize guard_count,
-    address selected, cfn<ReplayWord, address, usize> word) on cpu
+    address selected, cfn<u32, address, usize, address> word) on cpu
     requires nonzero(word) {
     usize guard_index = 0u64;
     while (guard_index < guard_count) {
@@ -631,9 +629,9 @@ extern "C" void plan_call_replays(address slots, usize slot_count, address guard
         usize completion = find_replay_source(slots, slot_count, guard.source);
         usize index = 0u64;
         while (index < guard.count) {
-            let result = word(guard.words, index);
-            if (result.local != 0) {
-                let slot = find_replay_slot(slots, slot_count, result.input);
+            usize word_input = 0u64;
+            if (word(guard.words, index, address_of(word_input)) != 0) {
+                let slot = find_replay_slot(slots, slot_count, word_input);
                 if (slot != slot_count) {
                     unsafe_position<ReplaySlot>(replay_slot(slots, slot)).read = 1;
                     if (completion == slot_count) { completion = slot; }
@@ -663,20 +661,19 @@ extern "C" i32 compare_completion_keys(address left, address right) on cpu {
     return i32(0);
 }
 
-extern "C" CompletionDestination choose_task_completion(address candidates, usize count, usize task,
-    NativeEmitter code) on cpu
+extern "C" u32 choose_task_completion(address candidates, usize count, usize task,
+    address out_words, NativeEmitter code) on cpu
     requires nonzero(code.reg) requires nonzero(code.emit) {
     OrderedTree destinations = OrderedTree(address(), 0u64, 0u64, 0u64);
     let tree = address_of(destinations);
     let stride = size_of<DestinationRow>();
-    let missing = CompletionDestination(CompletionAddress(0u64, 0u64), DestinationKind::Missing);
     usize index = 0u64;
     while (index < count) {
         let candidate = unsafe_position<DestinationCandidate>(
             unsafe_address(address_bits(candidates) + index * size_of<DestinationCandidate>()));
         if (candidate.ready == 0) {
             fact_tree_clear(tree);
-            return missing;
+            return 0;
         }
         let found = ordered_tree_seek(tree, stride, address_of(candidate.source), c_function(compare_completion_keys));
         let row = found.entry == address()
@@ -684,29 +681,38 @@ extern "C" CompletionDestination choose_task_completion(address candidates, usiz
         unsafe_position<DestinationCandidate>(row) = candidate;
         index += 1u64;
     }
-    if (destinations.count == 0u64) { return missing; }
+    if (destinations.count == 0u64) { return 0; }
 
     FactCursor cursor = ordered_tree_cursor(tree, stride);
     let last = unsafe_position<DestinationCandidate>(ordered_tree_step(tree, stride, address_of(cursor), 1));
     if (destinations.count == 1u64) {
         fact_tree_clear(tree);
-        return CompletionDestination(last.location, DestinationKind::Single);
+        array<usize, 2> pair;
+        pair[0] = last.low;
+        pair[1] = last.high;
+        unsafe_position<array<usize, 2>>(out_words) = pair;
+        return 1;
     }
     if (last.source.kind != ReplaySourceKind::Input) {
         fact_tree_clear(tree);
-        return missing;
+        return 0;
     }
 
-    CompletionAddress result = last.location;
+    usize low = last.low;
+    usize high = last.high;
     let row = ordered_tree_step(tree, stride, address_of(cursor), 0);
     while (row != address()) {
         let candidate = unsafe_position<DestinationCandidate>(row);
         let condition = emit_comparison(code, u8(u32(ComparisonKind::Equal)), task, candidate.source.input);
-        let low = emit_select_word(code, condition, candidate.location.low, result.low);
-        let high = emit_select_word(code, condition, candidate.location.high, result.high);
-        result = CompletionAddress(low, high);
+        low = emit_select_word(code, condition, candidate.low, low);
+        high = emit_select_word(code, condition, candidate.high, high);
         row = ordered_tree_step(tree, stride, address_of(cursor), 0);
     }
     fact_tree_clear(tree);
-    return CompletionDestination(result, DestinationKind::Selected);
+    array<usize, 2> pair;
+    pair[0] = low;
+    pair[1] = high;
+    unsafe_position<array<usize, 2>>(out_words) = pair;
+    return 2;
 }
+

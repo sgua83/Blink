@@ -7,12 +7,14 @@ import bootstrap.ir_call_effects;
 struct LowerNode {
     u32 present; address source; address operation;
     address first; address second; Span body; usize slot;
-    Word error; address error_slot;
+    u32 error_present; usize error_value; address error_slot;
     u32 continuation; address payload;
 };
 
 struct LowerHost {
-    EffectRead effects;
+    address known;
+    Host ir;
+    cfn<u32,address,DependencyText> contains;
     cfn<LowerNode,address> next;
     cfn<usize,address,u8> reg;
     cfn<void,address,address,address,u32> capture;
@@ -44,25 +46,19 @@ struct FailureBlock {
     address owner; address output; address yes; address no; address joined; address unjoined; address scratch;
 };
 
-struct FailureWalkHost {
-    LowerHost lower;
-    address state;
-    u64 bytes;
-    u64 alignment;
-    cfn<FailureBlock,address,address,address> open;
-    cfn<void,address,u32> close;
-};
-
 struct FailureAction { address block; address output; u32 flags; u32 existing; usize error; usize slot; };
 
-extern "C" FailureAction run_failure_walk(inout address cursor, address input, FailureWalkHost host) on cpu
-    requires nonzero(host.open) requires nonzero(host.close) requires nonzero(host.lower.next)
-    requires nonzero(host.lower.reg) requires nonzero(host.lower.capture) requires nonzero(host.lower.set_error)
-    requires nonzero(host.lower.original) requires nonzero(host.lower.preserve)
-    requires nonzero(host.lower.emit) requires nonzero(host.lower.take)
-    requires nonzero(host.lower.registers) requires nonzero(host.lower.replace)
-    requires nonzero(host.lower.join)
-    requires nonzero(host.lower.effects.ir.inspect) requires nonzero(host.lower.effects.contains);
+extern "C" FailureAction run_failure_walk(inout address cursor, address input, LowerHost lower,
+    address state, u64 bytes, u64 alignment,
+    cfn<FailureBlock,address,address,address> open, cfn<void,address,u32> close) on cpu
+    requires nonzero(open) requires nonzero(close) requires nonzero(lower.next)
+    requires nonzero(lower.reg) requires nonzero(lower.capture) requires nonzero(lower.set_error)
+    requires nonzero(lower.original) requires nonzero(lower.preserve)
+    requires nonzero(lower.emit) requires nonzero(lower.take)
+    requires nonzero(lower.registers) requires nonzero(lower.replace)
+    requires nonzero(lower.join)
+    requires nonzero(lower.ir.inspect) requires nonzero(lower.contains);
 
-extern "C" void release_failure_walk(address current, FailureWalkHost host) on cpu
-    requires nonzero(host.close);
+extern "C" void release_failure_walk(address current, cfn<void,address,u32> close) on cpu
+    requires nonzero(close);
+

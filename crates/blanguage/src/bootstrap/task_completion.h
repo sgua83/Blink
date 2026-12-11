@@ -7,27 +7,18 @@ enum Group:u32 { Completed=0; Owner=1; };
 struct Cursor {
  Phase phase; usize index; usize owner; usize owner_test; array<usize,4> words;
 };
-struct Completion {
- address result; u32 result_owns; Span outputs;
- array<usize,2> output; usize completed; usize error_slot;
-};
 struct TaskOutputLocation {
  Node type; Node layout; address guard; u32 packet; u32 writes; u32 base; Span owner_offsets; Span owner_types;
 };
-struct Code {
- NativeEmitter ir;
- address completed;
- address owner;
- address empty;
- usize bytes;
- cfn<void,address,address> take;
- cfn<usize,address,address> swap;
-};
 enum Need:u32 { Value=0; Dataset=1; Complete=2; };
 struct Release { address type; u32 offset; Need need; };
-extern "C" Release resume_release(inout Cursor cursor,Completion completion,address context,
- Host ir,cfn<usize,address,Packet,u8,u32> load,
- cfn<void,address,usize> initialize_guards,cfn<void,address,usize,usize> guard,Code code) on cpu
- requires nonzero(ir.inspect) requires nonzero(code.swap) requires nonzero(code.take)
- requires nonzero(code.ir.reg) requires nonzero(code.ir.emit)
+extern "C" Release resume_release(inout Cursor cursor,
+ address result,u32 result_owns,Span outputs,usize out_low,usize out_high,usize completed,usize error_slot,
+ address context,Host ir,cfn<usize,address,Packet,u8,u32> load,
+ cfn<void,address,usize> initialize_guards,cfn<void,address,usize,usize> guard,
+ NativeEmitter emit_ir,address completed_block,address owner_block,address empty_block,usize block_bytes,
+ cfn<void,address,address> take,cfn<usize,address,address> swap) on cpu
+ requires nonzero(ir.inspect) requires nonzero(swap) requires nonzero(take)
+ requires nonzero(emit_ir.reg) requires nonzero(emit_ir.emit)
  requires nonzero(load) requires nonzero(initialize_guards) requires nonzero(guard);
+

@@ -167,24 +167,25 @@ extern "C" void translate_canonical_outputs(address context, usize count,
     }
 }
 
-extern "C" void bind_canonical_source(address context, usize index, BoundSourceFacts facts,
+extern "C" void bind_canonical_source(address context, usize index, SourceAccess access,
+    u32 dataset, u32 tile, usize content_width, usize resources,
     cfn<void,address,usize> storage,
     cfn<void,address,usize,usize> content,
     cfn<void,address,usize,usize> resource) on cpu
     requires nonzero(storage) requires nonzero(content) requires nonzero(resource)
 {
-    if (facts.access != SourceAccess::Value && facts.dataset == 0 && facts.tile == 0) {
+    if (access != SourceAccess::Value && dataset == 0 && tile == 0) {
         storage(context, index);
     }
-    if (facts.access == SourceAccess::Read || facts.access == SourceAccess::InOut) {
+    if (access == SourceAccess::Read || access == SourceAccess::InOut) {
         usize part = 0u64;
-        while (part < facts.content_width) {
+        while (part < content_width) {
             content(context, index, part);
             part += 1u64;
         }
     }
     usize part = 0u64;
-    while (part < facts.resources) {
+    while (part < resources) {
         resource(context, index, part);
         part += 1u64;
     }
@@ -214,12 +215,12 @@ extern "C" void bind_canonical_initializations(address context, usize count,
     }
 }
 
-extern "C" usize bind_canonical_prefix(address context, usize slot, PrefixParameterLayout layout,
-    cfn<void,address,usize,usize> bind) on cpu
+extern "C" usize bind_canonical_prefix(address context, usize slot, u32 dataset, u32 reference,
+    usize width, usize source, cfn<void,address,usize,usize> bind) on cpu
     requires nonzero(bind)
 {
-    if (layout.dataset != 0) { bind(context, slot, layout.source); }
-    return slot + (layout.reference != 0 ? 2u64 : layout.width);
+    if (dataset != 0) { bind(context, slot, source); }
+    return slot + (reference != 0 ? 2u64 : width);
 }
 
 extern "C" usize bind_return_model(address context, usize base,
@@ -308,12 +309,13 @@ extern "C" void seed(address context, address inputs, u64 input_count,
     }
 }
 
-extern "C" void apply_known(address context, cfn<Known,address> next, cfn<void,address> apply) on cpu
+extern "C" void apply_known(address context, cfn<u32,address> next, cfn<void,address> apply) on cpu
     requires nonzero(next) requires nonzero(apply)
 {
-    Known item = next(context);
-    while (item.present != 0) {
-        if (item.known != 0) { apply(context); }
+    u32 item = next(context);
+    while (item != 0) {
+        if (item == 2) { apply(context); }
         item = next(context);
     }
 }
+

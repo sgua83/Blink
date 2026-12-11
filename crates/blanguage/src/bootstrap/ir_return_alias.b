@@ -3,6 +3,13 @@ import codec.ir_dataflow;
 import bootstrap.ir_dataflow;
 
 // Running queries refer to the original unit, never to copied function names.
+struct AliasHost {
+    Host ir; address module;
+    cfn<ReturnAliasCall,address,address,address> call;
+    cfn<Span,address,usize> arguments;
+    cfn<u32,address,address> origin;
+    cfn<u32,address,usize,usize> compiled;
+};
 struct ReturnAliasPath { address unit; usize value; usize input; address parent; };
 struct ReturnAliasBody { address unit; Span code; Span registers; };
 struct ReturnAliasProducer { u32 kind; usize first; usize second; Node call; };
@@ -43,7 +50,7 @@ ReturnAliasProducer return_alias_producer(Span code, usize value, Host host) on 
 }
 
 LocalAlias return_alias_local(Span code, ReturnAliasBody body, usize slot, usize input,
- address active, ReturnAliasHost host) on cpu
+ address active, AliasHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.call) requires nonzero(host.arguments)
  requires nonzero(host.origin) requires nonzero(host.compiled) {
     LocalAlias state=LocalAlias::NoStore;
@@ -78,7 +85,7 @@ LocalAlias return_alias_local(Span code, ReturnAliasBody body, usize slot, usize
 }
 
 bool return_alias_output(ReturnAliasFunction function, usize component, usize input,
- address active, ReturnAliasHost host) on cpu
+ address active, AliasHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.call) requires nonzero(host.arguments)
  requires nonzero(host.origin) requires nonzero(host.compiled) {
     if(address_bits(function.body.data)==0u64){
@@ -93,7 +100,7 @@ bool return_alias_output(ReturnAliasFunction function, usize component, usize in
 }
 
 bool return_alias_value(ReturnAliasBody body, usize value, usize input, address active,
- ReturnAliasHost host) on cpu
+ AliasHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.call) requires nonzero(host.arguments)
  requires nonzero(host.origin) requires nonzero(host.compiled) {
     if(value==input){return true;}
@@ -126,8 +133,8 @@ bool return_alias_value(ReturnAliasBody body, usize value, usize input, address 
             usize index=0u64;
             while(index<origins.count){
                 address position=unsafe_address(address_bits(origins.data)+u64(index)*u64(origins.stride));
-                Word origin=host.origin(position);
-                if(origin.present!=0 && return_alias_value(body,origin.value,input,next,host)){
+                usize origin_value=0u64;
+                if(host.origin(position,address_of(origin_value))!=0 && return_alias_value(body,origin_value,input,next,host)){
                     if(return_alias_output(invocation.function,producer.first,parameter,next,host)){return true;}
                     break;
                 }
@@ -139,10 +146,16 @@ bool return_alias_value(ReturnAliasBody body, usize value, usize input, address 
     return false;
 }
 
-extern "C" void returned_input_aliases(ReturnAliasFunction function, ReturnAliasHost host,
+extern "C" void returned_input_aliases(ReturnAliasFunction function,
+ Host ir, address module,
+ cfn<ReturnAliasCall,address,address,address> call,
+ cfn<Span,address,usize> arguments,
+ cfn<u32,address,address> origin,
+ cfn<u32,address,usize,usize> compiled,
  address result, cfn<void,address,usize,usize> emit) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.call) requires nonzero(host.arguments)
- requires nonzero(host.origin) requires nonzero(host.compiled) requires nonzero(emit) {
+ requires nonzero(ir.inspect) requires nonzero(call) requires nonzero(arguments)
+ requires nonzero(origin) requires nonzero(compiled) requires nonzero(emit) {
+    AliasHost host=AliasHost(ir,module,call,arguments,origin,compiled);
     View code=host.ir.inspect(function.body);
     Span inputs=host.ir.inspect(code.left).first;
     Span outputs=host.ir.inspect(code.right).first;
@@ -159,3 +172,4 @@ extern "C" void returned_input_aliases(ReturnAliasFunction function, ReturnAlias
         component+=1u64;
     }
 }
+

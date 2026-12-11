@@ -30,15 +30,8 @@ extern "C" void translate_canonical_outputs(address context, usize count,
     requires nonzero(payloads) requires nonzero(output)
     requires nonzero(translate) requires nonzero(prefixes);
 
-struct BoundSourceFacts {
-    SourceAccess access;
-    u32 dataset;
-    u32 tile;
-    usize content_width;
-    usize resources;
-};
-
-extern "C" void bind_canonical_source(address context, usize index, BoundSourceFacts facts,
+extern "C" void bind_canonical_source(address context, usize index, SourceAccess access,
+    u32 dataset, u32 tile, usize content_width, usize resources,
     cfn<void,address,usize> storage,
     cfn<void,address,usize,usize> content,
     cfn<void,address,usize,usize> resource) on cpu
@@ -52,14 +45,11 @@ extern "C" void bind_canonical_initializations(address context, usize count,
     cfn<u32,address,usize> local, cfn<void,address,usize> bind) on cpu
     requires nonzero(local) requires nonzero(bind);
 
-struct PrefixParameterLayout { u32 dataset; u32 reference; usize width; usize source; };
-
-extern "C" usize bind_canonical_prefix(address context, usize slot, PrefixParameterLayout layout,
-    cfn<void,address,usize,usize> bind) on cpu
+extern "C" usize bind_canonical_prefix(address context, usize slot, u32 dataset, u32 reference,
+    usize width, usize source, cfn<void,address,usize,usize> bind) on cpu
     requires nonzero(bind);
 
 struct Completion { u64 address; u64 count; };
-struct Known { u32 present; u32 known; };
 
 extern "C" usize bind_return_model(address context, usize base,
     cfn<usize,address> capture,
@@ -92,5 +82,6 @@ extern "C" void seed(address context, address inputs, u64 input_count,
     requires nonzero(input_binding)
     requires nonzero(return_binding) requires nonzero(completion_binding);
 
-extern "C" void apply_known(address context, cfn<Known,address> next, cfn<void,address> apply) on cpu
+extern "C" void apply_known(address context, cfn<u32,address> next, cfn<void,address> apply) on cpu
     requires nonzero(next) requires nonzero(apply);
+

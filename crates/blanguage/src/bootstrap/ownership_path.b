@@ -138,31 +138,35 @@ address residency_work_slot(address work,u64 index) on cpu {
     return unsafe_address(address_bits(work)+index*size_of<ResidencyContractWork>());
 }
 
-extern "C" void walk_residency_contracts(address context,ResidencyContractHost host) on cpu
-    requires nonzero(host.root) requires nonzero(host.begin) requires nonzero(host.next) {
+extern "C" void walk_residency_contracts(address context,
+    cfn<ResidencyContractWork,address> root,
+    cfn<void,address,ResidencyContractWork> begin,
+    cfn<u32,address,address,address> next) on cpu
+    requires nonzero(root) requires nonzero(begin) requires nonzero(next) {
     address work=address();
     u64 capacity=0u64;
     u64 count=0u64;
-    ResidencyContractWork current=host.root(context);
+    ResidencyContractWork current=root(context);
     while(address_bits(current.name.bytes)!=0u64){
-        host.begin(context,current);
-        ResidencyContractStep next=host.next(context,current.provider);
-        while(next.state==ResidencyContractState::Known || next.state==ResidencyContractState::Loaded){
-            if(next.state==ResidencyContractState::Loaded){
+        begin(context,current);
+        ResidencyContractWork loaded=ResidencyContractWork(NameBytes(address(),0u64),address());
+        u32 state=next(context,current.provider,address_of(loaded));
+        while(state==1 || state==2){
+            if(state==2){
                 if(count==capacity){
                     u64 grown=max(4u64,capacity*2u64);
                     usize bytes=grown*size_of<ResidencyContractWork>();
                     work=realloc_bytes(work,bytes);
                     capacity=grown;
                 }
-                unsafe_position<ResidencyContractWork>(residency_work_slot(work,count))=next.work;
+                unsafe_position<ResidencyContractWork>(residency_work_slot(work,count))=loaded;
                 count+=1u64;
             }
-            next=host.next(context,current.provider);
+            state=next(context,current.provider,address_of(loaded));
         }
-        if(next.state==ResidencyContractState::Failed){break;}
+        if(state==3){break;}
         if(count==0u64){
-            current=host.root(context);
+            current=root(context);
         }else{
             count-=1u64;
             current=unsafe_position<ResidencyContractWork>(residency_work_slot(work,count));
@@ -455,3 +459,4 @@ extern "C" void drop_return_resources(ReturnResourceList list) on cpu {
     }
     if (list.rows != address()) { free_bytes(list.rows); }
 }
+

@@ -8,6 +8,42 @@ use crate::{ir::dataflow::{self, Host as IrHost, Span as IrSpan}, names::Bytes};
 #[repr(u32)]
 enum CleanupInput { Dataset, Owned, Value }
 
+#[repr(u32)]
+#[derive(Clone, Copy)]
+enum NativeDiagnostic {
+    MissingCompiledInstance = 1, InvalidContractInterface = 2, GpuTargetInCpuCall = 3,
+    MissingDatasetShape = 4, InvalidTextureArgument = 5, TaskPositionBorrowed = 6,
+    InvalidCpuDatasetBorrowAccess = 7, InvalidCpuDatasetAccess = 8, IncompatibleDatasetBorrowMode = 9,
+    OwnedArgumentUnavailable = 10, InvalidNativeCallArgument = 11, UnsupportedConditionalResidency = 12,
+    TaskCompletionLayoutTooLarge = 13, LocalAddressEscape = 14, MissingResidencyContract = 15,
+    CAbiRequiresFrame = 16, NonCpuRangeRequiresFrame = 17, MissingPublicExport = 18,
+    NonCpuNativeModuleEntry = 19, MissingDomainContract = 20, UnsupportedDomainResources = 21,
+    UnsupportedFrameResourceKind = 22,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.native_function_diagnostics::format_native_function_diagnostic"]
+    fn format_native_function_diagnostic(
+        kind: NativeDiagnostic, detail: Bytes, context: *mut c_void,
+        emit: unsafe extern "C" fn(*mut c_void, u32, Bytes),
+    );
+}
+
+unsafe extern "C" fn record_native_diagnostic(raw: *mut c_void, code: u32, message: Bytes) {
+    unsafe { *raw.cast::<(u32, String)>() = (code, message.text().into()); }
+}
+
+fn native_error(source: &Source, span: Span, kind: NativeDiagnostic, detail: &str) -> Diagnostic {
+    let mut out = (0u32, String::new());
+    unsafe { format_native_function_diagnostic(kind, Bytes::new(detail), ptr::from_mut(&mut out).cast(), record_native_diagnostic); }
+    let code = match out.0 {
+        161 => "B161", 167 => "B167", 207 => "B207", 224 => "B224",
+        227 => "B227", 239 => "B239", 263 => "B263", 270 => "B270",
+        _ => unreachable!(),
+    };
+    Diagnostic { source: source.clone(), span, code, message: out.1 }
+}
+
 unsafe extern "C" {
     #[link_name = "bootstrap.native_model::prepare_cleanup_input"]
     fn prepare_cleanup_input(context: *mut c_void, dataset: u32, owns: u32, count: usize,
@@ -166,24 +202,6 @@ mod task_callbacks {
     use view::TaskInputCompletion;
     use std::{ffi::c_void, ptr};
 
-    #[repr(C)]
-    struct SelectionInputs {
-        components: crate::ir::dataflow::Span,
-        registers: crate::ir::dataflow::Span,
-        result: crate::ir::dataflow::Node,
-        input_words: [Reg; 2],
-        output_words: [Reg; 2],
-    }
-
-    #[repr(C)]
-    struct SelectionLoad {
-        source: [Reg; 2],
-        original: Reg,
-        word: u32,
-        scalar: Scalar,
-        returned: u32,
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.task_callbacks::callback_inputs"]
         fn callback_inputs(
@@ -193,8 +211,10 @@ mod task_callbacks {
         ) -> u32;
         #[link_name = "bootstrap.task_callbacks::selection_inputs"]
         fn selection_inputs(
-            inputs: SelectionInputs, context: *mut c_void, ir: crate::ir::dataflow::Host,
-            load: unsafe extern "C" fn(*mut c_void, SelectionLoad),
+            components: crate::ir::dataflow::Span, registers: crate::ir::dataflow::Span,
+            result: crate::ir::dataflow::Node, in_low: Reg, in_high: Reg, out_low: Reg, out_high: Reg,
+            context: *mut c_void, ir: crate::ir::dataflow::Host,
+            load: unsafe extern "C" fn(*mut c_void, Reg, Reg, Reg, u32, Scalar, u32),
         );
         #[link_name = "bootstrap.task_callbacks::selection_ready"]
         fn selection_ready(
@@ -248,21 +268,23 @@ mod task_callbacks {
         returned_regs: Vec<Reg>,
     }
 
-    unsafe extern "C" fn selection_load(context: *mut c_void, input: SelectionLoad) {
+    unsafe extern "C" fn selection_load(
+        context: *mut c_void, low: Reg, high: Reg, original: Reg, word: u32, scalar: Scalar, returned: u32,
+    ) {
         let context = unsafe { &mut *context.cast::<SelectionWriter<'_, '_>>() };
-        let dst = context.builder.reg(input.scalar);
+        let dst = context.builder.reg(scalar);
         context.builder.emit(InstKind::LoadIndexed {
             dst,
             source: IndexedSource::Pointer {
-                address: input.source, index: context.zero, stride: 1, aliases: Vec::new(),
+                address: [low, high], index: context.zero, stride: 1, aliases: Vec::new(),
             },
             offset: context.zero,
-            word: input.word,
+            word,
         });
-        if input.returned != 0 {
+        if returned != 0 {
             context.returned_regs.push(dst);
         } else {
-            context.snapshot.insert(input.original, dst);
+            context.snapshot.insert(original, dst);
         }
     }
 
@@ -389,18 +411,16 @@ mod task_callbacks {
                         let [a, b, c, d] = *callback_registers else { unreachable!() };
                         let (input, output) = ([a, b], [c, d]);
                         let zero = builder.constant(Scalar::U32, 0).regs[0];
-                        let inputs = SelectionInputs {
-                            components: crate::ir::dataflow::Span::slice(components),
-                            registers: crate::ir::dataflow::Span::slice(registers),
-                            result: crate::ir::dataflow::Node::ty(result),
-                            input_words: input,
-                            output_words: output,
-                        };
                         let mut context = SelectionWriter {
                             builder, zero, snapshot: BTreeMap::new(), returned_regs: Vec::new(),
                         };
-                        selection_inputs(inputs, ptr::from_mut(&mut context).cast(),
-                            crate::ir::dataflow::HOST, selection_load);
+                        selection_inputs(
+                            crate::ir::dataflow::Span::slice(components),
+                            crate::ir::dataflow::Span::slice(registers),
+                            crate::ir::dataflow::Node::ty(result),
+                            a, b, c, d, ptr::from_mut(&mut context).cast(),
+                            crate::ir::dataflow::HOST, selection_load,
+                        );
                         let SelectionWriter { snapshot, returned_regs, .. } = context;
                         let returned = Value {
                             ty: result.clone(),
@@ -433,12 +453,6 @@ mod task_callbacks {
         }
     }
 
-    #[repr(C)]
-    struct CompletionHeader {
-        size: u32,
-        payload: u32,
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.task_parameters::completion_word"]
         fn completion_word(layout: dataflow::Node, word: WaitWord, ir: dataflow::Host) -> usize;
@@ -449,8 +463,7 @@ mod task_callbacks {
         fn completion_return_index(result_count: usize, components: *const usize,
             count: usize, component: usize) -> usize;
         #[link_name = "bootstrap.task_parameters::initialize_completion"]
-        fn initialize_completion(slots: *const usize, status: u32, header: CompletionHeader,
-            code: NativeEmitter);
+        fn initialize_completion(slots: *const usize, status: u32, size: u32, payload: u32, code: NativeEmitter);
         #[link_name = "bootstrap.task_parameters::read_completion"]
         fn read_completion(layout: dataflow::Node, count: usize, slots: *const usize, registers: *mut Reg,
             context: *mut c_void, ir: dataflow::Host,
@@ -488,8 +501,7 @@ mod task_callbacks {
         let mut output = std::mem::MaybeUninit::uninit();
         let code = NativeEmitter::new(builder, output.as_mut_ptr());
         let (payload, work) = layout.task_completion_payload();
-        let header = CompletionHeader { size: work.size, payload };
-        unsafe { initialize_completion(slots.as_ptr(), Ty::TASK_COMPLETION_PENDING, header, code) };
+        unsafe { initialize_completion(slots.as_ptr(), Ty::TASK_COMPLETION_PENDING, work.size, payload, code) };
     }
 
     pub(in crate::check) fn read_task_completion(builder: &mut Builder<'_>, layout: &Ty, count: usize,
@@ -529,28 +541,6 @@ mod task_callbacks {
         words: [Reg; 4],
     }
 
-    #[derive(Clone, Copy)]
-    #[repr(C)]
-    struct Completion {
-        result: *const Ty,
-        result_owns: u32,
-        outputs: ir::dataflow::Span,
-        output: [Reg; 2],
-        completed: Reg,
-        error_slot: usize,
-    }
-
-    #[repr(C)]
-    struct Code {
-        ir: NativeEmitter,
-        completed: *mut Vec<Inst>,
-        owner: *mut Vec<Inst>,
-        empty: *mut Vec<Inst>,
-        bytes: usize,
-        take: unsafe extern "C" fn(*mut c_void, *mut c_void),
-        swap: unsafe extern "C" fn(*mut c_void, *mut Vec<Inst>) -> usize,
-    }
-
     #[repr(u32)]
     enum Need { Value, Dataset, Complete }
 
@@ -559,11 +549,16 @@ mod task_callbacks {
 
     unsafe extern "C" {
         #[link_name = "bootstrap.task_completion::resume_release"]
-        fn resume_release(cursor: &mut Cursor, completion: Completion, context: *mut c_void,
-            ir: ir::dataflow::Host,
-            load: unsafe extern "C" fn(*mut c_void, u32, Scalar, u32) -> Reg,
+        fn resume_release(
+            cursor: &mut Cursor, result: *const Ty, result_owns: u32, outputs: ir::dataflow::Span,
+            out_low: Reg, out_high: Reg, completed: Reg, error_slot: usize, context: *mut c_void,
+            ir: ir::dataflow::Host, load: unsafe extern "C" fn(*mut c_void, u32, Scalar, u32) -> Reg,
             initialize_guards: unsafe extern "C" fn(*mut c_void, usize),
-            guard: unsafe extern "C" fn(*mut c_void, usize, Reg), code: Code) -> Release;
+            guard: unsafe extern "C" fn(*mut c_void, usize, Reg), emit_ir: NativeEmitter,
+            completed_block: *mut Vec<Inst>, owner_block: *mut Vec<Inst>, empty_block: *mut Vec<Inst>,
+            block_bytes: usize, take: unsafe extern "C" fn(*mut c_void, *mut c_void),
+            swap: unsafe extern "C" fn(*mut c_void, *mut Vec<Inst>) -> usize,
+        ) -> Release;
     }
 
     struct CompletionCode<'w> {
@@ -623,25 +618,21 @@ mod task_callbacks {
                     builder, packets: [[in_low, in_high], [out_low, out_high]],
                     zero, guards: Vec::new(),
                 };
-                let completion = Completion {
-                    result, result_owns: u32::from(result.owns_resources()),
-                    outputs: ir::dataflow::Span::field(outputs, |output| &output.location),
-                    output: [out_low, out_high], completed, error_slot: slot,
-                };
+                let output_span = ir::dataflow::Span::field(outputs, |output| &output.location);
+                let result_owns = u32::from(result.owns_resources());
                 let mut cursor = Cursor::default();
                 let mut groups: [Vec<Inst>; 2] = Default::default();
                 let mut empty = Vec::<Inst>::new();
                 let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
                 loop {
-                    let ir = Code {
-                        ir: NativeEmitter::new(code.builder, output.as_mut_ptr()),
-                        completed: &raw mut groups[0], owner: &raw mut groups[1],
-                        empty: &raw mut empty, bytes: std::mem::size_of::<Vec<Inst>>(),
-                        take: ir::dataflow::take_block, swap: swap_group,
-                    };
                     let next = unsafe {
-                        resume_release(&mut cursor, completion, (&raw mut code).cast(),
-                            ir::dataflow::HOST, load_word, initialize_guards, guard, ir)
+                        resume_release(
+                            &mut cursor, result, result_owns, output_span, out_low, out_high, completed, slot,
+                            (&raw mut code).cast(), ir::dataflow::HOST, load_word, initialize_guards, guard,
+                            NativeEmitter::new(code.builder, output.as_mut_ptr()),
+                            &raw mut groups[0], &raw mut groups[1], &raw mut empty,
+                            std::mem::size_of::<Vec<Inst>>(), ir::dataflow::take_block, swap_group,
+                        )
                     };
                     let builder = unsafe { &mut *code.builder };
                     let world = builder.world;
@@ -1006,13 +997,6 @@ struct ContractReferenceWord {
     width: u32,
 }
 
-#[repr(C)]
-struct ContractReferenceHost {
-    borrow: unsafe extern "C" fn(*const view::Borrow) -> ContractReferenceBorrow,
-    source: unsafe extern "C" fn(*const view::Source) -> ContractReferenceSource,
-    word: unsafe extern "C" fn(*const address::Origin, usize) -> ContractReferenceWord,
-}
-
 unsafe extern "C" fn contract_reference_borrow(borrow: *const view::Borrow) -> ContractReferenceBorrow {
     let borrow = unsafe { &*borrow };
     let (tree, stride) = view::BorrowEdgeGroup::from(&borrow.sources).traversal();
@@ -1050,12 +1034,17 @@ unsafe extern "C" fn contract_reference_word(position: *const address::Origin, i
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.call_execution::native_dataset_access"]
+    fn native_dataset_access(wanted: Access, actual: Access) -> u32;
+
     #[link_name = "bootstrap.call_execution::classify_contract_access"]
     fn classify_contract_access(
         effects: *const ContractEffect,
         count: usize,
         query: ContractQuery,
-        reference: ContractReferenceHost,
+        borrow: unsafe extern "C" fn(*const view::Borrow) -> ContractReferenceBorrow,
+        source: unsafe extern "C" fn(*const view::Source) -> ContractReferenceSource,
+        word: unsafe extern "C" fn(*const address::Origin, usize) -> ContractReferenceWord,
     ) -> bool;
 
     #[link_name = "bootstrap.call_execution::project_contract_memory"]
@@ -1089,10 +1078,12 @@ fn project_contract_writes<F: FnMut(ContractEffect) -> bool>(
 fn contract_access(access: Option<&BTreeSet<view_contracts::Access>>, query: ContractQuery) -> bool {
     access.is_some_and(|access| {
         let effects = contract_effects(access);
-        let reference = ContractReferenceHost {
-            borrow: contract_reference_borrow, source: contract_reference_source, word: contract_reference_word,
-        };
-        unsafe { classify_contract_access(effects.as_ptr(), effects.len(), query, reference) }
+        unsafe {
+            classify_contract_access(
+                effects.as_ptr(), effects.len(), query,
+                contract_reference_borrow, contract_reference_source, contract_reference_word,
+            )
+        }
     })
 }
 
@@ -1224,18 +1215,14 @@ fn compiled_declaration(
     mut functions: Module,
 ) -> Result<Module> {
     use crate::module::codec::Decode;
-    let bytes = bytes.ok_or_else(|| Diagnostic {
-        source: instance.definition.source.clone(),
-        span: instance.definition.function.span(),
-        code: "B270",
-        message: format!("已编译模块没有原生实例 {}", instance.name),
-    })?;
-    let contract = Contract::from_bytes(bytes).map_err(|error| Diagnostic {
-        source: instance.definition.source.clone(),
-        span: instance.definition.function.span(),
-        code: "B270",
-        message: format!("模块函数接口错误：{error}"),
-    })?;
+    let bytes = bytes.ok_or_else(|| native_error(
+        &instance.definition.source, instance.definition.function.span(),
+        NativeDiagnostic::MissingCompiledInstance, &instance.name,
+    ))?;
+    let contract = Contract::from_bytes(bytes).map_err(|error| native_error(
+        &instance.definition.source, instance.definition.function.span(),
+        NativeDiagnostic::InvalidContractInterface, &error.to_string(),
+    ))?;
     functions.units.insert(
         instance.name.clone(),
         Some(Unit {
@@ -1514,9 +1501,6 @@ mod completion_sources {
     #[repr(C)]
     struct ReplayGuard { source: ReplaySource, words: *const c_void, count: usize }
 
-    #[repr(C)]
-    struct ReplayWord { input: usize, local: u32 }
-
     pub(super) struct CallReplays {
         pub(super) slots: Vec<ReplaySlot>,
         pub(super) guards: Vec<usize>,
@@ -1527,7 +1511,7 @@ mod completion_sources {
         fn b_plan_call_replays(
             slots: *mut ReplaySlot, slot_count: usize, guards: *const ReplayGuard,
             guard_count: usize, selected: *mut usize,
-            word: unsafe extern "C" fn(*const c_void, usize) -> ReplayWord,
+            word: unsafe extern "C" fn(*const c_void, usize, *mut usize) -> u32,
         );
     }
 
@@ -1535,10 +1519,10 @@ mod completion_sources {
         slots: &BTreeMap<usize,(Arc<TaskCompletionOutput>,TaskCompletionSource)>, guards: I,
     ) -> CallReplays
     where I: Iterator<Item=(&'a [Option<ValueIdentity>],Option<TaskCompletionSource>)> {
-        unsafe extern "C" fn word(words: *const c_void, index: usize) -> ReplayWord {
+        unsafe extern "C" fn word(words: *const c_void, index: usize, out: *mut usize) -> u32 {
             match unsafe { *words.cast::<Option<ValueIdentity>>().add(index) } {
-                Some(ValueIdentity::TaskCompletion(input, _)) => ReplayWord { input, local: 1 },
-                _ => ReplayWord { input: 0, local: 0 },
+                Some(ValueIdentity::TaskCompletion(input, _)) => { unsafe { *out = input }; 1 }
+                _ => 0,
             }
         }
         let mut slots: Vec<_> = slots.iter().map(|(&input, (_, source))| ReplaySlot {
@@ -1556,29 +1540,14 @@ mod completion_sources {
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CompletionAddress { low: Reg, high: Reg }
-
-    impl CompletionAddress {
-        const EMPTY: Self = Self { low: 0, high: 0 };
-
-        fn words(self) -> [Reg; 2] { [self.low, self.high] }
-    }
-
-    #[repr(u32)]
-    enum DestinationKind { Missing, Single, Selected }
-
-    #[repr(C)]
-    struct DestinationCandidate { source: ReplaySource, location: CompletionAddress, ready: u32 }
-
-    #[repr(C)]
-    struct CompletionDestination { location: CompletionAddress, kind: DestinationKind }
+    struct DestinationCandidate { source: ReplaySource, low: Reg, high: Reg, ready: u32 }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.task_parameters::choose_task_completion"]
         fn choose_task_completion(
-            candidates: *const DestinationCandidate, count: usize, task: Reg, code: NativeEmitter,
-        ) -> CompletionDestination;
+            candidates: *const DestinationCandidate, count: usize, task: Reg,
+            out_words: *mut [Reg; 2], code: NativeEmitter,
+        ) -> u32;
     }
 
     impl Builder<'_> {
@@ -1594,20 +1563,16 @@ mod completion_sources {
                 .map(|(source, _)| match completion_source(source)
                     .and_then(|identity| self.task_completion(identity, result).map(|[low, high]| (identity, low, high)))
                 {
-                    Some((identity, low, high)) => DestinationCandidate {
-                        source: Some(identity).into(), location: CompletionAddress { low, high }, ready: 1,
-                    },
-                    None => DestinationCandidate {
-                        source: None.into(), location: CompletionAddress::EMPTY, ready: 0,
-                    },
+                    Some((identity, low, high)) => DestinationCandidate { source: Some(identity).into(), low, high, ready: 1 },
+                    None => DestinationCandidate { source: None.into(), low: 0, high: 0, ready: 0 },
                 }).collect();
             let mut instruction = std::mem::MaybeUninit::uninit();
             let code = NativeEmitter::new(self, instruction.as_mut_ptr());
-            let output = unsafe { choose_task_completion(candidates.as_ptr(), candidates.len(), task, code) };
-            match output.kind {
-                DestinationKind::Missing => None,
-                DestinationKind::Single => Some((output.location.words(), Some(output.location.low))),
-                DestinationKind::Selected => Some((output.location.words(), None)),
+            let mut words = [0; 2];
+            match unsafe { choose_task_completion(candidates.as_ptr(), candidates.len(), task, &mut words, code) } {
+                1 => Some((words, Some(words[0]))),
+                2 => Some((words, None)),
+                _ => None,
             }
         }
     }
@@ -1676,7 +1641,7 @@ impl Builder<'_> {
         launch: Option<Value>,
     ) -> Result<Option<Returned>> {
         if instance.definition.function.target() == Target::Gpu {
-            return self.fail(span, "B161", "普通 CPU 调用不能改变函数声明的实际目标");
+            return Err(native_error(self.scope.source(), span, NativeDiagnostic::GpuTargetInCpuCall, ""));
         }
         unsafe { self.world.call(self.native_declaration(&instance)).await }?;
         let signature = match self.functions.signatures.get(&instance.name).cloned() {
@@ -1756,7 +1721,7 @@ impl Builder<'_> {
 
     async fn native_dataset_shape(&self,param:&Param,definition:outputs::Contract<'_>,count:Option<u32>,span:Span)->Result<()>{
         if param.ty.count.is_some()&&unsafe { self.world.call(self.world.shape(&param.ty.count,&definition.source,param.span,&definition.module,&definition.imports)).await }?!=count{
-            return self.fail(span,"B167","调用方没有声明函数需要的数据形状");
+            return Err(native_error(self.scope.source(), span, NativeDiagnostic::MissingDatasetShape, ""));
         }
         Ok(())
     }
@@ -1841,7 +1806,7 @@ impl Builder<'_> {
             });
             if p.ty.is_texture_resource() {
                 let Argument::Texture(resource) = arg else {
-                    return self.fail(span, "B239", "只读纹理参数需要相同维度的纹理资源");
+                    return Err(native_error(self.scope.source(), span, NativeDiagnostic::InvalidTextureArgument, ""));
                 };
                 unsafe { self.world.call(self.texture_parameter(p,&resource,(d.source,d.module,d.imports),span)).await }?;
                 let address = self.reg(Scalar::U64);
@@ -1924,7 +1889,7 @@ impl Builder<'_> {
                                 let resource=view::resource_borrow(data);
                                 unsafe { self.world.call(self.require_view_unborrowed(&resource,span)).await }?;
                                 if self.application_position_borrowed(data.root.identity()) {
-                                    return self.fail(span,"B227","独占任务交接前须结束dataset元素的位置借用");
+                                    return Err(native_error(self.scope.source(), span, NativeDiagnostic::TaskPositionBorrowed, ""));
                                 }
                                 self.application_cpu(data,span)?;
                             }
@@ -1979,8 +1944,8 @@ impl Builder<'_> {
                 Argument::Dataset(view) if p.ty.dataset && matches!(p.access,Access::Read|Access::Write|Access::Atomic|Access::InOut) => {
                     let binding=view.binding;
                     let access=view.access;
-                    if !matches!((p.access,access),(Access::Read,Access::Read|Access::InOut)|(Access::Write,Access::Write|Access::InOut)|(Access::Atomic,Access::Atomic)|(Access::InOut,Access::InOut)) {
-                        return self.fail(span,"B224","CPU范围的dataset借用需要对应的实际来源权限");
+                    if unsafe { native_dataset_access(p.access, access) } == 0 {
+                        return Err(native_error(self.scope.source(), span, NativeDiagnostic::InvalidCpuDatasetBorrowAccess, ""));
                     }
                     let (field,element)=self.dataset_layout(&view);let element=element.clone();
                     self.require_same(&ty,&element,span)?;
@@ -2028,10 +1993,10 @@ impl Builder<'_> {
                     residency::argument(&mut locations,index,&mut reference.data,&reference.projection);
                     self.require_same(&ty,reference.element_layout().1,span)?;
                     if !matches!(p.access,Access::Read|Access::Write|Access::InOut|Access::Atomic){
-                        return self.fail(span,"B224","CPU dataset借用需要read／write／inout／atomic");
+                        return Err(native_error(self.scope.source(), span, NativeDiagnostic::InvalidCpuDatasetAccess, ""));
                     }
                     if !reference.permits(p.access){
-                        return self.fail(span,"B227","dataset借用的访问模式不能转换为被调参数权限");
+                        return Err(native_error(self.scope.source(), span, NativeDiagnostic::IncompatibleDatasetBorrowMode, ""));
                     }
                     if p.access!=Access::Write{self.require_application_reference_initialized(&reference,span)?;}
                     unsafe { self.world.call(self.native_dataset_shape(p,d,reference.count,span)).await }?;
@@ -2115,7 +2080,7 @@ impl Builder<'_> {
                             }
                             borrowed_arguments.insert(arguments.len(), None);
                         }
-                    }else if !value.all_available(){return self.fail(span,"B227","按值参数需要实际拥有全部活动资源");}
+                    }else if !value.all_available(){return Err(native_error(self.scope.source(), span, NativeDiagnostic::OwnedArgumentUnavailable, ""));}
                     for data in value.resources(){unsafe { self.world.call(self.require_application_initialized(data,span)).await }?;}
                     value.resources_mut(&mut |data|data.initialization=None);
                     residency::owned_argument(&mut locations, index, &mut value);
@@ -2129,13 +2094,7 @@ impl Builder<'_> {
                     });
                     env.insert(p.name.to_owned(), Binding::OwnedValue(value));
                 }
-                _ => {
-                    return self.fail(
-                        span,
-                        "B207",
-                        "普通 CPU 调用需要匹配的实际值、拥有资源或独占位置",
-                    );
-                }
+                _ => return Err(native_error(self.scope.source(), span, NativeDiagnostic::InvalidNativeCallArgument, "")),
             }
         }
         let declared=self.functions.units[name].as_ref().map(|unit|unit.contract.element_inputs.clone());
@@ -2165,7 +2124,7 @@ impl Builder<'_> {
                 let (decoded, outputs) = residency_contracts(self.world, &self.functions, Some(&call.call), None)?;
                 let known = ResidencyContracts { units: &self.functions.units, decoded: &decoded };
                 if residency::check_calls(std::iter::once(&call),&known,&outputs)? {
-                    return self.fail(span,"B270","CPU范围尚不能交接该已编译函数所需的条件存储位置");
+                    return Err(native_error(self.scope.source(), span, NativeDiagnostic::UnsupportedConditionalResidency, ""));
                 }
             } else {
                 self.residency.calls.push(call);
@@ -2402,9 +2361,8 @@ impl Builder<'_> {
                 let result = completion.result;
                 completion_sources.push((source.clone(),forwarded.and_then(|(_,identity)|identity)));
                 let (layout,task_components)=self.task_wait_output_layout(&result,&source,span)?;
-                let layout=layout.task_completion_storage().ok_or_else(||Diagnostic{
-                    source:self.scope.source().clone(),span,code:"B224",message:"任务完成布局过大".into(),
-                })?;
+                let layout=layout.task_completion_storage().ok_or_else(||
+                    native_error(self.scope.source(), span, NativeDiagnostic::TaskCompletionLayoutTooLarge, ""))?;
                 let storage=if let Some((address,identity))=forwarded {
                     if let Some(identity)=identity {
                         for component in 0..result.components.len()+task_components.len() {
@@ -2830,23 +2788,16 @@ struct ReturnAliasCall {
     parameters: usize,
 }
 
-#[repr(C)]
-struct ReturnAliasOrigin { present: u32, value: Reg }
-
-#[repr(C)]
-struct ReturnAliasHost {
-    ir: crate::ir::dataflow::Host,
-    module: *const c_void,
-    call: unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> ReturnAliasCall,
-    arguments: unsafe extern "C" fn(*const c_void, usize) -> crate::ir::dataflow::Span,
-    origin: unsafe extern "C" fn(*const c_void) -> ReturnAliasOrigin,
-    compiled: unsafe extern "C" fn(*const c_void, usize, usize) -> u32,
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.ir_return_alias::returned_input_aliases"]
-    fn b_returned_input_aliases(function: ReturnAliasFunction, host: ReturnAliasHost,
-        result: *mut c_void, emit: unsafe extern "C" fn(*mut c_void, usize, usize));
+    fn b_returned_input_aliases(
+        function: ReturnAliasFunction, ir: crate::ir::dataflow::Host, module: *const c_void,
+        call: unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> ReturnAliasCall,
+        arguments: unsafe extern "C" fn(*const c_void, usize) -> crate::ir::dataflow::Span,
+        origin: unsafe extern "C" fn(*const c_void, *mut Reg) -> u32,
+        compiled: unsafe extern "C" fn(*const c_void, usize, usize) -> u32,
+        result: *mut c_void, emit: unsafe extern "C" fn(*mut c_void, usize, usize),
+    );
 }
 
 unsafe extern "C" fn return_alias_call(
@@ -2889,10 +2840,10 @@ unsafe extern "C" fn return_alias_arguments(
     Span::slice(origins)
 }
 
-unsafe extern "C" fn return_alias_origin(identity: *const c_void) -> ReturnAliasOrigin {
+unsafe extern "C" fn return_alias_origin(identity: *const c_void, out: *mut Reg) -> u32 {
     match unsafe { *identity.cast::<ValueIdentity>() } {
-        ValueIdentity::Register(value) => ReturnAliasOrigin { present: 1, value },
-        _ => ReturnAliasOrigin { present: 0, value: 0 },
+        ValueIdentity::Register(value) => { unsafe { *out = value }; 1 }
+        _ => 0,
     }
 }
 
@@ -2927,11 +2878,8 @@ fn returned_input_aliases(module: &Module, name: &str) -> Vec<(usize, usize)> {
         unsafe {
             b_returned_input_aliases(
                 ReturnAliasFunction { unit: std::ptr::from_ref(unit).cast(), body: Node::value_code(&function.body) },
-                ReturnAliasHost {
-                    ir: HOST, module: std::ptr::from_ref(module).cast(), call: return_alias_call,
-                    arguments: return_alias_arguments, origin: return_alias_origin, compiled: compiled_return_alias,
-                },
-                std::ptr::from_mut(&mut aliases).cast(), emit,
+                HOST, std::ptr::from_ref(module).cast(), return_alias_call, return_alias_arguments,
+                return_alias_origin, compiled_return_alias, std::ptr::from_mut(&mut aliases).cast(), emit,
             );
         }
     }
@@ -3020,7 +2968,7 @@ fn validate_view_outputs(
     for (name, solved) in &outputs {
         if solved.interface.outputs.values().any(view::Borrow::has_local) {
             let unit = &sources[name];
-            return unit.source.fail(unit.span,"B227","地址不能返回或输出当前函数的局部存储");
+            return Err(native_error(unit.source, unit.span, NativeDiagnostic::LocalAddressEscape, ""));
         }
     }
     Ok(outputs)
@@ -3158,7 +3106,7 @@ impl ModuleViews {
         for (name, solved) in &outputs {
             if solved.interface.outputs.values().any(view::Borrow::has_local) {
                 let unit = self.units[name].as_ref().unwrap();
-                return unit.source.fail(unit.span,"B227","地址不能返回或输出当前函数的局部存储");
+                return Err(native_error(&unit.source, unit.span, NativeDiagnostic::LocalAddressEscape, ""));
             }
         }
         Ok(outputs)
@@ -3323,27 +3271,16 @@ impl ResidencyContractWork {
     }
 }
 
-#[repr(u32)]
-enum ResidencyContractState { End, Known, Loaded, Failed }
-
-#[repr(C)]
-struct ResidencyContractStep {
-    state: ResidencyContractState,
-    work: ResidencyContractWork,
-}
-
 type ResidencyContext = *mut std::ffi::c_void;
-
-#[repr(C)]
-struct ResidencyContractHost {
-    root: unsafe extern "C" fn(ResidencyContext) -> ResidencyContractWork,
-    begin: unsafe extern "C" fn(ResidencyContext, ResidencyContractWork),
-    next: unsafe extern "C" fn(ResidencyContext, *const std::ffi::c_void) -> ResidencyContractStep,
-}
 
 unsafe extern "C" {
     #[link_name = "bootstrap.ownership_path::walk_residency_contracts"]
-    fn walk_residency_contracts(context: ResidencyContext, host: ResidencyContractHost);
+    fn walk_residency_contracts(
+        context: ResidencyContext,
+        root: unsafe extern "C" fn(ResidencyContext) -> ResidencyContractWork,
+        begin: unsafe extern "C" fn(ResidencyContext, ResidencyContractWork),
+        next: unsafe extern "C" fn(ResidencyContext, *const c_void, *mut ResidencyContractWork) -> u32,
+    );
 }
 
 struct ResidencyImports<'a> {
@@ -3383,19 +3320,14 @@ impl ResidencyImports<'_> {
             None => self.world.declarations.compiled_function(&name)
                 .map(|(_, definition, bytes)| (definition, bytes)),
         };
-        let (definition, bytes) = supplied
-            .ok_or_else(|| Diagnostic {
-                source: self.module.units.values().find_map(Option::as_ref).unwrap().source.clone(),
-                span: Span::default(),
-                code: "B270",
-                message: format!("已编译模块没有位置合同定义 {name}"),
-            })?;
-        let contract = Contract::from_bytes(bytes).map_err(|error| Diagnostic {
-            source: definition.source.clone(),
-            span: definition.function.span(),
-            code: "B270",
-            message: format!("模块函数接口错误：{error}"),
-        })?;
+        let (definition, bytes) = supplied.ok_or_else(|| native_error(
+            &self.module.units.values().find_map(Option::as_ref).unwrap().source,
+            Span::default(), NativeDiagnostic::MissingResidencyContract, &name,
+        ))?;
+        let contract = Contract::from_bytes(bytes).map_err(|error| native_error(
+            &definition.source, definition.function.span(),
+            NativeDiagnostic::InvalidContractInterface, &error.to_string(),
+        ))?;
         if let Some(inputs) = &self.world.build_declarations {
             inputs.borrow_mut().insert(crate::build::Declaration::CompiledContract {
                 name: name.clone(),
@@ -3436,31 +3368,21 @@ unsafe extern "C" fn residency_import_begin(context: ResidencyContext, work: Res
 }
 
 unsafe extern "C" fn residency_import_next(
-    context: ResidencyContext, owner: *const std::ffi::c_void,
-) -> ResidencyContractStep {
+    context: ResidencyContext, owner: *const std::ffi::c_void, out: *mut ResidencyContractWork,
+) -> u32 {
     let query = unsafe { &mut *context.cast::<ResidencyImports<'_>>() };
-    let mut step = ResidencyContractStep { state: ResidencyContractState::End, work: ResidencyContractWork::end() };
-    if let Some(name) = query.dependencies.next() {
-        // Each local instance is already an ordered root at the module's own close.
-        if matches!(query.roots, ResidencyRoots::Module(_))
-            && query.module.units.get(&name).is_some_and(Option::is_some)
-        {
-            step.state = ResidencyContractState::Known;
-        } else {
-            match query.enqueue(&name, unsafe { owner.cast::<crate::Definition>().as_ref() }) {
-                Ok(Some(work)) => {
-                    step.state = ResidencyContractState::Loaded;
-                    step.work = work;
-                }
-                Ok(None) => step.state = ResidencyContractState::Known,
-                Err(error) => {
-                    step.state = ResidencyContractState::Failed;
-                    query.error = Some(error);
-                }
-            }
-        }
+    let Some(name) = query.dependencies.next() else { return 0; };
+    // Each local instance is already an ordered root at the module's own close.
+    if matches!(query.roots, ResidencyRoots::Module(_))
+        && query.module.units.get(&name).is_some_and(Option::is_some)
+    {
+        return 1;
     }
-    step
+    match query.enqueue(&name, unsafe { owner.cast::<crate::Definition>().as_ref() }) {
+        Ok(Some(work)) => { unsafe { *out = work }; 2 }
+        Ok(None) => 1,
+        Err(error) => { query.error = Some(error); 3 }
+    }
 }
 
 fn residency_contracts(
@@ -3480,10 +3402,7 @@ fn residency_contracts(
         world, module, imports, roots, outputs: BTreeMap::new(), decoded: BTreeMap::new(),
         dependencies: BTreeSet::new().into_iter(), error: None,
     };
-    let host = ResidencyContractHost {
-        root: residency_import_root, begin: residency_import_begin, next: residency_import_next,
-    };
-    unsafe { walk_residency_contracts(std::ptr::from_mut(&mut query).cast(), host) };
+    unsafe { walk_residency_contracts(std::ptr::from_mut(&mut query).cast(), residency_import_root, residency_import_begin, residency_import_next) };
     if let Some(error) = query.error {
         return Err(error);
     }
@@ -3518,23 +3437,20 @@ unsafe extern "C" fn residency_export_begin(context: ResidencyContext, work: Res
 }
 
 unsafe extern "C" fn residency_export_next(
-    context: ResidencyContext, _owner: *const std::ffi::c_void,
-) -> ResidencyContractStep {
+    context: ResidencyContext, _owner: *const std::ffi::c_void, out: *mut ResidencyContractWork,
+) -> u32 {
     let query = unsafe { &mut *context.cast::<ResidencyExports<'_>>() };
-    let mut step = ResidencyContractStep { state: ResidencyContractState::End, work: ResidencyContractWork::end() };
-    if let Some(name) = query.dependencies.next() {
-        step.state = ResidencyContractState::Known;
-        if let Some((symbol, unit)) = query.units.get_key_value(&name)
-            && unit.function.is_some() && unit.module == query.owner
-            && query.reachable.contains(symbol)
-            && !query.entries.contains(symbol)
-            && query.output.insert(name)
-        {
-            step.state = ResidencyContractState::Loaded;
-            step.work = ResidencyContractWork::new(symbol, None);
-        }
+    let Some(name) = query.dependencies.next() else { return 0; };
+    if let Some((symbol, unit)) = query.units.get_key_value(&name)
+        && unit.function.is_some() && unit.module == query.owner
+        && query.reachable.contains(symbol)
+        && !query.entries.contains(symbol)
+        && query.output.insert(name)
+    {
+        unsafe { *out = ResidencyContractWork::new(symbol, None) };
+        return 2;
     }
-    step
+    1
 }
 
 fn export_residency_contracts(
@@ -3544,10 +3460,7 @@ fn export_residency_contracts(
         owner, units, entries, reachable, dependencies: BTreeSet::new().into_iter(),
         output: BTreeSet::new(),
     };
-    let host = ResidencyContractHost {
-        root: residency_export_root, begin: residency_export_begin, next: residency_export_next,
-    };
-    unsafe { walk_residency_contracts(std::ptr::from_mut(&mut query).cast(), host) };
+    unsafe { walk_residency_contracts(std::ptr::from_mut(&mut query).cast(), residency_export_root, residency_export_begin, residency_export_next) };
     query.output
 }
 
@@ -4002,17 +3915,6 @@ mod failure_ir {
     use crate::ir::dataflow::{self, Host, Span};
     use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, mem::MaybeUninit, ptr, sync::Arc};
 
-    #[derive(Clone, Copy)]
-    #[repr(C)]
-    struct Word { present: u32, value: usize }
-    #[derive(Clone, Copy)]
-    #[repr(C)]
-    struct EffectRead {
-        known: *const BTreeSet<String>,
-        ir: Host,
-        contains: unsafe extern "C-unwind" fn(*const BTreeSet<String>, Bytes) -> u32,
-    }
-
     unsafe extern "C-unwind" fn contains_effect(known: *const BTreeSet<String>, name: Bytes) -> u32 {
         // A defined target lends the bytes of its original String.
         let name = unsafe { name.text() };
@@ -4023,13 +3925,15 @@ mod failure_ir {
     struct LowerNode {
         present: u32, source: *mut Inst, operation: *const InstKind,
         first: *mut Vec<Inst>, second: *mut Vec<Inst>, body: Span, slot: usize,
-        error: Word, error_slot: *mut Option<Reg>,
+        error_present: u32, error_value: usize, error_slot: *mut Option<Reg>,
         continuation: u32, payload: *mut c_void,
     }
     #[derive(Clone, Copy)]
     #[repr(C)]
     struct LowerHost {
-        effects: EffectRead,
+        known: *const BTreeSet<String>,
+        ir: Host,
+        contains: unsafe extern "C-unwind" fn(*const BTreeSet<String>, Bytes) -> u32,
         next: unsafe extern "C-unwind" fn(*mut c_void) -> LowerNode,
         reg: unsafe extern "C-unwind" fn(*mut c_void, Scalar) -> Reg,
         capture: unsafe extern "C-unwind" fn(*mut c_void, *const Inst, *mut c_void, u32),
@@ -4055,17 +3959,6 @@ mod failure_ir {
         scratch: *mut InstKind,
     }
 
-    #[derive(Clone, Copy)]
-    #[repr(C)]
-    struct WalkHost {
-        lower: LowerHost,
-        state: *mut c_void,
-        bytes: usize,
-        alignment: usize,
-        open: unsafe extern "C-unwind" fn(*mut c_void, *mut c_void, *mut Vec<Inst>) -> FailureBlock,
-        close: unsafe extern "C-unwind" fn(*mut c_void, u32),
-    }
-
     #[repr(C)]
     struct FailureAction {
         block: *mut c_void,
@@ -4078,14 +3971,19 @@ mod failure_ir {
 
     unsafe extern "C-unwind" {
         #[link_name = "bootstrap.ir_failure::run_failure_walk"]
-        fn run_failure_walk(current: &mut *mut c_void, input: *mut Vec<Inst>, host: WalkHost) -> FailureAction;
+        fn run_failure_walk(
+            current: &mut *mut c_void, input: *mut Vec<Inst>, lower: LowerHost,
+            state: *mut c_void, bytes: usize, alignment: usize,
+            open: unsafe extern "C-unwind" fn(*mut c_void, *mut c_void, *mut Vec<Inst>) -> FailureBlock,
+            close: unsafe extern "C-unwind" fn(*mut c_void, u32),
+        ) -> FailureAction;
         #[link_name = "bootstrap.ir_failure::release_failure_walk"]
-        fn release_failure_walk(current: *mut c_void, host: WalkHost);
+        fn release_failure_walk(current: *mut c_void, close: unsafe extern "C-unwind" fn(*mut c_void, u32));
     }
 
-    struct Walk { current: *mut c_void, host: WalkHost }
+    struct Walk { current: *mut c_void }
     impl Drop for Walk {
-        fn drop(&mut self) { unsafe { release_failure_walk(self.current, self.host) }; }
+        fn drop(&mut self) { unsafe { release_failure_walk(self.current, close) }; }
     }
 
     struct State<'b, 'c, 'm> {
@@ -4137,24 +4035,24 @@ mod failure_ir {
 
     pub(super) async fn run(world: &World, body: &mut ValueCode, context: Option<FailureContext<'_>>, known: &BTreeSet<String>, module: Option<&mut Module>) -> Result<(bool,bool)> {
         let mut state = State { registers: &mut body.registers, locals: &mut body.locals, context, module };
-        let host = WalkHost {
-            lower: LowerHost {
-                effects: EffectRead { known, ir: dataflow::HOST, contains: contains_effect },
-                next, reg, capture, set_error, original, preserve, emit,
-                take: dataflow::take_block, blocks_bytes: size_of::<Vec<Inst>>(),
-                runtime: Bytes::new(crate::application::RUNTIME_LIBRARY), registers, replace: replace_read, join,
-            },
-            state: ptr::from_mut(&mut state).cast(),
-            bytes: size_of::<Block<'_, '_, '_>>(), alignment: align_of::<Block<'_, '_, '_>>(), open, close,
+        let lower = LowerHost {
+            known, ir: dataflow::HOST, contains: contains_effect,
+            next, reg, capture, set_error, original, preserve, emit,
+            take: dataflow::take_block, blocks_bytes: size_of::<Vec<Inst>>(),
+            runtime: Bytes::new(crate::application::RUNTIME_LIBRARY), registers, replace: replace_read, join,
         };
-        let mut walk = Walk { current: ptr::null_mut(), host };
+        let state_ptr: *mut c_void = ptr::from_mut(&mut state).cast();
+        let mut walk = Walk { current: ptr::null_mut() };
         loop {
-            let action = unsafe { run_failure_walk(&mut walk.current, &mut body.code, walk.host) };
+            let action = unsafe {
+                run_failure_walk(&mut walk.current, &mut body.code, lower, state_ptr,
+                    size_of::<Block<'_, '_, '_>>(), align_of::<Block<'_, '_, '_>>(), open, close)
+            };
             if action.block.is_null() {
                 return Ok((action.flags & 1 != 0, action.flags & 2 != 0));
             }
             let scope = unsafe { (*action.block.cast::<Block<'_, '_, '_>>()).scope.take().unwrap() };
-            let state = unsafe { &mut *host.state.cast::<State<'_, '_, '_>>() };
+            let state = unsafe { &mut *state_ptr.cast::<State<'_, '_, '_>>() };
             let code = unsafe { world.call(super::failure_scope(world, *scope, action.error,
                 state.registers, state.locals, state.context.as_mut().unwrap(),
                 state.module.as_deref_mut().unwrap(), (action.existing != 0).then_some(action.slot))).await }?;
@@ -4167,7 +4065,7 @@ mod failure_ir {
         owner.origin=None; owner.scope=None; owner.current=owner.input.next();
         let mut node=LowerNode {
             present: 0, source: ptr::null_mut(), operation: ptr::null(), first: ptr::null_mut(), second: ptr::null_mut(),
-            body: Span::EMPTY, slot: 0, error: Word { present: 0, value: 0 },
+            body: Span::EMPTY, slot: 0, error_present: 0, error_value: 0,
             error_slot: ptr::null_mut(), continuation: 0, payload: ptr::null_mut(),
         };
         if let Some(instruction)=owner.current.as_mut() {
@@ -4178,7 +4076,7 @@ mod failure_ir {
                     node.continuation=if failure.is_some() {2} else {0}; node.payload=ptr::from_mut(failure).cast();
                 }
                 InstKind::Call(call) => {
-                    node.error=Word { present: u32::from(call.error.is_some()), value: call.error.unwrap_or(0) };
+                    node.error_present=u32::from(call.error.is_some()); node.error_value=call.error.unwrap_or(0);
                     node.error_slot=ptr::from_mut(&mut call.error); node.payload=ptr::from_mut(&mut call.failure).cast();
                     node.continuation=match &call.failure {
                         None => 0, Some(FailureContinuation::Return) => 1,
@@ -4472,12 +4370,6 @@ impl crate::module::ModuleCodeBuild {
 }
 
 #[repr(C)]
-struct DependencyOwner {
-    present: u32,
-    name: Bytes,
-}
-
-#[repr(C)]
 struct DependencyUnit {
     body: IrSpan,
     module: Bytes,
@@ -4486,30 +4378,24 @@ struct DependencyUnit {
 type NativeUnits = BTreeMap<String, Unit>;
 type Dependencies = BTreeSet<String>;
 
-#[repr(C)]
-struct DependencyVisit {
-    output: *mut Dependencies,
-    ir: IrHost,
-    add: unsafe extern "C-unwind" fn(*mut Dependencies, Bytes) -> u32,
-}
-
-#[repr(C)]
-struct DependencyClosure {
-    units: *const NativeUnits,
-    required: *mut Dependencies,
-    owner: DependencyOwner,
-    ir: IrHost,
-    lookup: unsafe extern "C-unwind" fn(*const NativeUnits, Bytes) -> DependencyUnit,
-    insert: unsafe extern "C-unwind" fn(*mut Dependencies, Bytes) -> u32,
-}
-
 unsafe extern "C-unwind" {
     #[link_name = "bootstrap.ir_call_effects::collect_dependencies"]
-    fn collect_dependencies(code: IrSpan, visit: DependencyVisit);
+    fn collect_dependencies(
+        code: IrSpan, output: *mut Dependencies, ir: IrHost,
+        add: unsafe extern "C-unwind" fn(*mut Dependencies, Bytes) -> u32,
+    );
     #[link_name = "bootstrap.ir_call_effects::collect_program_dependencies"]
-    fn collect_program_dependencies(stages: IrSpan, visit: DependencyVisit);
+    fn collect_program_dependencies(
+        stages: IrSpan, output: *mut Dependencies, ir: IrHost,
+        add: unsafe extern "C-unwind" fn(*mut Dependencies, Bytes) -> u32,
+    );
     #[link_name = "bootstrap.ir_call_effects::close_dependencies"]
-    fn close_dependencies_native(roots: *const Bytes, count: usize, closure: DependencyClosure);
+    fn close_dependencies_native(
+        roots: *const Bytes, count: usize, units: *const NativeUnits, required: *mut Dependencies,
+        owner: Bytes, ir: IrHost,
+        lookup: unsafe extern "C-unwind" fn(*const NativeUnits, Bytes) -> DependencyUnit,
+        insert: unsafe extern "C-unwind" fn(*mut Dependencies, Bytes) -> u32,
+    );
 }
 
 unsafe extern "C-unwind" fn insert_dependency(output: *mut Dependencies, name: Bytes) -> u32 {
@@ -4524,18 +4410,19 @@ unsafe extern "C-unwind" fn dependency_unit(units: *const NativeUnits, name: Byt
     DependencyUnit { body, module: Bytes::new(&unit.module) }
 }
 
-fn direct_dependencies(source: IrSpan, collect: unsafe extern "C-unwind" fn(IrSpan, DependencyVisit)) -> Dependencies {
+fn direct_dependencies(
+    source: IrSpan,
+    collect: unsafe extern "C-unwind" fn(IrSpan, *mut Dependencies, IrHost, unsafe extern "C-unwind" fn(*mut Dependencies, Bytes) -> u32),
+) -> Dependencies {
     let mut output = Dependencies::new();
-    unsafe { collect(source, DependencyVisit { output: &mut output, ir: dataflow::HOST, add: insert_dependency }) };
+    unsafe { collect(source, &mut output, dataflow::HOST, insert_dependency) };
     output
 }
 
 fn close_dependencies(units: &NativeUnits, required: &mut Dependencies, owner: Option<&str>) {
     let roots: Vec<_> = required.iter().map(|name| Bytes::new(name)).collect();
-    let owner = DependencyOwner { present: u32::from(owner.is_some()), name: Bytes::new(owner.unwrap_or("")) };
-    unsafe { close_dependencies_native(roots.as_ptr(), roots.len(), DependencyClosure {
-        units, required, owner, ir: dataflow::HOST, lookup: dependency_unit, insert: insert_dependency,
-    }) };
+    let owner = owner.map_or_else(Bytes::absent, Bytes::new);
+    unsafe { close_dependencies_native(roots.as_ptr(), roots.len(), units, required, owner, dataflow::HOST, dependency_unit, insert_dependency) };
 }
 
 async fn finalize(
@@ -4578,7 +4465,7 @@ async fn finalize(
     frame_effects(&mut units);
     for (name, unit) in &mut units {
         if unit.c_abi && unit.contract.frame {
-            return unit.source.fail(unit.span, "B263", "C入口的实际调用闭包需要Frame；C ABI不能隐式取得执行上下文");
+            return Err(native_error(&unit.source, unit.span, NativeDiagnostic::CAbiRequiresFrame, ""));
         }
         if owner.is_none() && unit.function.is_none() && (!standalone || reachable.contains(name))
         {
@@ -4593,7 +4480,7 @@ async fn finalize(
             let unit = &units[name];
             if unit.contract.frame {
                 if program.target() != Target::Cpu {
-                    return unit.source.fail(unit.span, "B263", "该范围产物尚未交接真实Frame及同源资源定义");
+                    return Err(native_error(&unit.source, unit.span, NativeDiagnostic::NonCpuRangeRequiresFrame, ""));
                 }
                 needs_frame = true;
                 if owner.is_some() {
@@ -4833,12 +4720,7 @@ pub(crate) async fn bind_module_instances(
                     let plan = ModuleBindingSource::new(&world.functions[&key], entry).requested();
                     (plan.schedule != 0).then_some((key, plan))
                 })
-                .ok_or_else(|| Diagnostic {
-                    source: source.clone(),
-                    span: Span::default(),
-                    code: "B270",
-                    message: format!("没有本模块公开导出 {name}"),
-                })?;
+                .ok_or_else(|| native_error(source, Span::default(), NativeDiagnostic::MissingPublicExport, name))?;
             let definition = &world.functions[&key];
             let imports = crate::names::Imports::owned(definition.imports.iter()
                 .chain(imported.into_iter().flat_map(|input| input.keys())));
@@ -4890,11 +4772,7 @@ async fn module_instance(
             unsafe { world.call(check_function(world, instance)).await }?;
         }
         ModuleEntry::Reject => {
-            return definition.source.fail(
-                definition.function.span(),
-                "B270",
-                "此普通原生模块入口需要CPU适用的普通函数",
-            );
+            return Err(native_error(&definition.source, definition.function.span(), NativeDiagnostic::NonCpuNativeModuleEntry, ""));
         }
     }
     Ok(())
@@ -5037,12 +4915,7 @@ async fn ensure_domain<'a>(
         .contract
         .domain
         .as_ref()
-        .ok_or_else(|| Diagnostic {
-            source: input.owner().definition.source.clone(),
-            span: input.span(),
-            code: "B270",
-            message: "模块入口缺少整域合同".into(),
-        })
+        .ok_or_else(|| native_error(&input.owner().definition.source, input.span(), NativeDiagnostic::MissingDomainContract, ""))
 }
 impl Builder<'_> {
     pub(super) async fn prepare_domain(
@@ -5206,11 +5079,7 @@ async fn build_domain(
     let mut signature = expanded.program;
     let mut scopes = expanded.scopes;
     if !signature.accelerations.is_empty() || target == Target::Gpu && !signature.textures.is_empty() {
-        return d.source.fail(
-            input.span(),
-            "B270",
-            "B应用的独立整域入口尚未交接纹理或加速结构；原生宿主算法接口继续使用已有产物",
-        );
+        return Err(native_error(&d.source, input.span(), NativeDiagnostic::UnsupportedDomainResources, ""));
     }
     let mut stages = std::mem::take(&mut signature.stages).into_iter();
     let expansion = signature.generated_origin.take();
@@ -5306,11 +5175,7 @@ async fn build_domain(
                         values,
                     }
                 }
-                _ => {
-                    return d
-                        .source
-                        .fail(input.span(), "B270", "该Frame入口尚未交接此资源种类");
-                }
+                _ => return Err(native_error(&d.source, input.span(), NativeDiagnostic::UnsupportedFrameResourceKind, "")),
             });
         }
         code.push(Inst { source_site: call.source, ..Inst::new(InstKind::Call(Call {
@@ -5494,7 +5359,6 @@ fn emit_domain_part(
 // Typed owner callbacks for the native canonicalization entry points.
 
 #[repr(C)]struct Completion{address:u64,count:u64}
-#[repr(C)]struct Known{present:u32,known:u32}
 
 unsafe extern "C" {
     #[link_name="bootstrap.native_canonical::visit_borrow_sources"]
@@ -5505,7 +5369,7 @@ unsafe extern "C" {
         return_binding:unsafe extern "C" fn(*mut c_void,u64),
         completion_binding:unsafe extern "C" fn(*mut c_void,u64,u64,u64));
     #[link_name="bootstrap.native_canonical::apply_known"]
-    fn apply_known(context:*mut c_void,next:unsafe extern "C" fn(*mut c_void)->Known,apply:unsafe extern "C" fn(*mut c_void));
+    fn apply_known(context:*mut c_void,next:unsafe extern "C" fn(*mut c_void)->u32,apply:unsafe extern "C" fn(*mut c_void));
 }
 
 fn identity(id:ValueIdentity)->bounds::Proof{bounds::Proof::default().with_identity(id)}
@@ -5520,15 +5384,15 @@ fn seed_bindings(builder:&Builder<'_>,returned:Option<&Returned>,inputs:&[Reg],b
 }
 
 struct ElementSources<'a>{iter:std::collections::btree_set::IntoIter<ValueIdentity>,current:Option<(ValueIdentity,ValueIdentity)>,bindings:&'a mut Bindings}
-unsafe extern "C" fn element_source_next(context:*mut c_void)->Known{
- let c=unsafe{&mut *context.cast::<ElementSources<'_>>()};let source=c.iter.next();c.current=source.and_then(|id|c.bindings.get(&id).and_then(|proof|proof.known_identity(0)).map(|target|(id,target)));Known{present:u32::from(source.is_some()),known:u32::from(c.current.is_some())}
+unsafe extern "C" fn element_source_next(context:*mut c_void)->u32{
+ let c=unsafe{&mut *context.cast::<ElementSources<'_>>()};let Some(source)=c.iter.next() else {return 0;};c.current=c.bindings.get(&source).and_then(|proof|proof.known_identity(0)).map(|target|(source,target));1+u32::from(c.current.is_some())
 }
 unsafe extern "C" fn element_source_apply(context:*mut c_void){
  let c=unsafe{&mut *context.cast::<ElementSources<'_>>()};let(source,target)=unsafe{c.current.unwrap_unchecked()};let proof=unsafe{c.bindings.get_mut(&source).unwrap_unchecked()};proof.set_view_borrow(0,view::Borrow::source(view::Source::Parameter(target,Vec::new())));
 }
 struct Names<'a>{iter:std::collections::btree_map::Iter<'a,ValueIdentity,bounds::Proof>,current:Option<(ValueIdentity,ValueIdentity)>,output:bounds::OutputBindings}
-unsafe extern "C" fn name_next(context:*mut c_void)->Known{
- let c=unsafe{&mut *context.cast::<Names<'_>>()};let source=c.iter.next();c.current=source.and_then(|(id,proof)|proof.known_identity(0).map(|target|(*id,target)));Known{present:u32::from(source.is_some()),known:u32::from(c.current.is_some())}
+unsafe extern "C" fn name_next(context:*mut c_void)->u32{
+ let c=unsafe{&mut *context.cast::<Names<'_>>()};let Some((id,proof))=c.iter.next() else {return 0;};c.current=proof.known_identity(0).map(|target|(*id,target));1+u32::from(c.current.is_some())
 }
 unsafe extern "C" fn name_apply(context:*mut c_void){let c=unsafe{&mut *context.cast::<Names<'_>>()};let(source,target)=unsafe{c.current.unwrap_unchecked()};c.output.insert(source,target);}
 fn names(bindings:&Bindings)->bounds::OutputBindings{
@@ -5700,8 +5564,8 @@ fn canonical_model(builder: &mut Builder<'_>, source: Option<Returned>, index: u
 }
 
 struct ElementInputs<'a>{iter:bounds::OutputBindingEntries<'a>,current:Option<(ValueIdentity,ValueIdentity)>,bindings:&'a mut Bindings}
-unsafe extern "C" fn element_input_next(context:*mut c_void)->Known{
- let c=unsafe{&mut *context.cast::<ElementInputs<'_>>()};c.current=c.iter.next().map(|(source,target)|(*source,*target));Known{present:u32::from(c.current.is_some()),known:u32::from(matches!(c.current,Some((ValueIdentity::DatasetContent(..),_))))}
+unsafe extern "C" fn element_input_next(context:*mut c_void)->u32{
+ let c=unsafe{&mut *context.cast::<ElementInputs<'_>>()};c.current=c.iter.next().map(|(source,target)|(*source,*target));match c.current{None=>0,Some((ValueIdentity::DatasetContent(..),_))=>2,Some(_)=>1}
 }
 unsafe extern "C" fn element_input_apply(context:*mut c_void){
  let c=unsafe{&mut *context.cast::<ElementInputs<'_>>()};let(source,target)=unsafe{c.current.unwrap_unchecked()};c.bindings.insert(source,with_borrow(identity(target),view::Borrow::source(view::Source::Parameter(target,Vec::new()))));
@@ -5717,18 +5581,6 @@ type Bindings = BTreeMap<ValueIdentity, bounds::Proof>;
 
 #[repr(u32)]
 enum SourceAccess { Value, Read, InOut, Other }
-
-#[repr(C)]
-struct BoundSourceFacts {
-    access: SourceAccess,
-    dataset: u32,
-    tile: u32,
-    content_width: usize,
-    resources: usize,
-}
-
-#[repr(C)]
-struct PrefixParameterLayout { dataset: u32, reference: u32, width: usize, source: usize }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.native_canonical::canonical_body"]
@@ -5750,7 +5602,8 @@ unsafe extern "C" {
         translate: unsafe extern "C" fn(*mut c_void, *mut Returned),
         prefixes: unsafe extern "C" fn(*mut c_void, *mut Returned));
     #[link_name = "bootstrap.native_canonical::bind_canonical_source"]
-    fn bind_canonical_source(context: *mut c_void, index: usize, facts: BoundSourceFacts,
+    fn bind_canonical_source(context: *mut c_void, index: usize, access: SourceAccess,
+        dataset: u32, tile: u32, content_width: usize, resources: usize,
         storage: unsafe extern "C" fn(*mut c_void, usize),
         content: unsafe extern "C" fn(*mut c_void, usize, usize),
         resource: unsafe extern "C" fn(*mut c_void, usize, usize));
@@ -5763,8 +5616,8 @@ unsafe extern "C" {
         local: unsafe extern "C" fn(*mut c_void, usize) -> u32,
         bind: unsafe extern "C" fn(*mut c_void, usize));
     #[link_name = "bootstrap.native_canonical::bind_canonical_prefix"]
-    fn bind_canonical_prefix(context: *mut c_void, slot: usize, layout: PrefixParameterLayout,
-        bind: unsafe extern "C" fn(*mut c_void, usize, usize)) -> usize;
+    fn bind_canonical_prefix(context: *mut c_void, slot: usize, dataset: u32, reference: u32,
+        width: usize, source: usize, bind: unsafe extern "C" fn(*mut c_void, usize, usize)) -> usize;
 }
 
 unsafe extern "C" fn bind_source_storage(context: *mut c_void, index: usize) {
@@ -5801,12 +5654,9 @@ async fn source_bindings(builder: &Builder<'_>, bindings: &mut Bindings) -> Resu
             Some(Binding::OwnedValue(value)) => view::resource_count(&value.value.ty),
             _ => 0,
         };
-        let facts = BoundSourceFacts {
-            access, dataset: parameter.ty.dataset.into(), tile: parameter.ty.tile.into(),
-            content_width, resources,
-        };
         unsafe {
-            bind_canonical_source(ptr::from_mut(bindings).cast(), index, facts,
+            bind_canonical_source(ptr::from_mut(bindings).cast(), index, access,
+                parameter.ty.dataset.into(), parameter.ty.tile.into(), content_width, resources,
                 bind_source_storage, bind_source_content, bind_source_resource);
         }
     }
@@ -5879,8 +5729,7 @@ async fn prefix_bindings(builder: &Builder<'_>, parameters: &[CallParameter]) ->
             }
             _ => (0, 0),
         };
-        let layout = PrefixParameterLayout { dataset, reference, width, source };
-        slot = unsafe { bind_canonical_prefix(std::ptr::from_mut(&mut result).cast(), slot, layout, bind) };
+        slot = unsafe { bind_canonical_prefix(std::ptr::from_mut(&mut result).cast(), slot, dataset, reference, width, source, bind) };
     }
     Ok(result)
 }

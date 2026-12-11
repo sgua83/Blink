@@ -39,17 +39,11 @@ extern "C" u32 path_overlaps(address changed,address value,PositionView position
     requires nonzero(contains);
 
 struct ResidencyContractWork { NameBytes name; address provider; };
-enum ResidencyContractState:u32 { End=0; Known=1; Loaded=2; Failed=3; };
-struct ResidencyContractStep { ResidencyContractState state; ResidencyContractWork work; };
-struct ResidencyContractHost {
-    cfn<ResidencyContractWork,address> root;
-    cfn<void,address,ResidencyContractWork> begin;
-    cfn<ResidencyContractStep,address,address> next;
-    cfn<address,address,u64> reserve;
-};
-extern "C" void walk_residency_contracts(address context,ResidencyContractHost host) on cpu
-    requires nonzero(host.root) requires nonzero(host.begin)
-    requires nonzero(host.next);
+extern "C" void walk_residency_contracts(address context,
+    cfn<ResidencyContractWork,address> root,
+    cfn<void,address,ResidencyContractWork> begin,
+    cfn<u32,address,address,address> next) on cpu
+    requires nonzero(root) requires nonzero(begin) requires nonzero(next);
 
 struct ResourceOutputSource { address model; address ty; };
 struct ResourceOutputElement { address model; address ty; };
@@ -99,3 +93,4 @@ extern "C" ReturnResourceList collect_return_resources(ResourceOutputSource sour
     requires nonzero(host.select) requires nonzero(host.element)
     requires nonzero(host.nonempty);
 extern "C" void drop_return_resources(ReturnResourceList list) on cpu;
+

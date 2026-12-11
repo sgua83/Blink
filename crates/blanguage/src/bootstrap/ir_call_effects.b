@@ -24,24 +24,24 @@ i32 compare_effect_name(DependencyText left,DependencyText right) on cpu {
  return i32(left.length>right.length)-i32(left.length<right.length);
 }
 
-bool effect_call(Node source,EffectRead host,u32 explicit_errors) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.contains) {
- View call=host.ir.inspect(source);
+bool effect_call(Node source,address known,Host ir,cfn<u32,address,DependencyText> contains,u32 explicit_errors) on cpu
+ requires nonzero(ir.inspect) requires nonzero(contains) {
+ View call=ir.inspect(source);
  if(explicit_errors!=0 && call.b!=0u64){return true;}
- View target=host.ir.inspect(call.left);
- return target.tag==1 && host.contains(host.known,effect_text(target.first))!=0;
+ View target=ir.inspect(call.left);
+ return target.tag==1 && contains(known,effect_text(target.first))!=0;
 }
 
-bool effect_body(Span code,EffectRead host,u32 explicit_errors) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.contains) {
+bool effect_body(Span code,address known,Host ir,cfn<u32,address,DependencyText> contains,u32 explicit_errors) on cpu
+ requires nonzero(ir.inspect) requires nonzero(contains) {
  usize index=0u64;
  while(index<code.count) {
-  View instruction=host.ir.inspect(node_at(code,index,N_INSTRUCTION));
+  View instruction=ir.inspect(node_at(code,index,N_INSTRUCTION));
   if(instruction.tag==OP_INVOKE){
-   if(effect_call(instruction.left,host,explicit_errors)){return true;}
+   if(effect_call(instruction.left,known,ir,contains,explicit_errors)){return true;}
   }else if(effect_blocks(instruction.tag)){
-   if(effect_body(instruction.first,host,explicit_errors)
-      || effect_body(instruction.second,host,explicit_errors)){return true;}
+   if(effect_body(instruction.first,known,ir,contains,explicit_errors)
+      || effect_body(instruction.second,known,ir,contains,explicit_errors)){return true;}
   }
   index+=1u64;
  }
@@ -56,80 +56,85 @@ DependencyText dependency_target(View instruction,Host ir) on cpu requires nonze
  return target.tag==1 ? effect_text(target.first) : DependencyText(address(),0u64);
 }
 
-extern "C" void collect_dependencies(Span code,DependencyVisit visit) on cpu
- requires nonzero(visit.ir.inspect) requires nonzero(visit.add) {
+extern "C" void collect_dependencies(Span code,address output,Host ir,cfn<u32,address,DependencyText> add) on cpu
+ requires nonzero(ir.inspect) requires nonzero(add) {
  usize index=0u64;
  while (index<code.count) {
-  View instruction=visit.ir.inspect(node_at(code,index,N_INSTRUCTION));
+  View instruction=ir.inspect(node_at(code,index,N_INSTRUCTION));
   index+=1u64;
   if (effect_blocks(instruction.tag)) {
-   collect_dependencies(instruction.first,visit);
-   collect_dependencies(instruction.second,visit);
+   collect_dependencies(instruction.first,output,ir,add);
+   collect_dependencies(instruction.second,output,ir,add);
   } else {
-   DependencyText name=dependency_target(instruction,visit.ir);
-   if (name.data!=address()) { visit.add(visit.output,name); }
+   DependencyText name=dependency_target(instruction,ir);
+   if (name.data!=address()) { add(output,name); }
   }
  }
 }
 
-extern "C" void collect_program_dependencies(Span stages,DependencyVisit visit) on cpu
- requires nonzero(visit.ir.inspect) requires nonzero(visit.add) {
+extern "C" void collect_program_dependencies(Span stages,address output,Host ir,cfn<u32,address,DependencyText> add) on cpu
+ requires nonzero(ir.inspect) requires nonzero(add) {
  usize index=0u64;
  while (index<stages.count) {
-  View stage=visit.ir.inspect(node_at(stages,index,N_STAGE));
+  View stage=ir.inspect(node_at(stages,index,N_STAGE));
   index+=1u64;
-  collect_dependencies(stage.first,visit);
-  View operation=visit.ir.inspect(stage.left);
+  collect_dependencies(stage.first,output,ir,add);
+  View operation=ir.inspect(stage.left);
   // CustomReduce, CustomScan and CustomSegmentedReduce lend the same value bodies.
   if (operation.tag>=2 && operation.tag<=4) {
-   View reduction=visit.ir.inspect(operation.left);
+   View reduction=ir.inspect(operation.left);
    if (reduction.first.count!=0u64) {
-    collect_dependencies(visit.ir.inspect(node_at(reduction.first,0u64,N_VALUE_CODE)).first,visit);
+    collect_dependencies(ir.inspect(node_at(reduction.first,0u64,N_VALUE_CODE)).first,output,ir,add);
    }
-   collect_dependencies(visit.ir.inspect(reduction.left).first,visit);
-   collect_dependencies(visit.ir.inspect(reduction.right).first,visit);
+   collect_dependencies(ir.inspect(reduction.left).first,output,ir,add);
+   collect_dependencies(ir.inspect(reduction.right).first,output,ir,add);
   }
  }
 }
 
-void queue_dependency(inout ReadList pending,DependencyUnit unit,DependencyOwner owner) on cpu {
- if (unit.body.count!=0u64 && (owner.present==0 || compare_effect_name(unit.name,owner.name)==0)) {
+void queue_dependency(inout ReadList pending,DependencyUnit unit,DependencyText owner) on cpu {
+ if (unit.body.count!=0u64 && (owner.data==address() || compare_effect_name(unit.name,owner)==0)) {
   unsafe_position<Span>(append_read(pending,size_of<Span>()))=unit.body;
  }
 }
 
-void expand_dependency_body(Span code, DependencyClosureHost host, inout ReadList pending) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.lookup) requires nonzero(host.insert) {
+void expand_dependency_body(Span code, address units, address required, DependencyText owner, Host ir,
+    cfn<DependencyUnit, address, DependencyText> ensures memory(read) lookup,
+    cfn<u32, address, DependencyText> insert, inout ReadList pending) on cpu
+    requires nonzero(ir.inspect) requires nonzero(lookup) requires nonzero(insert) {
     usize index = 0u64;
     while (index < code.count) {
-        View instruction = host.ir.inspect(node_at(code, index, N_INSTRUCTION));
+        View instruction = ir.inspect(node_at(code, index, N_INSTRUCTION));
         index += 1u64;
         if (effect_blocks(instruction.tag)) {
-            expand_dependency_body(instruction.first, host, pending);
-            expand_dependency_body(instruction.second, host, pending);
+            expand_dependency_body(instruction.first, units, required, owner, ir, lookup, insert, pending);
+            expand_dependency_body(instruction.second, units, required, owner, ir, lookup, insert, pending);
         } else {
-            DependencyText name = dependency_target(instruction, host.ir);
-            if (name.data != address() && host.insert(host.required, name) != 0) {
-                queue_dependency(pending, host.lookup(host.units, name), host.owner);
+            DependencyText name = dependency_target(instruction, ir);
+            if (name.data != address() && insert(required, name) != 0) {
+                queue_dependency(pending, lookup(units, name), owner);
             }
         }
     }
 }
 
-extern "C" void close_dependencies(address roots, usize count, DependencyClosureHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.lookup) requires nonzero(host.insert) {
+extern "C" void close_dependencies(address roots, usize count, address units, address required,
+    DependencyText owner, Host ir,
+    cfn<DependencyUnit, address, DependencyText> ensures memory(read) lookup,
+    cfn<u32, address, DependencyText> insert) on cpu
+    requires nonzero(ir.inspect) requires nonzero(lookup) requires nonzero(insert) {
     ReadList pending = ReadList(ReadStorage(address(), 0u64), 0u64);
     usize index = 0u64;
     while (index < count) {
         DependencyText name = unsafe_position<DependencyText>(
             unsafe_address(address_bits(roots) + index * size_of<DependencyText>()));
-        queue_dependency(pending, host.lookup(host.units, name), host.owner);
+        queue_dependency(pending, lookup(units, name), owner);
         index += 1u64;
     }
     while (pending.count != 0u64) {
         pending.count -= 1u64;
         Span body = unsafe_position<Span>(read_row(pending.storage, pending.count, size_of<Span>()));
-        expand_dependency_body(body, host, pending);
+        expand_dependency_body(body, units, required, owner, ir, lookup, insert, pending);
     }
     release_reads(pending.storage);
 }
@@ -260,3 +265,4 @@ extern "C" void infer_call_effects(address units, usize count, Host ir, u32 fail
  release_reads(graph.edges.storage);
  release_reads(graph.nodes);
 }
+

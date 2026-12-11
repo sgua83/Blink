@@ -16,28 +16,23 @@ extern "C" u32 callback_inputs(u32 frame,usize count,address context,
  return 0;
 }
 
-void selection_load(Span fields, Span registers, SelectionAddress address_words, address context,
- Host ir, cfn<void,address,SelectionLoad> load) on cpu
-    requires nonzero(ir.inspect) requires nonzero(load) {
-    usize index=0u64;
-    while(index<fields.count && index<registers.count) {
-        View field=ir.inspect(node_at(fields,index,N_COMPONENT));
-        load(context,SelectionLoad(address_words,word_at(registers,index),u32(field.a),u8(field.c),0));
-        index+=1u64;
-    }
-}
-
-extern "C" void selection_inputs(SelectionInputs inputs,address context,Host ir,
- cfn<void,address,SelectionLoad> load) on cpu
-    requires nonzero(ir.inspect) requires nonzero(load) {
-    selection_load(inputs.components,inputs.registers,inputs.input_words,context,ir,load);
-    let result=ir.inspect(inputs.result);
-    usize index=0u64;
-    while(index<result.second.count) {
-        View field=ir.inspect(node_at(result.second,index,N_COMPONENT));
-        load(context,SelectionLoad(inputs.output_words,index,u32(field.a),u8(field.c),1));
-        index+=1u64;
-    }
+extern "C" void selection_inputs(Span components,Span registers,Node result,
+ usize in_low,usize in_high,usize out_low,usize out_high,address context,Host ir,
+ cfn<void,address,usize,usize,usize,u32,u8,u32> load) on cpu
+ requires nonzero(ir.inspect) requires nonzero(load) {
+ usize index=0u64;
+ while(index<components.count && index<registers.count) {
+  View field=ir.inspect(node_at(components,index,N_COMPONENT));
+  load(context,in_low,in_high,word_at(registers,index),u32(field.a),u8(field.c),0);
+  index+=1u64;
+ }
+ let output=ir.inspect(result);
+ index=0u64;
+ while(index<output.second.count) {
+  View field=ir.inspect(node_at(output.second,index,N_COMPONENT));
+  load(context,out_low,out_high,index,u32(field.a),u8(field.c),1);
+  index+=1u64;
+ }
 }
 
 extern "C" void selection_ready(usize owners,u32 base,u32 stride,address context,cfn<void,address,usize,u32> emit) on cpu

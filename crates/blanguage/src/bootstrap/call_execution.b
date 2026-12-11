@@ -378,24 +378,32 @@ extern "C" DomainExecutionNeed advance_domain_execution(inout DomainExecutionPha
     return DomainExecutionNeed::Complete;
 }
 
-bool reference_sources(address borrow, ContractReferenceHost host) on cpu
-    requires nonzero(host.borrow) requires nonzero(host.source) requires nonzero(host.word) {
-    let input = host.borrow(borrow);
+extern "C" u32 native_dataset_access(CallAccess wanted, CallAccess actual) on cpu {
+    return dataset_access(wanted, actual) ? 1 : 0;
+}
+
+bool reference_sources(address borrow,
+    cfn<ContractReferenceBorrow,address> get_borrow,
+    cfn<ContractReferenceSource,address> get_source,
+    cfn<ContractReferenceWord,address,usize> get_word) on cpu
+    requires nonzero(get_borrow) requires nonzero(get_source) requires nonzero(get_word) {
+    let input = get_borrow(borrow);
     if (input.has_input != 0 || input.has_call != 0) { return false; }
     FactCursor cursor = ordered_tree_cursor(input.tree, input.stride);
     while (true) {
         let edge = ordered_tree_step(input.tree, input.stride, address_of(cursor), 0);
         if (edge == address()) { return true; }
-        let source = host.source(edge);
+        let source = get_source(edge);
         if (source.kind == ContractReferenceKind::ParameterStorage) { continue; }
         if (source.kind == ContractReferenceKind::Other || source.words != source.parts) { return false; }
         usize index = 0u64;
         while (index < source.words) {
-            let word = host.word(source.position, index);
+            let word = get_word(source.position, index);
             if (u64(word.offset) + u64(word.width) > u64(source.base_size)) { return false; }
             index += 1u64;
         }
-        if (source.kind == ContractReferenceKind::DerivedPosition && !reference_sources(source.parent, host)) {
+        if (source.kind == ContractReferenceKind::DerivedPosition
+            && !reference_sources(source.parent, get_borrow, get_source, get_word)) {
             return false;
         }
     }
@@ -411,8 +419,10 @@ ContractEffect contract_effect_at(address effects, usize index) on cpu {
 }
 
 extern "C" bool classify_contract_access(address effects, usize count, ContractQuery query,
-    ContractReferenceHost reference) on cpu
-    requires nonzero(reference.borrow) requires nonzero(reference.source) requires nonzero(reference.word) {
+    cfn<ContractReferenceBorrow,address> borrow,
+    cfn<ContractReferenceSource,address> source,
+    cfn<ContractReferenceWord,address,usize> word) on cpu
+    requires nonzero(borrow) requires nonzero(source) requires nonzero(word) {
     let only_references = query == ContractQuery::ReferenceWrites;
     usize index = 0u64;
     while (index < count) {
@@ -420,7 +430,8 @@ extern "C" bool classify_contract_access(address effects, usize count, ContractQ
         if (effect.kind == ContractEffectKind::Ownership) { return false; }
         if (effect.kind == ContractEffectKind::Resource && only_references) { return false; }
         if (contract_memory_write(effect)
-            && (!only_references || effect.kind == ContractEffectKind::Dataset || !reference_sources(effect.borrow, reference))) {
+            && (!only_references || effect.kind == ContractEffectKind::Dataset
+                || !reference_sources(effect.borrow, borrow, source, word))) {
             return false;
         }
         index += 1u64;
@@ -442,3 +453,4 @@ extern "C" bool project_contract_memory(address effects, usize count,
     }
     return true;
 }
+

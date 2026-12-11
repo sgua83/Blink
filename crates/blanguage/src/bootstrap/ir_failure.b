@@ -42,27 +42,27 @@ void collect_status_reads(Span code, usize slot, address reads, Host ir) on cpu
 }
 
 bool consumed_status(View inst, address reads, LowerHost host) on cpu
-    requires nonzero(host.effects.ir.inspect)
+    requires nonzero(host.ir.inspect)
 {
-    View call = host.effects.ir.inspect(inst.left);
-    View target = host.effects.ir.inspect(call.left);
+    View call = host.ir.inspect(inst.left);
+    View target = host.ir.inspect(call.left);
     if (target.tag != 0
         || compare_effect_name(effect_text(target.first), host.runtime) != 0
         || !failure_token(effect_text(target.second), "blink_error_consumed")
         || call.first.count == 0u64) {
         return false;
     }
-    View argument = host.effects.ir.inspect(node_at(call.first, 0u64, N_ARGUMENT));
+    View argument = host.ir.inspect(node_at(call.first, 0u64, N_ARGUMENT));
     return argument.tag == 0 && status_read(reads, word_at(argument.first, 0u64));
 }
 
 void replace_status_reads(Span code, address reads, address scratch, LowerHost host) on cpu
-    requires nonzero(host.effects.ir.inspect) requires nonzero(host.replace)
+    requires nonzero(host.ir.inspect) requires nonzero(host.replace)
 {
     usize index = 0u64;
     while (index < code.count) {
         Node node = node_at(code, index, N_INSTRUCTION);
-        View inst = host.effects.ir.inspect(node);
+        View inst = host.ir.inspect(node);
         if (inst.tag == OP_LOAD_LOCAL && status_read(reads, inst.a)) {
             write_constant(scratch, inst.a, NATIVE_U64, 0u64);
             host.replace(node.data, scratch);
@@ -78,12 +78,12 @@ void replace_status_reads(Span code, address reads, address scratch, LowerHost h
 }
 
 void fold_empty_status(FailureBlock block, LowerNode node, LowerHost host) on cpu
-    requires nonzero(host.registers) requires nonzero(host.effects.ir.inspect) requires nonzero(host.replace)
+    requires nonzero(host.registers) requires nonzero(host.ir.inspect) requires nonzero(host.replace)
 {
     usize registers = host.registers(block.owner);
     u64 bytes = registers == 0u64 ? 1u64 : (registers + 7u64) / 8u64;
     address reads = alloc_zeroed(bytes);
-    collect_status_reads(node.body, node.slot, reads, host.effects.ir);
+    collect_status_reads(node.body, node.slot, reads, host.ir);
     replace_status_reads(node.body, reads, block.scratch, host);
     free_bytes(reads);
 }
@@ -120,13 +120,14 @@ struct FailureFrame {
     FailureStep step;
 };
 
-address failure_frame(address parent, address input, FailureWalkHost host) on cpu
-    requires nonzero(host.open)
+address failure_frame(address parent, address input, address state, u64 bytes, u64 alignment,
+    cfn<FailureBlock,address,address,address> open) on cpu
+    requires nonzero(open)
 {
     u64 prefix = size_of<FailureFrame>();
-    address frame = alloc_bytes(prefix + host.bytes + host.alignment - 1u64);
-    address slot = unsafe_address((address_bits(frame) + prefix + host.alignment - 1u64) & ~(host.alignment - 1u64));
-    FailureBlock block = host.open(slot, host.state, input);
+    address frame = alloc_bytes(prefix + bytes + alignment - 1u64);
+    address slot = unsafe_address((address_bits(frame) + prefix + alignment - 1u64) & ~(alignment - 1u64));
+    FailureBlock block = open(slot, state, input);
     unsafe_position<FailureFrame>(frame) = FailureFrame(parent, block, address(), Word(0, 0u64), 0, FailureStep::Next);
     return frame;
 }
@@ -197,14 +198,14 @@ FailureAction lower_failure_site(address frame, FailureBlock block, LowerNode no
     requires nonzero(host.emit) requires nonzero(host.take)
     requires nonzero(host.registers) requires nonzero(host.replace)
     requires nonzero(host.join)
-    requires nonzero(host.effects.ir.inspect) requires nonzero(host.effects.contains)
+    requires nonzero(host.ir.inspect) requires nonzero(host.contains)
 {
     usize error = 0u64;
     Word test = Word(0, 0u64);
     u32 branch = 0;
     u32 existing = 0;
     if (operation == OP_CLEANUP) {
-        if (!effect_body(node.body, host.effects, 1)) {
+        if (!effect_body(node.body, host.known, host.ir, host.contains, 1)) {
             fold_empty_status(block, node, host);
             write_scope(block.scratch, node.first, host.take);
             host.preserve(block.owner, block.output, block.scratch);
@@ -217,10 +218,10 @@ FailureAction lower_failure_site(address frame, FailureBlock block, LowerNode no
         branch = node.continuation == 2 ? 2 : 1;
         existing = 1;
     } else if (operation == OP_INVOKE && node.continuation != 0) {
-        Node call = host.effects.ir.inspect(Node(node.source, N_INSTRUCTION)).left;
-        if (effect_call(call, host.effects, 1)) {
-            error = node.error.value;
-            if (node.error.present == 0) {
+        Node call = host.ir.inspect(Node(node.source, N_INSTRUCTION)).left;
+        if (effect_call(call, host.known, host.ir, host.contains, 1)) {
+            error = node.error_value;
+            if (node.error_present == 0) {
                 error = host.reg(block.owner, NATIVE_U64);
                 host.set_error(node.error_slot, error);
             }
@@ -251,40 +252,42 @@ FailureAction lower_failure_site(address frame, FailureBlock block, LowerNode no
     return FailureAction(address(), address(), 0, 0, 0u64, 0u64);
 }
 
-extern "C" FailureAction run_failure_walk(inout address cursor, address input, FailureWalkHost host) on cpu
-    requires nonzero(host.open) requires nonzero(host.close) requires nonzero(host.lower.next)
-    requires nonzero(host.lower.reg) requires nonzero(host.lower.capture) requires nonzero(host.lower.set_error)
-    requires nonzero(host.lower.original) requires nonzero(host.lower.preserve)
-    requires nonzero(host.lower.emit) requires nonzero(host.lower.take)
-    requires nonzero(host.lower.registers) requires nonzero(host.lower.replace)
-    requires nonzero(host.lower.join)
-    requires nonzero(host.lower.effects.ir.inspect) requires nonzero(host.lower.effects.contains)
+extern "C" FailureAction run_failure_walk(inout address cursor, address input, LowerHost lower,
+    address state, u64 bytes, u64 alignment,
+    cfn<FailureBlock,address,address,address> open, cfn<void,address,u32> close) on cpu
+    requires nonzero(open) requires nonzero(close) requires nonzero(lower.next)
+    requires nonzero(lower.reg) requires nonzero(lower.capture) requires nonzero(lower.set_error)
+    requires nonzero(lower.original) requires nonzero(lower.preserve)
+    requires nonzero(lower.emit) requires nonzero(lower.take)
+    requires nonzero(lower.registers) requires nonzero(lower.replace)
+    requires nonzero(lower.join)
+    requires nonzero(lower.ir.inspect) requires nonzero(lower.contains)
 {
-    if (cursor == address()) { cursor = failure_frame(address(), input, host); }
+    if (cursor == address()) { cursor = failure_frame(address(), input, state, bytes, alignment, open); }
     while (true) {
         address frame = cursor;
         FailureBlock block = unsafe_position<FailureFrame>(frame).block;
         FailureStep step = unsafe_position<FailureFrame>(frame).step;
         if (step == FailureStep::Scope) {
-            finish_failure(block, unsafe_position<FailureFrame>(frame).test, host.lower);
+            finish_failure(block, unsafe_position<FailureFrame>(frame).test, lower);
             unsafe_position<FailureFrame>(frame).step = FailureStep::Next;
             continue;
         }
         if (step == FailureStep::FirstChild) {
             unsafe_position<FailureFrame>(frame).step = FailureStep::LastChild;
-            cursor = failure_frame(frame, unsafe_position<FailureFrame>(frame).second, host);
+            cursor = failure_frame(frame, unsafe_position<FailureFrame>(frame).second, state, bytes, alignment, open);
             continue;
         }
         if (step == FailureStep::LastChild) {
-            host.lower.original(block.owner, block.output);
+            lower.original(block.owner, block.output);
             unsafe_position<FailureFrame>(frame).step = FailureStep::Next;
             continue;
         }
-        LowerNode node = host.lower.next(block.owner);
+        LowerNode node = lower.next(block.owner);
         if (node.present == 0) {
             u32 flags = unsafe_position<FailureFrame>(frame).flags;
             cursor = unsafe_position<FailureFrame>(frame).parent;
-            host.close(block.owner, 1);
+            close(block.owner, 1);
             free_bytes(frame);
             if (cursor == address()) { return FailureAction(address(), address(), flags, 0, 0u64, 0u64); }
             unsafe_position<FailureFrame>(cursor).flags |= flags;
@@ -295,22 +298,23 @@ extern "C" FailureAction run_failure_walk(inout address cursor, address input, F
             unsafe_position<FailureFrame>(frame).second = node.second;
             unsafe_position<FailureFrame>(frame).step = operation == OP_SCOPE
                 ? FailureStep::LastChild : FailureStep::FirstChild;
-            cursor = failure_frame(frame, node.first, host);
+            cursor = failure_frame(frame, node.first, state, bytes, alignment, open);
             continue;
         }
-        FailureAction action = lower_failure_site(frame, block, node, operation, host.lower);
+        FailureAction action = lower_failure_site(frame, block, node, operation, lower);
         if (action.block != address()) { return action; }
     }
 }
 
-extern "C" void release_failure_walk(address current, FailureWalkHost host) on cpu
-    requires nonzero(host.close)
+extern "C" void release_failure_walk(address current, cfn<void,address,u32> close) on cpu
+    requires nonzero(close)
 {
     address frame = current;
     while (frame != address()) {
         FailureFrame owner = unsafe_position<FailureFrame>(frame);
-        host.close(owner.block.owner, 0);
+        close(owner.block.owner, 0);
         free_bytes(frame);
         frame = owner.parent;
     }
 }
+

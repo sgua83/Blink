@@ -27,6 +27,16 @@ usize next_output(Span outputs,usize start,bool dataset) on cpu {
  return index;
 }
 
+struct Code {
+ NativeEmitter ir;
+ address completed;
+ address owner;
+ address empty;
+ usize bytes;
+ cfn<void,address,address> take;
+ cfn<usize,address,address> swap;
+};
+
 void close_group(Group group,usize condition,u32 skip_empty,Code code) on cpu
  requires nonzero(code.swap) requires nonzero(code.take) requires nonzero(code.ir.emit) {
  let block=(group==Group::Completed ? code.completed : code.owner);
@@ -37,24 +47,27 @@ void close_group(Group group,usize condition,u32 skip_empty,Code code) on cpu
  }
 }
 
-extern "C" Release resume_release(inout Cursor cursor,Completion completion,address context,
- Host ir,cfn<usize,address,Packet,u8,u32> load,
- cfn<void,address,usize> initialize_guards,cfn<void,address,usize,usize> guard,Code code) on cpu
- requires nonzero(ir.inspect) requires nonzero(code.swap) requires nonzero(code.take)
- requires nonzero(code.ir.reg) requires nonzero(code.ir.emit)
+extern "C" Release resume_release(inout Cursor cursor,
+ address result,u32 result_owns,Span outputs,usize out_low,usize out_high,usize completed,usize error_slot,
+ address context,Host ir,cfn<usize,address,Packet,u8,u32> load,
+ cfn<void,address,usize> initialize_guards,cfn<void,address,usize,usize> guard,
+ NativeEmitter emit_ir,address completed_block,address owner_block,address empty_block,usize block_bytes,
+ cfn<void,address,address> take,cfn<usize,address,address> swap) on cpu
+ requires nonzero(ir.inspect) requires nonzero(swap) requires nonzero(take)
+ requires nonzero(emit_ir.reg) requires nonzero(emit_ir.emit)
  requires nonzero(load) requires nonzero(initialize_guards) requires nonzero(guard) {
- let outputs=completion.outputs;
+ let code=Code(emit_ir,completed_block,owner_block,empty_block,block_bytes,take,swap);
  let boolean=u8(u32(BuiltinScalar::Bool));
  while(true){
   if(cursor.phase==Phase::Begin){
    cursor.index=next_output(outputs,0u64,false);
-   if(completion.result_owns!=0 || cursor.index<outputs.count){
+   if(result_owns!=0 || cursor.index<outputs.count){
     code.swap(code.ir.context,code.completed);
     cursor.phase=Phase::Position;
-    if(completion.result_owns!=0){
-     cursor.words[0]=completion.output[0];
-     cursor.words[1]=completion.output[1];
-     return Release(completion.result,0,Need::Value);
+    if(result_owns!=0){
+     cursor.words[0]=out_low;
+     cursor.words[1]=out_high;
+     return Release(result,0,Need::Value);
     }
    }else{
     cursor.index=0u64;
@@ -62,7 +75,7 @@ extern "C" Release resume_release(inout Cursor cursor,Completion completion,addr
    }
   }else if(cursor.phase==Phase::Position){
    if(cursor.index==outputs.count){
-    close_group(Group::Completed,completion.completed,1,code);
+    close_group(Group::Completed,completed,1,code);
     cursor.index=0u64;
     cursor.phase=Phase::Dataset;
    }else{
@@ -100,7 +113,7 @@ extern "C" Release resume_release(inout Cursor cursor,Completion completion,addr
    cursor.index=next_output(outputs,cursor.index,true);
    if(cursor.index==outputs.count){
     let error=code.ir.reg(code.ir.context,u8(u32(BuiltinScalar::U64)));
-    write_local(code.ir.output,OP_LOAD_LOCAL,error,completion.error_slot);
+    write_local(code.ir.output,OP_LOAD_LOCAL,error,error_slot);
     code.ir.emit(code.ir.context,code.ir.output);
     write_raise(code.ir.output,error);
     code.ir.emit(code.ir.context,code.ir.output);
@@ -127,9 +140,10 @@ extern "C" Release resume_release(inout Cursor cursor,Completion completion,addr
    cursor.phase=dataset.writes!=0 ? Phase::CloseDataset : Phase::AfterDataset;
    return Release(dataset.type.data,0,Need::Dataset);
   }else{
-   if(cursor.phase==Phase::CloseDataset){close_group(Group::Completed,completion.completed,0,code);}
+   if(cursor.phase==Phase::CloseDataset){close_group(Group::Completed,completed,0,code);}
    cursor.index+=1u64;
    cursor.phase=Phase::Dataset;
   }
  }
 }
+
