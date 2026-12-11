@@ -10,6 +10,8 @@ struct TypeInfo {
     u64 length;
     u64 fields;
     u64 components;
+    address words;
+    u64 word_stride;
     bool cleanup;
 };
 struct Field {Bytes name;u32 offset;address ty;};
@@ -25,19 +27,17 @@ struct Host {
     cfn<bool,address> owns;
     cfn<Field,address,u64> field;
     cfn<Part,address,u64> element;
-    cfn<address,address,Bytes> selected_field;
-    cfn<u32,address,u64> word;
     cfn<void,address,u64> push;
 };
 extern "C" Projection owned(Source source,address env,address path,Host host) on cpu
     requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty)
-    requires nonzero(host.field) requires nonzero(host.element) requires nonzero(host.selected_field) requires nonzero(host.push);
+    requires nonzero(host.field) requires nonzero(host.element) requires nonzero(host.push);
 extern "C" OwnedType owned_type(Source source,address env,bool extraction,Host host) on cpu
     requires nonzero(host.owns) requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty)
-    requires nonzero(host.field) requires nonzero(host.element) requires nonzero(host.selected_field) requires nonzero(host.push);
+    requires nonzero(host.field) requires nonzero(host.element) requires nonzero(host.push);
 extern "C" InitialPlace initial_loop_projection(Source source,address context,bool shape,Host host) on cpu
     requires nonzero(host.owns) requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty)
-    requires nonzero(host.field) requires nonzero(host.element) requires nonzero(host.selected_field) requires nonzero(host.push);
+    requires nonzero(host.field) requires nonzero(host.element) requires nonzero(host.push);
 extern "C" PlaceRoot place_root(Source source) on cpu;
 enum LoopIndexBinding:u32 { Missing=0; Value=1; Stored=2; };
 enum LoopIndexWrite:u32 { Unchanged()=0; External()=1; Memory(u32)=2; Position(Source)=3; };
@@ -57,10 +57,9 @@ extern "C" WriteProjectionHead write_projection_path(Source source, bool address
 extern "C" Part field_layout(address root,address fields,u64 count,Host host) on cpu
     requires nonzero(host.element);
 extern "C" void components(address root,address selected,u32 offset,address output,Host host) on cpu
-    requires nonzero(host.ty) requires nonzero(host.word) requires nonzero(host.push);
+    requires nonzero(host.ty) requires nonzero(host.push);
 
 extern "C" Bytes static_function(Source source) on cpu;
 extern "C" void path_components(address root,address fields,u64 count,address output,Host host) on cpu
-    requires nonzero(host.element) requires nonzero(host.ty) requires nonzero(host.word)
-    requires nonzero(host.push);
+    requires nonzero(host.element) requires nonzero(host.ty) requires nonzero(host.push);
 

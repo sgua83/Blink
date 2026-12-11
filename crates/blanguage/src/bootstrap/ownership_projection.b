@@ -203,9 +203,20 @@ ProjectionWalk unlocated(address logical, bool wrapped) on cpu {
     return ProjectionWalk(absent(),logical,LoopPlace::Missing,wrapped);
 }
 
+address find_field_type(address target,Bytes name,Host host) on cpu
+    requires nonzero(host.ty) requires nonzero(host.field) {
+    TypeInfo info=host.ty(target);
+    u64 i=0u64;
+    while(i<info.fields){
+        Field entry=host.field(target,i);
+        if(same(name,entry.name)){return entry.ty;}
+        i+=1u64;
+    }
+    return address();
+}
 ProjectionWalk project(Source source,ExprRef reference,address env,address path,Host host,ProjectionQuery query) on cpu
     requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty) requires nonzero(host.field)
-    requires nonzero(host.element) requires nonzero(host.selected_field) requires nonzero(host.push) {
+    requires nonzero(host.element) requires nonzero(host.push) {
     ExprNode node=expression(source,reference);
     match(node.kind){
         ExprKind::Name(name){
@@ -239,7 +250,7 @@ ProjectionWalk project(Source source,ExprRef reference,address env,address path,
                 if(query==ProjectionQuery::Ownership && !selected.wrapped){
                     selected.wrapped=host.ty(selected.logical).cleanup;
                 }
-                selected.logical=host.selected_field(selected.logical,name);
+                selected.logical=find_field_type(selected.logical,name,host);
             }
             if(address_bits(selected.value.ty)==0u64){return unlocated(selected.logical,selected.wrapped);}
             TypeInfo ty=host.ty(selected.value.ty);
@@ -282,12 +293,12 @@ bool unsafe_position_name(Bytes value) on cpu {
 }
 extern "C" Projection owned(Source source,address env,address path,Host host) on cpu
     requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty) requires nonzero(host.field)
-    requires nonzero(host.element) requires nonzero(host.selected_field) requires nonzero(host.push) {
+    requires nonzero(host.element) requires nonzero(host.push) {
     return project(source,source.expression,env,path,host,ProjectionQuery::Static).value;
 }
 extern "C" OwnedType owned_type(Source source,address env,bool extraction,Host host) on cpu
     requires nonzero(host.owns) requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty) requires nonzero(host.field)
-    requires nonzero(host.element) requires nonzero(host.selected_field) requires nonzero(host.push) {
+    requires nonzero(host.element) requires nonzero(host.push) {
     ProjectionQuery query = extraction ? ProjectionQuery::Ownership : ProjectionQuery::TypeOnly;
     ProjectionWalk selected=project(source,source.expression,env,address(),host,query);
     bool requires_extraction = selected.wrapped && address_bits(selected.logical)!=0u64
@@ -296,7 +307,7 @@ extern "C" OwnedType owned_type(Source source,address env,bool extraction,Host h
 }
 extern "C" InitialPlace initial_loop_projection(Source source,address context,bool shape,Host host) on cpu
     requires nonzero(host.owns) requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty) requires nonzero(host.field)
-    requires nonzero(host.element) requires nonzero(host.selected_field) requires nonzero(host.push) {
+    requires nonzero(host.element) requires nonzero(host.push) {
     ProjectionWalk selected=project(source,source.expression,context,context,host,ProjectionQuery::Loop);
     if(address_bits(selected.logical)!=0u64){
         if(!host.owns(selected.logical)){return InitialPlace::Ready;}
@@ -318,30 +329,34 @@ extern "C" Part field_layout(address root,address fields,u64 count,Host host) on
     }
     return selected;
 }
+u32 component_word(TypeInfo info,u64 index) on cpu {
+    return unsafe_position<u32>(at(info.words,index*info.word_stride));
+}
 extern "C" void components(address root,address selected,u32 offset,address output,Host host) on cpu
-    requires nonzero(host.ty) requires nonzero(host.word) requires nonzero(host.push) {
-    u64 count=host.ty(selected).components;
+    requires nonzero(host.ty) requires nonzero(host.push) {
+    TypeInfo selected_info=host.ty(selected);
+    u64 count=selected_info.components;
     if(count==0u64){return;}
-    u32 first=offset+host.word(selected,0u64);
+    u32 first=offset+component_word(selected_info,0u64);
     // The value layout appends fields, array elements and variant words in byte order.
+    TypeInfo root_info=host.ty(root);
     u64 found=0u64;
-    u64 end=host.ty(root).components;
+    u64 end=root_info.components;
     while(found<end){
         u64 middle=found+(end-found)/2u64;
-        if(host.word(root,middle)<first){found=middle+1u64;}
+        if(component_word(root_info,middle)<first){found=middle+1u64;}
         else{end=middle;}
     }
     u64 i=0u64;
     while(i<count){
-        u32 word=offset+host.word(selected,i);
-        while(host.word(root,found)!=word){found+=1u64;}
+        u32 word=offset+component_word(selected_info,i);
+        while(component_word(root_info,found)!=word){found+=1u64;}
         host.push(output,found);i+=1u64;
     }
 }
 
 extern "C" void path_components(address root,address fields,u64 count,address output,Host host) on cpu
-    requires nonzero(host.element) requires nonzero(host.ty) requires nonzero(host.word)
-    requires nonzero(host.push) {
+    requires nonzero(host.element) requires nonzero(host.ty) requires nonzero(host.push) {
     if(count==0u64){
         u64 components_count=host.ty(root).components;
         u64 index=0u64;

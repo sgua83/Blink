@@ -1386,8 +1386,7 @@ mod returns {
         #[link_name = "bootstrap.return_exit::hold_return"]
         fn hold_return(kind: u32) -> u32;
         #[link_name = "bootstrap.return_exit::write_function_exit"]
-        fn write_function_exit(context: *mut c_void, scratch: *mut InstKind, slots: dataflow::Span, registers: usize,
-            value: *const Returned, emit: unsafe extern "C" fn(*mut c_void, *mut InstKind), reg: unsafe extern "C" fn(*const Returned, usize) -> Reg);
+        fn write_function_exit(code: NativeEmitter, slots: dataflow::Span, registers: dataflow::Span);
         #[link_name = "bootstrap.return_exit::exit_push"]
         fn exit_push(exits: &mut ReturnExits, source: *const c_void, stride: usize);
         #[link_name = "bootstrap.return_exit::exit_select"]
@@ -1695,25 +1694,11 @@ mod returns {
             }
             let context = self.return_context.as_ref().unwrap();
             if context.scoped {
-                unsafe extern "C" fn register(value: *const Returned, at: usize) -> Reg {
-                    unsafe { (*value).register(at) }
-                }
-                struct Output<'a> {
-                    code: &'a mut Vec<Inst>,
-                    source: &'a Option<Arc<crate::ir::SourceSite>>,
-                }
-                unsafe extern "C" fn emit(context: *mut c_void, kind: *mut InstKind) {
-                    let output = unsafe { &mut *context.cast::<Output<'_>>() };
-                    output.code.push(Inst { source_site: output.source.clone(), ..Inst::new(unsafe { kind.read() }) });
-                }
-                let mut scratch = MaybeUninit::uninit();
-                let mut output = Output { code: &mut self.code, source: &self.source_site };
                 let slots = dataflow::Span::slice(&context.slots);
-                let registers = value.as_ref().map_or(0, Returned::register_count);
-                let source = value.as_ref().map_or(ptr::null(), ptr::from_ref);
+                let registers = value.as_ref().map_or_else(Vec::new, Returned::registers);
+                let mut scratch = MaybeUninit::uninit();
                 unsafe {
-                    write_function_exit(ptr::from_mut(&mut output).cast(), scratch.as_mut_ptr(),
-                        slots, registers, source, emit, register);
+                    write_function_exit(NativeEmitter::new(self, scratch.as_mut_ptr()), slots, dataflow::Span::slice(&registers));
                 }
             }
             let context = self.return_context.as_mut().unwrap();
@@ -2113,8 +2098,7 @@ mod selection {
                         unsafe {
                             selection_result(
                                 input, ptr::from_mut(&mut values).cast(), code, blocks,
-                                selection_storage, selection_layout, selection_operand,
-                                selection_scalar, selection_append, selection_register, selection_action,
+                                selection_storage, selection_layout, selection_append, selection_action,
                             )
                         };
                         return Ok(values.output);
@@ -2149,10 +2133,10 @@ mod selection {
                     }
                     names
                 };
-                let count = names.len();
-                let mut moves = OwnerMoves { builder, names, owners: Vec::new() };
+                let mut entries: Vec<OwnerName> = names.iter().map(|name| OwnerName { data: name.as_ptr(), length: name.len() }).collect();
+                let mut moves = OwnerMoves { builder, owners: Vec::new() };
                 unsafe {
-                    move_owners(count, &mut moves, owner_name, exchange_owner_names, take_owner_move);
+                    move_owners(entries.as_mut_ptr(), entries.len(), &mut moves, take_owner_move);
                 }
                 let owners = moves.owners;
                 Ok(((value,owners),retained))
@@ -2228,9 +2212,16 @@ mod selection {
     #[repr(C)]
     struct SelectionResultInput { truth:u32, uniform:u32, condition:Reg }
     #[repr(C)]
-    struct SelectionStorage {yes:u32,no:u32,yes_regs:usize,no_regs:usize,yes_uniform:u32,no_uniform:u32}
+    struct SelectionStorage {
+        yes: u32,
+        no: u32,
+        yes_regs: ir::dataflow::Span,
+        no_regs: ir::dataflow::Span,
+        yes_uniform: u32,
+        no_uniform: u32,
+    }
     #[repr(C)]
-    struct SelectionLayout { slots:ir::dataflow::Span, components:usize }
+    struct SelectionLayout { slots: ir::dataflow::Span, components: ir::dataflow::Span, results: *mut Reg }
     #[repr(u32)]
     enum SelectionAction {Known,BeginPaths,Aliases,Path,CommonProof,CaptureProof,Join,Take,Finish}
     unsafe extern "C" {
@@ -2239,10 +2230,7 @@ mod selection {
             input:SelectionResultInput, context:*mut c_void, code:NativeEmitter, blocks:ir::dataflow::NativeBlocks,
             storage:unsafe extern "C" fn(*mut c_void)->SelectionStorage,
             layout:unsafe extern "C" fn(*mut c_void)->SelectionLayout,
-            operand:unsafe extern "C" fn(*mut c_void,u32,usize)->Reg,
-            scalar:unsafe extern "C" fn(*mut c_void,usize)->Scalar,
             append:unsafe extern "C" fn(*mut c_void,u32,*mut InstKind),
-            result:unsafe extern "C" fn(*mut c_void,Reg),
             action:unsafe extern "C" fn(*mut c_void,SelectionAction,u32),
         );
     }
@@ -2258,9 +2246,13 @@ mod selection {
         let values=unsafe { &mut *context.cast::<SelectionValues<'_,'_>>() };
         values.a=values.yes_result.as_ref().map(|value|values.builder.returned_storage(value));
         values.b=values.no_result.as_ref().map(|value|values.builder.returned_storage(value));
+        let regs = |arm: &Option<Value>| arm.as_ref().map_or_else(
+            || ir::dataflow::Span::slice::<Reg>(&[]),
+            |value| ir::dataflow::Span::slice(&value.regs),
+        );
         SelectionStorage {
             yes:u32::from(values.a.is_some()), no:u32::from(values.b.is_some()),
-            yes_regs:values.a.as_ref().map_or(0,|v|v.regs.len()), no_regs:values.b.as_ref().map_or(0,|v|v.regs.len()),
+            yes_regs:regs(&values.a), no_regs:regs(&values.b),
             yes_uniform:u32::from(values.a.as_ref().is_none_or(|v|v.uniform)),
             no_uniform:u32::from(values.b.as_ref().is_none_or(|v|v.uniform)),
         }
@@ -2269,23 +2261,17 @@ mod selection {
         let values=unsafe { &mut *context.cast::<SelectionValues<'_,'_>>() };
         let ty=&values.a.as_ref().or(values.b.as_ref()).unwrap().ty;
         values.slots=values.builder.local_slots(ty).0;
-        SelectionLayout { slots:ir::dataflow::Span::slice(&values.slots), components:ty.components.len() }
-    }
-    unsafe extern "C" fn selection_operand(context:*mut c_void,side:u32,index:usize)->Reg {
-        let values=unsafe { &*context.cast::<SelectionValues<'_,'_>>() };
-        let arm=if side==0 { &values.a } else { &values.b };
-        arm.as_ref().unwrap().regs[index]
-    }
-    unsafe extern "C" fn selection_scalar(context:*mut c_void,index:usize)->Scalar {
-        unsafe { &*context.cast::<SelectionValues<'_,'_>>() }.storage().ty.components[index].0
+        values.regs=vec![0;values.slots.len().min(ty.components.len())];
+        SelectionLayout {
+            slots:ir::dataflow::Span::slice(&values.slots),
+            components:ir::dataflow::Span::field(&ty.components,|component|&component.0),
+            results:values.regs.as_mut_ptr(),
+        }
     }
     unsafe extern "C" fn selection_append(context:*mut c_void,side:u32,kind:*mut InstKind) {
         let values=unsafe { &mut *context.cast::<SelectionValues<'_,'_>>() };
         let arm=if side==0 { &mut values.yes } else { &mut values.no };
         arm.push(Inst::new(unsafe { kind.read() }));
-    }
-    unsafe extern "C" fn selection_register(context:*mut c_void,register:Reg) {
-        unsafe { &mut *context.cast::<SelectionValues<'_,'_>>() }.regs.push(register);
     }
     unsafe extern "C" fn selection_action(context:*mut c_void,action:SelectionAction,side:u32) {
      let v=unsafe { &mut *context.cast::<SelectionValues<'_,'_>>() };
@@ -2434,6 +2420,7 @@ mod selection {
     struct OwnerName {data:*const u8,length:usize}
     #[repr(C)]
     struct OwnerBinding {
+        original: u32,
         may_own: u32,
         reference: u32,
     }
@@ -2450,7 +2437,6 @@ mod selection {
         fn next_owner_candidate(
             context: *mut c_void,
             next_binding: unsafe extern "C" fn(*mut c_void) -> OwnerName,
-            original: unsafe extern "C" fn(*mut c_void) -> u32,
             describe: unsafe extern "C" fn(*mut c_void) -> OwnerBinding,
         );
         #[link_name = "bootstrap.function_body_lifecycle::impl_retain_owner"]
@@ -2462,11 +2448,10 @@ mod selection {
         ) -> u32;
         #[link_name = "bootstrap.function_body_lifecycle::impl_move_owners"]
         fn move_owners(
+            names: *mut OwnerName,
             count: usize,
             context: *mut OwnerMoves<'_, '_>,
-            name: unsafe extern "C" fn(*const OwnerMoves<'_, '_>, usize) -> OwnerName,
-            exchange: unsafe extern "C" fn(*mut OwnerMoves<'_, '_>, usize, usize),
-            take: unsafe extern "C" fn(*mut OwnerMoves<'_, '_>, usize),
+            take: unsafe extern "C" fn(*mut OwnerMoves<'_, '_>, OwnerName),
         );
     }
 
@@ -2479,9 +2464,7 @@ mod selection {
     impl<'a> OwnerScan<'a> {
         fn next_candidate(&mut self) -> Option<(&'a String, &'a Binding)> {
             unsafe {
-                next_owner_candidate(
-                    ptr::from_mut(self).cast(), next_owner_binding, original_owner_binding, describe_owner_binding,
-                );
+                next_owner_candidate(ptr::from_mut(self).cast(), next_owner_binding, describe_owner_binding);
             }
             self.current
         }
@@ -2496,28 +2479,25 @@ mod selection {
         }
     }
 
-    unsafe extern "C" fn original_owner_binding(context: *mut c_void) -> u32 {
-        let scan = unsafe { &*context.cast::<OwnerScan<'_>>() };
-        let (name, _) = scan.current.unwrap();
-        u32::from(scan.original.contains(name))
-    }
-
     unsafe extern "C" fn describe_owner_binding(context: *mut c_void) -> OwnerBinding {
         let scan = unsafe { &*context.cast::<OwnerScan<'_>>() };
-        let (_, binding) = scan.current.unwrap();
+        let (name, binding) = scan.current.unwrap();
+        let original = u32::from(scan.original.contains(name));
         match binding {
             Binding::OwnedValue(value) => {
                 let may_own = value.ownership.may_own();
                 OwnerBinding {
+                    original,
                     may_own: u32::from(may_own),
                     reference: u32::from(may_own && matches!(value.place(), Some(Place::Reference { .. }))),
                 }
             }
             Binding::ApplicationData(data) => OwnerBinding {
+                original,
                 may_own: u32::from(data.ownership.may_own()),
                 reference: 0,
             },
-            _ => OwnerBinding { may_own: 0, reference: 0 },
+            _ => OwnerBinding { original, may_own: 0, reference: 0 },
         }
     }
 
@@ -2568,23 +2548,13 @@ mod selection {
 
     struct OwnerMoves<'a, 'w> {
         builder: &'a mut Builder<'w>,
-        names: Vec<String>,
         owners: Vec<Binding>,
     }
 
-    unsafe extern "C" fn owner_name(context: *const OwnerMoves<'_, '_>, index: usize) -> OwnerName {
-        let name = &unsafe { &*context }.names[index];
-        OwnerName { data: name.as_ptr(), length: name.len() }
-    }
-
-    unsafe extern "C" fn exchange_owner_names(context: *mut OwnerMoves<'_, '_>, a: usize, b: usize) {
-        unsafe { &mut *context }.names.swap(a, b);
-    }
-
-    unsafe extern "C" fn take_owner_move(context: *mut OwnerMoves<'_, '_>, index: usize) {
+    unsafe extern "C" fn take_owner_move(context: *mut OwnerMoves<'_, '_>, name: OwnerName) {
         let moves = unsafe { &mut *context };
-        let name = std::mem::take(&mut moves.names[index]);
-        moves.owners.push(moves.builder.env.remove(&name).unwrap());
+        let name = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(name.data, name.length)) };
+        moves.owners.push(moves.builder.env.remove(name).unwrap());
     }
 }
 pub(crate) use application::compile_application;
@@ -3248,11 +3218,13 @@ unsafe extern "C" {
     #[link_name = "bootstrap.function_inputs::domain_finish"]
     fn native_domain_finish(
         stages: usize,
-        calls: usize,
+        calls: *const std::ffi::c_void,
+        call_count: usize,
+        call_stride: usize,
+        stage_offset: usize,
         standalone: u32,
         context: *mut std::ffi::c_void,
         guarantees: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> bool,
-        call_stage: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> usize,
         tail: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
     ) -> DomainFinish;
 }
@@ -3297,7 +3269,6 @@ struct DomainCompletion<'a> {
     program: &'a mut Program,
     facts: &'a prefix::Facts,
     guarantees: Vec<(PrefixRelation, Span)>,
-    calls: &'a [DomainCall],
     tail_writes: BTreeMap<usize, BTreeSet<(u32, u32)>>,
     error: Option<Diagnostic>,
 }
@@ -3317,11 +3288,6 @@ unsafe extern "C" fn publish_domain_guarantees(context: *mut std::ffi::c_void, s
             false
         }
     }
-}
-
-unsafe extern "C" fn domain_call_stage(context: *const std::ffi::c_void, index: usize) -> usize {
-    let c = unsafe { &*context.cast::<DomainCompletion<'_>>() };
-    c.calls[index].stage
 }
 
 unsafe extern "C" fn complete_domain_tail(context: *mut std::ffi::c_void, start: usize) {
@@ -3410,12 +3376,15 @@ async fn expand_domain(
     }
     let stages = program.stages.len();
     let mut completion = DomainCompletion {
-        definition: d, program: &mut program, facts: &facts, guarantees, calls: &calls,
+        definition: d, program: &mut program, facts: &facts, guarantees,
         tail_writes: BTreeMap::new(), error: None,
     };
     let finish = unsafe {
-        native_domain_finish(stages, calls.len(), standalone, std::ptr::from_mut(&mut completion).cast(),
-            publish_domain_guarantees, domain_call_stage, complete_domain_tail)
+        native_domain_finish(
+            stages, calls.as_ptr().cast(), calls.len(), std::mem::size_of::<DomainCall>(),
+            std::mem::offset_of!(DomainCall, stage), standalone,
+            std::ptr::from_mut(&mut completion).cast(), publish_domain_guarantees, complete_domain_tail,
+        )
     };
     match finish {
         DomainFinish::Complete => (),
@@ -9274,7 +9243,7 @@ mod function_inputs {
 
     #[allow(dead_code)]
     #[repr(u32)]
-    enum ProgramNeed { Done, Buffer, Texture }
+    enum ProgramNeed { Done, Buffer, Texture, Acceleration }
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct BindingCursor { index: u64, data: u64, texture: u64, acceleration: u64, phase: u32, form: Parameter }
@@ -9308,7 +9277,7 @@ mod function_inputs {
 
     #[repr(C)]
     #[derive(Default)]
-    struct CompletionFacts { present: u32, nested: u32, parent: u64, component: u64, input: u64 }
+    struct CompletionFacts { nested: u32, parent: u64, component: u64, input: u64 }
     #[allow(dead_code)]
     #[repr(u32)]
     enum CompletionSource { Input, Returned }
@@ -9319,7 +9288,7 @@ mod function_inputs {
     unsafe extern "C" {
         #[link_name = "bootstrap.function_inputs::prepare_program_input"]
         fn prepare_program_input(phase: &mut u32, source: &TypeName, types: SourceTypeHost,
-            texture: u32, context: *mut c_void, acceleration: unsafe extern "C" fn(*mut c_void)) -> ProgramNeed;
+            texture: u32) -> ProgramNeed;
         #[link_name = "bootstrap.function_inputs::uniform_bytes"]
         fn program_uniform_bytes(buffers: u32) -> u32;
         #[link_name = "bootstrap.function_inputs::prepare_bindings"]
@@ -9334,18 +9303,11 @@ mod function_inputs {
         fn prepare_ordinary(previous: u32, mode: Mode, access: Access, facts: OrdinaryFacts, context: *mut c_void,
             apply: unsafe extern "C" fn(*mut c_void, OrdinaryAction, u64, ReferenceForm)) -> OrdinaryNeed;
         #[link_name = "bootstrap.function_inputs::prepare_completions"]
-        fn prepare_completions(first: u64, context: *mut c_void,
-            next: unsafe extern "C" fn(*mut c_void) -> CompletionFacts,
-            publish: unsafe extern "C" fn(*mut c_void, CompletionSource, u64, u64) -> u32) -> u32;
+        fn prepare_completions(first: u64, rows: *const c_void, count: usize, context: *mut c_void,
+            publish: unsafe extern "C" fn(*mut c_void, usize, CompletionSource, u64, u64) -> u32) -> u32;
         #[link_name = "bootstrap.function_inputs::prepare_return"]
         fn prepare_return(application: u32, c_abi: u32, result: u32, context: *mut c_void,
             apply: unsafe extern "C" fn(*mut c_void, ReturnAction) -> u32);
-    }
-
-    #[repr(C)]
-    struct UniformField {
-        size: u32,
-        alignment: u32,
     }
 
     #[repr(C)]
@@ -9406,11 +9368,14 @@ mod function_inputs {
         #[link_name = "bootstrap.function_inputs::layout_uniforms"]
         fn native_layout_uniforms(
             buffers: u32,
+            uniforms: *const std::ffi::c_void,
             count: usize,
+            stride: usize,
+            size_offset: usize,
+            align_offset: usize,
             texture_row_widths: u32,
             limit: u32,
             context: *mut std::ffi::c_void,
-            field: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> UniformField,
             place: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32),
         ) -> DomainBytes;
         #[link_name = "bootstrap.function_inputs::domain_parameters"]
@@ -9429,16 +9394,6 @@ mod function_inputs {
         fn native_domain_result(unit: u32, arguments: usize, dataset: u32, tile: u32, view: u32) -> bool;
         #[link_name = "bootstrap.function_inputs::domain_parameter"]
         fn native_domain_parameter(source: &TypeName, types: SourceTypeHost, access: Access) -> DomainParameter;
-        #[link_name = "bootstrap.function_inputs::resource_parameters"]
-        fn resource_parameters(count: u64, context: *mut c_void,
-            inspect: unsafe extern "C" fn(*const c_void, u64) -> *const application::Data,
-            publish: unsafe extern "C" fn(*mut c_void, u64, *const application::Data));
-    }
-
-    unsafe extern "C" fn uniform_field(context: *const std::ffi::c_void, index: usize) -> UniformField {
-        let layout = unsafe { &*context.cast::<UniformLayout<'_>>() };
-        let ty = &layout.uniforms[index].ty;
-        UniformField { size: ty.size, alignment: ty.align }
     }
 
     unsafe extern "C" fn place_uniform(context: *mut std::ffi::c_void, index: usize, offset: u32) {
@@ -9455,10 +9410,16 @@ mod function_inputs {
         roots: &mut BTreeMap<String, Root>,
         limit: u32,
     ) -> DomainBytes {
+        let data = uniforms.as_ptr().cast();
         let count = uniforms.len();
         let mut layout = UniformLayout { uniforms, roots };
         unsafe {
-            native_layout_uniforms(buffers, count, texture_row_widths, limit, std::ptr::from_mut(&mut layout).cast(), uniform_field, place_uniform)
+            native_layout_uniforms(
+                buffers, data, count, std::mem::size_of::<Uniform>(),
+                std::mem::offset_of!(Uniform, ty) + std::mem::offset_of!(Ty, size),
+                std::mem::offset_of!(Uniform, ty) + std::mem::offset_of!(Ty, align),
+                texture_row_widths, limit, std::ptr::from_mut(&mut layout).cast(), place_uniform,
+            )
         }
     }
 
@@ -9610,27 +9571,20 @@ mod function_inputs {
         let mut buffers = Vec::new();
         let mut accelerations = Vec::new();
         let mut textures = Vec::new();
-        struct AccelerationInput<'a> { name: &'a str, output: &'a mut Vec<String> }
-        unsafe extern "C" fn add_acceleration(context: *mut c_void) {
-            let input = unsafe { &mut *context.cast::<AccelerationInput<'_>>() };
-            input.output.push(input.name.to_owned());
-        }
-
         for next in parameters {
             let value = unsafe { world.call(next).await }?;
             let p = value.borrow();
             let mut texture = p.ty.texture_type();
-            let mut acceleration = AccelerationInput { name: &p.name, output: &mut accelerations };
             let mut phase = 0;
             loop {
-                let need = unsafe { prepare_program_input(&mut phase, &p.ty, SOURCE_TYPES,
-                    u32::from(texture.is_some()), ptr::from_mut(&mut acceleration).cast(), add_acceleration) };
+                let need = unsafe { prepare_program_input(&mut phase, &p.ty, SOURCE_TYPES, u32::from(texture.is_some())) };
                 match need {
                     ProgramNeed::Buffer => {
                         let ty = unsafe { world.call(cooperative::parameter_type(world, p, context, target)).await }?;
                         let count = unsafe { world.call(world.shape(&p.ty.count, source, p.span, module, imports)).await }?;
                         buffers.push(Buffer { name: p.name.clone(), access: p.access, stride: ir::align_up(ty.size, ty.align), ty, count });
                     }
+                    ProgramNeed::Acceleration => accelerations.push(p.name.clone()),
                     ProgramNeed::Texture => {
                         textures.push(unsafe { world.call(texture::binding(world, p, texture.take().unwrap(), target, (source, module, imports))).await }?);
                     }
@@ -9854,11 +9808,6 @@ mod function_inputs {
         }
     }
 
-    #[allow(dead_code)]
-    #[derive(Clone, Copy)]
-    #[repr(u32)]
-    enum DatasetParameterWord { Root, Length, Stride, Offset }
-
     #[repr(C)]
     pub(super) struct ApplicationParameterInput {
         pub(super) root: Reg,
@@ -9873,27 +9822,30 @@ mod function_inputs {
     struct DatasetParameterRegisters {
         registers: [Reg; 4],
         count: u32,
-        stride: DatasetParameterWord,
-        offset: DatasetParameterWord,
+        stride: usize,
+        offset: usize,
     }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.function_inputs::prepare_application_dataset"]
         fn prepare_application_dataset(
-            access: Access, context: *mut std::ffi::c_void,
+            access: Access, root_scalar: Scalar, context: *mut std::ffi::c_void,
             frame: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32,
-            register: unsafe extern "C" fn(*mut std::ffi::c_void, DatasetParameterWord) -> Reg,
+            register: unsafe extern "C" fn(*mut std::ffi::c_void, Scalar) -> Reg,
             scope: unsafe extern "C" fn(*mut std::ffi::c_void) -> usize,
         ) -> ApplicationParameterInput;
 
         #[link_name = "bootstrap.function_inputs::dataset_parameter_registers"]
-        fn dataset_parameter_registers(root: Reg, length: Reg, borrowed: u32, context: *mut std::ffi::c_void,
-            register: unsafe extern "C" fn(*mut std::ffi::c_void, DatasetParameterWord) -> Reg) -> DatasetParameterRegisters;
+        fn dataset_parameter_registers(
+            root: Reg, length: Reg, borrowed: u32,
+            components: *const std::ffi::c_void, stride: usize, scalar_offset: usize,
+            context: *mut std::ffi::c_void,
+            register: unsafe extern "C" fn(*mut std::ffi::c_void, Scalar) -> Reg,
+        ) -> DatasetParameterRegisters;
     }
 
     struct ApplicationParameterEmission<'a, 'w> {
         builder: &'a mut Builder<'w>,
-        root: Scalar,
         status: Result<()>,
     }
 
@@ -9904,10 +9856,8 @@ mod function_inputs {
             u32::from(state.status.is_ok())
         }
 
-        unsafe extern "C" fn register(context: *mut std::ffi::c_void, word: DatasetParameterWord) -> Reg {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            let scalar = if matches!(word, DatasetParameterWord::Root) { state.root } else { Scalar::U32 };
-            state.builder.reg(scalar)
+        unsafe extern "C" fn register(context: *mut std::ffi::c_void, scalar: Scalar) -> Reg {
+            unsafe { &mut *context.cast::<Self>() }.builder.reg(scalar)
         }
 
         unsafe extern "C" fn scope(context: *mut std::ffi::c_void) -> usize {
@@ -9916,10 +9866,10 @@ mod function_inputs {
     }
 
     pub(super) fn application_parameter_input(builder: &mut Builder<'_>, scalar: Scalar, access: Access) -> Result<ApplicationParameterInput> {
-        let mut state = ApplicationParameterEmission { builder, root: scalar, status: Ok(()) };
+        let mut state = ApplicationParameterEmission { builder, status: Ok(()) };
         let input = unsafe {
             prepare_application_dataset(
-                access, std::ptr::from_mut(&mut state).cast(),
+                access, scalar, std::ptr::from_mut(&mut state).cast(),
                 ApplicationParameterEmission::frame, ApplicationParameterEmission::register, ApplicationParameterEmission::scope,
             )
         };
@@ -9927,22 +9877,19 @@ mod function_inputs {
         Ok(input)
     }
 
-    struct DatasetRegisterEmission<'a, 'w> {
-        builder: &'a mut Builder<'w>,
-        descriptor: &'a Ty,
-    }
-
-    impl DatasetRegisterEmission<'_, '_> {
-        unsafe extern "C" fn register(context: *mut std::ffi::c_void, word: DatasetParameterWord) -> Reg {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            state.builder.reg(state.descriptor.components[word as usize].0)
-        }
+    unsafe extern "C" fn builder_reg(context: *mut std::ffi::c_void, scalar: Scalar) -> Reg {
+        unsafe { &mut *context.cast::<Builder<'_>>() }.reg(scalar)
     }
 
     fn dataset_registers(builder: &mut Builder<'_>, data: &application::Data, ty: &Ty, borrowed: bool) -> DatasetParameterRegisters {
-        let mut state = DatasetRegisterEmission { builder, descriptor: ty };
-        unsafe { dataset_parameter_registers(data.root.regs[0], data.length.regs[0], u32::from(borrowed),
-            std::ptr::from_mut(&mut state).cast(), DatasetRegisterEmission::register) }
+        unsafe {
+            dataset_parameter_registers(
+                data.root.regs[0], data.length.regs[0], u32::from(borrowed),
+                ty.components.as_ptr().cast(), std::mem::size_of::<(Scalar, u32)>(),
+                std::mem::offset_of!((Scalar, u32), 0),
+                std::ptr::from_mut(builder).cast(), builder_reg,
+            )
+        }
     }
 
     pub(in crate::check) fn publish_owned_dataset_parameter(builder: &mut Builder<'_>, data: &application::Data,
@@ -9954,8 +9901,7 @@ mod function_inputs {
     }
 
     impl DatasetParameterRegisters {
-        fn input_value(&self, ty: &Ty, word: DatasetParameterWord) -> Value {
-            let word = word as usize;
+        fn input_value(&self, ty: &Ty, word: usize) -> Value {
             Value { ty: Ty::scalar(ty.components[word].0), regs: vec![self.registers[word]],
                 proof: bounds::Proof::default(), literal: false, uniform: false, constant: None }
         }
@@ -10026,27 +9972,19 @@ mod function_inputs {
         }
     }
 
-    struct CompletionRows<'a, 'w, I> {
+    struct CompletionRows<'a, 'w> {
         builder: &'a mut Builder<'w>,
         parameters: &'a mut Vec<CallParameter>,
         inputs: &'a mut Vec<Reg>,
         span: Span,
-        producer: I,
-        result: Option<Ty>,
+        results: Vec<Option<Ty>>,
         error: Option<Diagnostic>,
     }
-    impl<I: Iterator<Item = (CompletionFacts, Ty)>> CompletionRows<'_, '_, I> {
-        unsafe extern "C" fn next(context: *mut c_void) -> CompletionFacts {
-            let rows = unsafe { &mut *context.cast::<Self>() };
-            let Some((facts, result)) = rows.producer.next() else { return CompletionFacts::default(); };
-            rows.result = Some(result);
-            facts
-        }
-
-        unsafe extern "C" fn publish(context: *mut c_void, source: CompletionSource, input: u64, component: u64) -> u32 {
+    impl CompletionRows<'_, '_> {
+        unsafe extern "C" fn publish(context: *mut c_void, index: usize, source: CompletionSource, input: u64, component: u64) -> u32 {
             let rows = unsafe { &mut *context.cast::<Self>() };
             let b = &mut *rows.builder;
-            let result = rows.result.take().unwrap();
+            let result = rows.results[index].take().unwrap();
             let source = match source {
                 CompletionSource::Input => TaskCompletionSource::Input(rows.inputs[input as usize]),
                 CompletionSource::Returned => TaskCompletionSource::Returned(rows.inputs[input as usize], component as usize),
@@ -10062,11 +10000,6 @@ mod function_inputs {
                 Err(error) => { rows.error = Some(error); 0 }
             }
         }
-
-        fn prepare(mut self, first: u64) -> Result<()> {
-            unsafe { prepare_completions(first, ptr::from_mut(&mut self).cast(), Self::next, Self::publish); }
-            self.error.map_or(Ok(()), Err)
-        }
     }
 
     fn completion_inputs(
@@ -10077,16 +10010,20 @@ mod function_inputs {
             CallParameterKind::Value(ty) => (ty.components.len(), Some(ty)),
             CallParameterKind::Reference { .. } => (2, None),
         }), 0);
-        let producer = completions.into_iter().map(|value| {
+        let (facts, results): (Vec<_>, Vec<_>) = completions.into_iter().map(|value| {
             let facts = match value.parent() {
                 Some((parent, component)) => CompletionFacts {
-                    present: 1, nested: 1, parent: parent as u64, component: component as u64, input: 0,
+                    nested: 1, parent: parent as u64, component: component as u64, input: 0,
                 },
-                None => CompletionFacts { present: 1, input: value.input() as u64, ..CompletionFacts::default() },
+                None => CompletionFacts { input: value.input() as u64, ..CompletionFacts::default() },
             };
-            (facts, value.result)
-        });
-        CompletionRows { builder: b, parameters, inputs, span, producer, result: None, error: None }.prepare(first)
+            (facts, Some(value.result))
+        }).unzip();
+        let mut rows = CompletionRows { builder: b, parameters, inputs, span, results, error: None };
+        unsafe {
+            prepare_completions(first, facts.as_ptr().cast(), facts.len(), ptr::from_mut(&mut rows).cast(), CompletionRows::publish);
+        }
+        rows.error.map_or(Ok(()), Err)
     }
 
     pub(super) fn return_inputs(
@@ -10119,24 +10056,6 @@ mod function_inputs {
         });
     }
 
-    struct ResourceInputs<'a> {
-        bound: &'a [Param],
-        env: &'a BTreeMap<String, Binding>,
-        resources: BTreeMap<ValueIdentity, bounds::Proof>,
-    }
-    unsafe extern "C" fn inspect_resource(context: *const c_void, index: u64) -> *const application::Data {
-        let context = unsafe { &*context.cast::<ResourceInputs<'_>>() };
-        match context.env.get(&context.bound[index as usize].name) {
-            Some(Binding::ApplicationData(data)) => ptr::from_ref(data),
-            _ => ptr::null(),
-        }
-    }
-    unsafe extern "C" fn publish_resource(context: *mut c_void, index: u64, resource: *const application::Data) {
-        let context = unsafe { &mut *context.cast::<ResourceInputs<'_>>() };
-        let mut proof = bounds::Proof::default();
-        proof.set_view_borrow(0, view::resource_borrow(unsafe { &*resource }));
-        context.resources.insert(ValueIdentity::ResourceParameter(index as usize, 0), proof);
-    }
     struct BindingSetup<'a, 'w, 's> {
         b: &'a mut Builder<'w>,
         instance: &'s crate::generics::Instance,
@@ -10194,9 +10113,11 @@ mod function_inputs {
                 }
                 BindingAction::BindElements => application::bind_parameter_elements(b, setup.instance.into(), &std::mem::take(&mut setup.paths)),
                 BindingAction::Resources => {
-                    let mut context = ResourceInputs { bound: setup.bound, env: &b.env, resources: BTreeMap::new() };
-                    unsafe { resource_parameters(setup.bound.len() as u64, ptr::from_mut(&mut context).cast(), inspect_resource, publish_resource) };
-                    setup.resources = context.resources;
+                    if let Some(Binding::ApplicationData(data)) = b.env.get(&setup.bound[cursor.index as usize].name) {
+                        let mut proof = bounds::Proof::default();
+                        proof.set_view_borrow(0, view::resource_borrow(data));
+                        setup.resources.insert(ValueIdentity::ResourceParameter(cursor.index as usize, 0), proof);
+                    }
                 }
                 BindingAction::Arrays => b.materialize_input_bindings(),
                 BindingAction::Completions => {
@@ -12097,7 +12018,6 @@ mod array {
 
     struct LocalValueStorage<'a, 'w> {
         builder: &'a mut Builder<'w>,
-        place: &'a Place,
         source_site: Option<Arc<SourceSite>>,
         generated_origin: Option<Arc<GeneratedOrigin>>,
     }
@@ -12111,8 +12031,7 @@ mod array {
 
         #[link_name = "bootstrap.function_inputs::materialize_local_value"]
         fn emit_local_value(first_slot: usize, slots: usize, registers: *const Reg, register_count: usize,
-            context: *mut c_void, store: unsafe extern "C" fn(*mut c_void, usize, Reg),
-            initialize: unsafe extern "C" fn(*mut c_void));
+            context: *mut c_void, store: unsafe extern "C" fn(*mut c_void, usize, Reg));
     }
 
     unsafe extern "C" fn input_value_kind(context: *mut c_void) -> InputValueKind {
@@ -12145,11 +12064,6 @@ mod array {
             generated_origin: state.generated_origin.clone(),
             ..Inst::new(InstKind::StoreLocal(slot, register))
         });
-    }
-
-    unsafe extern "C" fn initialize_local_value(context: *mut c_void) {
-        let state = unsafe { &mut *context.cast::<LocalValueStorage<'_, '_>>() };
-        state.builder.initialize(state.place);
     }
 
 
@@ -12236,11 +12150,12 @@ mod array {
             let (slots, storage) = self.local_slots(&value.ty);
             let (first_slot, count) = (storage.start, slots.len());
             let place = Place::Local(value.ty, slots, storage);
-            let mut state = LocalValueStorage { builder: self, place: &place, source_site, generated_origin };
+            let mut state = LocalValueStorage { builder: self, source_site, generated_origin };
             unsafe {
                 emit_local_value(first_slot, count, value.regs.as_ptr(), value.regs.len(),
-                    std::ptr::from_mut(&mut state).cast(), store_local_value, initialize_local_value);
+                    std::ptr::from_mut(&mut state).cast(), store_local_value);
             }
+            self.initialize(&place);
             OwnedBinding { place, proof, uniform, initialization: None }
         }
         async fn evaluate_fixed_index(&mut self, base: FixedIndexBase<'_>,
@@ -12505,7 +12420,7 @@ mod owned_records {
         }
 
         #[derive(Clone,Copy)]
-        #[repr(C)]struct TypeInfo{array:Address,length:u64,fields:u64,components:u64,cleanup:bool}
+        #[repr(C)]struct TypeInfo{array:Address,length:u64,fields:u64,components:u64,words:Address,word_stride:u64,cleanup:bool}
         #[derive(Clone,Copy)]
         #[repr(C)]struct Field{name:Bytes,offset:u32,ty:Address}
         #[derive(Clone,Copy)]
@@ -12522,8 +12437,6 @@ mod owned_records {
          owns:unsafe extern "C" fn(Address)->bool,
          field:unsafe extern "C" fn(Address,u64)->Field,
          element:unsafe extern "C" fn(Address,u64)->Part,
-         selected_field:unsafe extern "C" fn(Address,Bytes)->Address,
-         word:unsafe extern "C" fn(Address,u64)->u32,
          push:unsafe extern "C" fn(*mut c_void,u64),
         }
         unsafe extern "C"{
@@ -12565,8 +12478,9 @@ mod owned_records {
         }
         unsafe extern "C" fn type_info(value:Address)->TypeInfo{
          let ty=unsafe{&*value.cast::<Ty>()};
+         let words=ty.components.as_ptr().cast::<u8>().wrapping_add(std::mem::offset_of!((Scalar,u32),1)).cast();
          TypeInfo{array:ty.array.as_deref().map_or(ptr::null(),address),length:if ty.array.is_some(){ty.aggregate_len()as u64}else{0},
-          fields:ty.fields.len()as u64,components:ty.components.len()as u64,cleanup:ty.cleanup.is_some()}
+          fields:ty.fields.len()as u64,components:ty.components.len()as u64,words,word_stride:std::mem::size_of::<(Scalar,u32)>()as u64,cleanup:ty.cleanup.is_some()}
         }
         unsafe extern "C" fn owns(value:Address)->bool{
             unsafe{&*value.cast::<Ty>()}.owns_resources()
@@ -12579,12 +12493,8 @@ mod owned_records {
          let(offset,ty)=unsafe{&*value.cast::<Ty>()}.aggregate_part(index as usize);
          Part{offset,ty:address(ty)}
         }
-        unsafe extern "C" fn selected_field(value:Address,name:Bytes)->Address{
-         unsafe{&*value.cast::<Ty>()}.field(unsafe{name.text()}).map_or(ptr::null(),|(_,ty)|address(ty))
-        }
-        unsafe extern "C" fn word(value:Address,index:u64)->u32{unsafe{&*value.cast::<Ty>()}.components[index as usize].1}
         unsafe extern "C" fn push(output:*mut c_void,value:u64){unsafe{&mut *output.cast::<Vec<usize>>()}.push(value as usize);}
-        const HOST:Host=Host{root,index:known_index,ty:type_info,owns,field,element,selected_field,word,push};
+        const HOST:Host=Host{root,index:known_index,ty:type_info,owns,field,element,push};
         pub(super) fn owned<'a>(builder:&'a Builder<'_>,expr:&Expr)->Option<(OwnedProjection,&'a Ty)>{
          let mut path=Vec::new();
          let result=unsafe{b_owned(source(expr),address(&builder.env),ptr::from_mut(&mut path).cast(),HOST)};

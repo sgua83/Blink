@@ -22,8 +22,7 @@ extern "C" u32 check_outputs(address context,CheckPass phase,cfn<ReturnedKind,ad
 extern "C" u32 project_initialization(u32 dataset,u32 write,u32 application) on cpu;
 extern "C" u32 keep_temporary(u32 temporary,u32 owner,u32 may_own) on cpu;
 extern "C" u32 hold_return(u32 kind) on cpu;
-extern "C" void write_function_exit(address context,address scratch,Span slots,usize registers,address value,
-    cfn<void,address,address> emit,cfn<usize,address,usize> reg) on cpu requires nonzero(emit) requires nonzero(reg);
+extern "C" void write_function_exit(NativeEmitter code,Span slots,Span registers) on cpu requires nonzero(code.emit);
 
 
 struct ExitRows {address data;usize first;usize count;usize capacity;};
@@ -50,23 +49,19 @@ extern "C" usize load_exit_slot(NativeEmitter code,u8 scalar,usize slot) on cpu
 
 struct SelectionResultInput { u32 truth; u32 uniform; usize condition; };
 struct SelectionStorage {
-    u32 yes; u32 no; usize yes_regs; usize no_regs; u32 yes_uniform; u32 no_uniform;
+    u32 yes; u32 no; Span yes_regs; Span no_regs; u32 yes_uniform; u32 no_uniform;
 };
-struct SelectionLayout { Span slots; usize components; };
+struct SelectionLayout { Span slots; Span components; address results; };
 enum SelectionAction:u32 {
     Known=0; BeginPaths=1; Aliases=2; Path=3; CommonProof=4; CaptureProof=5; Join=6; Take=7; Finish=8;
 };
 extern "C" void selection_result(SelectionResultInput input, address context, NativeEmitter code, NativeBlocks blocks,
     cfn<SelectionStorage,address> storage,
     cfn<SelectionLayout,address> layout,
-    cfn<usize,address,u32,usize> operand,
-    cfn<u8,address,usize> scalar,
     cfn<void,address,u32,address> append,
-    cfn<void,address,usize> result,
     cfn<void,address,SelectionAction,u32> action) on cpu
     requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(blocks.take)
-    requires nonzero(storage) requires nonzero(layout) requires nonzero(operand)
-    requires nonzero(scalar) requires nonzero(append) requires nonzero(result)
+    requires nonzero(storage) requires nonzero(layout) requires nonzero(append)
     requires nonzero(action);
 
 struct TaskOriginInput { usize register; usize index; usize slot; usize active; u32 open; };

@@ -70,17 +70,16 @@ extern "C" u32 keep_temporary(u32 temporary,u32 owner,u32 may_own) on cpu {
 
 extern "C" u32 hold_return(u32 kind) on cpu {return kind==2 || kind==3 ? 1 : 0;}
 
-extern "C" void write_function_exit(address context,address scratch,Span slots,usize registers,address value,
-    cfn<void,address,address> emit,cfn<usize,address,usize> reg) on cpu requires nonzero(emit) requires nonzero(reg) {
-    let count=min(slots.count,registers);
+extern "C" void write_function_exit(NativeEmitter code,Span slots,Span registers) on cpu requires nonzero(code.emit) {
+    let count=min(slots.count,registers.count);
     usize at=0u64;
     while(at<count){
-        write_local(scratch,OP_STORE_LOCAL,word_at(slots,at),reg(value,at));
-        emit(context,scratch);
+        write_local(code.output,OP_STORE_LOCAL,word_at(slots,at),word_at(registers,at));
+        code.emit(code.context,code.output);
         at+=1u64;
     }
-    write_exit(scratch);
-    emit(context,scratch);
+    write_exit(code.output);
+    code.emit(code.context,code.output);
 }
 
 address exit_address(ExitRows rows,usize index,usize stride) on cpu {
@@ -176,12 +175,11 @@ extern "C" usize load_exit_slot(NativeEmitter code,u8 scalar,usize slot) on cpu
 
 
 void selection_stores(address context, NativeEmitter code,
-    cfn<usize,address,u32,usize> operand, cfn<void,address,u32,address> append,
-    Span slots, usize count, u32 side) on cpu
-    requires nonzero(operand) requires nonzero(append) {
+    cfn<void,address,u32,address> append, Span slots, Span regs, u32 side) on cpu
+    requires nonzero(append) {
     usize index = 0u64;
-    while (index < min(slots.count, count)) {
-        write_local(code.output, OP_STORE_LOCAL, word_at(slots, index), operand(context, side, index));
+    while (index < min(slots.count, regs.count)) {
+        write_local(code.output, OP_STORE_LOCAL, word_at(slots, index), word_at(regs, index));
         append(context, side, code.output);
         index += 1u64;
     }
@@ -196,14 +194,10 @@ void selection_branch(SelectionResultInput input, NativeEmitter code, NativeBloc
 extern "C" void selection_result(SelectionResultInput input, address context, NativeEmitter code, NativeBlocks blocks,
     cfn<SelectionStorage,address> storage,
     cfn<SelectionLayout,address> layout,
-    cfn<usize,address,u32,usize> operand,
-    cfn<u8,address,usize> scalar,
     cfn<void,address,u32,address> append,
-    cfn<void,address,usize> result,
     cfn<void,address,SelectionAction,u32> action) on cpu
     requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(blocks.take)
-    requires nonzero(storage) requires nonzero(layout) requires nonzero(operand)
-    requires nonzero(scalar) requires nonzero(append) requires nonzero(result)
+    requires nonzero(storage) requires nonzero(layout) requires nonzero(append)
     requires nonzero(action) {
     if (input.truth != 0) {
         action(context, SelectionAction::Known, input.truth == 2 ? 0 : 1);
@@ -217,14 +211,16 @@ extern "C" void selection_result(SelectionResultInput input, address context, Na
     }
 
     SelectionLayout resolved = layout(context);
-    selection_stores(context, code, operand, append, resolved.slots, values.yes_regs, 0);
-    selection_stores(context, code, operand, append, resolved.slots, values.no_regs, 1);
+    selection_stores(context, code, append, resolved.slots, values.yes_regs, 0);
+    selection_stores(context, code, append, resolved.slots, values.no_regs, 1);
     selection_branch(input, code, blocks);
 
+    usize count = min(resolved.slots.count, resolved.components.count);
     usize index = 0u64;
-    while (index < min(resolved.slots.count, resolved.components)) {
-        usize reg_val = load_exit_slot(code, scalar(context, index), word_at(resolved.slots, index));
-        result(context, reg_val);
+    while (index < count) {
+        u8 scalar = unsafe_position<u8>(unsafe_address(address_bits(resolved.components.data) + index * resolved.components.stride));
+        usize reg_val = load_exit_slot(code, scalar, word_at(resolved.slots, index));
+        unsafe_position<usize>(unsafe_address(address_bits(resolved.results) + index * size_of<usize>())) = reg_val;
         index += 1u64;
     }
 

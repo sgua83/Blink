@@ -67,17 +67,17 @@ enum SelectionNeed:u32 {Prepare=0;Modified=1;EnterYes=2;Yes=3;Missing=4;EnterNo=
 struct SelectionStep {SelectionCursor cursor;SelectionNeed need;u32 uniform;};
 extern "C" SelectionStep impl_selection_step(SelectionCursor cursor,SelectionFacts facts) on cpu;
 struct OwnerName {address data;u64 length;};
-struct OwnerBinding {u32 may_own;u32 reference;};
+struct OwnerBinding {u32 original;u32 may_own;u32 reference;};
 enum OwnerSource:u32 {End=0;Different=1;Overlap=2;};
 extern "C" void impl_next_owner_candidate(address context,
- cfn<OwnerName,address> next_binding, cfn<u32,address> original, cfn<OwnerBinding,address> describe) on cpu
- requires nonzero(next_binding) requires nonzero(original) requires nonzero(describe);
+ cfn<OwnerName,address> next_binding, cfn<OwnerBinding,address> describe) on cpu
+ requires nonzero(next_binding) requires nonzero(describe);
 extern "C" u32 impl_retain_owner(address context,
  cfn<u32,address> append_resource, cfn<u32,address> restrict, cfn<OwnerSource,address> next_source) on cpu
  requires nonzero(append_resource) requires nonzero(restrict) requires nonzero(next_source);
-extern "C" void impl_move_owners(u64 count, address context,
- cfn<OwnerName,address,u64> name, cfn<void,address,u64,u64> exchange, cfn<void,address,u64> take) on cpu
- requires nonzero(name) requires nonzero(exchange) requires nonzero(take);
+extern "C" void impl_move_owners(address names, u64 count, address context,
+ cfn<void,address,OwnerName> take) on cpu
+ requires nonzero(take);
 enum LexicalNeed:u32 {Enter=0;Statement=1;After=2;Finish=3;Release=4;Retain=5;Complete=6;};
 struct LexicalStep {Cursor cursor;LexicalNeed need;};
 extern "C" LexicalStep impl_lexical_block_step(Cursor cursor,u64 count,u32 continuing) on cpu;

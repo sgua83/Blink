@@ -92,17 +92,19 @@ u32 align_uniform(u32 bytes, u32 alignment) on cpu {
     return (bytes + alignment - 1) & ~(alignment - 1);
 }
 
-extern "C" DomainBytes layout_uniforms(u32 buffers, usize count, u32 texture_row_widths, u32 limit, address context,
-    cfn<UniformField,address,usize> ensures memory(read) field,
+extern "C" DomainBytes layout_uniforms(u32 buffers, address uniforms, usize count, usize stride,
+    usize size_offset, usize align_offset, u32 texture_row_widths, u32 limit, address context,
     cfn<void,address,usize,u32> place) on cpu
-    requires nonzero(field) requires nonzero(place) {
+    requires nonzero(place) {
     u32 bytes = uniform_bytes(buffers);
     usize index = 0u64;
     while (index < count) {
-        UniformField value = field(context, index);
-        u32 offset = align_uniform(bytes, value.alignment);
+        usize base = address_bits(uniforms) + index * stride;
+        u32 size = unsafe_position<u32>(unsafe_address(base + size_offset));
+        u32 alignment = unsafe_position<u32>(unsafe_address(base + align_offset));
+        u32 offset = align_uniform(bytes, alignment);
         place(context, index, offset);
-        bytes = offset + value.size;
+        bytes = offset + size;
         index += 1u64;
     }
     bytes = align_uniform(bytes, 4) + 4 * texture_row_widths;
@@ -237,15 +239,15 @@ extern "C" DomainStage domain_contracts(u32 parallel, address context,
     return DomainStage::Declaration;
 }
 
-extern "C" DomainFinish domain_finish(usize stages, usize calls, u32 standalone, address context,
-    cfn<bool,address,usize> guarantees,
-    cfn<usize,address,usize> ensures memory(read) call_stage,
-    cfn<void,address,usize> tail) on cpu
-    requires nonzero(guarantees) requires nonzero(call_stage) requires nonzero(tail) {
+extern "C" DomainFinish domain_finish(usize stages, address calls, usize call_count, usize call_stride,
+    usize stage_offset, u32 standalone, address context,
+    cfn<bool,address,usize> guarantees, cfn<void,address,usize> tail) on cpu
+    requires nonzero(guarantees) requires nonzero(tail) {
     if (!guarantees(context, stages)) { return DomainFinish::Error; }
-    usize start = calls == 0u64 ? 0u64 : call_stage(context, calls - 1u64);
+    usize start = call_count == 0u64 ? 0u64 : unsafe_position<usize>(
+        unsafe_address(address_bits(calls) + (call_count - 1u64) * call_stride + stage_offset));
     tail(context, start);
-    if (standalone != 0 && calls != 0u64) { return DomainFinish::RequiresModule; }
+    if (standalone != 0 && call_count != 0u64) { return DomainFinish::RequiresModule; }
     return DomainFinish::Complete;
 }
 
@@ -292,8 +294,8 @@ extern "C" ReferenceLayout reference_layout(ReferenceFacts facts,usize component
 }
 
 extern "C" ProgramNeed prepare_program_input(inout u32 phase,address source,codec.value_format::Host types,
-    u32 texture,address context,cfn<void,address> acceleration) on cpu
-    requires nonzero(acceleration) requires nonzero(types.type_name) {
+    u32 texture) on cpu
+    requires nonzero(types.type_name) {
     if(phase==0) {
         phase=1;
         if(types.type_name(source).dataset!=0) { return ProgramNeed::Buffer; }
@@ -301,8 +303,11 @@ extern "C" ProgramNeed prepare_program_input(inout u32 phase,address source,code
     if(phase==1) {
         phase=2;
         if (codec.value_format::source_basic_kind(source,types) == codec.value_format::SourceBasicKind::Acceleration) {
-            acceleration(context);
+            return ProgramNeed::Acceleration;
         }
+    }
+    if(phase==2) {
+        phase=3;
         if(texture!=0) { return ProgramNeed::Texture; }
     }
     return ProgramNeed::Done;
@@ -364,7 +369,12 @@ extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,u64
     }
     if(cursor.phase==5) {
         apply(context,BindingAction::BindElements,cursor);
-        apply(context,BindingAction::Resources,cursor);
+        u64 index=0u64;
+        while(index<count) {
+            cursor.index=index;
+            apply(context,BindingAction::Resources,cursor);
+            index+=1u64;
+        }
         cursor.phase=6;
         return BindingNeed::Resolve;
     }
@@ -381,16 +391,6 @@ extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,u64
         return BindingNeed::Failed;
     }
     return BindingNeed::Done;
-}
-
-extern "C" void resource_parameters(u64 count,address context,cfn<address,address,u64> ensures memory(read) inspect,
-    cfn<void,address,u64,address> publish) on cpu requires nonzero(inspect) requires nonzero(publish) {
-    u64 index=0u64;
-    while(index<count) {
-        let resource=inspect(context,index);
-        if(resource!=address()) { publish(context,index,resource); }
-        index+=1u64;
-    }
 }
 
 extern "C" u32 prepare_dataset(DatasetFacts facts,u32 resumed,address context,cfn<u64,address,DatasetAction,u64> apply) on cpu
@@ -502,19 +502,20 @@ extern "C" OrdinaryNeed prepare_ordinary(u32 previous,Mode mode,CallAccess acces
     return OrdinaryNeed::Done;
 }
 
-extern "C" u32 prepare_completions(u64 first,address context,
-    cfn<CompletionFacts,address> next,
-    cfn<u32,address,CompletionSource,u64,u64> publish) on cpu
-    requires nonzero(next) requires nonzero(publish) {
-    while(true) {
-        let row=next(context);
-        if(row.present==0) { return 1; }
+extern "C" u32 prepare_completions(u64 first,address rows,usize count,address context,
+    cfn<u32,address,usize,CompletionSource,u64,u64> publish) on cpu
+    requires nonzero(publish) {
+    usize index=0u64;
+    while(index<count) {
+        let row=unsafe_position<CompletionFacts>(unsafe_address(address_bits(rows)+index*size_of<CompletionFacts>()));
         if(row.nested!=0) {
-            if(publish(context,CompletionSource::Returned,first+2u64*row.parent,row.component)==0) { return 0; }
-        } else if(publish(context,CompletionSource::Input,row.input,0u64)==0) {
+            if(publish(context,index,CompletionSource::Returned,first+2u64*row.parent,row.component)==0) { return 0; }
+        } else if(publish(context,index,CompletionSource::Input,row.input,0u64)==0) {
             return 0;
         }
+        index+=1u64;
     }
+    return 1;
 }
 extern "C" void prepare_return(u32 application,u32 c_abi,u32 has_result,address context,cfn<u32,address,ReturnAction> apply) on cpu
     requires nonzero(apply) {
@@ -523,17 +524,17 @@ extern "C" void prepare_return(u32 application,u32 c_abi,u32 has_result,address 
     }
 }
 
-extern "C" ApplicationParameterInput prepare_application_dataset(CallAccess access, address context,
+extern "C" ApplicationParameterInput prepare_application_dataset(CallAccess access, u8 root_scalar, address context,
     cfn<u32,address> frame,
-    cfn<usize,address,DatasetParameterWord> register,
+    cfn<usize,address,u8> register,
     cfn<usize,address> scope) on cpu
     requires nonzero(frame) requires nonzero(register) requires nonzero(scope) {
     u32 owned = access == CallAccess::Value ? 1 : 0;
     if (owned != 0 && frame(context) == 0) {
         return ApplicationParameterInput(0u64, 0u64, 0u64, access, 0, 0);
     }
-    usize root = register(context, DatasetParameterWord::Root);
-    usize length = register(context, DatasetParameterWord::Length);
+    usize root = register(context, root_scalar);
+    usize length = register(context, u8(1));
     usize out_scope = 0u64;
     u32 output = 0;
     if (access == CallAccess::Write) {
@@ -544,15 +545,18 @@ extern "C" ApplicationParameterInput prepare_application_dataset(CallAccess acce
 }
 
 extern "C" DatasetParameterRegisters dataset_parameter_registers(usize root, usize length, u32 borrowed,
-    address context, cfn<usize,address,DatasetParameterWord> register) on cpu requires nonzero(register) {
-    DatasetParameterWord stride_word = DatasetParameterWord::Stride;
-    DatasetParameterWord offset_word = DatasetParameterWord::Offset;
+    address components, usize stride, usize scalar_offset,
+    address context, cfn<usize,address,u8> register) on cpu requires nonzero(register) {
+    usize stride_word = 2u64;
+    usize offset_word = 3u64;
     if (borrowed == 0) {
         return DatasetParameterRegisters(array<usize,4>(root,length,0u64,0u64), 2, stride_word, offset_word);
     }
-    usize stride = register(context, stride_word);
-    usize offset = register(context, offset_word);
-    return DatasetParameterRegisters(array<usize,4>(root,length,stride,offset), 4, stride_word, offset_word);
+    u8 stride_scalar = unsafe_position<u8>(unsafe_address(address_bits(components) + stride_word * stride + scalar_offset));
+    u8 offset_scalar = unsafe_position<u8>(unsafe_address(address_bits(components) + offset_word * stride + scalar_offset));
+    usize stride_reg = register(context, stride_scalar);
+    usize offset_reg = register(context, offset_scalar);
+    return DatasetParameterRegisters(array<usize,4>(root,length,stride_reg,offset_reg), 4, stride_word, offset_word);
 }
 
 extern "C" void select_input_storage(address context, cfn<InputValueKind,address> next,
@@ -571,9 +575,8 @@ extern "C" void select_input_storage(address context, cfn<InputValueKind,address
 }
 
 extern "C" void materialize_local_value(usize first_slot, usize slots, address registers,
-    usize register_count, address context, cfn<void,address,usize,usize> store,
-    cfn<void,address> initialize) on cpu
-    requires nonzero(store) requires nonzero(initialize) {
+    usize register_count, address context, cfn<void,address,usize,usize> store) on cpu
+    requires nonzero(store) {
     usize count = min(slots, register_count);
     usize index = 0u64;
     while (index < count) {
@@ -581,7 +584,6 @@ extern "C" void materialize_local_value(usize first_slot, usize slots, address r
         store(context, first_slot + index, unsafe_position<usize>(register_at));
         index += 1u64;
     }
-    initialize(context);
 }
 
 u32 contract_path_byte(address text,usize at) on cpu {

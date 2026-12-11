@@ -477,14 +477,14 @@ bool temporary_owner_name(OwnerName name) on cpu {
  }return true;
 }
 extern "C" void impl_next_owner_candidate(address context,
- cfn<OwnerName,address> next_binding, cfn<u32,address> original, cfn<OwnerBinding,address> describe) on cpu
- requires nonzero(next_binding) requires nonzero(original) requires nonzero(describe) {
+ cfn<OwnerName,address> next_binding, cfn<OwnerBinding,address> describe) on cpu
+ requires nonzero(next_binding) requires nonzero(describe) {
  while(true){
   OwnerName name=next_binding(context);
   if(address_bits(name.data)==0u64){return;}
-  if(temporary_owner_name(name)&&original(context)==0){
+  if(temporary_owner_name(name)){
    OwnerBinding binding=describe(context);
-   if(binding.may_own!=0&&binding.reference==0){return;}
+   if(binding.original==0&&binding.may_own!=0&&binding.reference==0){return;}
   }
  }
 }
@@ -500,21 +500,26 @@ extern "C" u32 impl_retain_owner(address context,
  }
 }
 u64 owner_ordinal(OwnerName name) on cpu {u64 index=10u64;u64 value=0u64;while(index<name.length){value=value*10u64+u64(unsafe_position<u8>(unsafe_address(address_bits(name.data)+index)))-48u64;index+=1u64;}return value;}
-void sift_owner_names(u64 root,u64 end,address context,
- cfn<OwnerName,address,u64> name, cfn<void,address,u64,u64> exchange) on cpu
- requires nonzero(name) requires nonzero(exchange) {
+address owner_name_at(address names,u64 index) on cpu {return unsafe_address(address_bits(names)+index*size_of<OwnerName>());}
+void swap_owner_names(address names,u64 left,u64 right) on cpu {
+ address a=owner_name_at(names,left);address b=owner_name_at(names,right);
+ OwnerName saved=unsafe_position<OwnerName>(a);
+ unsafe_position<OwnerName>(a)=unsafe_position<OwnerName>(b);
+ unsafe_position<OwnerName>(b)=saved;
+}
+void sift_owner_names(address names,u64 root,u64 end) on cpu {
  u64 at=root;while(at<end/2u64){u64 child=at*2u64+1u64;
-  if(child+1u64<end&&owner_ordinal(name(context,child))<owner_ordinal(name(context,child+1u64))){child+=1u64;}
-  if(owner_ordinal(name(context,at))>=owner_ordinal(name(context,child))){break;}
-  exchange(context,at,child);at=child;
+  if(child+1u64<end&&owner_ordinal(unsafe_position<OwnerName>(owner_name_at(names,child)))<owner_ordinal(unsafe_position<OwnerName>(owner_name_at(names,child+1u64)))){child+=1u64;}
+  if(owner_ordinal(unsafe_position<OwnerName>(owner_name_at(names,at)))>=owner_ordinal(unsafe_position<OwnerName>(owner_name_at(names,child)))){break;}
+  swap_owner_names(names,at,child);at=child;
  }
 }
-extern "C" void impl_move_owners(u64 count, address context,
- cfn<OwnerName,address,u64> name, cfn<void,address,u64,u64> exchange, cfn<void,address,u64> take) on cpu
- requires nonzero(name) requires nonzero(exchange) requires nonzero(take) {
- u64 root=count/2u64;while(root>0u64){root-=1u64;sift_owner_names(root,count,context,name,exchange);}
- u64 end=count;while(end>1u64){end-=1u64;exchange(context,0u64,end);sift_owner_names(0u64,end,context,name,exchange);}
- u64 index=0u64;while(index<count){take(context,index);index+=1u64;}
+extern "C" void impl_move_owners(address names, u64 count, address context,
+ cfn<void,address,OwnerName> take) on cpu
+ requires nonzero(take) {
+ u64 root=count/2u64;while(root>0u64){root-=1u64;sift_owner_names(names,root,count);}
+ u64 end=count;while(end>1u64){end-=1u64;swap_owner_names(names,0u64,end);sift_owner_names(names,0u64,end);}
+ u64 index=0u64;while(index<count){take(context,unsafe_position<OwnerName>(owner_name_at(names,index)));index+=1u64;}
 }
 extern "C" LexicalStep impl_lexical_block_step(Cursor cursor,u64 count,u32 continuing) on cpu {
  Cursor c=cursor;
