@@ -120,8 +120,9 @@ bool selected_register(codec.ir_dataflow::Span used,usize value) on cpu {
  }
  return first<used.count&&unsafe_position<usize>(unsafe_address(address_bits(used.data)+u64(first)*u64(used.stride)))==value;
 }
-extern "C" void source_operations(codec.ir_dataflow::Span code,usize first,codec.ir_dataflow::Span used,address output,OriginHost origin,Host ir) on cpu
- requires nonzero(origin.inspect) requires nonzero(origin.append) requires nonzero(ir.inspect) {
+extern "C" void source_operations(codec.ir_dataflow::Span code,usize first,codec.ir_dataflow::Span used,
+ address output,cfn<Origin,address> ensures memory(read) inspect,cfn<void,address,address> append,Host ir) on cpu
+ requires nonzero(inspect) requires nonzero(append) requires nonzero(ir.inspect) {
  usize index=0u64;u32 previous=0;
  address source=unsafe_address(0u64);address generated=unsafe_address(0u64);
  while(index<code.count){
@@ -132,10 +133,10 @@ extern "C" void source_operations(codec.ir_dataflow::Span code,usize first,codec
    selected=view.tag==OP_CONSTANT&&selected_register(used,view.a);
   }
   if(selected){
-   Origin actual=origin.inspect(node.data);
+   Origin actual=inspect(node.data);
    if(actual.present!=0){
     if(previous==0||actual.source!=source||actual.generated!=generated){
-     origin.append(output,node.data);
+     append(output,node.data);
      source=actual.source;generated=actual.generated;previous=1;
     }
    }
@@ -162,8 +163,8 @@ extern "C" Optional<u64> module_initializer(SignatureNode source, Name result, u
 
 extern "C" SyntaxCursor syntax_start() on cpu {return SyntaxCursor(0);}
 extern "C" SyntaxNeed syntax_step(inout SyntaxCursor cursor,ExpressionView expression,u32 present,
- address first_type,ExpressionHost host,TypeHost types) on cpu
- requires nonzero(host.inspect) requires nonzero(types.inspect) requires nonzero(types.child) {
+ address first_type,cfn<ExpressionView,address> ensures memory(read) inspect,TypeHost types) on cpu
+ requires nonzero(inspect) requires nonzero(types.inspect) requires nonzero(types.child) {
  if(cursor.phase==0){
   cursor.phase=1;
   if(expression.kind==ExpressionKind::Number){return SyntaxNeed::Number;}
@@ -177,7 +178,7 @@ extern "C" SyntaxNeed syntax_step(inout SyntaxCursor cursor,ExpressionView expre
   if(expression.kind==ExpressionKind::Target){return SyntaxNeed::Target;}
   if(expression.kind==ExpressionKind::Invoke){return SyntaxNeed::Invoke;}
   if(expression.kind==ExpressionKind::Unary&&name_is(expression.text,45u64,1u64)){
-   ExpressionView child=host.inspect(expression.first);
+   ExpressionView child=inspect(expression.first);
    if(child.kind==ExpressionKind::Number){return SyntaxNeed::Negative;}
   }
   return SyntaxNeed::First;
@@ -320,8 +321,10 @@ bool called_index(Name name) on cpu {return name_pair(name,517097156201u64,0u64,
 bool called_ordinal(Name name) on cpu {return name_pair(name,30506424327238255u64,0u64,7u64);}
 
 extern "C" CallCursor call_start() on cpu {return CallCursor(0,0,0,0u64);}
-extern "C" CallNeed call_step(inout CallCursor cursor,CallInput input,CallFacts facts,CallHost host) on cpu
- requires nonzero(host.type_argument) requires nonzero(host.declared_type) requires nonzero(host.function) {
+extern "C" CallNeed call_step(inout CallCursor cursor,CallInput input,CallFacts facts,address context,
+ cfn<u32,address,usize> ensures memory(read) type_argument,
+ cfn<u32,address,Name> declared_type,cfn<CallResolution,address,Name> function) on cpu
+ requires nonzero(type_argument) requires nonzero(declared_type) requires nonzero(function) {
  while(true){
   if(cursor.phase==0){cursor.phase=1;return CallNeed::VariantLookup;}
   if(cursor.phase==1){
@@ -330,7 +333,7 @@ extern "C" CallNeed call_step(inout CallCursor cursor,CallInput input,CallFacts 
     cursor.variant=called_Err(input.name) ? 1u64 : 0u64;
     cursor.phase=2;
     if(input.explicit!=0){
-     if(input.type_count!=2u64||host.type_argument(input.types,0u64)==0||host.type_argument(input.types,1u64)==0){return CallNeed::InvalidResultTypes;}
+     if(input.type_count!=2u64||type_argument(input.types,0u64)==0||type_argument(input.types,1u64)==0){return CallNeed::InvalidResultTypes;}
      return CallNeed::ResultType;
     }
     return input.expected_result!=0 ? CallNeed::ExpectedResult : CallNeed::MissingResultContext;
@@ -349,7 +352,7 @@ extern "C" CallNeed call_step(inout CallCursor cursor,CallInput input,CallFacts 
     if(called_array(input.name)||called_owned(input.name)){cursor.phase=6;return CallNeed::CheckType;}
    }
    cursor.type_known=1;
-   cursor.type_visible=host.declared_type(host.context,input.name);
+   cursor.type_visible=declared_type(context,input.name);
    if(cursor.type_visible!=0){
     if(input.explicit!=0){cursor.phase=15;return CallNeed::ExplicitType;}
     cursor.phase=6;return CallNeed::CheckType;
@@ -362,10 +365,10 @@ extern "C" CallNeed call_step(inout CallCursor cursor,CallInput input,CallFacts 
    cursor.phase=18;continue;
   }
   if(cursor.phase==18){
-   match (host.function(host.context,input.name)) {
+   match (function(context,input.name)) {
     CallResolution::Unique(declaration) {
-     let function=unsafe_position<FunctionNode>(unsafe_address(address_bits(declaration.storage.nodes)+declaration.offset));
-     if(function.params.count!=input.arg_count){return CallNeed::InvalidArgumentCount;}
+     let callee=unsafe_position<FunctionNode>(unsafe_address(address_bits(declaration.storage.nodes)+declaration.offset));
+     if(callee.params.count!=input.arg_count){return CallNeed::InvalidArgumentCount;}
      cursor.phase=10;return CallNeed::Arguments;
     }
     CallResolution::Ambiguous() {return CallNeed::Ambiguous;}
@@ -380,7 +383,7 @@ extern "C" CallNeed call_step(inout CallCursor cursor,CallInput input,CallFacts 
   if(cursor.phase==12){
    if(input.explicit!=0){
     if(called_size_of(input.name)||called_align_of(input.name)){
-     if(input.type_count!=1u64||input.arg_count!=0u64||host.type_argument(input.types,0u64)==0){return CallNeed::InvalidLayoutArguments;}
+     if(input.type_count!=1u64||input.arg_count!=0u64||type_argument(input.types,0u64)==0){return CallNeed::InvalidLayoutArguments;}
      cursor.phase=17;return CallNeed::LayoutType;
     }
     return CallNeed::UnknownGeneric;
@@ -399,7 +402,7 @@ extern "C" CallNeed call_step(inout CallCursor cursor,CallInput input,CallFacts 
     cursor.phase=14;return CallNeed::ReadView;
    }
    if(cursor.type_known==0){
-    cursor.type_known=1;cursor.type_visible=host.declared_type(host.context,input.name);
+    cursor.type_known=1;cursor.type_visible=declared_type(context,input.name);
    }
    cursor.phase=21;continue;
   }
@@ -413,9 +416,10 @@ extern "C" CallNeed call_step(inout CallCursor cursor,CallInput input,CallFacts 
   return CallNeed::Builtin;
  }
 }
-extern "C" CReferenceNeed c_reference(codec.ir_dataflow::Span args,ExpressionHost host) on cpu requires nonzero(host.inspect) {
+extern "C" CReferenceNeed c_reference(codec.ir_dataflow::Span args,
+ cfn<ExpressionView,address> ensures memory(read) inspect) on cpu requires nonzero(inspect) {
  if(args.count!=1u64){return CReferenceNeed::Count;}
- ExpressionView first=host.inspect(args.data);
+ ExpressionView first=inspect(args.data);
  if(first.kind==ExpressionKind::Name){return CReferenceNeed::Name;}
  return first.kind==ExpressionKind::FunctionRef ? CReferenceNeed::FunctionRef : CReferenceNeed::Invalid;
 }

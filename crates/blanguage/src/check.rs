@@ -5668,6 +5668,44 @@ struct NativeEmitter {
     emit: unsafe extern "C" fn(*mut std::ffi::c_void, *mut InstKind),
 }
 
+unsafe extern "C" {
+    #[link_name = "bootstrap.function_body_diagnostics::format_body_diagnostic"]
+    fn format_body_diagnostic(
+        domain: u32, status: u32, name: crate::names::Bytes, context: *mut std::ffi::c_void,
+        emit: unsafe extern "C" fn(*mut std::ffi::c_void, u32, crate::names::Bytes),
+    );
+}
+
+unsafe extern "C" fn record_body_diagnostic(
+    raw: *mut std::ffi::c_void, code: u32, message: crate::names::Bytes,
+) {
+    unsafe { *raw.cast::<(u32, String)>() = (code, message.text().into()); }
+}
+
+fn body_error(source: &Source, span: Span, domain: u32, status: u32, name: &str) -> Diagnostic {
+    let mut out = (0u32, String::new());
+    unsafe {
+        format_body_diagnostic(
+            domain, status, crate::names::Bytes::new(name),
+            std::ptr::from_mut(&mut out).cast(), record_body_diagnostic,
+        );
+    }
+    let code = match out.0 {
+        15 => "B015", 110 => "B110", 111 => "B111", 112 => "B112", 114 => "B114",
+        115 => "B115", 116 => "B116", 117 => "B117", 118 => "B118", 134 => "B134",
+        136 => "B136", 137 => "B137", 138 => "B138", 143 => "B143", 144 => "B144",
+        145 => "B145", 153 => "B153", 155 => "B155", 156 => "B156", 158 => "B158",
+        159 => "B159", 160 => "B160", 161 => "B161", 162 => "B162", 163 => "B163",
+        166 => "B166", 167 => "B167", 168 => "B168", 181 => "B181", 182 => "B182",
+        183 => "B183", 185 => "B185", 192 => "B192", 198 => "B198", 202 => "B202",
+        203 => "B203", 205 => "B205", 207 => "B207", 208 => "B208", 214 => "B214",
+        218 => "B218", 221 => "B221", 224 => "B224", 226 => "B226", 228 => "B228",
+        234 => "B234", 236 => "B236", 239 => "B239", 263 => "B263", 265 => "B265",
+        266 => "B266", 268 => "B268", 269 => "B269", _ => "B270",
+    };
+    Diagnostic { source: source.clone(), span, code, message: out.1 }
+}
+
 impl NativeEmitter {
     fn new(builder: *mut Builder<'_>, output: *mut InstKind) -> Self {
         Self { context: builder.cast(), output, reg: Builder::native_register, emit: Builder::native_emit }
@@ -5679,9 +5717,7 @@ impl<'a> Builder<'a> {
         self.task_completions.get(&source)?.iter().find(|(ty,_)|ty==result).map(|(_,address)|*address)
     }
     fn task_completion_layout(&self,result:&Ty,span:Span)->Result<Ty> {
-        result.task_completion().ok_or_else(||Diagnostic{
-            source:self.scope.source().clone(),span,code:"B224",message:"任务完成布局过大".into(),
-        })
+        result.task_completion().ok_or_else(||body_error(self.scope.source(),span,0,0,""))
     }
     #[inline(never)]
     async fn new(
@@ -5878,13 +5914,8 @@ impl<'a> Builder<'a> {
         let result = unsafe { parallel_access(std::ptr::from_mut(&mut cursor).cast(), host) };
         match result.issue {
             ParallelAccessIssue::Clear => Ok(()),
-            ParallelAccessIssue::AppendRead => self.fail(
-                span, "B221", "append 的共享输出／计数不能在同一阶段作为普通共享输入读取",
-            ),
-            ParallelAccessIssue::CrossWrite => self.fail(span, "B166", format!(
-                "同一 parallel 阶段不能共享读取并写入 {} 的其他元素中的重叠位置",
-                self.program.buffers[result.binding].name,
-            )),
+            ParallelAccessIssue::AppendRead => self.body_fail(span, 0, 1, ""),
+            ParallelAccessIssue::CrossWrite => self.body_fail(span, 0, 2, &self.program.buffers[result.binding].name),
         }
     }
     fn roots(&mut self, env: &BTreeMap<String, Root>) {
@@ -5921,6 +5952,9 @@ impl<'a> Builder<'a> {
     }
     fn fail<T>(&self, span: Span, code: &'static str, message: impl Into<String>) -> Result<T> {
         self.scope.source().fail(span, code, message)
+    }
+    fn body_fail<T>(&self, span: Span, domain: u32, status: u32, name: &str) -> Result<T> {
+        Err(body_error(self.scope.source(), span, domain, status, name))
     }
     unsafe extern "C" fn native_register(context: *mut std::ffi::c_void, scalar: Scalar) -> Reg {
         unsafe { &mut *context.cast::<Self>() }.reg(scalar)
@@ -5997,7 +6031,7 @@ impl<'a> Builder<'a> {
             SourceStatementNeed::Return=>{let value=(step.present!=0).then(||s.child::<crate::syntax::wire::ExprNode>(step.first));return unsafe {self.world.call(self.return_statement(value.as_ref(),s.span())).await};},
             SourceStatementNeed::Parallel=>{let domain=s.child::<crate::syntax::wire::ParallelNode>(step.first);let body=s.list::<crate::syntax::wire::StmtNode>(step.body);return unsafe {self.world.call(self.application_parallel(s,source.text(step.name),&domain,&body)).await};},
             SourceStatementNeed::Entry=>facts.entry=u32::from(self.application_entry()),
-            SourceStatementNeed::BadPhase=>return self.fail(s.span(),"B163","phase 需要整域同步位置，不能位于元素实例中"),
+            SourceStatementNeed::BadPhase=>return self.body_fail(s.span(),0,3,""),
             SourceStatementNeed::Seek=>{let position=s.child(step.first);return unsafe {self.world.call(self.seek_statement(source.text(step.name),&position,s.span())).await};},
             SourceStatementNeed::Complete=>return Ok(()),
         }}
@@ -6005,7 +6039,7 @@ impl<'a> Builder<'a> {
     fn value_result(&self, result: Option<Value>, span: Span) -> Result<Value> {
         match result {
             Some(value) => Ok(value),
-            None => self.fail(span, "B228", "此处需要普通值，void 调用没有返回值"),
+            None => self.body_fail(span, 0, 4, ""),
         }
     }
     async fn place(&mut self, e: &Expr) -> Result<Option<Place>> {
@@ -6021,7 +6055,7 @@ impl<'a> Builder<'a> {
             SourcePlaceNeed::Parent=>{let base=e.child(step.first);place=unsafe {self.world.call(self.place(&base)).await}?;present=u32::from(place.is_some());},
             SourcePlaceNeed::Project=>return self.member_position(place.take().unwrap(),e.source_view().text(step.spelling),e.span()),
             SourcePlaceNeed::Index=>{let base=e.child(step.first);let index=e.child(step.second);return unsafe {self.world.call(self.index_place(&base,&index)).await};},
-            SourcePlaceNeed::Bad=>return self.fail(e.span(),"B138","表达式不是可赋值位置"),
+            SourcePlaceNeed::Bad=>return self.body_fail(e.span(),0,5,""),
             SourcePlaceNeed::Empty=>return Ok(None),
         }}
     }
@@ -6052,11 +6086,11 @@ impl<'a> Builder<'a> {
                     _=>{}
                 }
             },
-            ReadPlaceNeed::OwnedError=>return self.fail(span,"B224","拥有资源需要移动、字段借用或match交接，不能按普通值复制"),
-            ReadPlaceNeed::AtomicError=>return self.fail(span,"B214","原子借用只能通过显式原子操作读取"),
-            ReadPlaceNeed::AtomicTileError=>return self.fail(span,"B214","atomic tile 元素只能通过显式原子操作读取"),
-            ReadPlaceNeed::AtomicDataError=>return self.fail(span,"B214","atomic 数据集元素只能通过显式原子操作读取"),
-            ReadPlaceNeed::IndexedAtomicError=>return self.fail(span,"B214","atomic 数组元素只能通过显式原子操作读取"),
+            ReadPlaceNeed::OwnedError=>return self.body_fail(span,0,6,""),
+            ReadPlaceNeed::AtomicError=>return self.body_fail(span,0,7,""),
+            ReadPlaceNeed::AtomicTileError=>return self.body_fail(span,0,8,""),
+            ReadPlaceNeed::AtomicDataError=>return self.body_fail(span,0,9,""),
+            ReadPlaceNeed::IndexedAtomicError=>return self.body_fail(span,0,10,""),
             ReadPlaceNeed::ReferenceMemory=>{memory=unsafe {self.world.call(self.reference_memory(p,span)).await}?;facts.memory=u32::from(memory.is_some());},
             ReadPlaceNeed::Address=>{let(_,borrow)=memory.as_ref().unwrap();self.check_view_requirement(view::Requirement::Address {borrow:borrow.clone(),layout:address::Layout::of(p.ty()),written:None,writable:false,initialized:true,external_atomic:false,span})?;},
             ReadPlaceNeed::RememberRead=>content_read=Some((self.view_model.uses.len(),memory.as_ref().unwrap().1.clone())),
@@ -6110,7 +6144,7 @@ impl<'a> Builder<'a> {
         loop {let step=unsafe {write_place_step(cursor,WritePlaceFacts {..facts})};cursor=step.cursor;match step.need {
             WritePlaceNeed::Access=>{unsafe {self.world.call(self.require_place_access(p,Access::Write,span)).await}?;},
             WritePlaceNeed::ViewType=>{facts.views=u32::from(p.ty().contains_views());facts.persistent=u32::from(matches!(p.storage(),Place::Element {..}|Place::ApplicationElement {..}));},
-            WritePlaceNeed::ViewPayloadError=>return self.fail(span,"B185","持久dataset的view载荷不可写或独占借出；数值字段按原权限修改"),
+            WritePlaceNeed::ViewPayloadError=>return self.body_fail(span,0,11,""),
             WritePlaceNeed::Owned=>self.require_owned_writable(p,span)?,
             WritePlaceNeed::ViewAvailable=>self.require_view_available(value.as_ref().unwrap(),&[],span)?,
             WritePlaceNeed::Same=>self.require_same(p.ty(),&value.as_ref().unwrap().ty,span)?,
@@ -6140,16 +6174,16 @@ impl<'a> Builder<'a> {
             WritePlaceNeed::BorrowField=>facts.field_address=u32::from(fields[cursor.part as usize].1.is_address()),
             WritePlaceNeed::AddField=>{let word=fields[cursor.part as usize].0;address_fields.push((word,p.ty().components.iter().position(|(_,at)|*at==word).unwrap()));},
             WritePlaceNeed::Memory=>{let(target,borrow)=memory.take().unwrap();self.check_view_requirement(view::Requirement::Memory {target,borrow,access:Some(Access::Write),written:Some(bounds::Proof::capture(value.as_ref().unwrap())),snapshots:snapshots.take(),span,address_fields:std::mem::take(&mut address_fields).into()})?;},
-            WritePlaceNeed::AtomicError=>return self.fail(span,"B214","原子借用只能通过显式原子操作修改"),
-            WritePlaceNeed::AtomicTileError=>return self.fail(span,"B214","atomic tile 元素只能通过显式原子操作修改"),
-            WritePlaceNeed::AtomicDataError=>return self.fail(span,"B214","atomic 数据集元素只能通过显式原子操作修改"),
-            WritePlaceNeed::IndexedAtomicError=>return self.fail(span,"B214","atomic 数组元素只能通过显式原子操作修改"),
-            WritePlaceNeed::ReadOnlyError=>return self.fail(span,"B144","按值参数或不可变局部值不可写"),
-            WritePlaceNeed::ViewError=>return self.fail(span,"B185","view 的元素不可写"),
-            WritePlaceNeed::TileError=>return self.fail(span,"B202","tile 值不可写；只修改当前独占的全局元素"),
-            WritePlaceNeed::WriteError=>{let Place::Element {binding,..}=p else{unsafe {std::hint::unreachable_unchecked()}};return self.fail(span,"B144",format!("没有 {} 当前元素的独占修改权",self.program.buffers[*binding].name));},
+            WritePlaceNeed::AtomicError=>return self.body_fail(span,0,12,""),
+            WritePlaceNeed::AtomicTileError=>return self.body_fail(span,0,13,""),
+            WritePlaceNeed::AtomicDataError=>return self.body_fail(span,0,14,""),
+            WritePlaceNeed::IndexedAtomicError=>return self.body_fail(span,0,15,""),
+            WritePlaceNeed::ReadOnlyError=>return self.body_fail(span,0,16,""),
+            WritePlaceNeed::ViewError=>return self.body_fail(span,0,17,""),
+            WritePlaceNeed::TileError=>return self.body_fail(span,0,18,""),
+            WritePlaceNeed::WriteError=>{let Place::Element {binding,..}=p else{unsafe {std::hint::unreachable_unchecked()}};return self.body_fail(span,0,19,&self.program.buffers[*binding].name);},
             WritePlaceNeed::Unique=>facts.unique=u32::from(unique.insert(p.storage_components().at(cursor.part as usize))),
-            WritePlaceNeed::DuplicateError=>return self.fail(span,"B143","赋值位置包含重复分量"),
+            WritePlaceNeed::DuplicateError=>return self.body_fail(span,0,20,""),
             WritePlaceNeed::Writable=>{unsafe {self.world.call(self.writable_storage(p,span,written.take())).await}?;},
             WritePlaceNeed::IndexedWritable=>{unsafe {self.world.call(self.writable_storage(p,span,Some(bounds::Proof::default()))).await}?;},
             WritePlaceNeed::AssignProof=>{unsafe {self.world.call(self.assign_owned_proof(p,bounds::Proof::capture(value.as_ref().unwrap()),false)).await}?;},
@@ -6195,8 +6229,8 @@ impl<'a> Builder<'a> {
         let mut cursor=SourceValueCursor {phase:0};let mut present=0;
         let mut first:Option<Box<Value>>=None;let mut second=None;let mut ty=None;let mut returned=None;
         loop {let step=unsafe {source_value_step(cursor,e.signature_node(),present)};cursor=step.cursor;match step.need {
-            SourceValueNeed::BadFunction=>return self.fail(e.span(),"B236","静态函数引用只能作为集合算法参数或 bind 的首参数，不能作为普通值"),
-            SourceValueNeed::BadCooperate=>return self.fail(e.span(),"B208","cooperate 调用只能作为协作根块的局部声明"),
+            SourceValueNeed::BadFunction=>return self.body_fail(e.span(),0,21,""),
+            SourceValueNeed::BadCooperate=>return self.body_fail(e.span(),0,22,""),
             SourceValueNeed::StaticU32=>return self.constant_expression(Scalar::U32,Bits::from(step.bits)),
             SourceValueNeed::Bool=>return self.constant_expression(Scalar::Bool,Bits::from(step.bits)),
             SourceValueNeed::Number=>return self.number_expression(source.text(step.spelling),e.span()),
@@ -6243,10 +6277,10 @@ impl<'a> Builder<'a> {
         let mut cursor=FunctionFromAddressCursor{phase:0};let mut facts=FunctionFromAddressFacts{cpu:u32::from(self.program.target==Target::Cpu),explicit_type:u32::from(matches!(explicit,[GenericArgument::Type(_)])),count:count as u64,function:0,present:0};
         let mut argument=Some(argument);let mut ty=None;let mut value=None;
         loop{let step=unsafe{function_from_address_step(cursor,FunctionFromAddressFacts{..facts})};cursor=step.cursor;match step.need{
-            FunctionFromAddressNeed::BadTarget=>return self.fail(span,"B265","unsafe_function只解释本进程CPU函数地址"),
-            FunctionFromAddressNeed::BadArguments=>return self.fail(span,"B153","unsafe_function<cfn<...>>需要明确签名和一个address实参"),
+            FunctionFromAddressNeed::BadTarget=>return self.body_fail(span,0,23,""),
+            FunctionFromAddressNeed::BadArguments=>return self.body_fail(span,0,24,""),
             FunctionFromAddressNeed::Type=>{let[GenericArgument::Type(signature)]=explicit else{unsafe{std::hint::unreachable_unchecked()}};let actual=unsafe{self.world.call(self.world.ty(signature,self.scope.source(),span,self.scope.module(),self.scope.imports())).await}?;facts.function=u32::from(actual.is_c_function());ty=Some(actual);},
-            FunctionFromAddressNeed::BadSignature=>return self.fail(span,"B263","unsafe_function需要cfn原生C签名"),
+            FunctionFromAddressNeed::BadSignature=>return self.body_fail(span,0,25,""),
             FunctionFromAddressNeed::Argument=>{value=argument.take().unwrap()(self).await?;facts.present=u32::from(value.is_some());},
             FunctionFromAddressNeed::Empty=>return Ok(None),
             FunctionFromAddressNeed::RequireAddress=>self.require_same(&Ty::builtin("address").unwrap(),&value.as_ref().unwrap().ty,argument_span)?,
@@ -6294,29 +6328,29 @@ impl<'a> Builder<'a> {
         let mut subgroup=None;
         loop{let step=unsafe{builtin_call_step(cursor,BuiltinCallFacts{..facts},name.as_ptr(),name.len())};cursor=step.cursor;match step.need{
             BuiltinCallNeed::CFunction=>return unsafe{self.world.call(self.c_function_value(args,span)).await}.map(Some),
-            BuiltinCallNeed::ResultContext=>return self.fail(span,"B269","Ok／Err 需要 result<T,E> 上下文或两个显式类型实参"),
+            BuiltinCallNeed::ResultContext=>return self.body_fail(span,0,26,""),
             BuiltinCallNeed::Transfer=>return unsafe{self.world.call(self.application_transfer(name,args,span)).await},
             BuiltinCallNeed::Println=>return unsafe{self.world.call(self.println(args,span)).await},
             BuiltinCallNeed::TextureSample=>return unsafe{self.world.call(self.texture_sample(args,span)).await},
             BuiltinCallNeed::Append=>return unsafe{self.world.call(self.append(args,span)).await},
-            BuiltinCallNeed::TileCollective=>return self.fail(span,"B205","tile 集合运算只能作为 parallel 根块的局部变量声明"),
-            BuiltinCallNeed::TilePublish=>return self.fail(span,"B203","tile_publish 只能作为 parallel 根块的 let 发布声明"),
-            BuiltinCallNeed::TileInput=>return self.fail(span,"B198","tile_input 只能作为 parallel 开头的 let 输入声明，不能创建普通值或在控制流中构造"),
+            BuiltinCallNeed::TileCollective=>return self.body_fail(span,0,27,""),
+            BuiltinCallNeed::TilePublish=>return self.body_fail(span,0,28,""),
+            BuiltinCallNeed::TileInput=>return self.body_fail(span,0,29,""),
             BuiltinCallNeed::Subgroup=>{subgroup=unsafe{self.world.call(self.subgroup(name,args.len(),span,async |builder,index|unsafe{builder.world.call(builder.expr(&args.at(index))).await},|index|args.at(index).span())).await};facts.present=u32::from(subgroup.is_some());},
             BuiltinCallNeed::SubgroupResult=>return subgroup.take().unwrap(),
             BuiltinCallNeed::RayQueryAny|BuiltinCallNeed::RayQueryClosest=>return unsafe{self.world.call(self.ray_query_call(args,span,matches!(step.need,BuiltinCallNeed::RayQueryAny))).await},
             BuiltinCallNeed::UnsafeRead=>return unsafe{self.world.call(self.unsafe_read_call(args,span)).await},
             BuiltinCallNeed::Ordinal=>return self.ordinal_call(args,span),
-            BuiltinCallNeed::IndexScope=>return self.fail(span,"B155","index() 只能在当前 program 的 parallel 域中使用"),
+            BuiltinCallNeed::IndexScope=>return self.body_fail(span,0,30,""),
             BuiltinCallNeed::Index=>return Ok(Some(Value{
                 proof:self.path_proof(&Ty::scalar(Scalar::U32),self.data_index_proof(self.domain)
                     .with_domains(Domains::from([IndexDomain::Data(self.domain)])).with_identity(ValueIdentity::Register(self.global_index))),
                 literal:false,ty:Ty::scalar(Scalar::U32),regs:vec![self.global_index],uniform:false,constant:None,
             })),
-            BuiltinCallNeed::Unsupported=>return self.fail(span,"B156",format!("{name} 的作用域／能力语义尚未实现，当前编译器明确拒绝")),
-            BuiltinCallNeed::AtomicStore=>return self.fail(span,"B218","atomic_store 是语句，没有可绑定的返回值"),
+            BuiltinCallNeed::Unsupported=>return self.body_fail(span,0,31,name),
+            BuiltinCallNeed::AtomicStore=>return self.body_fail(span,0,32,""),
             BuiltinCallNeed::Atomic=>return unsafe{self.world.call(self.atomic_operation(step.atomic,name,args,span)).await},
-            BuiltinCallNeed::TileBarrier=>return self.fail(span,"B218","tile_barrier 是语句，没有可绑定的返回值"),
+            BuiltinCallNeed::TileBarrier=>return self.body_fail(span,0,33,""),
             BuiltinCallNeed::RecordValues=>return unsafe{self.world.call(self.record_values(record.take().unwrap().unwrap(),args.len(),span,
                 async |builder,index,expected|unsafe{builder.world.call(builder.expr_expected(&args.at(index),expected)).await})).await},
             BuiltinCallNeed::RecordLookup=>facts.present=u32::from(!self.world.resolve(name,self.scope.module(),self.scope.imports(),false).is_missing()),
@@ -6350,21 +6384,21 @@ impl<'a> Builder<'a> {
             BuiltinValueNeed::Geometry=>{let actual=operators::GeometryBuiltin::recognize(name);facts.present=u32::from(actual!=operators::GeometryBuiltin::Unknown);geometry=Some(actual);},
             BuiltinValueNeed::Values=>{arguments=values.take().unwrap()(self).await?;facts.present=u32::from(arguments.is_some());facts.count=arguments.as_ref().map_or(0,|v|v.len()as u64);},
             BuiltinValueNeed::Empty=>return Ok(None),
-            BuiltinValueNeed::Unknown=>return self.fail(span,"B158",format!("未知或未导出的函数或能力 {name}")),
+            BuiltinValueNeed::Unknown=>return self.body_fail(span,0,34,name),
             BuiltinValueNeed::Constructor=>return self.construct_value(ty.take().unwrap(),arguments.take().unwrap(),span).map(Some),
             BuiltinValueNeed::InvokeBitcast=>return self.bitcast_value(name,bitcast.take().unwrap(),arguments.take().unwrap(),span).map(Some),
             BuiltinValueNeed::InvokeMath=>return self.math(name,math.take().unwrap(),arguments.take().unwrap(),span).map(Some),
             BuiltinValueNeed::InvokeMatrix=>return self.matrix_intrinsic(matrix.take().unwrap(),arguments.take().unwrap(),span).map(Some),
             BuiltinValueNeed::InvokeGeometry=>return self.geometry_value(geometry.take().unwrap(),arguments.take().unwrap(),span).map(Some),
-            BuiltinValueNeed::BadFunctionTarget=>return self.fail(span,"B265","function_address只取得本进程CPU函数地址"),
-            BuiltinValueNeed::BadAddressTarget=>return self.fail(span,"B265","CPU本地地址只能在on cpu位置解释或取得位模式"),
-            BuiltinValueNeed::BadFunctionCount=>return self.fail(span,"B153","function_address需要一个cfn实参"),
-            BuiltinValueNeed::BadHandleCount=>return self.fail(span,"B153","unsafe_handle需要一个usize实参"),
-            BuiltinValueNeed::BadAddressCount=>return self.fail(span,"B153",format!("{name}需要一个实参")),
-            BuiltinValueNeed::BadClampCount=>return self.fail(span,"B153","clamp 需要三个参数"),
+            BuiltinValueNeed::BadFunctionTarget=>return self.body_fail(span,0,35,""),
+            BuiltinValueNeed::BadAddressTarget=>return self.body_fail(span,0,36,""),
+            BuiltinValueNeed::BadFunctionCount=>return self.body_fail(span,0,37,""),
+            BuiltinValueNeed::BadHandleCount=>return self.body_fail(span,0,38,""),
+            BuiltinValueNeed::BadAddressCount=>return self.body_fail(span,0,39,name),
+            BuiltinValueNeed::BadClampCount=>return self.body_fail(span,0,40,""),
             BuiltinValueNeed::Pop=>value=arguments.as_mut().unwrap().pop(),
             BuiltinValueNeed::FunctionKind=>facts.function=u32::from(value.as_ref().unwrap().ty.is_c_function()),
-            BuiltinValueNeed::BadFunctionKind=>return self.fail(span,"B263","function_address需要cfn原生C签名值"),
+            BuiltinValueNeed::BadFunctionKind=>return self.body_fail(span,0,41,""),
             BuiltinValueNeed::FunctionToAddress|BuiltinValueNeed::RawToAddress=>{let mut actual=value.take().unwrap();actual.ty=Ty::builtin("address").unwrap();actual.proof=actual.proof.with_external_borrows(&actual.ty);actual.literal=false;value=Some(actual);},
             BuiltinValueNeed::RequireU64=>self.require_same(&Ty::scalar(Scalar::U64),&value.as_ref().unwrap().ty,span)?,
             BuiltinValueNeed::RequireAddress=>self.require_same(&Ty::builtin("address").unwrap(),&value.as_ref().unwrap().ty,span)?,
@@ -6402,7 +6436,7 @@ impl<'a> Builder<'a> {
     }
     fn member_position(&mut self,p:Place,field:&str,span:Span)->Result<Option<Place>> {
         match unsafe {member_position(u32::from(p.ty().view.is_some()))} {
-            MemberPositionNeed::BadView=>self.fail(span,"B185","view 元数据不可修改或按分量访问"),
+            MemberPositionNeed::BadView=>self.body_fail(span,0,42,""),
             MemberPositionNeed::Project=>{let(sub,components)=member_type(p.ty(),field,self.scope.source(),span)?;Ok(Some(p.project(sub,&components)))},
         }
     }
@@ -6419,9 +6453,9 @@ impl<'a> Builder<'a> {
             IndexPositionNeed::Index=>{value=unsafe {self.world.call(self.expr(index)).await}?;facts.present=u32::from(value.is_some());},
             IndexPositionNeed::Type=>self.require_same(&Ty::scalar(Scalar::U32),&value.as_ref().unwrap().ty,index.span())?,
             IndexPositionNeed::Bounds=>{let view=view.as_ref().unwrap();let value=value.as_ref().unwrap();facts.current=u32::from(value.regs[0]==self.global_index);facts.same_domain=u32::from(view.binding==self.domain);facts.same_shape=u32::from(self.program.same_length(view.binding,self.domain));facts.bounded=u32::from(self.index_in(value,IndexDomain::Data(view.binding),self.program.buffers[view.binding].count.unwrap_or(0),None));},
-            IndexPositionNeed::BadBounds=>return self.fail(index.span(),"B137","索引有效性无法静态证明；使用有界游标、同域 index()、有效长度条件或形状约束"),
+            IndexPositionNeed::BadBounds=>return self.body_fail(index.span(),0,43,""),
             IndexPositionNeed::Append=>{let mut entries=self.appends.iter();facts.appending=unsafe {position_append(view.as_ref().unwrap().binding as u64,&mut entries,next_position_append)};},
-            IndexPositionNeed::BadAppend=>return self.fail(index.span(),"B221","append 的共享输出／计数不能在同一阶段借为普通独占元素"),
+            IndexPositionNeed::BadAppend=>return self.body_fail(index.span(),0,44,""),
             IndexPositionNeed::Domain=>{self.element_domains.insert(view.as_ref().unwrap().binding);},
             IndexPositionNeed::Element=>return Ok(Some(self.dataset_element(view.as_ref().unwrap(),value.as_ref().unwrap().regs[0],step.writable!=0))),
             IndexPositionNeed::Empty=>return Ok(None),
@@ -6439,7 +6473,7 @@ impl<'a> Builder<'a> {
             NamePositionNeed::MaterializeOwned=>{let(key,Binding::OwnedValue(owner))=self.env.remove_entry(name).unwrap()else{unsafe {std::hint::unreachable_unchecked()}};let owner=self.owned_value_binding(owner,true);let place=owner.place().unwrap();self.env.insert(key,Binding::OwnedValue(owner));return Ok(place);},
             NamePositionNeed::ArrayType=>{let Some(Binding::Value(value))=self.env.get(name)else{unsafe {std::hint::unreachable_unchecked()}};facts.arrays=u32::from(value.ty.contains_arrays());},
             NamePositionNeed::MaterializeArray=>{let(key,Binding::Value(value))=self.env.remove_entry(name).unwrap()else{unsafe {std::hint::unreachable_unchecked()}};let mut owner=self.materialize_array(value,None);owner.place=owner.place.read_only(LocalRead::Value);let place=owner.place.clone();self.env.insert(key,Binding::Owned(owner));return Ok(place);},
-            NamePositionNeed::Bad=>return self.fail(span,"B134",format!("{name} 不是可赋值的元素或局部变量")),
+            NamePositionNeed::Bad=>return self.body_fail(span,0,45,name),
         }}
     }
     fn advance_iterator(&mut self, slot: usize) -> Result<Value> {
@@ -6455,10 +6489,10 @@ impl<'a> Builder<'a> {
         let source=args.source_view();let mut cursor=SourceValueCursor{phase:0};let mut facts=RayQueryFacts{any:u32::from(any),present:0};
         let mut scene=None;let mut origin=None;let mut minimum=None;let mut direction=None;let mut maximum=None;let mut cull=None;let mut cull_back_faces=None;let mut ty=None;let mut regs:Option<Vec<Reg>>=None;let mut result=None;
         loop{let step=unsafe{ray_query_step(cursor,source.storage(),args.source_slice(),RayQueryFacts{..facts})};cursor=step.cursor;match step.need{
-            RayQueryNeed::BadArguments=>return self.fail(span,"B183","光线查询需要 acceleration、origin、minimum、direction、maximum，以及可选的 bool 或 cull_none／cull_back／cull_front"),
-            RayQueryNeed::MissingName=>return self.fail(span,"B183","光线查询需要命名 acceleration 资源"),
+            RayQueryNeed::BadArguments=>return self.body_fail(span,0,46,""),
+            RayQueryNeed::MissingName=>return self.body_fail(span,0,47,""),
             RayQueryNeed::Binding=>{scene=match self.env.get(source.text(step.name)){Some(Binding::Acceleration(scene))=>Some(*scene),_=>None};facts.present=u32::from(scene.is_some());},
-            RayQueryNeed::BadSource=>return self.fail(span,"B183","光线查询需要 read acceleration 资源"),
+            RayQueryNeed::BadSource=>return self.body_fail(span,0,48,""),
             RayQueryNeed::Origin=>{origin=unsafe{self.world.call(self.expr(&args.at(1))).await}?;facts.present=u32::from(origin.is_some());},
             RayQueryNeed::Minimum=>{minimum=unsafe{self.world.call(self.expr(&args.at(2))).await}?;facts.present=u32::from(minimum.is_some());},
             RayQueryNeed::Direction=>{direction=unsafe{self.world.call(self.expr(&args.at(3))).await}?;facts.present=u32::from(direction.is_some());},
@@ -6484,11 +6518,11 @@ impl<'a> Builder<'a> {
         let storage=args.source_view().storage();let arguments=args.source_slice();let mut cursor=SourceValueCursor {phase:0};
         let mut facts=UnsafeReadFacts {present:0,access:0};let mut data=None;let mut dataset=None;let mut value=None;let mut index=None;
         loop {let step=unsafe {unsafe_read_step(cursor,storage,arguments,UnsafeReadFacts {..facts})};cursor=step.cursor;match step.need {
-            UnsafeReadNeed::BadArguments=>return self.fail(span,"B181","unsafe_read 需要 read 数据集与 u32 索引；调用者负责外部索引有效性"),
+            UnsafeReadNeed::BadArguments=>return self.body_fail(span,0,49,""),
             UnsafeReadNeed::Application=>{data=unsafe {self.world.call(self.application_reference(&args.at(0))).await}?;facts.present=u32::from(data.is_some());},
             UnsafeReadNeed::ApplicationCpu=>self.application_cpu(data.as_ref().unwrap(),span)?,
             UnsafeReadNeed::Dataset=>{dataset=self.dataset_reference(&args.at(0))?;facts.present=u32::from(dataset.is_some());facts.access=dataset.as_ref().map_or(0,|view|view.access as u32);},
-            UnsafeReadNeed::BadAccess=>return self.fail(span,"B181","unsafe_read 需要 read 或本阶段共享只读的 inout 数据集"),
+            UnsafeReadNeed::BadAccess=>return self.body_fail(span,0,50,""),
             UnsafeReadNeed::Value=>{value=unsafe {self.world.call(self.expr(&args.at(0))).await}?;facts.present=u32::from(value.is_some());},
             UnsafeReadNeed::Index=>{index=unsafe {self.world.call(self.expr(&args.at(1))).await}?;facts.present=u32::from(index.is_some());},
             UnsafeReadNeed::IndexType=>self.require_same(&Ty::scalar(Scalar::U32),&index.as_ref().unwrap().ty,args.at(1).span())?,
@@ -6503,7 +6537,7 @@ impl<'a> Builder<'a> {
         let mut cursor=SourceValueCursor {phase:0};let mut facts=UnsafeViewFacts {view:u32::from(view.ty.view.is_some()),present:0};
         let mut read_index=Some(read_index);let mut held=None;let mut evaluated=None;let mut index=None;
         loop {let step=unsafe {unsafe_view_step(cursor,UnsafeViewFacts {..facts})};cursor=step.cursor;match step.need {
-            UnsafeViewNeed::BadView=>return self.fail(span,"B181","unsafe_read 需要 read dataset 或不可变 view"),
+            UnsafeViewNeed::BadView=>return self.body_fail(span,0,51,""),
             UnsafeViewNeed::Hold=>held=Some(self.hold_binding(Binding::Value(view.clone()))),
             UnsafeViewNeed::Index=>evaluated=Some(read_index.take().unwrap()(self).await),
             UnsafeViewNeed::Release=>{self.env.remove(held.as_ref().unwrap());},
@@ -6519,9 +6553,9 @@ impl<'a> Builder<'a> {
         let (domain,index,proof)=loop {
             let step=unsafe {ordinal_step(cursor,source.storage(),args.source_slice(),OrdinalFacts {..facts})};cursor=step.cursor;
             match (step.need,binding) {
-                (OrdinalNeed::BadArguments,_)=>return self.fail(span,"B168","ordinal 需要一个有界游标"),
-                (OrdinalNeed::BadName,_)=>return self.fail(span,"B168","ordinal 需要命名游标"),
-                (OrdinalNeed::BadCursor,_)=>return self.fail(span,"B168","ordinal 只能用于元素游标"),
+                (OrdinalNeed::BadArguments,_)=>return self.body_fail(span,0,52,""),
+                (OrdinalNeed::BadName,_)=>return self.body_fail(span,0,53,""),
+                (OrdinalNeed::BadCursor,_)=>return self.body_fail(span,0,54,""),
                 (OrdinalNeed::Binding,_)=>{
                     binding=self.env.get(source.text(step.name));facts.binding=named_binding_kind(binding);
                     let place=match binding {Some(Binding::Owned(value))=>Some(&value.place),Some(Binding::ViewElement {element,..})=>Some(&element.place),_=>None};
@@ -6586,7 +6620,7 @@ impl<'a> Builder<'a> {
             NameValueNeed::Resolve=>{key=self.world.resolve(name,self.scope.module(),self.scope.imports(),true).unique();facts.present=u32::from(key.is_some());},
             NameValueNeed::FunctionKind=>facts.constant=u32::from(self.world.functions[key.as_ref().unwrap()].function.kind()==FunctionKind::Constant),
             NameValueNeed::ModuleConstant=>return unsafe {self.world.call(self.module_constant(key.take().unwrap())).await},
-            NameValueNeed::Unknown=>return self.fail(span,"B145",format!("未知值 {name}")),
+            NameValueNeed::Unknown=>return self.body_fail(span,0,55,name),
         }}
     }
     fn is_place(&self,e:&Expr)->bool {
@@ -7136,8 +7170,8 @@ mod invocation {
         let syntax=unsafe{type_argument(explicit.as_ref().unwrap_unchecked().arguments.first().unwrap_unchecked())};
         ty=Some(unsafe{world.call(builder.expected_storage(syntax,expression.span())).await}?);
        }
-       SpecializedNeed::InvalidLayout=>return builder.fail(expression.span(),"B153",format!("{name}<T>()需要一个明确类型且不接收值实参")),
-       SpecializedNeed::Unknown=>return Err(Diagnostic{source:builder.scope.source().clone(),span:expression.span(),code:"B158",message:format!("未知或未导出的泛型函数 {name}")}),
+       SpecializedNeed::InvalidLayout=>return builder.body_fail(expression.span(),1,0,name),
+       SpecializedNeed::Unknown=>return builder.body_fail(expression.span(),1,1,name),
        SpecializedNeed::Value=>return builder.value_result(value.take(),expression.span()).map(Some),
        SpecializedNeed::Empty=>return Ok(None),
        SpecializedNeed::RecordName|SpecializedNeed::FunctionName|SpecializedNeed::LayoutSize|SpecializedNeed::LayoutAlign|SpecializedNeed::Flow=>unsafe{std::hint::unreachable_unchecked()},
@@ -7184,8 +7218,7 @@ mod invocation {
         return unsafe{world.call(builder.value_variant_constructor(expected.unwrap_unchecked().clone(),
          usize::from(!matches!(need,ExpectedNeed::ResultOk)),&args,expression.span())).await};
        }
-       ExpectedNeed::MissingResult=>return builder.fail(expression.span(),"B269",
-        "Ok／Err 需要已声明的 result<T,E> 上下文，或显式给出两个类型实参"),
+       ExpectedNeed::MissingResult=>return builder.body_fail(expression.span(),1,2,""),
        ExpectedNeed::Specialized=>{
         // This same B cursor already owns the completed binding and absent
         // constructor decision. Enter the original value SourceSite exactly once.
@@ -7274,7 +7307,7 @@ mod invocation {
         let ty=unsafe{world.call(builder.expected_storage(syntax,expression.span())).await}?;
         facts.kind=u32::from(ty.task_result().is_some());facts.present=u32::from(ty.owns_resources());record_ty=Some(ty);
        }
-       ReturnedNeed::TaskType=>return builder.fail(expression.span(),"B224","任务只能从start_task取得"),
+       ReturnedNeed::TaskType=>return builder.body_fail(expression.span(),1,3,""),
        ReturnedNeed::RecordValue=>return unsafe{world.call(builder.record_values(record_ty.take().unwrap_unchecked(),args.len(),expression.span(),
         async |builder,index,expected|unsafe{builder.world.call(builder.expr_expected(&args.at(index),expected)).await})).await}.map(|value|value.map(Returned::value)),
        ReturnedNeed::Indirect=>{
@@ -7328,7 +7361,7 @@ mod invocation {
         let Some((instance, arguments)) = bound else { return Ok(None); };
         return unsafe { world.call(builder.invoke_returned(instance, arguments, expression.span(), None, Some(&args))).await };
        }
-       ReturnedNeed::Ambiguous=>return builder.fail(expression.span(),"B158",format!("函数名称 {name} 有多个可见声明，须使用模块限定名")),
+       ReturnedNeed::Ambiguous=>return builder.body_fail(expression.span(),1,4,name),
        ReturnedNeed::Specialized=>{
         let actual=result_ty.take().or(record_ty.take());
         let mut value=unsafe{world.call(builder.at_source(expression.span(),SourceSyntax::Expression,async |builder|{
@@ -7340,8 +7373,7 @@ mod invocation {
        }
        ReturnedNeed::ExpectedResult=>return unsafe{world.call(builder.value_variant_constructor(expected.unwrap_unchecked().clone(),
         usize::from(matches!(call.syntax.name_class,CallName::Err)),&args,expression.span())).await}.map(|value|value.map(Returned::value)),
-       ReturnedNeed::MissingResult=>return builder.fail(expression.span(),"B269",
-        "Ok／Err 需要已声明的 result<T,E> 上下文，或显式给出两个类型实参"),
+       ReturnedNeed::MissingResult=>return builder.body_fail(expression.span(),1,2,""),
        ReturnedNeed::Resize=>return unsafe{world.call(builder.resize_application_dataset(&args,expression.span())).await}.map(|value|value.map(Returned::Dataset)),
        ReturnedNeed::TakeLast=>return unsafe{world.call(builder.take_last_application_dataset(&args,expression.span())).await}.map(|value|value.map(Returned::Dataset)),
        ReturnedNeed::Own=>return unsafe{world.call(builder.make_user_owned(&args,expression.span())).await},
@@ -7402,13 +7434,8 @@ mod invocation {
             let syntax = start.syntax;
             let world = self.world;
             match start.need {
-                TargetStartNeed::InvalidEntry => return self.fail(
-                    span, "B266",
-                    "target 调用由 CPU 主流程发起，元素实例与协作成员不能选择发起位置",
-                ),
-                TargetStartNeed::InvalidSyntax => return self.fail(
-                    span, "B266", "target 包围一次实际函数调用，例如 target(gpu, step(data))",
-                ),
+                TargetStartNeed::InvalidEntry => return self.body_fail(span, 1, 5, ""),
+                TargetStartNeed::InvalidSyntax => return self.body_fail(span, 1, 6, ""),
                 TargetStartNeed::Cpu => return unsafe { world.call(self.evaluate_returned(call, None)).await },
                 TargetStartNeed::Resolve => {}
             }
@@ -7421,16 +7448,8 @@ mod invocation {
                 Some(_) => TargetDeclaration::Ordinary,
             };
             match unsafe { target_declaration(declaration) } {
-                TargetNeed::Unknown => return Err(Diagnostic {
-                    source: self.scope.source().clone(),
-                    span,
-                    code: "B158",
-                    message: format!("未知或未导出的函数 {name}"),
-                }),
-                TargetNeed::InvalidDomain => return self.fail(
-                    span, "B266",
-                    "当前 GPU target 消费整域函数；普通值调用的跨目标返回通道尚未实现",
-                ),
+                TargetNeed::Unknown => return self.body_fail(span, 1, 7, name),
+                TargetNeed::InvalidDomain => return self.body_fail(span, 1, 8, ""),
                 TargetNeed::Call => {}
             }
 
@@ -7617,7 +7636,7 @@ mod invocation {
        application:u32::from(self.application.is_some()),entry:u32::from(self.application_entry()),target:target(self.program.target),callee_target:target(instance.definition.function.target()),kind:kind(instance.definition.function.kind()),kernel:0};
       loop{match unsafe{b_advance_invoke(&mut cursor,facts)}{
        InvokeNeed::External=>return unsafe{self.world.call(self.external_call(&instance,args,span,generated_origin)).await}.map(|v|v.map(Returned::value)),
-       InvokeNeed::InvalidCompiledTarget=>return self.fail(span,"B161","已编译普通CPU模块调用需要CPU执行目标"),
+       InvokeNeed::InvalidCompiledTarget=>return self.body_fail(span,1,9,""),
        InvokeNeed::Native=>return unsafe{self.world.call(self.native_function(instance,args,span,generated_origin,syntax,None)).await},
        InvokeNeed::Kernel => {
         signature = unsafe { self.world.call(super::kernel_signature(self.world, &instance)).await }?;
@@ -7627,9 +7646,9 @@ mod invocation {
         let input = DomainInput::Declaration { instance: &instance, signature: signature.as_ref() };
         return unsafe { self.world.call(self.application_execute(input, args, Target::Cpu, span)).await };
        }
-       InvokeNeed::InvalidDomain=>return self.fail(span,"B159","整域执行需要发起位置，不能由元素实例或协作成员发起"),
-       InvokeNeed::InvalidCooperative=>return self.fail(span,"B208","cooperative 函数需要显式 cooperate 根块调用"),
-       InvokeNeed::InvalidConstant=>return self.fail(span,"B234","const 通过名称读取，不能作为函数调用"),
+       InvokeNeed::InvalidDomain=>return self.body_fail(span,1,10,""),
+       InvokeNeed::InvalidCooperative=>return self.body_fail(span,1,11,""),
+       InvokeNeed::InvalidConstant=>return self.body_fail(span,1,12,""),
        InvokeNeed::Inline=>return unsafe{self.world.call(self.inline_instance(instance,args,span,syntax)).await},
       }}
      }
@@ -7645,10 +7664,10 @@ mod invocation {
                 })
             });
             match need {
-                CooperateNeed::InvalidRoot => return self.fail(span, "B208", "cooperate 需要 parallel 或 cooperative 函数的根块声明，不能位于分支／循环或普通值函数中"),
-                CooperateNeed::Unknown => return Err(Diagnostic { source: self.scope.source().clone(), span, code: "B158", message: format!("未知协作函数 {name}") }),
-                CooperateNeed::InvalidKind => return self.fail(span, "B208", "cooperate 只能调用声明为 cooperative 的函数"),
-                CooperateNeed::CountMismatch => return self.fail(span, "B162", "cooperate 参数数量不匹配"),
+                CooperateNeed::InvalidRoot => return self.body_fail(span, 1, 13, ""),
+                CooperateNeed::Unknown => return self.body_fail(span, 1, 14, name),
+                CooperateNeed::InvalidKind => return self.body_fail(span, 1, 15, ""),
+                CooperateNeed::CountMismatch => return self.body_fail(span, 1, 16, ""),
                 CooperateNeed::Call => {}
             }
             let bound = self.bind_invocation(unsafe { key.unwrap_unchecked() }, args, span, None, explicit.map(|source| (source, span))).await?;
@@ -7664,9 +7683,9 @@ mod invocation {
        facts.recursive=u32::from(self.calls.contains(&instance.name));
        Ok(())
       })?{
-       InlineNeed::InvalidTarget=>return self.fail(span,"B161","函数设备能力与当前程序不相容"),
+       InlineNeed::InvalidTarget=>return self.body_fail(span,1,17,""),
        InlineNeed::Native=>return unsafe{world.call(self.native_function(instance,args,span,None,syntax,None)).await},
-       InlineNeed::InvalidRecursion=>return self.fail(span,"B160","当前设备函数不允许递归调用"),
+       InlineNeed::InvalidRecursion=>return self.body_fail(span,1,18,""),
        InlineNeed::ResultName=>{},
        _=>unsafe{std::hint::unreachable_unchecked()},
       }
@@ -7806,25 +7825,25 @@ mod invocation {
          facts.access=bound.access as u32;facts.dataset=u32::from(bound.ty.dataset);facts.tile=u32::from(bound.ty.tile);facts.acceleration=u32::from(bound.ty.is_acceleration());facts.texture=u32::from(bound.ty.is_texture_resource());facts.counted=u32::from(bound.ty.count.is_some());
          facts.argument=argument_kind(&value);param=Some(bound);argument=Some(value);
         }
-        InlineNeed::InvalidAcceleration=>return self.fail(span,"B183","read acceleration 参数需要加速结构资源"),
+        InlineNeed::InvalidAcceleration=>return self.body_fail(span,1,19,""),
         InlineNeed::Texture=>{
          let Argument::Texture(value)=(unsafe{argument.take().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};
          let param=unsafe{param.as_ref().unwrap_unchecked()};unsafe{world.call(self.texture_parameter(param,&value,(&callee.source,&callee.module,&callee.imports),span)).await}?;
          env.insert(param.name.clone(),Binding::Texture(value));
         }
-        InlineNeed::InvalidTexture=>return self.fail(span,"B239","只读纹理参数需要相同维度的纹理资源"),
+        InlineNeed::InvalidTexture=>return self.body_fail(span,1,20,""),
         InlineNeed::ParameterType=>{
          ty=Some(unsafe{world.call(parameter_type(world,param.as_ref().unwrap_unchecked(),(&callee.source,&callee.module,&callee.imports,callee.function.kind()),self.program.target)).await}?);
         }
-        InlineNeed::InvalidDatasetAccess=>return self.fail(span,"B224","并行实例的dataset借用需要对应的实际来源权限"),
+        InlineNeed::InvalidDatasetAccess=>return self.body_fail(span,1,21,""),
         InlineNeed::DatasetShape=>{
          let param=unsafe{param.as_ref().unwrap_unchecked()};let Argument::Dataset(view)=(unsafe{argument.as_ref().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};
          facts.expected_count=unsafe{world.call(world.shape(&param.ty.count,&callee.source,param.span,&callee.module,&callee.imports)).await}?.into();
          facts.actual_count=self.program.buffers[view.binding].count.into();
         }
-        InlineNeed::InvalidShape=>return self.fail(span,"B167","调用方没有声明函数需要的数据形状"),
-        InlineNeed::InvalidTileAccess=>return self.fail(span,"B214","tile 实参与参数必须具有相同的只读／atomic 访问权限"),
-        InlineNeed::InvalidArgument=>return self.fail(span,"B207","函数参数需要匹配的值、数据集、独占／原子位置或 tile 借用"),
+        InlineNeed::InvalidShape=>return self.body_fail(span,1,22,""),
+        InlineNeed::InvalidTileAccess=>return self.body_fail(span,1,23,""),
+        InlineNeed::InvalidArgument=>return self.body_fail(span,1,24,""),
 
         InlineNeed::Resolve=>{
          parameters.take();param.take();argument.take();ty.take();
@@ -8004,13 +8023,13 @@ mod invocation {
                     facts.expected_count =
                         unsafe { world.call(world.shape(&p.ty.count, &callee.source, p.span, &callee.module, &callee.imports)).await }?.into();
                 }
-                DomainParameterNeed::InvalidTexture => return caller.fail(argument_span, "B239", "纹理资源与只读纹理参数的维度／形状／格式不匹配"),
-                DomainParameterNeed::InvalidAcceleration => return caller.fail(argument_span, "B182", "加速资源的类型或访问权限不匹配"),
-                DomainParameterNeed::InvalidDataset => return caller.fail(argument_span, "B115", "数据集类型不匹配"),
-                DomainParameterNeed::InvalidShape => return caller.fail(argument_span, "B167", "调用方没有声明子程序需要的数据形状"),
-                DomainParameterNeed::InvalidAccess => return caller.fail(argument_span, "B116", "子程序请求了调用方没有的数据访问权限"),
-                DomainParameterNeed::InvalidValue => return caller.fail(argument_span, "B117", "标量参数类型不匹配"),
-                DomainParameterNeed::InvalidAlias => return caller.fail(span, "B118", "同一数据集通过多个参数别名进入可写子程序"),
+                DomainParameterNeed::InvalidTexture => return Err(body_error(caller, argument_span, 1, 25, "")),
+                DomainParameterNeed::InvalidAcceleration => return Err(body_error(caller, argument_span, 1, 26, "")),
+                DomainParameterNeed::InvalidDataset => return Err(body_error(caller, argument_span, 1, 27, "")),
+                DomainParameterNeed::InvalidShape => return Err(body_error(caller, argument_span, 1, 28, "")),
+                DomainParameterNeed::InvalidAccess => return Err(body_error(caller, argument_span, 1, 29, "")),
+                DomainParameterNeed::InvalidValue => return Err(body_error(caller, argument_span, 1, 30, "")),
+                DomainParameterNeed::InvalidAlias => return Err(body_error(caller, span, 1, 31, "")),
                 DomainParameterNeed::Complete => return Ok(child),
             }
         }
@@ -8056,9 +8075,9 @@ mod invocation {
         let mut instance = None;
         loop {
             match unsafe { prepare_domain_call(&mut cursor, facts) } {
-                DomainCallNeed::InvalidDomain => return d.source.fail(span, "B110", "program 顶层只能调用计算程序或声明 parallel 阶段"),
-                DomainCallNeed::InvalidCount => return d.source.fail(span, "B111", "计算程序参数数量不匹配"),
-                DomainCallNeed::InvalidTarget => return d.source.fail(span, "B112", "程序与子程序的设备目标不兼容"),
+                DomainCallNeed::InvalidDomain => return Err(body_error(&d.source, span, 1, 32, "")),
+                DomainCallNeed::InvalidCount => return Err(body_error(&d.source, span, 1, 33, "")),
+                DomainCallNeed::InvalidTarget => return Err(body_error(&d.source, span, 1, 34, "")),
                 DomainCallNeed::Argument => {
                     let arg = args.at(cursor.index as usize);
                     roots.push(unsafe { world.call(stage_root(world, caller, env, program, &arg, path)).await }?);
@@ -8219,12 +8238,10 @@ mod invocation {
                         let target = if callee.function.target() == Target::Gpu { Target::Gpu } else { Target::Cpu };
                         let symbol = crate::module::domain_symbol(&instance.name, target);
                         let bytes = callee.compiled.as_ref().unwrap().get(&symbol)
-                            .ok_or_else(|| Diagnostic { source: d.source.clone(), span, code: "B270", message: format!("缺少已编译整域入口合同 {symbol}") })?;
+                            .ok_or_else(|| body_error(&d.source, span, 1, 35, &symbol))?;
                         let decoded = NativeContract::from_bytes(bytes)
                             .map_err(|error| Diagnostic { source: d.source.clone(), span, code: "B270", message: error.to_string() })?;
-                        contract = Some(decoded.domain.ok_or_else(|| Diagnostic {
-                            source: d.source.clone(), span, code: "B270", message: format!("入口 {symbol} 不是整域合同"),
-                        })?);
+                        contract = Some(decoded.domain.ok_or_else(|| body_error(&d.source, span, 1, 36, &symbol))?);
                         let declared = callee.function.params();
                         control.items = declared.len() as u64;
                         arguments = Vec::with_capacity(declared.len());
@@ -8340,8 +8357,8 @@ mod invocation {
                             child_path.take().unwrap(), functions, scopes)).await
                     }?;
                 }
-                DomainExecutionNeed::InvalidLength => return d.source.fail(span, "B226", "整域调用前未证明same_length数据集长度关系"),
-                DomainExecutionNeed::InvalidPrefix => return d.source.fail(call_span, "B192", "前缀域约束需要独立形状 1 资源中的 u32 计数字段"),
+                DomainExecutionNeed::InvalidLength => return Err(body_error(&d.source, span, 1, 37, "")),
+                DomainExecutionNeed::InvalidPrefix => return Err(body_error(&d.source, call_span, 1, 38, "")),
                 DomainExecutionNeed::Complete => return Ok(()),
                 DomainExecutionNeed::Failed => unsafe { std::hint::unreachable_unchecked() },
             }
@@ -10965,8 +10982,7 @@ mod constant {
                     }
                     facts=u32::from(value.ty.contains_views())|(u32::from(value.constant.is_some())<<1);
                 }
-                ValueNeed::Reject=>return definition.source.fail(expression.span(),"B114",
-                    "阶段派生参数必须可完全编译期求值；运行期或逐元素表达式放在 parallel 中"),
+                ValueNeed::Reject=>return Err(body_error(&definition.source,expression.span(),2,0,"")),
                 ValueNeed::Sources=>{
                     let value=unsafe{value.as_mut().unwrap_unchecked()};
                     value.regs.sort_unstable();
@@ -11027,16 +11043,15 @@ mod constant {
 
     // 编号与形状共享原整数表达式、类型及常量求值所有者。
     pub(crate) async fn variant_discriminant(world:&World,identity:&str,source:&Source,module:&str,imports:&crate::names::Imports,representation:&Ty,expression:&Expr,bindings:&Arc<crate::generics::Bindings>)->Result<u32> {
-        unsafe { world.call(integer_expression(world,DependencyKey::named(&format!("<variant-tag>:{identity}")),source,module,imports,representation,expression,bindings,
-            ("B268","变体编号必须是可完全编译期求值的底层整数"))).await }
+        unsafe { world.call(integer_expression(world,DependencyKey::named(&format!("<variant-tag>:{identity}")),source,module,imports,representation,expression,bindings,1)).await }
     }
-    async fn integer_expression(world:&World,key:DependencyKey<'_>,source:&Source,module:&str,imports:&crate::names::Imports,representation:&Ty,expression:&Expr,bindings:&Arc<crate::generics::Bindings>,diagnostic:(&'static str,&'static str))->Result<u32> {
+    async fn integer_expression(world:&World,key:DependencyKey<'_>,source:&Source,module:&str,imports:&crate::names::Imports,representation:&Ty,expression:&Expr,bindings:&Arc<crate::generics::Bindings>,status:u32)->Result<u32> {
         bindings.check_expression(expression,source)?;
-        unsafe { world.call(integer_value(world,key,source,module,imports,representation,expression.span(),bindings,diagnostic,
+        unsafe { world.call(integer_value(world,key,source,module,imports,representation,expression.span(),bindings,status,
             async |builder| unsafe { world.call(builder.expr(expression)) .await })) .await }
     }
     async fn integer_value(world:&World,key:DependencyKey<'_>,source:&Source,module:&str,imports:&crate::names::Imports,representation:&Ty,
-        span:Span,bindings:&Arc<crate::generics::Bindings>,diagnostic:(&'static str,&'static str),
+        span:Span,bindings:&Arc<crate::generics::Bindings>,status:u32,
         read:impl std::ops::AsyncFnOnce(&mut Builder<'_>)->Result<Option<Value>>)->Result<u32> {
         unsafe { world.call(world.evaluating_constants.evaluate(key, async || {
             let context = constant_context(key.name());
@@ -11047,8 +11062,8 @@ mod constant {
             builder.require_same(representation, &value.ty, span)?;
             let words = value.constant.as_deref().map_or(crate::ir::dataflow::Span::EMPTY, crate::ir::dataflow::Span::slice);
             let result = unsafe { integer_result(words, crate::ir::dataflow::Span::slice(&builder.code), crate::ir::dataflow::HOST) };
-            if result.present != 0 { Ok(result.value) } else { source.fail(span, diagnostic.0, diagnostic.1) }
-        })).await }.unwrap_or_else(|| source.fail(span, "B160", format!("编译期表达式与类型递归依赖 {key}")))
+            if result.present != 0 { Ok(result.value) } else { Err(body_error(source, span, 2, status, "")) }
+        })).await }.unwrap_or_else(|| Err(body_error(source, span, 2, 2, &key.to_string())))
     }
 
     // The runtime/SDK schema is kept as data. This reader borrows its actual nodes;
@@ -11072,17 +11087,13 @@ mod constant {
     #[derive(Clone,Copy)]
     #[repr(C)]
     struct Origin {present:u32,source:*const c_void,generated:*const c_void}
-    #[repr(C)]
-    struct OriginHost {
-        inspect:unsafe extern "C" fn(*const Inst)->Origin,
-        append:unsafe extern "C" fn(*mut c_void,*const Inst),
-    }
     unsafe extern "C" {
         #[link_name="bootstrap.constant_evaluation::constant_result"]
         fn b_constant_result(facts:u32,code:crate::ir::dataflow::Span,ir:crate::ir::dataflow::Host)->u32;
         #[link_name="bootstrap.constant_evaluation::source_operations"]
         fn b_source_operations(code:crate::ir::dataflow::Span,first:usize,used:crate::ir::dataflow::Span,
-            output:*mut c_void,origin:OriginHost,ir:crate::ir::dataflow::Host);
+            output:*mut c_void,inspect:unsafe extern "C" fn(*const Inst)->Origin,
+            append:unsafe extern "C" fn(*mut c_void,*const Inst),ir:crate::ir::dataflow::Host);
     }
     pub(super) fn constant_result(views:bool,constant:bool,code:&[Inst])->bool {
         unsafe{b_constant_result(u32::from(views)|(u32::from(constant)<<1),
@@ -11101,7 +11112,7 @@ mod constant {
         let mut output=Vec::new();
         unsafe{b_source_operations(crate::ir::dataflow::Span::slice(code),first,
             crate::ir::dataflow::Span::slice(used),ptr::from_mut(&mut output).cast(),
-            OriginHost{inspect:inspect_origin,append:append_operation},crate::ir::dataflow::HOST);}
+            inspect_origin,append_operation,crate::ir::dataflow::HOST);}
         output
     }
 
@@ -11127,7 +11138,7 @@ mod constant {
             module_initializer(definition.function.signature_node(), Name::of(&result.name), wrappers)
         };
         if initializer.present == 0 {
-            return definition.source.fail(definition.function.span(), "B234", "const 需要普通值类型，不能持有资源或 void");
+            return Err(body_error(&definition.source, definition.function.span(), 2, 3, ""));
         }
         let expression = definition.function.source_view().node(initializer.value);
         module_expression(world, key, calls, definition, instance, &result, &expression).await
@@ -11146,19 +11157,14 @@ mod constant {
         let expected = unsafe { world.call(world.ty(result_name, &definition.source, span,
             &definition.module, &definition.imports)).await }?;
         if expected.owns_resources() {
-            return definition.source.fail(span, "B224",
-                "拥有结果由普通CPU函数返回；并行元素与通用拥有聚合尚未实现");
+            return Err(body_error(&definition.source, span, 2, 4, ""));
         }
         let returned = unsafe { world.call(builder.evaluate_returned(expression, Some(&expected))).await }?;
-        let mut returned = returned.ok_or_else(|| Diagnostic {
-            source: definition.source.clone(), span: expression.span(), code: "B228",
-            message: "返回需要值或拥有资源".into(),
-        })?;
+        let mut returned = returned.ok_or_else(|| body_error(&definition.source, expression.span(), 2, 5, ""))?;
         unsafe { world.call(builder.check_returned_type(&mut returned, &expected, expression.span())).await }?;
         let value = builder.ordinary_return(Some(returned), span)?.unwrap();
         if !constant_result(value.ty.contains_views(),value.constant.is_some(),&builder.code) {
-            return definition.source.fail(span,"B234",
-                "const 初始化尚不能完全在编译期求值；不允许资源、运行期运算或控制流");
+            return Err(body_error(&definition.source, span, 2, 6, ""));
         }
         let operations=source_operations(&builder.code,0,&[]);
         let origin=(!operations.is_empty()).then(||Arc::new(GeneratedOrigin {
@@ -11202,9 +11208,7 @@ mod constant {
                     value, inputs: used,
                 }));
                 Ok(constant.as_ref())
-            })).await }.unwrap_or_else(|| definition.source.fail(
-                definition.function.span(), "B160", format!("编译期值与类型递归依赖 {key}"),
-            ))?,
+            })).await }.unwrap_or_else(|| Err(body_error(&definition.source, definition.function.span(), 2, 7, key)))?,
         };
         if record_use && let Some(inputs) = &world.build_declarations {
             inputs.borrow_mut().insert(crate::build::Declaration::Constant(key.into()));
@@ -11222,8 +11226,6 @@ mod constant {
      third:*const crate::ast::Expr,ty:*const TypeName,types:*const GenericArgument,type_count:usize,
      args:*const crate::ast::Expr,arg_count:usize,bits:u64,
     }
-    #[repr(C)]
-    struct ExpressionHost {inspect:unsafe extern "C" fn(*const crate::ast::Expr)->ExpressionView}
     impl Name {
      fn of(value:&str)->Self{Self{data:value.as_ptr(),count:value.len()}}
      unsafe fn text<'a>(self)->&'a str{
@@ -11273,7 +11275,7 @@ mod constant {
      fn b_syntax_start()->SyntaxCursor;
      #[link_name="bootstrap.constant_evaluation::syntax_step"]
      fn b_syntax_step(cursor:*mut SyntaxCursor,expression:ExpressionView,present:u32,first_type:*const Ty,
-      host:ExpressionHost,types:ir::properties::NumericHost)->SyntaxNeed;
+      inspect:unsafe extern "C" fn(*const crate::ast::Expr)->ExpressionView,types:ir::properties::NumericHost)->SyntaxNeed;
      #[link_name="bootstrap.constant_evaluation::value_start"]
      fn b_value_start(flags:u32)->ValueCursor;
      #[link_name="bootstrap.constant_evaluation::value_step"]
@@ -11296,7 +11298,7 @@ mod constant {
       loop {
        let first_type=first.as_ref().map_or(ptr::null(),|value| &raw const value.ty);
        match unsafe{b_syntax_step(&mut cursor,view,facts,first_type,
-        ExpressionHost{inspect:inspect_expression},ir::properties::NUMERIC_HOST)} {
+        inspect_expression,ir::properties::NUMERIC_HOST)} {
         SyntaxNeed::Number=>return self.number_expression(unsafe{view.text.text()},span),
         SyntaxNeed::StaticU32=>return self.constant_expression(Scalar::U32,view.bits),
         SyntaxNeed::Bool=>return self.constant_expression(Scalar::Bool,view.bits),
@@ -11310,7 +11312,7 @@ mod constant {
          facts=u32::from(second.is_some());
         }
         SyntaxNeed::Member=>return self.member_value(unsafe{first.take().unwrap_unchecked()},unsafe{view.text.text()},span).map(Some),
-        SyntaxNeed::InvalidIndex=>return self.fail(span,"B136","此类型不能按固定值下标读取"),
+        SyntaxNeed::InvalidIndex=>return self.body_fail(span,2,8,""),
         SyntaxNeed::Index=>{
          let value=unsafe{first.take().unwrap_unchecked()};let index=unsafe{&*view.second};
          return unsafe{self.world.call(self.array_value_at(value,index.span,async |builder|
@@ -11349,9 +11351,9 @@ mod constant {
          let explicit=(view.kind==ExpressionKind::Specialize).then(||unsafe{std::slice::from_raw_parts(view.types,view.type_count)});
          return unsafe{self.world.call(self.reference_call(view.text.text(),explicit,args,expected,span)).await};
         }
-        SyntaxNeed::FunctionRef=>return self.fail(span,"B236","静态函数引用只能作为集合算法参数或 bind 的首参数，不能作为普通值"),
-        SyntaxNeed::Cooperate=>return self.fail(span,"B208","cooperate 调用只能作为协作根块的局部声明"),
-        SyntaxNeed::Target=>return self.fail(span,"B266","target 调用由 CPU 主流程发起，元素实例与协作成员不能选择发起位置"),
+        SyntaxNeed::FunctionRef=>return self.body_fail(span,0,21,""),
+        SyntaxNeed::Cooperate=>return self.body_fail(span,0,22,""),
+        SyntaxNeed::Target=>return self.body_fail(span,1,5,""),
         SyntaxNeed::Invoke=>{
          let callee=unsafe{&*view.first};let args=unsafe{std::slice::from_raw_parts(view.args,view.arg_count)};
          let result=unsafe{self.world.call(self.function_value_arguments(callee.span,span,
@@ -11444,7 +11446,7 @@ mod constant {
           async |builder|unsafe{builder.world.call(builder.reference_expr(index,None)).await})).await};
         }
         PlaceNeed::Empty=>return Ok(None),
-        PlaceNeed::Invalid=>return self.fail(span,"B138","表达式不是可赋值位置"),
+        PlaceNeed::Invalid=>return self.body_fail(span,0,5,""),
        }
       }
      }
@@ -11473,7 +11475,7 @@ mod constant {
         }
         ArgumentNeed::MutableReturned=>return unsafe{self.world.call(self.mutable_returned_argument(
          value.take().map(returns::Returned::value),access,expression.span)).await},
-        ArgumentNeed::AtomicError=>return self.fail(expression.span,"B138","表达式不是可赋值位置"),
+        ArgumentNeed::AtomicError=>return self.body_fail(expression.span,0,5,""),
         ArgumentNeed::Resource=>return Ok(value.take().map(returns::Returned::value).map(cooperative::Argument::resource)),
         ArgumentNeed::Empty=>return Ok(None),
        }
@@ -11511,19 +11513,15 @@ mod constant {
             -> crate::syntax::wire::Optional<u32>;
     }
 
-    const SHAPE_EXPRESSION_ERROR: (&str, &str) = (
-        "B234", "形状或const实参必须完全在编译期求值，不能包含运行期运算或副作用",
-    );
-
     async fn shape_constant(world: &World, name: &str, source: &Source, span: Span, module: &str,
         imports: &crate::names::Imports) -> Result<u32> {
         let key = world.resolve(name, module, imports, true).unique();
         let Some(key) = key.filter(|key| world.functions[key].function.kind() == FunctionKind::Constant) else {
-            return source.fail(span, "B015", format!("未知或不明确的编译期 const {name}"));
+            return Err(body_error(source, span, 2, 9, name));
         };
         let constant = unsafe { world.call(evaluate(world, &key, &[])).await }?;
         if constant.value.0 != Ty::scalar(Scalar::U32) {
-            return source.fail(span, "B015", "形状或 const 实参必须为 u32 标量");
+            return Err(body_error(source, span, 2, 10, ""));
         }
         Ok(constant.value.1[0] as u32)
     }
@@ -11540,7 +11538,7 @@ mod constant {
                 let expression = shape.child(request.expression);
                 let dependency = ShapeDependency::new(source, &expression, bindings);
                 unsafe { world.call(integer_expression(world, DependencyKey::shape(module, &dependency), source,
-                    module, imports, &Ty::scalar(Scalar::U32), &expression, bindings, SHAPE_EXPRESSION_ERROR)).await }
+                    module, imports, &Ty::scalar(Scalar::U32), &expression, bindings, 11)).await }
             }
         }
     }
@@ -11558,7 +11556,7 @@ mod constant {
                 let key = format!("<shape>:{}:{module}:{}", source.path.display(), crate::ast::expression_name(expression));
                 let bindings = Arc::new(crate::generics::Bindings::default());
                 unsafe { world.call(integer_value(world, DependencyKey::named(&key), source, module, imports,
-                    &Ty::scalar(Scalar::U32), expression.span, &bindings, SHAPE_EXPRESSION_ERROR,
+                    &Ty::scalar(Scalar::U32), expression.span, &bindings, 11,
                     async |builder| unsafe { builder.world.call(builder.reference_expr(expression, None)).await })).await }.map(Some)
             }
         }
@@ -11570,14 +11568,6 @@ mod constant {
     struct CallFacts {present:u32,owns:u32}
     #[repr(C, u32)]
     enum CallResolution { Missing, Unique(crate::syntax::wire::SignatureNode), Ambiguous }
-
-    #[repr(C)]
-    struct CallHost {
-     context:*mut c_void,
-     type_argument:unsafe extern "C" fn(*const GenericArgument,usize)->u32,
-     declared_type:unsafe extern "C" fn(*const c_void,Name)->u32,
-     function:unsafe extern "C" fn(*mut c_void,Name)->CallResolution,
-    }
 
     struct ReferenceLookup<'a> {
      world:&'a World,
@@ -11614,9 +11604,13 @@ mod constant {
      #[link_name="bootstrap.constant_evaluation::call_start"]
      fn b_call_start()->CallCursor;
      #[link_name="bootstrap.constant_evaluation::call_step"]
-     fn b_call_step(cursor:*mut CallCursor,input:CallInput,facts:CallFacts,host:CallHost)->CallNeed;
+     fn b_call_step(cursor:*mut CallCursor,input:CallInput,facts:CallFacts,context:*mut c_void,
+      type_argument:unsafe extern "C" fn(*const GenericArgument,usize)->u32,
+      declared_type:unsafe extern "C" fn(*const c_void,Name)->u32,
+      function:unsafe extern "C" fn(*mut c_void,Name)->CallResolution)->CallNeed;
      #[link_name="bootstrap.constant_evaluation::c_reference"]
-     fn b_c_reference(args:crate::ir::dataflow::Span,host:ExpressionHost)->CReferenceNeed;
+     fn b_c_reference(args:crate::ir::dataflow::Span,
+      inspect:unsafe extern "C" fn(*const crate::ast::Expr)->ExpressionView)->CReferenceNeed;
     }
     unsafe extern "C" fn generic_type_argument(arguments:*const GenericArgument,index:usize)->u32{
      u32::from(matches!(unsafe{&*arguments.add(index)},GenericArgument::Type(_)))
@@ -11638,9 +11632,9 @@ mod constant {
       loop{
        let need={
         let mut lookup=ReferenceLookup{world:self.world,scope:&self.scope,resolved:&mut resolved};
-        let host=CallHost{context:ptr::from_mut(&mut lookup).cast(),type_argument:generic_type_argument,
-         declared_type:ReferenceLookup::declared_type,function:ReferenceLookup::function};
-        unsafe{b_call_step(&mut cursor,CallInput{..input},CallFacts{..facts},host)}
+        unsafe{b_call_step(&mut cursor,CallInput{..input},CallFacts{..facts},
+         ptr::from_mut(&mut lookup).cast(),generic_type_argument,
+         ReferenceLookup::declared_type,ReferenceLookup::function)}
        };
        match need{
         CallNeed::VariantLookup=>{
@@ -11652,14 +11646,14 @@ mod constant {
         CallNeed::CheckOwns=>{facts.owns=u32::from(unsafe{ty.take().unwrap_unchecked()}.owns_resources());}
         CallNeed::Variant=>return unsafe{self.world.call(self.variant_values(ty.take().unwrap_unchecked(),variant,args.len(),span,
          async |builder,payload|unsafe{builder.world.call(builder.reference_expr(&args[0],Some(payload))).await})).await},
-        CallNeed::ResourceError=>return self.fail(span,"B224","拥有资源的记录由普通CPU应用函数组织"),
+        CallNeed::ResourceError=>return self.body_fail(span,2,12,""),
         CallNeed::ResultType=>{
          let mut name=TypeName::named("result");name.arguments=unsafe{explicit.unwrap_unchecked()}.to_vec();
          ty=Some(unsafe{self.world.call(self.expected_storage(&name,span)).await}?);variant=cursor.variant;
         }
         CallNeed::ExpectedResult=>{ty=Some(unsafe{expected.unwrap_unchecked()}.clone());variant=cursor.variant;}
-        CallNeed::InvalidResultTypes=>return self.fail(span,"B269","Ok／Err需要两个明确类型实参"),
-        CallNeed::MissingResultContext=>return self.fail(span,"B269","Ok／Err需要已声明的result上下文或两个明确类型实参"),
+        CallNeed::InvalidResultTypes=>return self.body_fail(span,2,13,""),
+        CallNeed::MissingResultContext=>return self.body_fail(span,2,14,""),
         CallNeed::FunctionFrom=>{
          let types=unsafe{explicit.unwrap_unchecked()};
          return unsafe{self.world.call(self.function_from_address(types,args.len(),span,args.first().map(|arg|arg.span).unwrap_or(span),
@@ -11673,7 +11667,7 @@ mod constant {
         }
         CallNeed::ReadPosition=>return unsafe{self.world.call(self.read_place(place.as_ref().unwrap_unchecked(),span,None)).await}.map(Some),
         CallNeed::Empty=>return Ok(None),
-        CallNeed::InvalidConst=>return self.fail(span,"B234","形状或const实参必须完全在编译期求值，不能包含运行期运算或副作用"),
+        CallNeed::InvalidConst=>return self.body_fail(span,2,11,""),
         CallNeed::ExplicitType=>{
          let mut name=TypeName::named(name);name.arguments=unsafe{explicit.unwrap_unchecked()}.to_vec();
          ty=Some(unsafe{self.world.call(self.world.ty(&name,self.scope.source(),span,self.scope.module(),self.scope.imports())).await}?);
@@ -11695,21 +11689,21 @@ mod constant {
           arguments.take().unwrap_unchecked(),span,None,None)).await}?;
          return self.ordinary_return(returned,span);
         }
-        CallNeed::Ambiguous=>return self.fail(span,"B158",format!("函数名称{name}有多个可见声明，须使用模块限定名")),
-        CallNeed::InvalidArgumentCount=>return self.fail(span,"B111","函数实参数量与声明不匹配"),
+        CallNeed::Ambiguous=>return self.body_fail(span,2,15,name),
+        CallNeed::InvalidArgumentCount=>return self.body_fail(span,2,16,""),
         CallNeed::LayoutType=>{
          let name=unsafe{generic_type(explicit.unwrap_unchecked().first().unwrap_unchecked())};
          ty=Some(unsafe{self.world.call(self.expected_storage(name,span)).await}?);
         }
         CallNeed::LayoutSize=>return self.constant_expression(Scalar::U64,Bits::from(unsafe{ty.as_ref().unwrap_unchecked()}.size)),
         CallNeed::LayoutAlign=>return self.constant_expression(Scalar::U64,Bits::from(unsafe{ty.as_ref().unwrap_unchecked()}.align)),
-        CallNeed::InvalidLayoutArguments=>return self.fail(span,"B153",format!("{name}<T>()需要一个明确类型且不接收值实参")),
-        CallNeed::UnknownGeneric=>return self.fail(span,"B158",format!("未知或未导出的泛型函数{name}")),
+        CallNeed::InvalidLayoutArguments=>return self.body_fail(span,1,0,name),
+        CallNeed::UnknownGeneric=>return self.body_fail(span,2,17,name),
         CallNeed::CFunction=>return unsafe{self.world.call(self.c_function_from(span,async |builder|{
-         let need=unsafe{b_c_reference(crate::ir::dataflow::Span::slice(args),ExpressionHost{inspect:inspect_expression})};
+         let need=unsafe{b_c_reference(crate::ir::dataflow::Span::slice(args),inspect_expression)};
          match need{
-          CReferenceNeed::Count=>builder.fail(span,"B153","c_function需要一个明确的C ABI函数引用"),
-          CReferenceNeed::Invalid=>builder.fail(args[0].span,"B153","c_function需要C ABI函数名及具体类型／const实参"),
+          CReferenceNeed::Count=>builder.body_fail(span,2,18,""),
+          CReferenceNeed::Invalid=>builder.body_fail(args[0].span,2,19,""),
           need @ (CReferenceNeed::Name|CReferenceNeed::FunctionRef)=>{
            let view=expression_view(&args[0]);
            let types=matches!(need,CReferenceNeed::FunctionRef).then(||unsafe{std::slice::from_raw_parts(view.types,view.type_count)});
@@ -11732,12 +11726,12 @@ mod constant {
         }
         CallNeed::UnsafeRead=>return unsafe{self.world.call(self.unsafe_read_view(view.take().unwrap_unchecked(),span,args[1].span,
          async |builder|unsafe{builder.world.call(builder.reference_expr(&args[1],None)).await})).await},
-        CallNeed::InvalidReadArguments=>return self.fail(span,"B181","unsafe_read 需要 read 数据集与 u32 索引；调用者负责外部索引有效性"),
+        CallNeed::InvalidReadArguments=>return self.body_fail(span,0,49,""),
         CallNeed::FinalType=>{ty=Some(unsafe{self.world.call(self.world.ty(&TypeName::named(name),self.scope.source(),span,self.scope.module(),self.scope.imports())).await}?);}
         CallNeed::Construct=>return unsafe{self.world.call(self.record_values(ty.take().unwrap_unchecked(),args.len(),span,
          async |builder,index,expected|unsafe{builder.world.call(builder.reference_expr(&args[index],expected)).await})).await},
-        CallNeed::IndexContext=>return self.fail(span,"B155","index() 只能在当前 program 的 parallel 域中使用"),
-        CallNeed::OrdinalContext=>return self.fail(span,"B168","ordinal只能用于元素游标"),
+        CallNeed::IndexContext=>return self.body_fail(span,0,30,""),
+        CallNeed::OrdinalContext=>return self.body_fail(span,2,20,""),
         CallNeed::Builtin=>return unsafe{self.world.call(self.builtin_values(name,span,
          async |builder|unsafe{builder.world.call(builder.reference_arguments(args)).await})).await},
        }
@@ -11759,7 +11753,7 @@ mod array {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.operator_types::project_component_selection"]
+        #[link_name = "bootstrap.operator_types_dataset::project_component_selection"]
         fn project_component_selection(components: PlaceComponents, context: *mut c_void,
             emit: unsafe extern "C" fn(*mut c_void, usize));
     }
@@ -12045,14 +12039,6 @@ mod array {
     #[repr(C)]
     struct FixedIndexValue { present: u32, value: u32 }
 
-    #[repr(C)]
-    struct FixedIndexHost {
-        context: *mut c_void,
-        in_bounds: unsafe extern "C" fn(*const c_void) -> u32,
-        observe: unsafe extern "C" fn(*mut c_void),
-        constant: unsafe extern "C" fn(*const c_void) -> FixedIndexValue,
-    }
-
     struct FixedIndexCheck<'a, 'w> {
         builder: &'a mut Builder<'w>,
         index: &'a Value,
@@ -12060,11 +12046,14 @@ mod array {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.operator_types::fixed_index_holds_base"]
+        #[link_name = "bootstrap.operator_types_dataset::fixed_index_holds_base"]
         fn fixed_index_holds_base(value_borrows: u32, application_element: u32) -> u32;
 
-        #[link_name = "bootstrap.operator_types::plan_fixed_index"]
-        fn plan_fixed_index(shape: FixedIndexShape, host: FixedIndexHost) -> FixedProjection;
+        #[link_name = "bootstrap.operator_types_dataset::plan_fixed_index"]
+        fn plan_fixed_index(shape: FixedIndexShape, context: *mut c_void,
+            in_bounds: unsafe extern "C" fn(*const c_void) -> u32,
+            observe: unsafe extern "C" fn(*mut c_void),
+            constant: unsafe extern "C" fn(*const c_void) -> FixedIndexValue) -> FixedProjection;
     }
 
     unsafe extern "C" fn fixed_index_bounds(context: *const c_void) -> u32 {
@@ -12095,18 +12084,13 @@ mod array {
         component_count: usize,
     }
 
-    #[repr(C)]
-    struct FixedArrayEmitter {
-        context: *mut c_void,
-        scale_index: unsafe extern "C" fn(*mut c_void, u32) -> Reg,
-        add_offset: unsafe extern "C" fn(*mut c_void, Reg, Reg) -> Reg,
-        component_offset: unsafe extern "C" fn(*mut c_void, usize) -> u32,
-        append_word: unsafe extern "C" fn(*mut c_void, u32),
-    }
-
     unsafe extern "C" {
-        #[link_name = "bootstrap.operator_types::fixed_array_address"]
-        fn fixed_array_address(layout: FixedArrayAddress, emitter: FixedArrayEmitter) -> Reg;
+        #[link_name = "bootstrap.operator_types_dataset::fixed_array_address"]
+        fn fixed_array_address(layout: FixedArrayAddress, context: *mut c_void,
+            scale_index: unsafe extern "C" fn(*mut c_void, u32) -> Reg,
+            add_offset: unsafe extern "C" fn(*mut c_void, Reg, Reg) -> Reg,
+            component_offset: unsafe extern "C" fn(*mut c_void, usize) -> u32,
+            append_word: unsafe extern "C" fn(*mut c_void, u32)) -> Reg;
     }
 
     struct FixedArrayEmission<'a, 'w> {
@@ -12141,11 +12125,11 @@ mod array {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.operator_types::local_vector_words"]
+        #[link_name = "bootstrap.operator_types_dataset::local_vector_words"]
         fn local_vector_words(slots: *mut usize, count: usize, start: usize, words: *mut u32,
             context: *const c_void, component_word: unsafe extern "C" fn(*const c_void, usize) -> u32);
 
-        #[link_name = "bootstrap.operator_types::join_vector_offset"]
+        #[link_name = "bootstrap.operator_types_dataset::join_vector_offset"]
         fn join_vector_offset(nested: u32, parent: Reg, relative: Reg, context: *mut c_void,
             add: unsafe extern "C" fn(*mut c_void, Reg, Reg) -> Reg) -> Reg;
     }
@@ -12179,7 +12163,7 @@ mod array {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.operator_types::select_indexed_components"]
+        #[link_name = "bootstrap.operator_types_dataset::select_indexed_components"]
         fn select_indexed_components(index: Reg, count: usize, paired: u32, emitter: ComponentEmitter) -> SelectedComponents;
     }
 
@@ -12326,19 +12310,13 @@ mod array {
     #[repr(C)]
     struct IndexedReference { registers: [Reg; 2], zero: Reg }
 
-    #[repr(C)]
-    struct IndexedReferenceEmitter {
-        components: ComponentEmitter,
-        constant_word: unsafe extern "C" fn(*mut c_void, u32) -> Reg,
-        add: unsafe extern "C" fn(*mut c_void, Reg, Reg) -> Reg,
-    }
-
     unsafe extern "C" {
-        #[link_name = "bootstrap.operator_types::select_indexed_reference"]
-        fn select_indexed_reference(index: Reg, byte: u32, count: usize,
-            emitter: IndexedReferenceEmitter) -> IndexedReference;
+        #[link_name = "bootstrap.operator_types_dataset::select_indexed_reference"]
+        fn select_indexed_reference(index: Reg, byte: u32, count: usize, components: ComponentEmitter,
+            constant_word: unsafe extern "C" fn(*mut c_void, u32) -> Reg,
+            add: unsafe extern "C" fn(*mut c_void, Reg, Reg) -> Reg) -> IndexedReference;
 
-        #[link_name = "bootstrap.operator_types::indexed_local_byte"]
+        #[link_name = "bootstrap.operator_types_dataset::indexed_local_byte"]
         fn local_byte(first_slot: usize, storage_start: usize, byte: u32,
             layout: *const c_void, component_word: unsafe extern "C" fn(*const c_void, usize) -> u32) -> u32;
     }
@@ -12491,17 +12469,12 @@ mod array {
             };
             self.require_same(&Ty::scalar(Scalar::U32), &index.ty, span)?;
             let mut state = FixedIndexCheck { builder: self, index, count };
-            let host = FixedIndexHost {
-                context: std::ptr::from_mut(&mut state).cast(),
-                in_bounds: fixed_index_bounds, observe: fixed_index_observe, constant: fixed_index_constant,
+            let projection = unsafe {
+                plan_fixed_index(shape, std::ptr::from_mut(&mut state).cast(),
+                    fixed_index_bounds, fixed_index_observe, fixed_index_constant)
             };
-            let diagnostic = if place {
-                "固定值下标有效性无法静态证明；使用常量下标、有界循环或实际长度条件"
-            } else {
-                "固定值下标有效性无法静态证明"
-            };
-            let projection = unsafe { plan_fixed_index(shape, host) };
-            if projection.valid != 0 { Ok((element, count, projection)) } else { self.fail(span, "B137", diagnostic) }
+            if projection.valid != 0 { Ok((element, count, projection)) }
+            else { self.body_fail(span, 0, if place { 56 } else { 57 }, "") }
         }
 
         pub(super) fn array_index(&mut self, place: Place, index: Value, span: Span) -> Result<Place> {
@@ -12549,14 +12522,10 @@ mod array {
                 builder: self, index, components: &element.components,
                 words: Vec::with_capacity(component_count),
             };
-            let emitter = FixedArrayEmitter {
-                context: std::ptr::from_mut(&mut state).cast(),
-                scale_index: array_scale_index,
-                add_offset: array_add_offset,
-                component_offset: array_component_offset,
-                append_word: array_append_word,
+            let offset = unsafe {
+                fixed_array_address(layout, std::ptr::from_mut(&mut state).cast(),
+                    array_scale_index, array_add_offset, array_component_offset, array_append_word)
             };
-            let offset = unsafe { fixed_array_address(layout, emitter) };
             let words = state.words;
             Place::Indexed {
                 ty: element,
@@ -12628,9 +12597,11 @@ mod array {
                     ReferenceAddress::Components(addresses) => {
                         let mut state = ComponentSelection { builder: self,
                             choices: ComponentChoices::Addresses(words, addresses), scalar: Scalar::U32 };
-                        let emitter = IndexedReferenceEmitter { components: state.emitter(),
-                            constant_word: indexed_reference_constant, add: indexed_reference_add };
-                        let selected = unsafe { select_indexed_reference(offset, word, words.len(), emitter) };
+                        let components = state.emitter();
+                        let selected = unsafe {
+                            select_indexed_reference(offset, word, words.len(), components,
+                                indexed_reference_constant, indexed_reference_add)
+                        };
                         return Ok((IndexedSource::View { address: selected.registers,
                             index: selected.zero, stride: ElementStride::Constant(0) }, selected.zero, 0));
                     }

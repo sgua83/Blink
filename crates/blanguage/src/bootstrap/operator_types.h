@@ -4,7 +4,6 @@ import codec.ir_dataflow;
 import bootstrap.c_function;
 import bootstrap.scalar_fold;
 import bootstrap.operator_types_core;
-import bootstrap.operator_types_dataset;
 import bootstrap.operator_types_matrix;
 import bootstrap.operator_types_builtins;
 import bootstrap.operator_types_values;
@@ -15,29 +14,6 @@ extern "C" Plan unary(address bytes,u64 length,Operand value) on cpu;
 extern "C" GeometryBuiltin source_geometry(address bytes,usize length) on cpu;
 extern "C" GeometryOutcome geometry_value(GeometryBuiltin builtin,address args,usize count,u32 same,
     address context,cfn<void,address,GeometryStep> step) on cpu requires nonzero(step);
-extern "C" u32 fixed_index_holds_base(u32 value_borrows,u32 application_element) on cpu;
-extern "C" FixedProjection plan_fixed_index(FixedIndexShape shape, FixedIndexHost host) on cpu
-    requires nonzero(host.in_bounds) requires nonzero(host.observe) requires nonzero(host.constant);
-extern "C" usize fixed_array_address(FixedArrayAddress layout, FixedArrayEmitter emitter) on cpu
-    requires nonzero(layout.alignment) requires nonzero(emitter.scale_index) requires nonzero(emitter.add_offset)
-    requires nonzero(emitter.component_offset) requires nonzero(emitter.append_word);
-extern "C" void local_vector_words(address slots, usize count, usize start, address words,
-    address context, cfn<u32,address,usize> ensures memory(read) component_word) on cpu
-    requires nonzero(component_word);
-extern "C" usize join_vector_offset(u32 nested, usize parent, usize relative,
-    address context,cfn<usize,address,usize,usize> add) on cpu requires nonzero(add);
-extern "C" SelectedComponents select_indexed_components(usize index, usize count, u32 paired, ComponentEmitter emitter) on cpu
-    requires nonzero(emitter.choice) requires nonzero(emitter.equal) requires nonzero(emitter.select);
-extern "C" IndexedReference select_indexed_reference(usize index, u32 byte, usize count,
-    IndexedReferenceEmitter emitter) on cpu
-    requires nonzero(emitter.constant_word) requires nonzero(emitter.add)
-    requires nonzero(emitter.components.choice) requires nonzero(emitter.components.equal)
-    requires nonzero(emitter.components.select);
-extern "C" u32 indexed_local_byte(usize first_slot, usize storage_start, u32 byte, address layout,
-    cfn<u32,address,usize> ensures memory(read) component_word) on cpu
-    requires nonzero(component_word);
-extern "C" void project_component_selection(PlaceComponents components,address context,cfn<void,address,usize> emit) on cpu
-    requires nonzero(emit);
 extern "C" MatrixBuiltin source_matrix_intrinsic(address bytes,usize length) on cpu;
 extern "C" AtomicBuiltin source_atomic_name(address bytes, usize length, bool statement) on cpu;
 extern "C" u32 source_custom_reduce(address bytes, usize length) on cpu;

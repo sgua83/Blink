@@ -4,19 +4,15 @@ import codec.ir_dataflow;
 import bootstrap.c_function;
 import bootstrap.operator_types_core;
 
-u32 impl_fixed_index_holds_base(u32 value_borrows,u32 application_element) on cpu;
+extern "C" u32 fixed_index_holds_base(u32 value_borrows,u32 application_element) on cpu;
 enum FixedProjectionKind:u32 { Components=0; Vector=1; Array=2; };
 struct FixedIndexShape { usize width; u32 place; u32 array; u32 value_uniform; u32 index_uniform; };
 struct FixedProjection { usize first; usize end; FixedProjectionKind kind; u32 valid; u32 uniform; };
 struct FixedIndexValue { u32 present; u32 value; };
-struct FixedIndexHost {
-    address context;
-    cfn<u32,address> ensures memory(read) in_bounds;
-    cfn<void,address> observe;
-    cfn<FixedIndexValue,address> ensures memory(read) constant;
-};
-FixedProjection impl_plan_fixed_index(FixedIndexShape shape, FixedIndexHost host) on cpu
-    requires nonzero(host.in_bounds) requires nonzero(host.observe) requires nonzero(host.constant);
+extern "C" FixedProjection plan_fixed_index(FixedIndexShape shape, address context,
+    cfn<u32,address> ensures memory(read) in_bounds, cfn<void,address> observe,
+    cfn<FixedIndexValue,address> ensures memory(read) constant) on cpu
+    requires nonzero(in_bounds) requires nonzero(observe) requires nonzero(constant);
 struct FixedArrayAddress {
     u32 element_size;
     u32 alignment;
@@ -25,20 +21,15 @@ struct FixedArrayAddress {
     usize parent_offset;
     usize component_count;
 };
-struct FixedArrayEmitter {
-    address context;
-    cfn<usize,address,u32> scale_index;
-    cfn<usize,address,usize,usize> add_offset;
-    cfn<u32,address,usize> component_offset;
-    cfn<void,address,u32> append_word;
-};
-usize impl_fixed_array_address(FixedArrayAddress layout, FixedArrayEmitter emitter) on cpu
-    requires nonzero(layout.alignment) requires nonzero(emitter.scale_index) requires nonzero(emitter.add_offset)
-    requires nonzero(emitter.component_offset) requires nonzero(emitter.append_word);
-void impl_local_vector_words(address slots, usize count, usize start, address words,
+extern "C" usize fixed_array_address(FixedArrayAddress layout, address context,
+    cfn<usize,address,u32> scale_index, cfn<usize,address,usize,usize> add_offset,
+    cfn<u32,address,usize> component_offset, cfn<void,address,u32> append_word) on cpu
+    requires nonzero(layout.alignment) requires nonzero(scale_index) requires nonzero(add_offset)
+    requires nonzero(component_offset) requires nonzero(append_word);
+extern "C" void local_vector_words(address slots, usize count, usize start, address words,
     address context, cfn<u32,address,usize> ensures memory(read) component_word) on cpu
     requires nonzero(component_word);
-usize impl_join_vector_offset(u32 nested, usize parent, usize relative,
+extern "C" usize join_vector_offset(u32 nested, usize parent, usize relative,
     address context,cfn<usize,address,usize,usize> add) on cpu requires nonzero(add);
 struct ComponentChoice { u32 key; array<usize,2> registers; };
 struct SelectedComponents { array<usize,2> registers; };
@@ -48,24 +39,19 @@ struct ComponentEmitter {
     cfn<usize,address,usize,u32> equal;
     cfn<usize,address,usize,usize,usize> select;
 };
-SelectedComponents impl_select_indexed_components(usize index, usize count, u32 paired, ComponentEmitter emitter) on cpu
+extern "C" SelectedComponents select_indexed_components(usize index, usize count, u32 paired, ComponentEmitter emitter) on cpu
     requires nonzero(emitter.choice) requires nonzero(emitter.equal) requires nonzero(emitter.select);
 struct IndexedReference { array<usize,2> registers; usize zero; };
-struct IndexedReferenceEmitter {
-    ComponentEmitter components;
-    cfn<usize,address,u32> constant_word;
-    cfn<usize,address,usize,usize> add;
-};
-IndexedReference impl_select_indexed_reference(usize index, u32 byte, usize count,
-    IndexedReferenceEmitter emitter) on cpu
-    requires nonzero(emitter.constant_word) requires nonzero(emitter.add)
-    requires nonzero(emitter.components.choice) requires nonzero(emitter.components.equal)
-    requires nonzero(emitter.components.select);
-u32 impl_indexed_local_byte(usize first_slot, usize storage_start, u32 byte, address layout,
+extern "C" IndexedReference select_indexed_reference(usize index, u32 byte, usize count,
+    ComponentEmitter components, cfn<usize,address,u32> constant_word, cfn<usize,address,usize,usize> add) on cpu
+    requires nonzero(constant_word) requires nonzero(add)
+    requires nonzero(components.choice) requires nonzero(components.equal)
+    requires nonzero(components.select);
+extern "C" u32 indexed_local_byte(usize first_slot, usize storage_start, u32 byte, address layout,
     cfn<u32,address,usize> ensures memory(read) component_word) on cpu
     requires nonzero(component_word);
 struct PlaceComponents { address indices; usize count; };
-void impl_project_component_selection(PlaceComponents components,address context,cfn<void,address,usize> emit) on cpu
+extern "C" void project_component_selection(PlaceComponents components,address context,cfn<void,address,usize> emit) on cpu
     requires nonzero(emit);
 enum DatasetAddressOrigin:u32 { Root=0; Offset=1; Layout=2; Write=3; Field=4; BorrowStride=5; };
 enum DatasetAddressOp:u32 { Constant32=0; Constant64=1; Cast32=2; Cast64=3; ShiftLeft=4; ShiftRight=5; Or=6; Multiply=7; Add=8; Add32=9; };

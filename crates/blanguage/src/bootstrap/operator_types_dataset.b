@@ -2,35 +2,39 @@ module bootstrap.operator_types_dataset;
 import codec.builtin_type;
 import codec.type_layout;
 
-u32 impl_fixed_index_holds_base(u32 value_borrows,u32 application_element) on cpu {
+extern "C" u32 fixed_index_holds_base(u32 value_borrows,u32 application_element) on cpu {
     return u32(value_borrows != 0 || application_element != 0);
 }
-FixedProjection impl_plan_fixed_index(FixedIndexShape shape, FixedIndexHost host) on cpu
-    requires nonzero(host.in_bounds) requires nonzero(host.observe) requires nonzero(host.constant) {
-    if (host.in_bounds(host.context) == 0) {
+extern "C" FixedProjection plan_fixed_index(FixedIndexShape shape, address context,
+    cfn<u32,address> ensures memory(read) in_bounds, cfn<void,address> observe,
+    cfn<FixedIndexValue,address> ensures memory(read) constant) on cpu
+    requires nonzero(in_bounds) requires nonzero(observe) requires nonzero(constant) {
+    if (in_bounds(context) == 0) {
         return FixedProjection(0u64, 0u64, FixedProjectionKind::Components, 0, 0);
     }
-    if (shape.place != 0) { host.observe(host.context); }
-    let constant = host.constant(host.context);
-    if (constant.present != 0) {
-        usize first = u64(constant.value) * shape.width;
+    if (shape.place != 0) { observe(context); }
+    let known = constant(context);
+    if (known.present != 0) {
+        usize first = u64(known.value) * shape.width;
         return FixedProjection(first, first + shape.width, FixedProjectionKind::Components, 1, shape.value_uniform);
     }
     FixedProjectionKind kind = shape.array != 0 ? FixedProjectionKind::Array : FixedProjectionKind::Vector;
     return FixedProjection(0u64, 0u64, kind, 1, shape.value_uniform & shape.index_uniform);
 }
-usize impl_fixed_array_address(FixedArrayAddress layout, FixedArrayEmitter emitter) on cpu
-    requires nonzero(layout.alignment) requires nonzero(emitter.scale_index) requires nonzero(emitter.add_offset)
-    requires nonzero(emitter.component_offset) requires nonzero(emitter.append_word) {
+extern "C" usize fixed_array_address(FixedArrayAddress layout, address context,
+    cfn<usize,address,u32> scale_index, cfn<usize,address,usize,usize> add_offset,
+    cfn<u32,address,usize> component_offset, cfn<void,address,u32> append_word) on cpu
+    requires nonzero(layout.alignment) requires nonzero(scale_index) requires nonzero(add_offset)
+    requires nonzero(component_offset) requires nonzero(append_word) {
     let stride = fixed_array(layout.element_size, layout.alignment, 1).stride;
-    usize offset = emitter.scale_index(emitter.context, u32(stride));
+    usize offset = scale_index(context, u32(stride));
     if (layout.nested != 0) {
-        offset = emitter.add_offset(emitter.context, layout.parent_offset, offset);
+        offset = add_offset(context, layout.parent_offset, offset);
     }
     usize component = 0u64;
     while (component < layout.component_count) {
-        let relative_word = emitter.component_offset(emitter.context, component);
-        emitter.append_word(emitter.context, layout.first_word + relative_word);
+        let relative_word = component_offset(context, component);
+        append_word(context, layout.first_word + relative_word);
         component += 1u64;
     }
     return offset;
@@ -41,7 +45,7 @@ address local_vector_slot(address base, usize index) on cpu {
 address local_vector_word(address base, usize index) on cpu {
     return unsafe_address(address_bits(base) + index * size_of<u32>());
 }
-void impl_local_vector_words(address slots, usize count, usize start, address words,
+extern "C" void local_vector_words(address slots, usize count, usize start, address words,
     address context, cfn<u32,address,usize> ensures memory(read) component_word) on cpu
     requires nonzero(component_word) {
     u32 first = 0xffffffff;
@@ -71,11 +75,11 @@ void impl_local_vector_words(address slots, usize count, usize start, address wo
         i += 1u64;
     }
 }
-usize impl_join_vector_offset(u32 nested, usize parent, usize relative,
+extern "C" usize join_vector_offset(u32 nested, usize parent, usize relative,
     address context,cfn<usize,address,usize,usize> add) on cpu requires nonzero(add) {
     return nested == 0 ? relative : add(context, parent, relative);
 }
-SelectedComponents impl_select_indexed_components(
+extern "C" SelectedComponents select_indexed_components(
     usize index, usize count, u32 paired, ComponentEmitter emitter
 ) on cpu requires nonzero(emitter.choice) requires nonzero(emitter.equal) requires nonzero(emitter.select) {
     ComponentChoice first = emitter.choice(emitter.context, 0u64);
@@ -92,20 +96,20 @@ SelectedComponents impl_select_indexed_components(
     }
     return selected;
 }
-IndexedReference impl_select_indexed_reference(usize index, u32 byte, usize count,
-    IndexedReferenceEmitter emitter) on cpu
-    requires nonzero(emitter.constant_word) requires nonzero(emitter.add)
-    requires nonzero(emitter.components.choice) requires nonzero(emitter.components.equal)
-    requires nonzero(emitter.components.select) {
-    address context = emitter.components.context;
+extern "C" IndexedReference select_indexed_reference(usize index, u32 byte, usize count,
+    ComponentEmitter components, cfn<usize,address,u32> constant_word, cfn<usize,address,usize,usize> add) on cpu
+    requires nonzero(constant_word) requires nonzero(add)
+    requires nonzero(components.choice) requires nonzero(components.equal)
+    requires nonzero(components.select) {
+    address context = components.context;
     usize key = index;
     if (byte != 0) {
-        key = emitter.add(context, index, emitter.constant_word(context, byte));
+        key = add(context, index, constant_word(context, byte));
     }
-    SelectedComponents selected = impl_select_indexed_components(key, count, 1, emitter.components);
-    return IndexedReference(selected.registers, emitter.constant_word(context, 0));
+    SelectedComponents selected = select_indexed_components(key, count, 1, components);
+    return IndexedReference(selected.registers, constant_word(context, 0));
 }
-u32 impl_indexed_local_byte(usize first_slot, usize storage_start, u32 byte, address layout,
+extern "C" u32 indexed_local_byte(usize first_slot, usize storage_start, u32 byte, address layout,
     cfn<u32,address,usize> ensures memory(read) component_word) on cpu
     requires nonzero(component_word) {
     return component_word(layout, first_slot - storage_start) + byte;
@@ -402,7 +406,7 @@ usize place_component(PlaceComponents components, usize ordinal) on cpu {
     let data = unsafe_address(address_bits(components.indices)+ordinal*size_of<usize>());
     return unsafe_position<usize>(data);
 }
-void impl_project_component_selection(PlaceComponents components,address context,cfn<void,address,usize> emit) on cpu
+extern "C" void project_component_selection(PlaceComponents components,address context,cfn<void,address,usize> emit) on cpu
     requires nonzero(emit) {
     usize ordinal = 0u64;
     while (ordinal < components.count) {

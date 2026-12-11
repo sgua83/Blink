@@ -25,15 +25,12 @@ extern "C" void emit_constant_components(Node ty, codec.ir_dataflow::Span bits, 
 // tree or source registry. All fields live through this synchronous operation.
 struct Name {address data;usize count;};
 struct Origin {u32 present;address source;address generated;};
-struct OriginHost {
- cfn<Origin,address> ensures memory(read) inspect;
- cfn<void,address,address> append;
-};
 extern "C" u32 declaration_type(Name name,u32 wrappers) on cpu;
 extern "C" u32 constant_result(u32 facts,codec.ir_dataflow::Span code,Host ir) on cpu
  requires nonzero(ir.inspect);
-extern "C" void source_operations(codec.ir_dataflow::Span code,usize first,codec.ir_dataflow::Span used,address output,OriginHost origin,Host ir) on cpu
- requires nonzero(origin.inspect) requires nonzero(origin.append) requires nonzero(ir.inspect);
+extern "C" void source_operations(codec.ir_dataflow::Span code,usize first,codec.ir_dataflow::Span used,
+ address output,cfn<Origin,address> ensures memory(read) inspect,cfn<void,address,address> append,Host ir) on cpu
+ requires nonzero(inspect) requires nonzero(append) requires nonzero(ir.inspect);
 
 extern "C" Optional<u64> module_initializer(SignatureNode source, Name result, u32 wrappers) on cpu;
 
@@ -42,13 +39,12 @@ struct ExpressionView {
  ExpressionKind kind;Name text;address first;address second;address third;address ty;
  address types;usize type_count;address args;usize arg_count;u64 bits;
 };
-struct ExpressionHost {cfn<ExpressionView,address> ensures memory(read) inspect;};
 enum SyntaxNeed:u32 {Number=0;StaticU32=1;Bool=2;Name=3;First=4;Second=5;Member=6;Index=8;InvalidIndex=9;Negative=10;Unary=11;Binary=12;ShortCircuit=13;Select=14;Type=15;Construct=16;Call=17;FunctionRef=18;Cooperate=19;Target=20;Invoke=21;Empty=22;};
 struct SyntaxCursor {u32 phase;};
 extern "C" SyntaxCursor syntax_start() on cpu;
 extern "C" SyntaxNeed syntax_step(inout SyntaxCursor cursor,ExpressionView expression,u32 present,
- address first_type,ExpressionHost host,TypeHost types) on cpu
- requires nonzero(host.inspect) requires nonzero(types.inspect) requires nonzero(types.child);
+ address first_type,cfn<ExpressionView,address> ensures memory(read) inspect,TypeHost types) on cpu
+ requires nonzero(inspect) requires nonzero(types.inspect) requires nonzero(types.child);
 enum ValueNeed:u32 {Expected=0;Read=1;Validate=2;Reject=3;Sources=4;Literal=5;Reference=6;};
 struct ValueCursor {u32 phase;u32 flags;};
 extern "C" ValueCursor value_start(u32 flags) on cpu;
@@ -82,16 +78,13 @@ extern "C" Optional<u32> integer_result(codec.ir_dataflow::Span words, codec.ir_
 struct CallInput {Name name;u32 explicit;address types;usize type_count;usize arg_count;u32 expected_result;};
 struct CallFacts {u32 present;u32 owns;};
 enum CallResolution:u32 { Missing()=0; Unique(SignatureNode)=1; Ambiguous()=2; };
-struct CallHost {
-    address context;
-    cfn<u32,address,usize> ensures memory(read) type_argument;
-    cfn<u32,address,Name> declared_type;
-    cfn<CallResolution,address,Name> function;
-};
 enum CallNeed:u32 {VariantLookup=0;Owns=1;Variant=2;ResourceError=3;ResultType=4;ExpectedResult=5;InvalidResultTypes=6;MissingResultContext=7;FunctionFrom=8;PositionFrom=9;ReadPosition=10;Empty=11;InvalidConst=12;ExplicitType=14;CheckType=15;Arguments=18;Instance=19;Invoke=20;Ambiguous=21;InvalidArgumentCount=22;LayoutType=23;LayoutSize=24;LayoutAlign=25;InvalidLayoutArguments=26;UnknownGeneric=27;CFunction=28;Println=29;Subgroup=30;SubgroupValue=31;ReadView=32;UnsafeRead=33;InvalidReadArguments=34;FinalType=35;Construct=36;IndexContext=37;OrdinalContext=38;Builtin=39;CheckOwns=40;};
 struct CallCursor {u32 phase;u32 type_known;u32 type_visible;usize variant;};
 extern "C" CallCursor call_start() on cpu;
-extern "C" CallNeed call_step(inout CallCursor cursor,CallInput input,CallFacts facts,CallHost host) on cpu
- requires nonzero(host.type_argument) requires nonzero(host.declared_type) requires nonzero(host.function);
+extern "C" CallNeed call_step(inout CallCursor cursor,CallInput input,CallFacts facts,address context,
+ cfn<u32,address,usize> ensures memory(read) type_argument,
+ cfn<u32,address,Name> declared_type,cfn<CallResolution,address,Name> function) on cpu
+ requires nonzero(type_argument) requires nonzero(declared_type) requires nonzero(function);
 enum CReferenceNeed:u32 {Count=0;Name=1;FunctionRef=2;Invalid=3;};
-extern "C" CReferenceNeed c_reference(codec.ir_dataflow::Span args,ExpressionHost host) on cpu requires nonzero(host.inspect);
+extern "C" CReferenceNeed c_reference(codec.ir_dataflow::Span args,
+ cfn<ExpressionView,address> ensures memory(read) inspect) on cpu requires nonzero(inspect);
