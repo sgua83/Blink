@@ -1,13 +1,10 @@
 //! Original return and call fields remain borrowed for one synchronous B query.
 use super::*;
+use crate::ir::layout::Text as Name;
 use std::{ffi::c_void, ptr};
 type Address = *mut c_void;
 type Arguments = BTreeMap<ValueIdentity, bounds::Proof>;
 fn address<T>(value: &T) -> Address { ptr::from_ref(value).cast_mut().cast() }
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Name { data: Address, length: u64 }
-fn name(value: &str) -> Name { Name { data: value.as_ptr().cast_mut().cast(), length: value.len() as u64 } }
 #[repr(C)]
 struct ModelCall { function: Name, memory: usize, arguments: Address }
 #[repr(C)]
@@ -40,25 +37,25 @@ struct Query<'a> {
     exit_len: usize,
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.function_body::recursive_ranges"]
+    #[link_name = "bootstrap.function_body_lifecycle::impl_recursive_ranges"]
     fn source_ranges(context: Address, function: Name, models: usize, exits: usize, host: Host);
-    #[link_name = "bootstrap.function_body::recursive_call"]
+    #[link_name = "bootstrap.function_body_lifecycle::impl_recursive_call"]
     fn source_call(state: Address, call: NativeCall);
-    #[link_name = "bootstrap.function_body::recursive_domain"]
+    #[link_name = "bootstrap.function_body_lifecycle::impl_recursive_domain"]
     fn source_domain(state: Address, component: usize, domain: Domain);
-    #[link_name = "bootstrap.function_body::recursive_apply"]
+    #[link_name = "bootstrap.function_body_lifecycle::impl_recursive_apply"]
     fn source_apply(state: Address, value: ReturnValue);
 }
 unsafe extern "C" fn model(context: Address, at: usize) -> ModelCall {
     let call = &unsafe { &*context.cast::<Query<'_>>() }.models[at];
-    ModelCall { function: name(&call.function), memory: call.memory, arguments: address(&call.arguments) }
+    ModelCall { function: Name::from(call.function.as_str()), memory: call.memory, arguments: address(&call.arguments) }
 }
 unsafe extern "C" fn calls(context: Address, state: Address) {
     let (code, count) = { let query = unsafe { &*context.cast::<Query<'_>>() }; (query.code, query.code_len) };
     native_function::calls(unsafe { std::slice::from_raw_parts_mut(code, count) }, &mut |call| {
         let (defined, function) = match &call.target {
-            ir::CallTarget::Defined(function) => (1, name(function)),
-            _ => (0, Name { data: ptr::null_mut(), length: 0 }),
+            ir::CallTarget::Defined(function) => (1, Name::from(function.as_str())),
+            _ => (0, Name::from("")),
         };
         let fields = NativeCall { defined, function, memory_present: u32::from(call.memory_use.is_some()),
             memory: call.memory_use.unwrap_or(0), regs: call.values.as_ptr().cast_mut().cast(), count: call.values.len() };
@@ -105,5 +102,5 @@ unsafe extern "C" fn mark_domain(value: Address, component: usize, domain: Addre
 const HOST: Host = Host { model, calls, exit, reg, domains, contains_domain, origin, same_origin, apply, mark_domain };
 pub(super) fn inherit(function: &str, models: &[view_contracts::Call], code: &mut [Inst], exits: &mut [ReturnExit]) {
     let mut query = Query { models, code: code.as_mut_ptr(), code_len: code.len(), exits: exits.as_mut_ptr(), exit_len: exits.len() };
-    unsafe { source_ranges(ptr::from_mut(&mut query).cast(), name(function), models.len(), exits.len(), HOST); }
+    unsafe { source_ranges(ptr::from_mut(&mut query).cast(), Name::from(function), models.len(), exits.len(), HOST); }
 }

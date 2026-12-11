@@ -46,8 +46,6 @@ extern "C" SourceStatementStep source_statement_step(LocalCursor cursor,Signatur
 extern "C" ReadPlaceStep read_place_step(Cursor cursor,ReadPlaceFacts facts) on cpu;
 extern "C" NameValueStep name_value_step(LocalCursor cursor,NameValueFacts facts) on cpu;
 extern "C" WritePlaceStep write_place_step(Cursor cursor,WritePlaceFacts facts) on cpu;
-extern "C" WritableStorage writable_storage(u32 kind,u32 access,u32 current) on cpu;
-extern "C" MutablePlaceStep mutable_place_step(MutablePlaceCursor cursor,MutablePlaceFacts facts) on cpu;
 extern "C" UnsafeReadStep unsafe_read_step(LocalCursor cursor,StorageView source,Slice arguments,UnsafeReadFacts facts) on cpu;
 extern "C" UnsafeViewStep unsafe_view_step(LocalCursor cursor,UnsafeViewFacts facts) on cpu;
 extern "C" MemberValueNeed member_value_need(u32 array,u32 view,address bytes,usize length) on cpu;
@@ -106,15 +104,6 @@ extern "C" u32 tile_width_bound(TileRange range) on cpu;
 extern "C" TileLanePlan tile_lane_plan(TileRange range) on cpu;
 extern "C" u32 tile_index_minimum(u32 width,u32 count) on cpu requires nonzero(width);
 extern "C" TilePlaceStep tile_place_step(LocalCursor cursor,TilePlaceFacts facts) on cpu;
-extern "C" void recursive_ranges(address context,SeekName function,usize models,usize exits,RecursiveHost host) on cpu
- requires nonzero(host.model) requires nonzero(host.calls)
- requires nonzero(host.exit) requires nonzero(host.reg)
- requires nonzero(host.domains) requires nonzero(host.contains_domain)
- requires nonzero(host.origin) requires nonzero(host.same_origin)
- requires nonzero(host.apply) requires nonzero(host.mark_domain);
-extern "C" void recursive_call(address state,RecursiveNativeCall call) on cpu;
-extern "C" void recursive_domain(address state,usize component,RecursiveDomain domain) on cpu;
-extern "C" void recursive_apply(address state,RecursiveValue value) on cpu;
 extern "C" StageWrites write_numeric_stage(ValueOperation operation,u32 operator,StageReductionFields fields,StageCollectiveEnd end,StageValueStorage storage) on cpu
  requires nonzero(storage.move_value) requires nonzero(end.move_head);
 extern "C" StageWrites write_custom_stage(ValueOperation operation,usize target,StageCollectiveEnd end,StageValueStorage storage) on cpu

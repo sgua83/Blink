@@ -33,8 +33,6 @@ extern "C" SourceStatementStep source_statement_step(LocalCursor cursor,Signatur
 extern "C" ReadPlaceStep read_place_step(Cursor cursor,ReadPlaceFacts facts) on cpu { return impl_read_place_step(cursor, facts); }
 extern "C" NameValueStep name_value_step(LocalCursor cursor,NameValueFacts facts) on cpu { return impl_name_value_step(cursor, facts); }
 extern "C" WritePlaceStep write_place_step(Cursor cursor,WritePlaceFacts facts) on cpu { return impl_write_place_step(cursor, facts); }
-extern "C" WritableStorage writable_storage(u32 kind,u32 access,u32 current) on cpu { return impl_writable_storage(kind, access, current); }
-extern "C" MutablePlaceStep mutable_place_step(MutablePlaceCursor cursor,MutablePlaceFacts facts) on cpu { return impl_mutable_place_step(cursor, facts); }
 extern "C" UnsafeReadStep unsafe_read_step(LocalCursor cursor,StorageView source,Slice arguments,UnsafeReadFacts facts) on cpu { return impl_unsafe_read_step(cursor, source, arguments, facts); }
 extern "C" UnsafeViewStep unsafe_view_step(LocalCursor cursor,UnsafeViewFacts facts) on cpu { return impl_unsafe_view_step(cursor, facts); }
 extern "C" MemberValueNeed member_value_need(u32 array,u32 view,address bytes,usize length) on cpu { return impl_member_value_need(array, view, bytes, length); }
@@ -93,15 +91,6 @@ extern "C" u32 tile_width_bound(TileRange range) on cpu { return impl_tile_width
 extern "C" TileLanePlan tile_lane_plan(TileRange range) on cpu { return impl_tile_lane_plan(range); }
 extern "C" u32 tile_index_minimum(u32 width,u32 count) on cpu requires nonzero(width) { return impl_tile_index_minimum(width, count); }
 extern "C" TilePlaceStep tile_place_step(LocalCursor cursor,TilePlaceFacts facts) on cpu { return impl_tile_place_step(cursor, facts); }
-extern "C" void recursive_ranges(address context,SeekName function,usize models,usize exits,RecursiveHost host) on cpu
- requires nonzero(host.model) requires nonzero(host.calls)
- requires nonzero(host.exit) requires nonzero(host.reg)
- requires nonzero(host.domains) requires nonzero(host.contains_domain)
- requires nonzero(host.origin) requires nonzero(host.same_origin)
- requires nonzero(host.apply) requires nonzero(host.mark_domain) { impl_recursive_ranges(context, function, models, exits, host); }
-extern "C" void recursive_call(address state,RecursiveNativeCall call) on cpu { impl_recursive_call(state, call); }
-extern "C" void recursive_domain(address state,usize component,RecursiveDomain domain) on cpu { impl_recursive_domain(state, component, domain); }
-extern "C" void recursive_apply(address state,RecursiveValue value) on cpu { impl_recursive_apply(state, value); }
 extern "C" StageWrites write_numeric_stage(ValueOperation operation,u32 operator,StageReductionFields fields,StageCollectiveEnd end,StageValueStorage storage) on cpu
  requires nonzero(storage.move_value) requires nonzero(end.move_head) { return impl_write_numeric_stage(operation, operator, fields, end, storage); }
 extern "C" StageWrites write_custom_stage(ValueOperation operation,usize target,StageCollectiveEnd end,StageValueStorage storage) on cpu

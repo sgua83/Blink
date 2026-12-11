@@ -352,11 +352,11 @@ bool prefix(address value,u32 length,u32 word,address known,Host host) on cpu
     }
     host.drop_iterator(iterator);return count==u64(length);
 }
-bool scope(address value,u64 owner,Host host) on cpu
+bool scope(address value,u64 owner,PositionView view) on cpu
     { 
-    PositionNode shape=inspect_position(value,host.positions);
+    PositionNode shape=inspect_position(value,view);
     if(shape.kind==7||shape.kind==8){return shape.owner==owner;}
-    if(shape.kind==10||shape.kind==11||shape.kind==12){u64 i=0u64;while(i<shape.count){if(scope(position_child(value,i,host.positions),owner,host)){return true;}i+=1u64;}}
+    if(shape.kind==10||shape.kind==11||shape.kind==12){u64 i=0u64;while(i<shape.count){if(scope(position_child(value,i,view),owner,view)){return true;}i+=1u64;}}
     return false;
 }
 bool uses_index(address value,PositionIndex index,Host host) on cpu
@@ -948,8 +948,8 @@ extern "C" u32 prefix_ready(address value,u32 length,u32 field,address known,Hos
     requires nonzero(host.iterate)
     requires nonzero(host.next)
     requires nonzero(host.drop_iterator) { return prefix(value,length,field,known,host) ? 1 : 0;}
-extern "C" u32 uses_scope(address value,u64 owner,Host host) on cpu
-    { return scope(value,owner,host) ? 1 : 0;}
+extern "C" u32 uses_scope(address value,u64 owner,PositionView view) on cpu
+    { return scope(value,owner,view) ? 1 : 0;}
 address intersect(address a, address b, Host host) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)

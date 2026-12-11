@@ -16,9 +16,9 @@ void push_place_position(address output,PlacePosition value,Host host) on cpu
     host.push_position(output,host.scratch);
 }
 
-extern "C" u32 has_owned(address place,Host host) on cpu
-    requires nonzero(host.inspect) {
- return host.inspect(place).kind==2 ? 0 : 1;
+extern "C" u32 has_owned(address place,cfn<Node,address> inspect) on cpu
+    requires nonzero(inspect) {
+ return inspect(place).kind==2 ? 0 : 1;
 }
 extern "C" u32 fill_borrowed(address borrow,address data,Host host) on cpu
     requires nonzero(host.append_borrowed) {

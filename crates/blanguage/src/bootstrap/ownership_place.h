@@ -37,8 +37,8 @@ struct Host {
  cfn<u32,address,address> position_equal;
 };
 
-extern "C" u32 has_owned(address place,Host host) on cpu
-    requires nonzero(host.inspect);
+extern "C" u32 has_owned(address place,cfn<Node,address> inspect) on cpu
+    requires nonzero(inspect);
 extern "C" u32 positions(address output,address place,u32 owned,Host host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.push_position)

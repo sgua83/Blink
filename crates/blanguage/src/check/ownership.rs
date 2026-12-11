@@ -10,7 +10,7 @@ pub(super) mod position {
         source_same_presence, source_uses_index_direct,
     };
     use std::{ffi::c_void, collections::btree_set};
-    type Address = *mut c_void;
+    pub(super) type Address = *mut c_void;
     type EqualPosition = unsafe extern "C" fn(Address, Address) -> u32;
     #[repr(C)]
     pub(super) struct SharedPositionSpan {
@@ -160,7 +160,7 @@ pub(super) mod position {
     struct Node { kind:u32, owner:u64, member:u64, word:u64, index:PositionIndex, condition:Address, count:u64 }
     #[repr(C)]
     struct Item { node:Address, present:u32 }
-    fn pointer<T>(value:&T)->Address {(value as *const T).cast_mut().cast()}
+    pub(super) fn pointer<T>(value:&T)->Address {(value as *const T).cast_mut().cast()}
     pub(in crate::check) fn position_index(value:Option<&ApplicationIndex>)->PositionIndex {
         match value {
             None=>PositionIndex{kind:0,value:0,identity:std::ptr::null_mut(),reg:0},
@@ -415,7 +415,7 @@ pub(super) mod position {
         #[link_name="bootstrap.ownership_position::ready"] fn source_ready(value:Address,known:Address,host:Host)->u32;
         #[link_name="bootstrap.ownership_position::word_ready"] fn source_word_ready(value:Address,at:PositionIndex,word:u32,known:Address,host:Host)->u32;
         #[link_name="bootstrap.ownership_position::prefix_ready"] fn source_prefix(value:Address,length:u32,word:u32,known:Address,host:Host)->u32;
-        #[link_name="bootstrap.ownership_position::uses_scope"] fn source_scope(value:Address,owner:u64,host:Host)->u32;
+        #[link_name="bootstrap.ownership_position::uses_scope"] fn source_scope(value:Address,owner:u64,view:PositionView)->u32;
         #[link_name = "bootstrap.ownership_position::merge_initialization"]
         fn source_merge_initialization(
             exits: Address, count: usize, conditions: Address, condition_count: usize, condition_stride: usize,
@@ -426,25 +426,33 @@ pub(super) mod position {
         unsafe { source_compare_index(position_index(Some(a)), position_index(Some(b))) }.cmp(&0)
     }
 
-    pub(super) fn selected(when:owned_presence::Presence,a:Position,b:Position)->Position {
-        match unsafe{source_select(pointer(&when),pointer(&a),pointer(&b),equal)} {0=>a,1=>b,_=>Position::Conditional(PresenceNode::new(when),PositionChild::new(a),PositionChild::new(b))}
-    }
-    pub(super) fn both(a:Position,b:Position)->Position {match unsafe{source_both(pointer(&a),pointer(&b),equal)} {0=>a,1=>b,_=>Position::Both(PositionChild::new(a),PositionChild::new(b))}}
-    pub(super) fn indexed(values:Vec<Position>,at:ApplicationIndex,width:usize)->Vec<Position> {
-        let span = SharedPositionSpan { positions: values.as_ptr().cast_mut().cast(), count: values.len() };
-        let mut output = Vec::new();
-        unsafe { source_index(span, position_index(Some(&at)), width as u64, std::ptr::from_mut(&mut output).cast(), push_vector, HOST); }
-        output
-    }
-    pub(super) fn word(value:&Position,at:Option<ApplicationIndex>,word:u32)->Position {*unsafe{Box::from_raw(source_word(pointer(value),position_index(at.as_ref()),word,HOST).cast::<Position>())}}
-    pub(super) fn dataset_position(value: &Position, operand: bounds::Operand) -> Option<Position> {
-        let selected = match operand {
-            bounds::Operand::Constant(Scalar::U32, value) => Some(ApplicationIndex::Constant(value as u32)),
-            bounds::Operand::Value(id @ ValueIdentity::Register(reg)) => Some(ApplicationIndex::Value(id, reg)),
-            _ => None,
-        };
-        let result = unsafe { source_dataset_position(pointer(value), position_index(selected.as_ref()), HOST, drop_position) };
-        (!result.is_null()).then(|| *unsafe { Box::from_raw(result.cast::<Position>()) })
+    impl Position {
+        pub(in crate::check) fn selected(when:owned_presence::Presence,a:Self,b:Self)->Self {
+            match unsafe{source_select(pointer(&when),pointer(&a),pointer(&b),equal)} {0=>a,1=>b,_=>Position::Conditional(PresenceNode::new(when),PositionChild::new(a),PositionChild::new(b))}
+        }
+        pub(in crate::check) fn both(a:Self,b:Self)->Self {match unsafe{source_both(pointer(&a),pointer(&b),equal)} {0=>a,1=>b,_=>Position::Both(PositionChild::new(a),PositionChild::new(b))}}
+        pub(in crate::check) fn index(values:Vec<Self>,at:ApplicationIndex,width:usize)->Vec<Self> {
+            let span = SharedPositionSpan { positions: values.as_ptr().cast_mut().cast(), count: values.len() };
+            let mut output = Vec::new();
+            unsafe { source_index(span, position_index(Some(&at)), width as u64, std::ptr::from_mut(&mut output).cast(), push_vector, HOST); }
+            output
+        }
+        pub(in crate::check) fn application_word(&self,at:Option<ApplicationIndex>,word:u32)->Self {*unsafe{Box::from_raw(source_word(pointer(self),position_index(at.as_ref()),word,HOST).cast::<Position>())}}
+        pub(in crate::check) fn dataset_position(&self, operand: bounds::Operand) -> Option<Self> {
+            let selected = match operand {
+                bounds::Operand::Constant(Scalar::U32, value) => Some(ApplicationIndex::Constant(value as u32)),
+                bounds::Operand::Value(id @ ValueIdentity::Register(reg)) => Some(ApplicationIndex::Value(id, reg)),
+                _ => None,
+            };
+            let result = unsafe { source_dataset_position(pointer(self), position_index(selected.as_ref()), HOST, drop_position) };
+            (!result.is_null()).then(|| *unsafe { Box::from_raw(result.cast::<Position>()) })
+        }
+        pub(in crate::check) fn initialized_by(&self,known:&BTreeSet<Self>)->bool {unsafe{source_ready(pointer(self),pointer(known),HOST)!=0}}
+        pub(in crate::check) fn application_word_initialized(&self,at:Option<ApplicationIndex>,word:u32,known:&BTreeSet<Self>)->bool {
+            unsafe{source_word_ready(pointer(self),position_index(at.as_ref()),word,pointer(known),HOST)!=0}
+        }
+        pub(in crate::check) fn application_prefix_initialized(&self,length:u32,word:u32,known:&BTreeSet<Self>)->bool {unsafe{source_prefix(pointer(self),length,word,pointer(known),HOST)!=0}}
+        pub(in crate::check) fn uses_scope(&self,owner:usize)->bool {unsafe{source_scope(pointer(self),owner as u64,POSITION_VIEW)!=0}}
     }
     #[repr(C)]
     struct DatasetMappedLeaf { shape: Node, position: Address, action: u32 }
@@ -536,12 +544,6 @@ pub(super) mod position {
         missing.then_some(result)
     }
 
-    pub(super) fn initialized(value:&Position,known:&BTreeSet<Position>)->bool {unsafe{source_ready(pointer(value),pointer(known),HOST)!=0}}
-    pub(super) fn word_initialized(value:&Position,at:Option<ApplicationIndex>,word:u32,known:&BTreeSet<Position>)->bool {
-        unsafe{source_word_ready(pointer(value),position_index(at.as_ref()),word,pointer(known),HOST)!=0}
-    }
-    pub(super) fn prefix(value:&Position,length:u32,word:u32,known:&BTreeSet<Position>)->bool {unsafe{source_prefix(pointer(value),length,word,pointer(known),HOST)!=0}}
-    pub(super) fn scope(value:&Position,owner:usize)->bool {unsafe{source_scope(pointer(value),owner as u64,HOST)!=0}}
     unsafe extern "C" fn drop_position_set(positions: Address) {
         drop(unsafe { Box::from_raw(positions.cast::<BTreeSet<Position>>()) });
     }
@@ -786,11 +788,9 @@ pub(super) mod position {
 mod place {
     //! Native fields and storage for the original Place owner.
     use super::*;
-    use std::ffi::c_void;
-    type Address=*mut c_void;
+    use position::{Address, pointer};
     const REFERENCE_ABSOLUTE:u32=16;
     const REFERENCE_VALUES:u32=32;
-    fn pointer<T>(value:&T)->Address{(value as *const T).cast_mut().cast()}
     #[repr(C)]
     struct Node{
      kind:u32,flags:u32,first:u64,second:u64,words:u64,data:u64,owned:u64,sources:u64,
@@ -891,7 +891,7 @@ mod place {
      unsafe{*output.cast::<Vec<Position>>()=address::borrowed_positions(borrow,layout,words)}
     }
     unsafe extern "C" fn owned_scope(place:Address,context:Address,host:Host,apply:Scoped)->u32{
-     match owned(unsafe{&*place.cast::<Place>()}){
+     match unsafe{&*place.cast::<Place>()}.owned_positions(){
       Some(values)=>{
        let span=position::SharedPositionSpan{positions:values.as_ptr().cast_mut().cast(),count:values.len()};
        unsafe{apply(pointer(&span),context,host)}
@@ -924,30 +924,31 @@ mod place {
         reference_positions, owned_scope, position_equal: position::equal,
     };
     unsafe extern "C"{
-     #[link_name="bootstrap.ownership_place::has_owned"]fn source_has_owned(value:Address,host:Host)->u32;
+     #[link_name="bootstrap.ownership_place::has_owned"]fn source_has_owned(value:Address,inspect:unsafe extern "C" fn(Address)->Node)->u32;
      #[link_name="bootstrap.ownership_place::positions"]fn source_positions(output:Address,value:Address,owned:u32,host:Host)->u32;
      #[link_name="bootstrap.ownership_place::components"]fn source_components(output:Address,value:Address,owner:Address,host:Host)->u32;
      #[link_name="bootstrap.ownership_place::overlaps"]fn source_overlaps(a:Address,b:Address,host:Host)->u32;
     }
-    pub(super) fn has_owned(value:&Place)->bool{unsafe{source_has_owned(pointer(value),HOST)!=0}}
     fn collect_positions(output: &mut Vec<Position>, value: &Place, owned: u32) -> u32 {
         let mut scratch = std::mem::MaybeUninit::<Position>::uninit();
         let host = Host { scratch: scratch.as_mut_ptr().cast(), ..HOST };
         unsafe { source_positions(std::ptr::from_mut(output).cast(), pointer(value), owned, host) }
     }
 
-    pub(super) fn data(value: &Place) -> Vec<Position> {
-        let mut output = Vec::new();
-        collect_positions(&mut output, value, 0);
-        output
+    impl Place {
+        pub(in crate::check) fn has_owned_positions(&self)->bool{unsafe{source_has_owned(pointer(self),inspect)!=0}}
+        pub(in crate::check) fn data_positions(&self) -> Vec<Position> {
+            let mut output = Vec::new();
+            collect_positions(&mut output, self, 0);
+            output
+        }
+        pub(in crate::check) fn owned_positions(&self) -> Option<Vec<Position>> {
+            let mut output = Vec::new();
+            (collect_positions(&mut output, self, 1) != 0).then_some(output)
+        }
+        pub(in crate::check) fn components_in(&self,owner:&Self)->Option<Vec<usize>>{let mut output=Vec::new();if unsafe{source_components(pointer(&mut output),pointer(self),pointer(owner),HOST)}!=0{Some(output)}else{None}}
+        pub(in crate::check) fn overlaps(&self,other:&Self)->bool{unsafe{source_overlaps(pointer(self),pointer(other),HOST)!=0}}
     }
-
-    pub(super) fn owned(value: &Place) -> Option<Vec<Position>> {
-        let mut output = Vec::new();
-        (collect_positions(&mut output, value, 1) != 0).then_some(output)
-    }
-    pub(super) fn components(value:&Place,owner:&Place)->Option<Vec<usize>>{let mut output=Vec::new();if unsafe{source_components(pointer(&mut output),pointer(value),pointer(owner),HOST)}!=0{Some(output)}else{None}}
-    pub(super) fn overlaps(a:&Place,b:&Place)->bool{unsafe{source_overlaps(pointer(a),pointer(b),HOST)!=0}}
 }
 use owned_presence::PresenceNode;
 use position::PositionChild;
@@ -1020,23 +1021,9 @@ impl Position {
     pub(super) fn application_input(input: view::LoopInput, index: Option<ApplicationIndex>, word: u32) -> Self {
         Self::ApplicationInput(input, index.into(), word)
     }
-    pub(super) fn index(positions:Vec<Self>,index:ApplicationIndex,width:usize)->Vec<Self>{position::indexed(positions,index,width)}
-    pub(super) fn selected(when:owned_presence::Presence,a:Self,b:Self)->Self{position::selected(when,a,b)}
-    pub(super) fn both(a:Self,b:Self)->Self{position::both(a,b)}
-    pub(super) fn initialized_by(&self,initialized:&BTreeSet<Position>)->bool{position::initialized(self,initialized)}
-    pub(super) fn application_word(&self,index:Option<ApplicationIndex>,word:u32)->Self{position::word(self,index,word)}
-    pub(super) fn dataset_position(&self, index: bounds::Operand) -> Option<Self> { position::dataset_position(self, index) }
-    pub(super) fn application_word_initialized(&self,index:Option<ApplicationIndex>,word:u32,initialized:&BTreeSet<Position>)->bool {
-        position::word_initialized(self,index,word,initialized)
-    }
-    pub(super) fn application_prefix_initialized(&self,length:u32,word:u32,initialized:&BTreeSet<Position>)->bool{position::prefix(self,length,word,initialized)}
-    pub(super) fn uses_scope(&self,scope:usize)->bool{position::scope(self,scope)}
 }
 pub(super) use position::{initialization_read_borrow, initialization_read_complete, merge_initialization, project_dataset_output, resolve_initialization, SharedPositions};
 impl Place {
-    pub(super) fn data_positions(&self)->Vec<Position>{place::data(self)}
-    pub(super) fn owned_positions(&self)->Option<Vec<Position>>{place::owned(self)}
-    fn has_owned_positions(&self)->bool{place::has_owned(self)}
     pub(super) fn ty(&self) -> &Ty {
         match self {
             Self::Reference { ty, .. }
@@ -1050,8 +1037,6 @@ impl Place {
             Self::ApplicationElement { ty, .. } => ty,
         }
     }
-    pub(super) fn components_in(&self,owner:&Place)->Option<Vec<usize>>{place::components(self,owner)}
-    pub(super) fn overlaps(&self,other:&Place)->bool{place::overlaps(self,other)}
 
     pub(super) fn storage_components(&self) -> StorageComponents<'_> {
         match self {
@@ -1107,9 +1092,9 @@ enum MutablePlaceNeed { ViewError, Owned, Writable, Unique, Duplicate, Initializ
 struct MutablePlaceStep { cursor: MutablePlaceCursor, need: MutablePlaceNeed }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.function_body::writable_storage"]
+    #[link_name = "bootstrap.function_body_places::impl_writable_storage"]
     fn writable_storage(kind: u32, access: u32, current: u32) -> WritableStorage;
-    #[link_name = "bootstrap.function_body::mutable_place_step"]
+    #[link_name = "bootstrap.function_body_places::impl_mutable_place_step"]
     fn mutable_place_step(cursor: MutablePlaceCursor, facts: MutablePlaceFacts) -> MutablePlaceStep;
 }
 impl Builder<'_> {

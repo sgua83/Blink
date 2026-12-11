@@ -165,8 +165,7 @@ extern "C" u32 prefix_ready(address value,u32 length,u32 field,address known,Hos
     requires nonzero(host.iterate)
     requires nonzero(host.next)
     requires nonzero(host.drop_iterator);
-extern "C" u32 uses_scope(address value,u64 owner,Host host) on cpu
-    ;
+extern "C" u32 uses_scope(address value,u64 owner,PositionView view) on cpu;
 extern "C" address merge_initialization(address exits, usize count, address conditions, usize condition_count,
     usize condition_stride, Host host, cfn<void,address,address> publish, cfn<void,address> drop_positions) on cpu
     requires nonzero(host.equal)
