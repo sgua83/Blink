@@ -18,11 +18,16 @@ struct RestoredObjectHandle {
 };
 
 extern "C" RestoredObjectHandle object_store_restore(
-    RestoreSource source,
+    ReadBytes input,
+    ReadBytes headers,
+    ReadBytes native_name,
+    address reuse_state,
+    u64 format,
+    RestoreMode mode,
     u32 is_native,
-    u32 same_producer,
     address reused_libs,
     u64 reused_lib_count,
+    u32 has_reused_libs,
     address contract_ctx,
     cfn<DecodedContract,address,ReadBytes,u32> decode_contract,
     cfn<void,address,address,u64> release_contract

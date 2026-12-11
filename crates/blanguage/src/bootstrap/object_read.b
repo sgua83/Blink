@@ -1952,15 +1952,94 @@ RestoredMetadata project_metadata(RestoredObject ro) on cpu {
         ro.bindings, ro.binding_count, ro.owner);
 }
 
-extern "C" RestoredMetadata read_object_interface(ReadBytes input, ReadBytes headers, u64 format) on cpu {
-    RestoreSource source = RestoreSource(input, headers, ReadSymbols(empty_bytes(), 0u64, 0u64, 0),
-        empty_bytes(), address(), MetaCursor(empty_bytes(), 0u64), format, RestoreMode::InterfaceOnly, 0);
+struct ReuseState {
+    ReadBytes input;
+    ReadBytes headers;
+    ReadSymbols table;
+    MetaPrefix prefix;
+    MetaCursor bindings;
+    ReuseNames names;
+    u32 has_archive;
+};
+
+RestoredObject empty_restored_object(RestoreObjectStatus status) on cpu {
+    ReadBytes none = empty_bytes();
+    MetaHeader hdr = MetaHeader(none, 0u64, none, none, none, none, 0u64, 0u64, 0);
+    RestoredResource res = RestoredResource(none, 0u64, 0u64, none, 0, 0);
+    return RestoredObject(status, 0, none, hdr, none, res,
+        address(), 0u64, address(), 0u64, address(), 0u64, address(), 0u64,
+        address(), 0u64, address(), 0u64, address(), 0u64, address(), 0u64,
+        address(), 0u64, address(), 0u64, address(), 0u64, address());
+}
+
+extern "C" RestoredObject restore_from_reuse(address reuse_state, ReadBytes input, ReadBytes headers,
+    ReadBytes native_name, u64 format, RestoreMode mode) on cpu {
+    if (reuse_state != address()) {
+        let loaded = unsafe_position<ReuseState>(reuse_state);
+        MetaPrefix prefix = loaded.prefix;
+        RestoreSource source = RestoreSource(loaded.input, loaded.headers, loaded.table, empty_bytes(),
+            address_of(prefix), loaded.bindings, format, mode, 0);
+        return restore_object(source);
+    }
+    ReadSymbols table = symbols(input);
+    if (table.error != 0) {
+        return empty_restored_object(RestoreObjectStatus(table.error, 0, 0));
+    }
+    RestoreSource source = RestoreSource(input, headers, table, native_name, address(),
+        MetaCursor(empty_bytes(), 0u64), format, mode, 0);
+    return restore_object(source);
+}
+
+extern "C" ReusePrepared begin_reuse_inputs(ReadBytes input, ReadBytes headers, u64 format) on cpu {
+    ObjectParts parts = ObjectParts(empty_bytes(), empty_bytes(), 0u64);
+    ReadSymbols table = ReadSymbols(empty_bytes(), 0u64, 0u64, 0);
+    ObjectScanStatus scan = object_metadata_sections(input, headers, 1, parts, table);
+    if (scan.error != 0 || scan.invalid_utf8.bytes != address()) {
+        return ReusePrepared(address(), address(), 0u64, RestoreObjectStatus(scan.error, 0, 0),
+            u32(scan.invalid_utf8.bytes != address()), scan.invalid_utf8);
+    }
+    if (parts.metadata.bytes == address()) {
+        return ReusePrepared(address(), address(), 0u64, RestoreObjectStatus(0, 18, 0), 0, empty_bytes());
+    }
+    MetaCursor cursor = MetaCursor(parts.metadata, 0u64);
+    MetaPrefix prefix = read_metadata_prefix(cursor, format);
+    if (prefix.header.error != 0) {
+        return ReusePrepared(address(), address(), 0u64, RestoreObjectStatus(0, 0, prefix.header.error), 0, empty_bytes());
+    }
+    ReuseRead read = reuse_import_names(input, table, cursor, prefix.binding_count);
+    if (read.metadata_error != 0 || read.object_error != 0 || read.invalid_utf8.bytes != address()) {
+        free(read.names.rows);
+        return ReusePrepared(address(), address(), 0u64, RestoreObjectStatus(read.object_error, 0, read.metadata_error),
+            u32(read.invalid_utf8.bytes != address()), read.invalid_utf8);
+    }
+    address ptr = malloc(size_of<ReuseState>());
+    if (ptr == address()) {
+        free(read.names.rows);
+        return ReusePrepared(address(), address(), 0u64, RestoreObjectStatus(0, 24, 0), 0, empty_bytes());
+    }
+    unsafe_position<ReuseState>(ptr) = ReuseState(input, headers, read.table, prefix, cursor,
+        read.names, u32(parts.runtime.bytes != address()));
+    return ReusePrepared(ptr, read.names.rows, read.names.count, RestoreObjectStatus(0, 0, 0), 0, empty_bytes());
+}
+
+extern "C" RestoredMetadata read_reuse_libraries(address state, u64 format) on cpu {
+    let loaded = unsafe_position<ReuseState>(state);
+    MetaPrefix prefix = loaded.prefix;
+    RestoreSource source = RestoreSource(empty_bytes(), empty_bytes(), ReadSymbols(empty_bytes(), 0u64, 0u64, 0),
+        empty_bytes(), address_of(prefix), MetaCursor(empty_bytes(), 0u64), format, RestoreMode::LibrariesOnly, loaded.has_archive);
     return project_metadata(restore_object(source));
 }
 
-extern "C" RestoredMetadata read_object_libraries(address reused_prefix, u64 format, u32 has_archive) on cpu {
-    RestoreSource source = RestoreSource(empty_bytes(), empty_bytes(), ReadSymbols(empty_bytes(), 0u64, 0u64, 0),
-        empty_bytes(), reused_prefix, MetaCursor(empty_bytes(), 0u64), format, RestoreMode::LibrariesOnly, has_archive);
+extern "C" void release_reuse_inputs(address state) on cpu {
+    if (state == address()) { return; }
+    let loaded = unsafe_position<ReuseState>(state);
+    free(loaded.names.rows);
+    free(state);
+}
+
+extern "C" RestoredMetadata read_object_interface(ReadBytes input, ReadBytes headers, u64 format) on cpu {
+    RestoreSource source = RestoreSource(input, headers, ReadSymbols(empty_bytes(), 0u64, 0u64, 0),
+        empty_bytes(), address(), MetaCursor(empty_bytes(), 0u64), format, RestoreMode::InterfaceOnly, 0);
     return project_metadata(restore_object(source));
 }
 

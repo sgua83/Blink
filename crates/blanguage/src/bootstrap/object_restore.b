@@ -211,7 +211,7 @@ u32 decode_restored_contracts(
     return 1;
 }
 
-void restore_archive_and_identity(address obj, address ro_ptr, address reused_libs, u64 reused_lib_count) on cpu {
+void restore_archive_and_identity(address obj, address ro_ptr, address reused_libs, u64 reused_lib_count, u32 has_reused_libs) on cpu {
     MetaHeader hdr = unsafe_position<RestoredObject>(ro_ptr).header;
     object_store_set_identity(
         obj, u32(hdr.kind), BindingBytes(hdr.name.bytes, hdr.name.length), u32(hdr.stack),
@@ -224,8 +224,8 @@ void restore_archive_and_identity(address obj, address ro_ptr, address reused_li
     );
     ReadBytes arch = unsafe_position<RestoredObject>(ro_ptr).archive;
     if (arch.bytes != address()) {
-        address libs_src = reused_libs != address() ? reused_libs : unsafe_position<RestoredObject>(ro_ptr).libraries;
-        u64 libs_cnt = reused_libs != address() ? reused_lib_count : unsafe_position<RestoredObject>(ro_ptr).library_count;
+        address libs_src = has_reused_libs != 0 ? reused_libs : unsafe_position<RestoredObject>(ro_ptr).libraries;
+        u64 libs_cnt = has_reused_libs != 0 ? reused_lib_count : unsafe_position<RestoredObject>(ro_ptr).library_count;
         object_store_set_archive(
             obj, BindingBytes(arch.bytes, arch.length), 0,
             libs_src, libs_cnt,
@@ -246,16 +246,21 @@ void restore_archive_and_identity(address obj, address ro_ptr, address reused_li
 }
 
 extern "C" RestoredObjectHandle object_store_restore(
-    RestoreSource source,
+    ReadBytes input,
+    ReadBytes headers,
+    ReadBytes native_name,
+    address reuse_state,
+    u64 format,
+    RestoreMode mode,
     u32 is_native,
-    u32 same_producer,
     address reused_libs,
     u64 reused_lib_count,
+    u32 has_reused_libs,
     address contract_ctx,
     cfn<DecodedContract,address,ReadBytes,u32> decode_contract,
     cfn<void,address,address,u64> release_contract
 ) on cpu {
-    RestoredObject ro = restore_object(source);
+    RestoredObject ro = restore_from_reuse(reuse_state, input, headers, native_name, format, mode);
     if (ro.status.format != 0 || ro.status.object != 0 || ro.status.metadata != 0 || ro.has_invalid_utf8 != 0) {
         RestoredObjectHandle fail = RestoredObjectHandle(address(), ro.status, ro.has_invalid_utf8, 0, ro.invalid_utf8);
         release_restored_object(ro.owner);
@@ -267,7 +272,7 @@ extern "C" RestoredObjectHandle object_store_restore(
     if (is_native == 0) {
         u32 ok = decode_restored_contracts(
             obj, ro.bindings, ro.binding_count, contracts_buf,
-            same_producer, contract_ctx, decode_contract, release_contract
+            u32(reuse_state != address()), contract_ctx, decode_contract, release_contract
         );
         if (ok == 0) {
             free_bytes(contracts_buf);
@@ -278,7 +283,7 @@ extern "C" RestoredObjectHandle object_store_restore(
     }
 
     address ro_ptr = address_of(ro);
-    restore_archive_and_identity(obj, ro_ptr, reused_libs, reused_lib_count);
+    restore_archive_and_identity(obj, ro_ptr, reused_libs, reused_lib_count, has_reused_libs);
     restore_sections_into(obj, ro_ptr);
     restore_symbols_into(obj, ro_ptr, is_native, contracts_buf);
     free_bytes(contracts_buf);

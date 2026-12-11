@@ -69,28 +69,11 @@ impl ReadBuild {
         Ok(if self.present == 0 { None } else { Some(unsafe { self.bytes.borrowed() }) })
     }
 }
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ReadSymbols { strings: ReadBytes, offset: usize, count: usize, error: ReadError }
-impl Default for ReadSymbols {
-    fn default() -> Self {
-        Self { strings: ReadBytes::default(), offset: 0, count: 0, error: ReadError::None }
-    }
-}
 unsafe extern "C" {
     #[link_name = "blink.windows.coff::headers"]
     fn read_headers(input: ReadBytes) -> ReadRange;
     #[link_name = "blink.windows.coff::build_inputs"]
     fn read_build_inputs(input: ReadBytes, headers: ReadBytes) -> ReadBuild;
-    #[link_name = "blink.windows.coff::symbols"]
-    fn read_symbols(input: ReadBytes) -> ReadSymbols;
-}
-#[repr(C)]
-#[derive(Default)]
-struct ObjectParts {
-    metadata: ReadBytes,
-    runtime: ReadBytes,
-    build_section: usize,
 }
 #[repr(u32)]
 #[derive(Clone, Copy, Debug)]
@@ -134,47 +117,21 @@ impl ObjectReadError {
 }
 
 #[repr(C)]
-struct ObjectScanStatus { invalid_utf8: ReadBytes, error: ReadError, complete: u32 }
-#[repr(C)]
 struct ReuseName { name: ReadBytes, defined: u64 }
 
 #[repr(C)]
-struct ReuseNames {
-    rows: *const ReuseName,
-    count: usize,
-}
-
-impl Drop for ReuseNames {
-    fn drop(&mut self) {
-        unsafe { release_reuse_names(self.rows) }
-    }
-}
-
-#[repr(C)]
-struct ReuseRead {
-    names: ReuseNames,
-    table: ReadSymbols,
+struct ReusePrepared {
+    state: *mut c_void,
+    import_rows: *const ReuseName,
+    import_count: usize,
+    status: RestoreObjectStatus,
+    has_invalid_utf8: u32,
     invalid_utf8: ReadBytes,
-    metadata_error: MetadataReadError,
-    object_error: ReadError,
 }
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.object_read::object_metadata_sections"]
-    fn object_metadata_sections(input: ReadBytes, headers: ReadBytes, include_runtime: u32,
-        parts: &mut ObjectParts, table: &mut ReadSymbols) -> ObjectScanStatus;
-    #[link_name = "bootstrap.object_read::reuse_import_names"]
-    fn reuse_import_names(input: ReadBytes, table: ReadSymbols, bindings: MetadataReadCursor,
-        binding_count: u64) -> ReuseRead;
-    #[link_name = "bootstrap.object_read::release_reuse_names"]
-    fn release_reuse_names(rows: *const ReuseName);
-}
-
-fn check_invalid_utf8(bytes: ReadBytes) -> Result<()> {
-    if !bytes.bytes.is_null() {
-        return Err(std::str::from_utf8(unsafe { bytes.borrowed() }).unwrap_err().into());
-    }
-    Ok(())
+struct OwnedReuse(ReusePrepared);
+impl Drop for OwnedReuse {
+    fn drop(&mut self) { unsafe { release_reuse_inputs(self.0.state); } }
 }
 
 #[repr(u32)]
@@ -200,9 +157,6 @@ impl ArchiveExportScan {
     }
 }
 
-// One metadata cursor; B owns byte interpretation and decoded object rows.
-#[repr(C)]
-struct MetadataReadCursor { input: ReadBytes, position: usize }
 #[repr(u32)]
 #[derive(Clone, Copy)]
 enum MetadataReadError { None, Word, Field, Version, Kind, Requirement, Coff, Call, ModuleTruncated, ModuleLength, ResourceFlag, StackAllocation }
@@ -235,20 +189,6 @@ enum ReadRequirementKind { Invocation, Domain, Host }
 struct MetadataReadHeader {
     name: ReadBytes, kind: ReadObjectKind, interface: ReadBytes, prefix: ReadBytes, header: ReadBytes, binding: ReadBytes,
     requirements: u64, stack: u64, error: MetadataReadError,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct MetadataReadPrefix {
-    header: MetadataReadHeader, requirements: ReadBytes, libraries: ReadBytes, exports: ReadBytes,
-    resource: ReadBytes, binding_count: u64,
-}
-unsafe extern "C" {
-    #[link_name = "bootstrap.object_read::read_metadata_prefix"]
-    fn metadata_read_prefix(cursor: *mut MetadataReadCursor, format: u64) -> MetadataReadPrefix;
-}
-
-impl MetadataReadCursor {
-    fn new(input: &[u8]) -> Self { Self { input: ReadBytes::new(input), position: 0 } }
 }
 
 pub(super) fn encode(o: &Object) -> Result<Vec<u8>> {
@@ -306,56 +246,30 @@ impl CoffError {
 }
 
 pub(super) fn decode(b: &super::ObjectBytes, mode: ReadMode) -> Result<Object> {
-    let reader = Reader::new(b)?;
-    reader.restore(None, None, reader.symbol_table(ReadSymbols::default())?, mode)
-}
-struct Metadata<'a> {
-    input: &'a [u8],
-    prefix: MetadataReadPrefix,
-    binding_start: usize,
-}
-
-impl<'a> Metadata<'a> {
-    fn read(input: &'a [u8]) -> Result<Self> {
-        let mut cursor = MetadataReadCursor::new(input);
-        let prefix = unsafe { metadata_read_prefix(&mut cursor, u64::from(FORMAT)) };
-        prefix.header.error.check()?;
-        Ok(Self { input, prefix, binding_start: cursor.position })
-    }
-
-    fn bindings_cursor(&self) -> MetadataReadCursor {
-        MetadataReadCursor { input: ReadBytes::new(self.input), position: self.binding_start }
-    }
+    Reader::new(b)?.restore(None, None, mode)
 }
 
 pub(crate) struct ReuseInputs<'a> {
-    imports: ReuseNames,
+    reuse: OwnedReuse,
     reader: Reader<'a, super::ObjectBytes>,
-    metadata: Metadata<'a>,
-    table: ReadSymbols,
-    has_archive: bool,
 }
 
 impl<'a> ReuseInputs<'a> {
     pub(crate) fn imports(&self) -> impl Iterator<Item = &'a str> + '_ {
         // The validated names borrow the same COFF input as the reader.
-        (0..self.imports.count).map(|index| unsafe { validated_text((*self.imports.rows.add(index)).name) })
+        (0..self.reuse.0.import_count).map(|index| unsafe { validated_text((*self.reuse.0.import_rows.add(index)).name) })
     }
 
     pub(crate) fn restore(self) -> Result<Option<Object>> {
-        drop(self.imports);
-        let owned = OwnedMetadata(unsafe {
-            read_object_libraries(&raw const self.metadata.prefix, u64::from(FORMAT), u32::from(self.has_archive))
-        });
+        let owned = OwnedMetadata(unsafe { read_reuse_libraries(self.reuse.0.state, u64::from(FORMAT)) });
         owned.check()?;
-        let libraries: Vec<String> = owned.libraries().iter().map(|name| unsafe { validated_text(*name) }.to_owned()).collect();
-        for library in &libraries {
-            let path = Path::new(library);
+        for &raw in owned.libraries() {
+            let path = Path::new(unsafe { validated_text(raw) });
             if path.is_absolute() && !path.try_exists()? {
                 return Ok(None);
             }
         }
-        self.reader.restore(None, Some((self.metadata, libraries)), self.table, ReadMode::Full).map(Some)
+        self.reader.restore(None, Some((self.reuse.0.state, owned.libraries())), ReadMode::Full).map(Some)
     }
 }
 
@@ -378,33 +292,6 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
         let input = unsafe { read_build_inputs(ReadBytes::new(bytes), ReadBytes::new(self.headers)) };
         unsafe { input.input(bytes) }
     }
-    fn metadata_sections(&self, include_runtime: bool) -> Result<(ObjectParts, ReadSymbols)> {
-        let mut parts = ObjectParts::default();
-        let mut table = ReadSymbols::default();
-        let status = unsafe {
-            object_metadata_sections(
-                ReadBytes::new(self.bytes.as_ref()), ReadBytes::new(self.headers), u32::from(include_runtime),
-                &mut parts, &mut table,
-            )
-        };
-        status.error.check()?;
-        check_invalid_utf8(status.invalid_utf8)?;
-        Ok((parts, table))
-    }
-    fn metadata(&self, bytes: ReadBytes) -> Result<&'a [u8]> {
-        // B borrows this range from the same validated section rows.
-        if bytes.bytes.is_null() { return Err("缺少 Blink 目标文件元数据".into()); }
-        Ok(unsafe { bytes.borrowed() })
-    }
-    fn symbol_table(&self, table: ReadSymbols) -> Result<ReadSymbols> {
-        let table = if table.strings.bytes.is_null() {
-            unsafe { read_symbols(ReadBytes::new(self.bytes.as_ref())) }
-        } else {
-            table
-        };
-        table.error.check()?;
-        Ok(table)
-    }
     /// 从库成员借用公开接口与合同。完整对象负责代码、重定位和诊断材料。
     pub(crate) fn interface(&self) -> Result<(String, Kind, BTreeMap<String, Vec<u8>>)> {
         let owned = OwnedMetadata(unsafe {
@@ -426,30 +313,15 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
 impl<'a> Reader<'a, super::ObjectBytes> {
     /// 借用判等所需的名称，等采用后再恢复完整对象。
     pub(crate) fn reuse_inputs(self) -> Result<ReuseInputs<'a>> {
-        let (parts, table) = self.metadata_sections(true)?;
-        let metadata = Metadata::read(self.metadata(parts.metadata)?)?;
-        let read = unsafe {
-            reuse_import_names(
-                ReadBytes::new(self.bytes.as_ref()),
-                table,
-                metadata.bindings_cursor(),
-                metadata.prefix.binding_count,
-            )
-        };
-        read.metadata_error.check()?;
-        read.object_error.check()?;
-        check_invalid_utf8(read.invalid_utf8)?;
-        Ok(ReuseInputs {
-            imports: read.names,
-            reader: self,
-            metadata,
-            table: read.table,
-            has_archive: !parts.runtime.bytes.is_null(),
-        })
+        let reuse = OwnedReuse(unsafe {
+            begin_reuse_inputs(ReadBytes::new(self.bytes.as_ref()), ReadBytes::new(self.headers), u64::from(FORMAT))
+        });
+        check_restore_status(reuse.0.status, reuse.0.has_invalid_utf8, reuse.0.invalid_utf8)?;
+        Ok(ReuseInputs { reuse, reader: self })
     }
     /// 非根资源侧库来自原编译产物；其C符号沿真实ABI恢复，不消费B公开合同。
     pub(crate) fn native(&self, name: &str) -> Result<Object> {
-        self.restore(Some(name), None, self.symbol_table(ReadSymbols::default())?, ReadMode::Link { stack: false })
+        self.restore(Some(name), None, ReadMode::Link { stack: false })
     }
 }
 
@@ -462,19 +334,6 @@ unsafe fn validated_text<'a>(bytes: ReadBytes) -> &'a str {
 
 #[repr(u32)]
 enum RestoreMode { Full = 0, LinkNoStack = 1, LinkWithStack = 2 }
-
-#[repr(C)]
-struct RestoreSource {
-    input: ReadBytes,
-    headers: ReadBytes,
-    table: ReadSymbols,
-    native_name: ReadBytes,
-    reused_prefix: *const MetadataReadPrefix,
-    reused_cursor: MetadataReadCursor,
-    format: u64,
-    mode: RestoreMode,
-    has_archive: u32,
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -577,19 +436,28 @@ struct RestoredObjectHandle {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.object_read::begin_reuse_inputs"]
+    fn begin_reuse_inputs(input: ReadBytes, headers: ReadBytes, format: u64) -> ReusePrepared;
+    #[link_name = "bootstrap.object_read::read_reuse_libraries"]
+    fn read_reuse_libraries(state: *mut c_void, format: u64) -> RestoredMetadata;
+    #[link_name = "bootstrap.object_read::release_reuse_inputs"]
+    fn release_reuse_inputs(state: *mut c_void);
     #[link_name = "bootstrap.object_read::read_object_interface"]
     fn read_object_interface(input: ReadBytes, headers: ReadBytes, format: u64) -> RestoredMetadata;
-    #[link_name = "bootstrap.object_read::read_object_libraries"]
-    fn read_object_libraries(reused_prefix: *const MetadataReadPrefix, format: u64, has_archive: u32) -> RestoredMetadata;
     #[link_name = "bootstrap.object_read::release_restored_object"]
     fn release_restored_object(owner: *mut c_void);
     #[link_name = "bootstrap.object_restore::object_store_restore"]
     fn object_store_restore(
-        source: RestoreSource,
+        input: ReadBytes,
+        headers: ReadBytes,
+        native_name: ReadBytes,
+        reuse_state: *mut c_void,
+        format: u64,
+        mode: RestoreMode,
         is_native: u32,
-        same_producer: u32,
-        reused_libs: *const BindingBytes,
+        reused_libs: *const ReadBytes,
         reused_lib_count: u64,
+        has_reused_libs: u32,
         contract_ctx: *mut c_void,
         decode_contract: Option<unsafe extern "C" fn(*mut c_void, ReadBytes, u32) -> DecodedContract>,
         release_contract: Option<unsafe extern "C" fn(*mut c_void, *const u8, u64)>,
@@ -625,40 +493,26 @@ unsafe extern "C" fn release_contract_cb(_ctx: *mut c_void, raw_ptr: *const u8, 
 
 impl Reader<'_, super::ObjectBytes> {
     fn restore(
-        &self, native: Option<&str>, reuse: Option<(Metadata<'_>, Vec<String>)>,
-        table: ReadSymbols, mode: ReadMode,
+        &self, native: Option<&str>, reuse: Option<(*mut c_void, &[ReadBytes])>, mode: ReadMode,
     ) -> Result<Object> {
         let restore_mode = match mode {
             ReadMode::Full => RestoreMode::Full,
             ReadMode::Link { stack: false } => RestoreMode::LinkNoStack,
             ReadMode::Link { stack: true } => RestoreMode::LinkWithStack,
         };
-        let same_producer = reuse.is_some();
-        let (reused, reused_libraries) = match reuse {
-            Some((reused, libraries)) => (Some(reused), Some(libraries)),
-            None => (None, None),
-        };
-        let reused_rows: Option<Vec<BindingBytes>> = reused_libraries
-            .as_ref()
-            .map(|libs| libs.iter().map(|s| BindingBytes::from_str(s)).collect());
-        let (reused_ptr, reused_cnt) = match &reused_rows {
-            Some(rows) => (rows.as_ptr(), rows.len() as u64),
-            None => (ptr::null(), 0),
-        };
-        let source = RestoreSource {
-            input: ReadBytes::new(self.bytes.as_ref()),
-            headers: ReadBytes::new(self.headers),
-            table,
-            native_name: native.map_or_else(ReadBytes::default, |name| ReadBytes::new(name.as_bytes())),
-            reused_prefix: reused.as_ref().map_or(std::ptr::null(), |meta| &raw const meta.prefix),
-            reused_cursor: reused.as_ref().map_or_else(|| MetadataReadCursor::new(&[]), Metadata::bindings_cursor),
-            format: u64::from(FORMAT), mode: restore_mode, has_archive: 0,
+        let (reuse_state, reused_ptr, reused_cnt, has_reused_libs) = match reuse {
+            Some((state, libs)) => (state, libs.as_ptr(), libs.len() as u64, 1),
+            None => (ptr::null_mut(), ptr::null(), 0, 0),
         };
         let mut contract_error: Option<Box<dyn std::error::Error>> = None;
         let out = unsafe {
             object_store_restore(
-                source, u32::from(native.is_some()), u32::from(same_producer),
-                reused_ptr, reused_cnt, ptr::from_mut(&mut contract_error).cast(),
+                ReadBytes::new(self.bytes.as_ref()),
+                ReadBytes::new(self.headers),
+                native.map_or_else(ReadBytes::default, |name| ReadBytes::new(name.as_bytes())),
+                reuse_state, u64::from(FORMAT), restore_mode, u32::from(native.is_some()),
+                reused_ptr, reused_cnt, has_reused_libs,
+                ptr::from_mut(&mut contract_error).cast(),
                 Some(decode_contract_cb), Some(release_contract_cb),
             )
         };
