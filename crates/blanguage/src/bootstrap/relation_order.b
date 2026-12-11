@@ -10,17 +10,10 @@ import bootstrap.output_bindings;
 import bootstrap.predicate_cases;
 import bootstrap.predicate_cases_types;
 
-const u32 OP_INITIAL_TAG = 8;
-const u32 ORIGIN_EXTERNAL_TAG = 4;
-const u32 ORIGIN_POSITION_TAG = 5;
 const u8 SCALAR_U64_TAG = u8(4);
 
 u8 read_byte(address base, usize offset) on cpu {
     return unsafe_position<u8>(unsafe_address(address_bits(base) + offset));
-}
-
-u32 read_u32(address base, usize offset) on cpu {
-    return unsafe_position<u32>(unsafe_address(address_bits(base) + offset));
 }
 
 usize read_usize(address base, usize offset) on cpu {
@@ -29,19 +22,6 @@ usize read_usize(address base, usize offset) on cpu {
 
 address read_addr(address base, usize offset) on cpu {
     return unsafe_position<address>(unsafe_address(address_bits(base) + offset));
-}
-
-struct BorrowTrees {
-    OrderedTree sources;
-    OrderedTree inputs;
-    OrderedTree calls;
-    OrderedTree reads;
-};
-
-bool borrow_trees_empty(address borrow) on cpu {
-    BorrowTrees trees = unsafe_position<BorrowTrees>(borrow);
-    return trees.sources.count == 0u64 && trees.inputs.count == 0u64
-        && trees.calls.count == 0u64 && trees.reads.count == 0u64;
 }
 
 usize call_memory_at(WalkSlice calls, usize index, usize stride, usize memory_offset) on cpu {
@@ -54,10 +34,6 @@ u8 call_deferred_at(WalkSlice calls, usize index, usize stride, usize deferred_o
 
 address use_path_at(WalkSlice uses, usize index, usize stride, usize path_offset) on cpu {
     return read_addr(relation_cell(uses.data, index, stride), path_offset);
-}
-
-bool edge_is_initial(WalkSlice edges, usize index, usize stride, usize op_offset) on cpu {
-    return read_u32(relation_cell(edges.data, index, stride), op_offset) == OP_INITIAL_TAG;
 }
 
 extern "C" void drop_relation_slice(WalkSlice slice) on cpu {
@@ -75,29 +51,6 @@ void push_usize_slice(inout address data, inout usize count, inout usize capacit
     count += 1u64;
 }
 
-extern "C" usize first_initial_edge(WalkSlice edges, usize edge_stride, usize edge_op) on cpu {
-    usize index = 0u64;
-    while (index < edges.count) {
-        if (edge_is_initial(edges, index, edge_stride, edge_op)) { return index; }
-        index += 1u64;
-    }
-    return WALK_END;
-}
-
-extern "C" WalkSlice initial_edge_indices(WalkSlice edges, usize edge_stride, usize edge_op) on cpu {
-    address items = address();
-    usize count = 0u64;
-    usize capacity = 0u64;
-    usize index = 0u64;
-    while (index < edges.count) {
-        if (edge_is_initial(edges, index, edge_stride, edge_op)) {
-            push_usize_slice(items, count, capacity, index);
-        }
-        index += 1u64;
-    }
-    return WalkSlice(items, count);
-}
-
 extern "C" address select_read_path(address left, address right, u32 left_proven,
     cfn<u32,address,u32> required) on cpu
     requires nonzero(required)
@@ -112,259 +65,6 @@ extern "C" address select_read_path(address left, address right, u32 left_proven
     }
     clause_release(selected);
     return address();
-}
-
-address select_read_path_query(address left, address right, u32 left_proven,
-    cfn<u32,address> query) on cpu
-    requires nonzero(query)
-{
-    address selected = combine_clause_both(left, right);
-    StoredClause condition = unsafe_position<StoredClause>(selected);
-    if (condition.kind == StoredClauseKind::Facts || (left_proven != 0 && selected == left)) { return selected; }
-    if (condition.kind != StoredClauseKind::Impossible && query(address_of(selected)) != 0) {
-        return selected;
-    }
-    clause_release(selected);
-    return address();
-}
-
-const u32 REPLAY_FINISH_FRAME = 1;
-const u32 REPLAY_STOP = 2;
-
-bool clause_is_always(address clause) on cpu {
-    if (unsafe_position<StoredClause>(clause).kind != StoredClauseKind::Facts) { return false; }
-    return unsafe_position<OrderedTree>(query_facts_read(clause)).count == 0u64;
-}
-
-bool clause_is_impossible(address clause) on cpu {
-    return unsafe_position<StoredClause>(clause).kind == StoredClauseKind::Impossible;
-}
-
-void merge_replay_clause(inout address total, address selected) on cpu {
-    if (total == selected || clause_is_always(total)) { return; }
-    if (clause_is_impossible(total) || clause_is_always(selected)) {
-        clause_retain(selected);
-        clause_release(total);
-        total = selected;
-        return;
-    }
-    let combined = combine_clause_either(total, selected);
-    clause_release(total);
-    total = combined;
-}
-
-extern "C" u32 replay_initial_write(address context, address path, RelationTargets targets, WalkSlice fields,
-    address when, address earlier, u32 publish, cfn<u32,address,address,u32> match_target,
-    cfn<ReadReplayField,address,address,usize,address> field_at, cfn<void,address,usize,address> emit,
-    cfn<u32,address> query) on cpu
-    requires nonzero(match_target) requires nonzero(field_at) requires nonzero(emit)
-    requires nonzero(query)
-{
-    let opaque = fields.data == address();
-    let publishes = publish != 0;
-    let path_clause = read_addr(path, 0u64);
-    let yes_clause = read_addr(when, size_of<address>());
-    address hit = clause_impossible();
-    address miss = clause_impossible();
-    bool stopped = false;
-
-    if (unsafe_position<OrderedTree>(targets.tree).count != 0u64) {
-        let base = combine_clause_both(path_clause, yes_clause);
-        if (clause_possible(address_of(base), query) != 0) {
-            FactCursor rows = ordered_tree_cursor(targets.tree, targets.stride);
-            while (true) {
-                let entry = ordered_tree_step(targets.tree, targets.stride, address_of(rows), 0);
-                if (entry == address()) { break; }
-                u32 tag = read_u32(entry, 0u64);
-                if ((!publishes || opaque) && tag != ORIGIN_EXTERNAL_TAG && tag != ORIGIN_POSITION_TAG) {
-                    continue;
-                }
-                let entry_when = read_addr(entry, targets.condition);
-                let selected = combine_clause_both(base, entry_when);
-                if (selected != base && clause_possible(address_of(selected), query) == 0) {
-                    clause_release(selected);
-                    continue;
-                }
-
-                bool covered = false;
-                if (tag == ORIGIN_EXTERNAL_TAG) {
-                    if (publishes) { emit(context, WALK_END, address_of(selected)); }
-                    else { stopped = true; }
-                } else if (tag == ORIGIN_POSITION_TAG && match_target(context, entry, u32(opaque)) != 0) {
-                    if (opaque) {
-                        if (publishes) { emit(context, WALK_END, address_of(selected)); }
-                        else { stopped = true; }
-                    } else {
-                        usize field = 0u64;
-                        while (field < fields.count) {
-                            let current = field_at(context, fields.data, field, address_of(selected));
-                            if (current.coverage != ReadReplayCoverage::Disjoint) {
-                                if (!publishes) { stopped = true; break; }
-                                let value = current.coverage == ReadReplayCoverage::Complete ? current.value : WALK_END;
-                                emit(context, value, address_of(selected));
-                                merge_replay_clause(hit, selected);
-                                covered = covered || current.coverage == ReadReplayCoverage::Complete;
-                            }
-                            field += 1u64;
-                        }
-                    }
-                }
-                if (publishes && !opaque && !covered) {
-                    merge_replay_clause(miss, selected);
-                }
-                clause_release(selected);
-                if (stopped) { break; }
-            }
-        }
-        clause_release(base);
-    }
-
-    if (publishes && !opaque) {
-        let no_clause = read_addr(when, 0u64);
-        let pw = combine_clause_both(path_clause, no_clause);
-        let no = combine_clause_either(pw, miss);
-        clause_release(pw);
-        let old_no = read_addr(earlier, 0u64);
-        let old_yes = read_addr(earlier, size_of<address>());
-        let new_no = combine_clause_either(old_no, hit);
-        let new_yes = combine_clause_both(old_yes, no);
-        clause_release(no);
-        clause_release(old_no);
-        clause_release(old_yes);
-        unsafe_position<address>(earlier) = new_no;
-        unsafe_position<address>(unsafe_address(address_bits(earlier) + size_of<address>())) = new_yes;
-    }
-    clause_release(hit);
-    clause_release(miss);
-    return stopped ? REPLAY_STOP : 0;
-}
-
-address ensure_unwritten_clause(address path_clause, address no_clause, inout address unwritten) on cpu {
-    if (unwritten == address()) {
-        unwritten = combine_clause_both(path_clause, no_clause);
-    }
-    return unwritten;
-}
-
-bool check_unwritten_possible(address path_clause, address no_clause, inout address unwritten,
-    inout i32 possible, cfn<u32,address> query) on cpu requires nonzero(query)
-{
-    if (possible < i32(0)) {
-        address u = ensure_unwritten_clause(path_clause, no_clause, unwritten);
-        possible = clause_possible(address_of(u), query) != 0 ? i32(1) : i32(0);
-    }
-    return possible != i32(0);
-}
-
-u32 replay_selected_content_write(address context, address path_clause, address no_clause, address yes,
-    RelationTargets targets, WalkSlice fields, cfn<u32,address> bound,
-    cfn<u32,address,address,address,u32> match_target, cfn<ReadReplayField,address,address,usize,address> field_at,
-    cfn<u32,address,usize,address> add, cfn<void,address,address,u32> publish,
-    cfn<u32,address> query) on cpu
-    requires nonzero(bound) requires nonzero(match_target) requires nonzero(field_at)
-    requires nonzero(add) requires nonzero(publish) requires nonzero(query)
-{
-    address unwritten = address();
-    i32 unwritten_possible = i32(-1);
-    if (fields.count != 0u64 && bound(context) != 0) {
-        bool matched = false;
-        usize field = 0u64;
-        while (field < fields.count) {
-            let candidate = field_at(context, fields.data, field, address());
-            if (candidate.coverage == ReadReplayCoverage::Complete) {
-                matched = true;
-                if (add(context, candidate.value, address()) == 0
-                    && !check_unwritten_possible(path_clause, no_clause, unwritten, unwritten_possible, query))
-                {
-                    if (unwritten != address()) { clause_release(unwritten); }
-                    publish(context, address(), 0);
-                    return REPLAY_FINISH_FRAME;
-                }
-            }
-            field += 1u64;
-        }
-        if (matched) {
-            if (unwritten != address()) { clause_release(unwritten); }
-            publish(context, address(), 0);
-            return 0;
-        }
-    }
-
-    if (borrow_trees_empty(targets.tree)) {
-        if (unwritten != address()) { clause_release(unwritten); }
-        return REPLAY_STOP;
-    }
-    address miss = clause_impossible();
-    u32 decision = 0;
-    bool delayed = false;
-    let opaque = fields.data == address();
-    FactCursor rows = ordered_tree_cursor(targets.tree, targets.stride);
-    while (true) {
-        let entry = ordered_tree_step(targets.tree, targets.stride, address_of(rows), 0);
-        if (entry == address()) { break; }
-        let entry_when = read_addr(entry, targets.condition);
-        let selected = select_read_path_query(yes, entry_when, 1, query);
-        if (selected == address()) { continue; }
-
-        u32 tag = read_u32(entry, 0u64);
-        bool covered = false;
-        if (tag == ORIGIN_EXTERNAL_TAG) {
-            add(context, WALK_END, address_of(selected));
-        } else if (tag == ORIGIN_POSITION_TAG && match_target(context, entry, address_of(selected), u32(opaque)) != 0) {
-            if (opaque) {
-                add(context, WALK_END, address_of(selected));
-            } else {
-                usize field = 0u64;
-                while (field < fields.count) {
-                    let candidate = field_at(context, fields.data, field, address_of(selected));
-                    if (candidate.coverage == ReadReplayCoverage::Partial || candidate.coverage == ReadReplayCoverage::Complete) {
-                        let value = candidate.coverage == ReadReplayCoverage::Complete ? candidate.value : WALK_END;
-                        if (add(context, value, address_of(selected)) == 0
-                            && !check_unwritten_possible(path_clause, no_clause, unwritten, unwritten_possible, query))
-                        {
-                            decision = REPLAY_FINISH_FRAME;
-                            break;
-                        }
-                        covered = covered || candidate.coverage == ReadReplayCoverage::Complete;
-                    } else if (candidate.coverage == ReadReplayCoverage::Delayed) {
-                        delayed = true;
-                    }
-                    field += 1u64;
-                }
-            }
-        }
-        if (!covered) {
-            merge_replay_clause(miss, selected);
-        }
-        clause_release(selected);
-    }
-
-    address u = ensure_unwritten_clause(path_clause, no_clause, unwritten);
-    address miss_path = combine_clause_either(u, miss);
-    publish(context, address_of(miss_path), u32(delayed));
-    clause_release(miss_path);
-    clause_release(unwritten);
-    clause_release(miss);
-    return decision;
-}
-
-extern "C" u32 replay_content_write(address context, address path, address when, RelationTargets targets,
-    WalkSlice fields, cfn<u32,address> bound,
-    cfn<u32,address,address,address,u32> match_target, cfn<ReadReplayField,address,address,usize,address> field_at,
-    cfn<u32,address,usize,address> add, cfn<void,address,address,u32> publish,
-    cfn<u32,address> query) on cpu
-    requires nonzero(bound) requires nonzero(match_target) requires nonzero(field_at)
-    requires nonzero(add) requires nonzero(publish) requires nonzero(query)
-{
-    let path_clause = read_addr(path, 0u64);
-    let no_clause = read_addr(when, 0u64);
-    let yes_clause = read_addr(when, size_of<address>());
-    let selected = select_read_path_query(path_clause, yes_clause, 0, query);
-    if (selected == address()) { return 0; }
-    let decision = replay_selected_content_write(context, path_clause, no_clause, selected, targets, fields, bound,
-        match_target, field_at, add, publish, query);
-    clause_release(selected);
-    return decision;
 }
 
 const u32 WRITES_MEMORY = 1;

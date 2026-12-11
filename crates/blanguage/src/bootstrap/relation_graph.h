@@ -66,14 +66,24 @@ struct RelationLayout {
     usize edge_when;
 };
 
+struct ResidualNode {
+    address seeds;
+    address edges;
+    usize edge_count;
+    usize edge_cap;
+    u32 has_edges;
+    u32 pad;
+};
+
 struct ResidualWrites {
     address frames;
     usize frame_count;
 };
 
-struct RelationResidualHost {
-    cfn<address,address,usize> seeds;
-    cfn<WalkSlice,address,usize> edges;
+struct ResidualStore {
+    address nodes;
+    usize node_count;
+    ResidualWrites writes;
 };
 
 struct RelationStoreView {
@@ -81,9 +91,7 @@ struct RelationStoreView {
     address tail_seeds;
     address tail_nodes;
     usize tail_count;
-    address residual_nodes;
-    address residual_writes;
-    RelationResidualHost host;
+    address residual;
 };
 
 struct RelationCompareOps {
@@ -171,8 +179,11 @@ extern "C" usize relation_store_pop_empty_frame(address store, usize frame) on c
 extern "C" void relation_store_push_write_fields(address store, usize frame, usize target,
     u32 has_fields, address fields_ptr, usize field_count, address when_false, address when_true) on cpu;
 extern "C" usize relation_store_clone_frame(address store, usize parent, usize source_frame) on cpu;
-extern "C" ResidualWrites relation_residual_writes_build(address src_store, WalkSlice spans) on cpu;
-extern "C" void relation_residual_writes_drop(address rw_ptr) on cpu;
+ResidualWrites relation_residual_writes_build(address src_store, WalkSlice spans) on cpu;
+void relation_residual_writes_drop(address rw_ptr) on cpu;
+extern "C" void relation_residual_drop(address res_ptr, usize edge_stride,
+    cfn<void,address> drop_seed, cfn<void,address> drop_edge) on cpu
+    requires nonzero(drop_seed) requires nonzero(drop_edge);
 
 extern "C" i32 relation_store_compare(address left, address right, u32 mode,
     RelationCompareOps ops) on cpu
@@ -185,6 +196,3 @@ extern "C" ReadStatus relation_store_read(Bytes input, inout u64 position, addre
     requires nonzero(ops.init_seed) requires nonzero(ops.read_seed) requires nonzero(ops.drop_seed)
     requires nonzero(ops.init_edge) requires nonzero(ops.read_edge) requires nonzero(ops.drop_edge)
     requires nonzero(ops.read_condition);
-
-extern "C" u32 relation_store_replay_writes(address store, address context, usize frame,
-    cfn<u32,address,address,usize> write) on cpu requires nonzero(write);

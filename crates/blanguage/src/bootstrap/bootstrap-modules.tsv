@@ -251,6 +251,9 @@ c	s	view_liveness_expression	bootstrap/view_liveness_expression.b	native_rows;vi
 c	s	view_liveness	bootstrap/view_liveness.b	native_rows;view_liveness_store;view_liveness_expression	
 c	s	call_projection	bootstrap/call_projection.b	native_rows;clause_storage;proof_facts;ordered_tree	
 c	s	relation_order	bootstrap/relation_order.b	compiled_relation;relation_graph;clause_storage;ordered_tree;call_projection;native_rows;fact_key;output_bindings;predicate_cases;predicate_cases_types	
+c	s	relation_initial	bootstrap/relation_initial.b	native_rows;ordered_tree;clause_storage;condition_evaluation;borrow_storage;relation_graph;compiled_relation	
+c	s	relation_residual	bootstrap/relation_residual.b	native_rows;ordered_tree;clause_storage;borrow_storage;relation_graph;compiled_relation;relation_initial	
+c	s	relation_read	bootstrap/relation_read.b	native_rows;ordered_tree;clause_storage;borrow_storage;relation_graph;compiled_relation;relation_initial	
 c	s	view_call_topology	bootstrap/view_call_topology.b	native_rows	
 c	s	return_scope	bootstrap/return_scope.b		
 c	s	source_writes_core	bootstrap/source_writes_core.b	native_rows;ordered_tree;clause_storage;signatures;names	

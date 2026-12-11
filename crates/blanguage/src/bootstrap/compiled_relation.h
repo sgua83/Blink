@@ -56,8 +56,7 @@ extern "C" u32 relation_store_validate(address store, usize stride, u32 invalid_
 
 extern "C" void relation_store_prune_identity_feedback(address store, RelationLayout layout,
     cfn<void,address> drop_edge) on cpu requires nonzero(drop_edge);
-extern "C" usize resolve_identity_binding(address context, usize root, cfn<usize,address,usize> next) on cpu
-    requires nonzero(next);
+address plan_value_slot(address plan_ptr, usize id) on cpu;
 
 struct RoundEdges { address before; address after; usize stride; usize condition; };
 struct PathCollection { WalkSlice pairs; u32 matched; };
@@ -72,10 +71,10 @@ extern "C" void solve_relation(address context, EvaluationPlan plan, usize sourc
     requires nonzero(evaluate) requires nonzero(observe) requires nonzero(same_source)
     requires nonzero(equivalent_path) requires nonzero(release);
 
-extern "C" ResidualPlan relation_store_plan_project_return(address store, address context,
+ResidualPlan relation_store_plan_project_return(address store, address context,
     address schedule_flags, cfn<WalkEdge,address,usize> edge_fn, cfn<u32,address,usize> keep) on cpu
     requires nonzero(edge_fn) requires nonzero(keep);
-extern "C" void drop_residual_plan(ResidualPlan plan) on cpu;
+void drop_residual_plan(ResidualPlan plan) on cpu;
 
 extern "C" usize relation_store_select(address view, address dst_store, usize root,
     RelationLayout layout, address bindings, address inputs_ctx, u32 transform_when,

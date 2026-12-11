@@ -364,7 +364,7 @@ extern "C" void relation_store_push_write_fields(address store, usize frame, usi
         RelationWrite(target, dst_fields, fcount, fcount, has_fields, 0, when_false, when_true);
 }
 
-extern "C" ResidualWrites relation_residual_writes_build(address src_store, WalkSlice spans) on cpu {
+ResidualWrites relation_residual_writes_build(address src_store, WalkSlice spans) on cpu {
     if (spans.count == 0u64) { return ResidualWrites(address(), 0u64); }
     RelationStore s = unsafe_position<RelationStore>(src_store);
     if (s.frame_count == 0u64) { return ResidualWrites(address(), 0u64); }
@@ -406,7 +406,7 @@ extern "C" ResidualWrites relation_residual_writes_build(address src_store, Walk
     return ResidualWrites(frames, s.frame_count);
 }
 
-extern "C" void relation_residual_writes_drop(address rw_ptr) on cpu {
+void relation_residual_writes_drop(address rw_ptr) on cpu {
     ResidualWrites rw = unsafe_position<ResidualWrites>(rw_ptr);
     if (rw.frames == address()) { return; }
     usize f = 0u64;
@@ -422,6 +422,35 @@ extern "C" void relation_residual_writes_drop(address rw_ptr) on cpu {
     }
     free_bytes(rw.frames);
     unsafe_position<ResidualWrites>(rw_ptr) = ResidualWrites(address(), 0u64);
+}
+
+extern "C" void relation_residual_drop(address res_ptr, usize edge_stride,
+    cfn<void,address> drop_seed, cfn<void,address> drop_edge) on cpu
+    requires nonzero(drop_seed) requires nonzero(drop_edge)
+{
+    ResidualStore rs = unsafe_position<ResidualStore>(res_ptr);
+    if (rs.nodes != address()) {
+        usize i = 0u64;
+        while (i < rs.node_count) {
+            ResidualNode rn = unsafe_position<ResidualNode>(relation_cell(rs.nodes, i, size_of<ResidualNode>()));
+            if (rn.seeds != address()) {
+                drop_seed(rn.seeds);
+                free_bytes(rn.seeds);
+            }
+            if (rn.edges != address()) {
+                usize e = 0u64;
+                while (e < rn.edge_count) {
+                    drop_edge(relation_cell(rn.edges, e, u64(edge_stride)));
+                    e += 1u64;
+                }
+                free_bytes(rn.edges);
+            }
+            i += 1u64;
+        }
+        free_bytes(rs.nodes);
+    }
+    relation_residual_writes_drop(address_of(rs.writes));
+    unsafe_position<ResidualStore>(res_ptr) = ResidualStore(address(), 0u64, ResidualWrites(address(), 0u64));
 }
 
 extern "C" usize relation_store_clone_frame(address store, usize parent, usize source_frame) on cpu {
@@ -799,11 +828,11 @@ WalkSlice relation_view_edges_slice(address view_ptr, usize id) on cpu {
             relation_cell(v.tail_nodes, id - base.node_count, size_of<RelationNode>()));
         return WalkSlice(tn.edges, tn.edge_count);
     }
-    if (v.residual_nodes != address()) {
-        cfn<WalkSlice,address,usize> f = v.host.edges;
-        if (f != cfn<WalkSlice,address,usize>()) {
-            WalkSlice ov = f(v.residual_nodes, id);
-            if (ov.count != WALK_END) { return ov; }
+    if (v.residual != address()) {
+        ResidualStore rs = unsafe_position<ResidualStore>(v.residual);
+        if (rs.nodes != address() && id < rs.node_count) {
+            ResidualNode rn = unsafe_position<ResidualNode>(relation_cell(rs.nodes, id, size_of<ResidualNode>()));
+            if (rn.has_edges != 0) { return WalkSlice(rn.edges, rn.edge_count); }
         }
     }
     return relation_store_edges_slice(v.base, id);
@@ -815,11 +844,11 @@ address relation_view_seed_slot(address view_ptr, usize id, usize seed_stride) o
     if (id >= base.node_count) {
         return relation_cell(v.tail_seeds, id - base.node_count, u64(seed_stride));
     }
-    if (v.residual_nodes != address()) {
-        cfn<address,address,usize> f = v.host.seeds;
-        if (f != cfn<address,address,usize>()) {
-            address ov = f(v.residual_nodes, id);
-            if (ov != address()) { return ov; }
+    if (v.residual != address()) {
+        ResidualStore rs = unsafe_position<ResidualStore>(v.residual);
+        if (rs.nodes != address() && id < rs.node_count) {
+            ResidualNode rn = unsafe_position<ResidualNode>(relation_cell(rs.nodes, id, size_of<ResidualNode>()));
+            if (rn.seeds != address()) { return rn.seeds; }
         }
     }
     return relation_store_seed_slot(v.base, id, seed_stride);
@@ -828,8 +857,8 @@ address relation_view_seed_slot(address view_ptr, usize id, usize seed_stride) o
 WalkFrame relation_view_frame_walk(address view_ptr, usize id) on cpu {
     RelationStoreView v = unsafe_position<RelationStoreView>(view_ptr);
     RelationFrame orig = unsafe_position<RelationFrame>(relation_store_frame_slot(v.base, id));
-    if (v.residual_writes != address()) {
-        ResidualWrites rw = unsafe_position<ResidualWrites>(v.residual_writes);
+    if (v.residual != address()) {
+        ResidualWrites rw = unsafe_position<ResidualStore>(v.residual).writes;
         if (rw.frames != address() && id < rw.frame_count) {
             RelationFrame ov = unsafe_position<RelationFrame>(relation_cell(rw.frames, id, size_of<RelationFrame>()));
             if (ov.parent != 0u64) {
@@ -846,24 +875,4 @@ bool relation_store_borrow_empty(address borrow) on cpu {
     OrderedTree t2 = unsafe_position<OrderedTree>(unsafe_address(address_bits(borrow) + size_of<OrderedTree>() * 2u64));
     OrderedTree t3 = unsafe_position<OrderedTree>(unsafe_address(address_bits(borrow) + size_of<OrderedTree>() * 3u64));
     return t0.count == 0u64 && t1.count == 0u64 && t2.count == 0u64 && t3.count == 0u64;
-}
-
-extern "C" u32 relation_store_replay_writes(address store, address context, usize frame,
-    cfn<u32,address,address,usize> write) on cpu requires nonzero(write)
-{
-    usize at = frame;
-    while (at != WALK_END) {
-        RelationFrame current = unsafe_position<RelationFrame>(relation_store_frame_slot(store, at));
-        usize remaining = current.write_count;
-        bool next_frame = true;
-        while (remaining != 0u64) {
-            remaining -= 1u64;
-            u32 step = write(context, current.writes, remaining);
-            if (step == 2) { return 0; }
-            if (step == 1) { next_frame = false; }
-        }
-        if (!next_frame) { return 0; }
-        at = current.parent;
-    }
-    return 1;
 }

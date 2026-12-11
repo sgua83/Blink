@@ -703,22 +703,12 @@ extern "C" usize count_acyclic(Input input, Workspace work) on cpu {
     return completed;
 }
 
-usize follow_identity(address context, usize root, usize stop, cfn<usize,address,usize> next) on cpu
-    requires nonzero(next)
-{
-    usize node = root;
-    while (node != stop) {
-        usize destination = next(context,node);
-        if (destination == WALK_END) { break; }
-        node = destination;
+address plan_value_slot(address plan_ptr, usize id) on cpu {
+    EvaluationPlan plan = unsafe_position<EvaluationPlan>(plan_ptr);
+    if ((unsafe_position<u8>(relation_cell(plan.schedule_flags, id, 1u64)) & VALUE_LIVE) == u8(0)) {
+        abort_memory();
     }
-    return node;
-}
-
-extern "C" usize resolve_identity_binding(address context, usize root, cfn<usize,address,usize> next) on cpu
-    requires nonzero(next)
-{
-    return follow_identity(context,root,WALK_END,next);
+    return job_value(plan, id);
 }
 
 usize store_identity_next(address store, RelationLayout layout, usize id) on cpu {
@@ -1078,7 +1068,7 @@ void push_residual_field(inout address data, inout usize count, inout usize capa
     count += 1u64;
 }
 
-extern "C" ResidualPlan relation_store_plan_project_return(address store, address context,
+ResidualPlan relation_store_plan_project_return(address store, address context,
     address schedule_flags, cfn<WalkEdge,address,usize> edge_fn, cfn<u32,address,usize> keep) on cpu
     requires nonzero(edge_fn) requires nonzero(keep)
 {
@@ -1140,7 +1130,7 @@ extern "C" ResidualPlan relation_store_plan_project_return(address store, addres
         WalkSlice(write_data, write_count), WalkSlice(field_data, field_count));
 }
 
-extern "C" void drop_residual_plan(ResidualPlan plan) on cpu {
+void drop_residual_plan(ResidualPlan plan) on cpu {
     if (plan.node_actions.data != address()) { free_bytes(plan.node_actions.data); }
     if (plan.writes.data != address()) { free_bytes(plan.writes.data); }
     if (plan.fields.data != address()) { free_bytes(plan.fields.data); }

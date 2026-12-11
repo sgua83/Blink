@@ -4,34 +4,6 @@ import bootstrap.compiled_relation;
 
 extern "C" void drop_relation_slice(WalkSlice slice) on cpu;
 
-extern "C" usize first_initial_edge(WalkSlice edges, usize edge_stride, usize edge_op) on cpu;
-
-extern "C" WalkSlice initial_edge_indices(WalkSlice edges, usize edge_stride, usize edge_op) on cpu;
-
-struct RelationTargets {
-    address tree;
-    usize stride;
-    usize condition;
-};
-
-enum ReadReplayCoverage:u32 { Disjoint=0; Partial=1; Complete=2; Delayed=3; };
-struct ReadReplayField { usize value; ReadReplayCoverage coverage; };
-
-extern "C" u32 replay_initial_write(address context, address path, RelationTargets targets, WalkSlice fields,
-    address when, address earlier, u32 publish, cfn<u32,address,address,u32> match_target,
-    cfn<ReadReplayField,address,address,usize,address> field_at, cfn<void,address,usize,address> emit,
-    cfn<u32,address> query) on cpu
-    requires nonzero(match_target) requires nonzero(field_at) requires nonzero(emit)
-    requires nonzero(query);
-
-extern "C" u32 replay_content_write(address context, address path, address when, RelationTargets targets,
-    WalkSlice fields, cfn<u32,address> bound,
-    cfn<u32,address,address,address,u32> match_target, cfn<ReadReplayField,address,address,usize,address> field_at,
-    cfn<u32,address,usize,address> add, cfn<void,address,address,u32> publish,
-    cfn<u32,address> query) on cpu
-    requires nonzero(bound) requires nonzero(match_target) requires nonzero(field_at)
-    requires nonzero(add) requires nonzero(publish) requires nonzero(query);
-
 struct CarriedScope {
     usize first;
     usize end;
