@@ -419,7 +419,7 @@ pub(super) mod position {
         #[link_name = "bootstrap.ownership_position::merge_initialization"]
         fn source_merge_initialization(
             exits: Address, count: usize, conditions: Address, condition_count: usize, condition_stride: usize,
-            host: Host, initialization: InitializationHost,
+            host: Host, publish: unsafe extern "C" fn(Address, Address), drop_positions: unsafe extern "C" fn(Address),
         ) -> Address;
     }
     pub(super) fn compare_index(a: &ApplicationIndex, b: &ApplicationIndex) -> std::cmp::Ordering {
@@ -572,34 +572,9 @@ pub(super) mod position {
     }
     pub(super) fn prefix(value:&Position,length:u32,word:u32,known:&BTreeSet<Position>)->bool {unsafe{source_prefix(pointer(value),length,word,pointer(known),HOST)!=0}}
     pub(super) fn scope(value:&Position,owner:usize)->bool {unsafe{source_scope(pointer(value),owner as u64,HOST)!=0}}
-    #[repr(C)]
-    struct InitializationHost {
-        retain_conditional: unsafe extern "C" fn(Address, Address),
-        append_conditional: unsafe extern "C" fn(Address, Address, Address),
-        drop_positions: unsafe extern "C" fn(Address),
-    }
-
-    unsafe extern "C" fn retain_conditional(exit: Address, common: Address) {
-        let common = unsafe { &*common.cast::<BTreeSet<Position>>() };
-        unsafe { &mut *exit.cast::<BTreeSet<Position>>() }.retain(|position| !common.contains(position));
-    }
-
-    unsafe extern "C" fn append_conditional(exit: Address, when: Address, common: Address) {
-        let common = unsafe { &mut *common.cast::<BTreeSet<Position>>() };
-        let positions = std::mem::take(unsafe { &mut *exit.cast::<BTreeSet<Position>>() });
-        let when = unsafe { &*when.cast::<owned_presence::Presence>() };
-        common.extend(positions.into_iter().map(|position| {
-            Position::selected(when.clone(), position, Position::Initialized)
-        }));
-    }
-
     unsafe extern "C" fn drop_position_set(positions: Address) {
         drop(unsafe { Box::from_raw(positions.cast::<BTreeSet<Position>>()) });
     }
-
-    const INITIALIZATION_HOST: InitializationHost = InitializationHost {
-        retain_conditional, append_conditional, drop_positions: drop_position_set,
-    };
 
     pub(in crate::check) fn merge_initialization<T>(
         states: &mut [T],
@@ -611,7 +586,7 @@ pub(super) mod position {
             source_merge_initialization(
                 exits.as_ptr().cast_mut().cast(), exits.len(),
                 conditions.as_ptr().cast_mut().cast(), conditions.len().min(exits.len()),
-                size_of::<owned_presence::Presence>(), HOST, INITIALIZATION_HOST,
+                size_of::<owned_presence::Presence>(), HOST, insert_boxed_position, drop_position_set,
             )
         };
         *unsafe { Box::from_raw(result.cast::<BTreeSet<Position>>()) }
@@ -723,45 +698,6 @@ pub(super) mod position {
 
 
     #[repr(C)]
-    struct InitializationEffectsHost {
-        enter: unsafe extern "C" fn(Address, Node, u64),
-        leave: unsafe extern "C" fn(Address),
-        effect: unsafe extern "C" fn(Address, Address, PositionIndex) -> u32,
-    }
-
-    struct InitializationEffects<F> {
-        root: bounds::Condition,
-        branches: Vec<bounds::Condition>,
-        effect: F,
-    }
-
-    unsafe extern "C" fn enter_effect<F>(context: Address, shape: Node, at: u64) {
-        let state = unsafe { &mut *context.cast::<InitializationEffects<F>>() };
-        let condition = if shape.kind == 11 {
-            let when = unsafe { &*shape.condition.cast::<owned_presence::Presence>() }.condition();
-            if at == 0 { when } else { when.negate() }
-        } else {
-            bounds::Condition::selected(unsafe { required_index(shape.index) }, at as usize)
-        };
-        let outer = state.branches.last().unwrap_or(&state.root);
-        state.branches.push(outer.clone().logical(condition, false));
-    }
-
-    unsafe extern "C" fn leave_effect<F>(context: Address) {
-        let state = unsafe { &mut *context.cast::<InitializationEffects<F>>() };
-        state.branches.pop();
-    }
-
-    unsafe extern "C" fn initialization_effect<F>(context: Address, value: Address, index: PositionIndex) -> u32
-    where F: FnMut(&Position, &bounds::Condition, PositionIndex) -> bool {
-        let state = unsafe { &mut *context.cast::<InitializationEffects<F>>() };
-        let position = unsafe { &*value.cast::<Position>() };
-        let when = state.branches.last().unwrap_or(&state.root);
-        u32::from((state.effect)(position, when, index))
-    }
-
-
-    #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct InitializationFilter {
         kind: u32,
@@ -772,67 +708,39 @@ pub(super) mod position {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.ownership_position::visit_initialization_effects"]
+        #[link_name = "bootstrap.ownership_presence::visit_initialization_effects"]
         fn source_initialization_effects(
-            initialized: Address, context: Address, filter: InitializationFilter,
-            host: Host, sink: InitializationEffectsHost,
+            initialized: Address, root_condition: Address, context: Address, filter: InitializationFilter,
+            host: Host, effect: unsafe extern "C" fn(Address, Address, Address) -> u32, presence: PresenceHost,
         ) -> u32;
-        #[link_name = "bootstrap.ownership_position::visit_initialization_position"]
-        fn source_initialization_position(
-            position: Address, context: Address, filter: InitializationFilter,
-            host: Host, sink: InitializationEffectsHost,
+        #[link_name = "bootstrap.ownership_presence::cover_field_set"]
+        fn source_cover_field_set(
+            initialized: Address, root_condition: Address, remaining: Address, wanted: PositionIndex,
+            filter: InitializationFilter, host: Host, presence: PresenceHost,
+        ) -> u32;
+        #[link_name = "bootstrap.ownership_presence::cover_field_position"]
+        fn source_cover_field_position(
+            position: Address, root_condition: Address, remaining: Address, wanted: PositionIndex,
+            filter: InitializationFilter, view: PositionView, presence: PresenceHost,
         ) -> u32;
     }
 
     unsafe extern "C" fn field_coverage(edge: LoopFieldState, field: Node) -> u32 {
         let path = unsafe { &*edge.path.cast::<bounds::Clause>() };
         let mut remaining = path.clone();
-        let known = unsafe { &*edge.known.cast::<BTreeSet<Position>>() };
-        let wanted = unsafe { actual_index(field.index) };
+        let root = bounds::Condition::constant(true);
         let filter = InitializationFilter {
             kind: field.kind, indexed: field.index.kind, owner: field.owner, member: field.member, word: field.word,
         };
-        let mut cover = |_: &Position, when: &bounds::Condition, index: PositionIndex| {
-            let actual = unsafe { actual_index(index) };
-            remaining = match (wanted, actual) {
-                (Some(wanted), Some(actual)) if wanted != actual => {
-                    let equality = Presence::indices(Comparison::Equal, wanted, actual).condition();
-                    when.clone().logical(equality, false).assume(&remaining, false)
-                }
-                _ => when.assume(&remaining, false),
-            };
-            !remaining.possible()
-        };
-        let complete = visit_initializations(
-            InitializationInput::Set(known), bounds::Condition::constant(true), filter, &mut cover,
-        ) || unsafe { edge.effects.cast::<view_contracts::InitializedEffects>().as_ref() }.is_some_and(|effects| {
-            effects.visit_guarded_positions(path, |position, when| {
-                visit_initializations(InitializationInput::Position(position), when.clone(), filter, &mut cover)
+        let remaining_ptr = std::ptr::from_mut(&mut remaining).cast();
+        let complete = unsafe {
+            source_cover_field_set(edge.known, pointer(&root), remaining_ptr, field.index, filter, HOST, PRESENCE_HOST) != 0
+        } || unsafe { edge.effects.cast::<view_contracts::InitializedEffects>().as_ref() }.is_some_and(|effects| {
+            effects.visit_guarded_positions(path, |position, when| unsafe {
+                source_cover_field_position(pointer(position), pointer(when), remaining_ptr, field.index, filter, POSITION_VIEW, PRESENCE_HOST) != 0
             })
         });
         u32::from(complete || !remaining.possible())
-    }
-
-    enum InitializationInput<'a> {
-        Set(&'a BTreeSet<Position>),
-        Position(&'a Position),
-    }
-
-    fn visit_initializations<F>(
-        input: InitializationInput<'_>, root: bounds::Condition, filter: InitializationFilter, effect: F,
-    ) -> bool
-    where F: FnMut(&Position, &bounds::Condition, PositionIndex) -> bool {
-        let mut context = InitializationEffects { root, branches: Vec::new(), effect };
-        let sink = InitializationEffectsHost {
-            enter: enter_effect::<F>, leave: leave_effect::<F>, effect: initialization_effect::<F>,
-        };
-        let context = std::ptr::from_mut(&mut context).cast();
-        unsafe {
-            (match input {
-                InitializationInput::Set(set) => source_initialization_effects(pointer(set), context, filter, HOST, sink),
-                InitializationInput::Position(position) => source_initialization_position(pointer(position), context, filter, HOST, sink),
-            }) != 0
-        }
     }
 
     impl Position {
@@ -840,70 +748,42 @@ pub(super) mod position {
             initialized: &BTreeSet<Self>, path: &bounds::Clause, mut effect: F,
         ) -> bool
         where F: FnMut(&Self, &bounds::Condition) -> bool {
-            visit_initializations(
-                InitializationInput::Set(initialized), bounds::Condition::execution(path),
-                InitializationFilter::default(), |position, when, _| effect(position, when),
-            )
-        }
-    }
-
-
-    struct Resolution<'a,'w> {
-        builder: &'a Builder<'w>,
-        initial: Option<&'a Presence>,
-        initial_condition: Option<&'a bounds::Condition>,
-        assumptions: Vec<(Presence,bounds::Condition)>,
-    }
-
-    impl Resolution<'_,'_> {
-        fn truth(&self, when: &Presence) -> u32 {
-            let assuming = self.assumptions.last().map(|(_, condition)| condition).or(self.initial_condition);
-            match self.builder.condition_truth(&when.condition(),assuming) {
-                Some(false) => 0,
-                Some(true) => 1,
-                None => 2,
+            unsafe extern "C" fn dispatch<F: FnMut(&Position, &bounds::Condition) -> bool>(
+                context: Address, position: Address, when: Address,
+            ) -> u32 {
+                u32::from((unsafe { &mut *context.cast::<F>() })(
+                    unsafe { &*position.cast::<Position>() },
+                    unsafe { &*when.cast::<bounds::Condition>() },
+                ))
+            }
+            let root = bounds::Condition::execution(path);
+            unsafe {
+                source_initialization_effects(
+                    pointer(initialized), pointer(&root), std::ptr::from_mut(&mut effect).cast(),
+                    InitializationFilter::default(), HOST, dispatch::<F>, PRESENCE_HOST,
+                ) != 0
             }
         }
+    }
 
-        fn assume(&mut self, when: Presence) {
-            let prior = self.assumptions.last().map(|(presence, _)| presence).or(self.initial);
-            let presence = prior.cloned().unwrap_or(Presence::All).and(when);
-            let condition = presence.condition();
-            self.assumptions.push((presence,condition));
+    unsafe extern "C" fn resolution_condition_truth(builder: Address, when: Address, assuming: Address) -> u32 {
+        match unsafe { &*builder.cast::<Builder<'_>>() }.condition_truth(
+            unsafe { &*when.cast::<bounds::Condition>() },
+            unsafe { assuming.cast::<bounds::Condition>().as_ref() },
+        ) {
+            Some(false) => 0,
+            Some(true) => 1,
+            None => 2,
         }
-    }
-
-    unsafe fn resolution<'a,'w>(context: Address) -> &'a mut Resolution<'a,'w> {
-        unsafe { &mut *context.cast() }
-    }
-
-    unsafe extern "C" fn resolution_truth(context: Address, when: Address) -> u32 {
-        let state = unsafe { &*context.cast::<Resolution<'_,'_>>() };
-        state.truth(unsafe { &*when.cast::<Presence>() })
-    }
-
-    unsafe extern "C" fn resolution_assume(context: Address, when: Address, negate: u32) {
-        let when = unsafe { &*when.cast::<Presence>() }.clone();
-        unsafe { resolution(context) }.assume(if negate == 0 { when } else { when.not() });
-    }
-
-    unsafe extern "C" fn resolution_leave(context: Address) {
-        unsafe { resolution(context) }.assumptions.pop();
-    }
-
-    #[repr(C)]
-    struct ResolutionHost {
-        positions: Host,
-        release_position: unsafe extern "C" fn(Address),
-        relation: unsafe extern "C" fn(Address, PresenceSelection, PresenceHost),
-        truth: unsafe extern "C" fn(Address,Address) -> u32,
-        assume: unsafe extern "C" fn(Address,Address,u32),
-        leave: unsafe extern "C" fn(Address),
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.ownership_output::resolve_position"]
-        fn source_resolve_position(value: Address, context: Address, resolver: ResolutionHost, presence: PresenceHost) -> Address;
+        #[link_name = "bootstrap.ownership_presence::resolve_position"]
+        fn source_resolve_position(
+            value: Address, initial_presence: Address, initial_condition: Address, builder: Address,
+            positions: Host, release_position: unsafe extern "C" fn(Address),
+            condition_truth: unsafe extern "C" fn(Address, Address, Address) -> u32, presence: PresenceHost,
+        ) -> Address;
     }
 
     pub(in crate::check) fn resolve_initialization(
@@ -912,12 +792,14 @@ pub(super) mod position {
         initial: Option<&Presence>,
         initial_condition: Option<&bounds::Condition>,
     ) -> Position {
-        let mut state = Resolution { builder, initial, initial_condition, assumptions: Vec::new() };
-        let resolver = ResolutionHost {
-            positions: HOST, release_position: drop_position, relation: source_relation,
-            truth: resolution_truth, assume: resolution_assume, leave: resolution_leave,
+        let result = unsafe {
+            source_resolve_position(
+                pointer(value),
+                initial.map_or(std::ptr::null_mut(), pointer),
+                initial_condition.map_or(std::ptr::null_mut(), pointer),
+                pointer(builder), HOST, drop_position, resolution_condition_truth, PRESENCE_HOST,
+            )
         };
-        let result = unsafe { source_resolve_position(pointer(value), std::ptr::from_mut(&mut state).cast(), resolver, PRESENCE_HOST) };
         *unsafe { Box::from_raw(result.cast::<Position>()) }
     }
 

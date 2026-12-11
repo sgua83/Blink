@@ -38,6 +38,15 @@ address data_length_at(address data, PayloadOffsets offsets) on cpu {
 address data_ownership_at(address data, PayloadOffsets offsets) on cpu {
     return unsafe_address(address_bits(unsafe_position<address>(data)) + offsets.data_ownership);
 }
+address data_known_element(address data, PayloadOffsets offsets) on cpu {
+    let elem = unsafe_address(address_bits(unsafe_position<address>(data)) + offsets.data_elements);
+    if (unsafe_position<u32>(elem) != 1) { return address(); }
+    return unsafe_position<ContractReturned>(elem).payload;
+}
+bool element_modeled(address elem) on cpu {
+    let tag = unsafe_position<u32>(elem);
+    return tag == 1 || tag == 3 || tag == 4;
+}
 u32 read_uniform(address value, PayloadOffsets offsets) on cpu {
     return u32(unsafe_position<u8>(unsafe_address(address_bits(value) + offsets.value_uniform)));
 }
@@ -347,14 +356,14 @@ extern "C" LoopNeed loop_step(address state,u32 compatible,PayloadHost host) on 
     return loop_next(state,unsafe_position<LoopCursor>(state),host);
 }
 extern "C" LoopDatasetNeed loop_dataset_start(address before,address after,address inputs,address context,
-    address path,u32 before_modeled,u32 after_modeled,
+    address path,address before_elements,address after_elements,
     cfn<u32,address,address,address,address,bootstrap.ownership_presence::Host> compatible,
     cfn<u32,address,address,address> active_path,bootstrap.ownership_presence::Host presence) on cpu
     requires nonzero(compatible) requires nonzero(active_path) {
     LoopPresence state_presence=loop_presence(before,after,inputs,context,path,compatible,active_path,presence);
     if(state_presence==LoopPresence::Mismatch){return LoopDatasetNeed::Mismatch;}
     if(state_presence==LoopPresence::Inactive){return LoopDatasetNeed::Inactive;}
-    return (before_modeled|after_modeled)!=0 ? LoopDatasetNeed::Elements : LoopDatasetNeed::Residency;
+    return (element_modeled(before_elements) || element_modeled(after_elements)) ? LoopDatasetNeed::Elements : LoopDatasetNeed::Residency;
 }
 extern "C" LoopNeed loop_dataset_child(Item before,Item after) on cpu {
     u32 kind=loop_child_kind(before,after);
@@ -614,9 +623,12 @@ void free_presence_scratch(address slot, address layout, cfn<void,address,Shared
     free_bytes(slot);
 }
 
-extern "C" void select_presence(Item target,address inputs,u64 count,SelectionHost host,
+Alternative alternative_at(address alternatives, u64 at) on cpu {
+    return unsafe_position<Alternative>(unsafe_address(address_bits(alternatives) + at * size_of<Alternative>()));
+}
+
+extern "C" void select_presence(Item target,address inputs,address alternatives,u64 count,SelectionHost host,
     PayloadHost values,bootstrap.ownership_presence::Host presence) on cpu
-    requires nonzero(host.alternative)
     requires nonzero(host.ownership_presence)
     requires nonzero(host.ownership_from_presence)
     requires nonzero(host.clone_presence)
@@ -629,12 +641,12 @@ extern "C" void select_presence(Item target,address inputs,u64 count,SelectionHo
     requires nonzero(values.count)
     requires nonzero(values.child)
     requires nonzero(presence.drop_payload) {
-    address first=host.alternative(inputs,0u64).owner;
+    address first=alternative_at(alternatives,0u64).owner;
     u32 same=1;
     u32 borrowed=unsafe_position<u32>(first)==2 ? 1 : 0;
     u64 at=1u64;
     while(at<count){
-        address owner=host.alternative(inputs,at).owner;
+        address owner=alternative_at(alternatives,at).owner;
         if(same!=0){same=same_ownership(first,owner,presence.layout);}
         if(unsafe_position<u32>(owner)==2){borrowed=1;}
         at+=1u64;
@@ -650,7 +662,7 @@ extern "C" void select_presence(Item target,address inputs,u64 count,SelectionHo
         let own_p=alloc_presence_scratch(presence.layout);
         at=0u64;
         while(at<count){
-            Alternative cand=host.alternative(inputs,at);
+            Alternative cand=alternative_at(alternatives,at);
             host.ownership_presence(own_p,cand.owner,presence);
             host.clone_presence(term,cand.when,presence);
             host.combine(term,own_p,0,presence);
@@ -666,7 +678,7 @@ extern "C" void select_presence(Item target,address inputs,u64 count,SelectionHo
     if(target.kind==3){host.reset_residency(target);}
     at=0u64;
     while(at<count){
-        Alternative candidate=host.alternative(inputs,at);
+        Alternative candidate=alternative_at(alternatives,at);
         host.push_proof(inputs,candidate);
         if(target.kind==3&&unsafe_position<u32>(candidate.owner)!=0){
             host.join_residency(target,candidate);
@@ -774,9 +786,7 @@ extern "C" void find_task_owned_place(address context,usize count,cfn<LookupNode
 }
 
 extern "C" void retain_presence(PayloadPair pair,address presence,u32 take_right,
-    cfn<PayloadPair,PayloadPair> dataset,PayloadHost values,DataPresenceHost data,
-    bootstrap.ownership_presence::Host presence_host) on cpu
-    requires nonzero(dataset)
+    PayloadHost values,DataPresenceHost data,bootstrap.ownership_presence::Host presence_host) on cpu
     requires nonzero(values.count)
     requires nonzero(values.child)
     requires nonzero(data.ownership_either)
@@ -785,8 +795,10 @@ extern "C" void retain_presence(PayloadPair pair,address presence,u32 take_right
     if(pair.left.kind!=pair.right.kind){return;}
     if(pair.left.kind==3){
         dataset_presence(pair.left.node,pair.right.node,presence,take_right,address(),values.offsets,data,presence_host);
-        PayloadPair child=dataset(pair);
-        retain_presence(child,presence,take_right,dataset,values,data,presence_host);
+        PayloadPair child=PayloadPair(
+            returned_item(data_known_element(pair.left.node,values.offsets)),
+            returned_item(data_known_element(pair.right.node,values.offsets)));
+        retain_presence(child,presence,take_right,values,data,presence_host);
     }else if(pair.left.kind==4){
         address left_own=owner_ownership(pair.left.node,values.offsets);
         address right_own=owner_ownership(pair.right.node,values.offsets);
@@ -796,7 +808,7 @@ extern "C" void retain_presence(PayloadPair pair,address presence,u32 take_right
         u64 i=0u64;
         while(i<count){
             PayloadPair child=PayloadPair(returned_item(values.child(pair.left.node,i)),returned_item(values.child(pair.right.node,i)));
-            retain_presence(child,presence,take_right,dataset,values,data,presence_host);
+            retain_presence(child,presence,take_right,values,data,presence_host);
             i+=1u64;
         }
     }

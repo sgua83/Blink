@@ -118,10 +118,18 @@ address advance_owner_frame(address current,WalkFrame frame,CleanupHost host) on
 
 struct DataAdvanceStep { address next; address awaiting; };
 
+struct ElementKnown { u32 tag; address payload; };
+
+address data_known_element(address data, PayloadOffsets offsets) on cpu {
+    let elem = unsafe_address(address_bits(unsafe_position<address>(data)) + offsets.data_elements);
+    if (unsafe_position<u32>(elem) != 1) { return address(); }
+    return unsafe_position<ElementKnown>(elem).payload;
+}
+
 DataAdvanceStep advance_data_frame(address current,WalkFrame frame,CleanupHost host) on cpu
     requires nonzero(host.count) requires nonzero(host.data_maximum) requires nonzero(host.owner_views)
-    requires nonzero(host.element) requires nonzero(host.initialize) {
-    let element = returned_item(host.element(frame.node));
+    requires nonzero(host.initialize) {
+    let element = returned_item(data_known_element(frame.node, host.offsets));
     if (element.kind == 0) {
         unsafe_position<WalkFrame>(current).role = WalkRole::Awaiting;
         return DataAdvanceStep(current,frame.node);
@@ -144,7 +152,7 @@ address finish_data_frame(address current,WalkFrame frame,bool stored,CleanupHos
 
 extern "C" address cleanup_advance(address top,bool stored,CleanupHost host) on cpu
     requires nonzero(host.count) requires nonzero(host.data_maximum) requires nonzero(host.owner_views)
-    requires nonzero(host.child) requires nonzero(host.element) requires nonzero(host.initialize)
+    requires nonzero(host.child) requires nonzero(host.initialize)
     requires nonzero(host.drop_borrow) requires nonzero(host.restrict)
     requires nonzero(host.unresolved) requires nonzero(host.merge) {
     address current = unsafe_position<address>(top);

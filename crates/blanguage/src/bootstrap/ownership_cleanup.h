@@ -18,7 +18,6 @@ struct CleanupHost {
     cfn<u32,address> data_maximum;
     cfn<void,address,address> owner_views;
     cfn<address,address,u64> child;
-    cfn<address,address> element;
     cfn<void,address> initialize;
     cfn<void,address> drop_borrow;
     cfn<void,address,address> restrict;
@@ -30,7 +29,7 @@ extern "C" address cleanup_begin(Item subject,address output,CleanupHost host) o
     requires nonzero(host.owner_views) requires nonzero(host.initialize);
 extern "C" address cleanup_advance(address top,bool stored,CleanupHost host) on cpu
     requires nonzero(host.count) requires nonzero(host.data_maximum) requires nonzero(host.owner_views)
-    requires nonzero(host.child) requires nonzero(host.element) requires nonzero(host.initialize)
+    requires nonzero(host.child) requires nonzero(host.initialize)
     requires nonzero(host.drop_borrow) requires nonzero(host.restrict)
     requires nonzero(host.unresolved) requires nonzero(host.merge);
 extern "C" void cleanup_cancel(address current,CleanupHost host) on cpu requires nonzero(host.drop_borrow);

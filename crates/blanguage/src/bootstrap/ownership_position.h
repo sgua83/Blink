@@ -176,13 +176,8 @@ extern "C" u32 prefix_ready(address value,u32 length,u32 field,address known,Hos
     requires nonzero(host.drop_iterator);
 extern "C" u32 uses_scope(address value,u64 owner,Host host) on cpu
     ;
-struct InitializationHost {
-    cfn<void,address,address> retain_conditional;
-    cfn<void,address,address,address> append_conditional;
-    cfn<void,address> drop_positions;
-};
 extern "C" address merge_initialization(address exits, usize count, address conditions, usize condition_count,
-    usize condition_stride, Host host, InitializationHost initialization) on cpu
+    usize condition_stride, Host host, cfn<void,address,address> publish, cfn<void,address> drop_positions) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
@@ -190,11 +185,12 @@ extern "C" address merge_initialization(address exits, usize count, address cond
     requires nonzero(host.iterate)
     requires nonzero(host.next)
     requires nonzero(host.drop_iterator)
+    requires nonzero(host.transfer)
+    requires nonzero(host.clone_position)
     requires nonzero(host.fresh_set)
     requires nonzero(host.insert_set)
-    requires nonzero(initialization.retain_conditional)
-    requires nonzero(initialization.append_conditional)
-    requires nonzero(initialization.drop_positions);
+    requires nonzero(publish)
+    requires nonzero(drop_positions);
 
 struct LoopFieldRow { address position; address words; usize count; };
 extern "C" void loop_field_initialization(address rows, usize row_count, address states, usize state_count,
@@ -225,29 +221,6 @@ extern "C" void array_initialization(address candidates, usize candidate_count, 
     requires nonzero(host.drop_iterator)
     requires nonzero(state_fn)
     requires nonzero(host.insert_set);
-
-
-struct InitializationFilter { u32 kind; u32 indexed; u64 owner; u64 member; u64 word; };
-struct InitializationEffectsHost {
-    cfn<void,address,PositionNode,u64> enter;
-    cfn<void,address> leave;
-    cfn<u32,address,address,PositionIndex> effect;
-};
-
-extern "C" u32 visit_initialization_effects(address initialized, address context,
-    InitializationFilter filter, Host host, InitializationEffectsHost sink) on cpu
-    requires nonzero(host.iterate)
-    requires nonzero(host.next)
-    requires nonzero(host.drop_iterator)
-    requires nonzero(sink.enter)
-    requires nonzero(sink.leave)
-    requires nonzero(sink.effect);
-extern "C" u32 visit_initialization_position(address position, address context,
-    InitializationFilter filter, Host host, InitializationEffectsHost sink) on cpu
-    requires nonzero(sink.enter)
-    requires nonzero(sink.leave)
-    requires nonzero(sink.effect);
-
 
 
 extern "C" void owned_position_leaves(address value,address output,PositionView view,

@@ -34,23 +34,3 @@ extern "C" void forget_output_initialization(address previous, SharedPositionSpa
     requires nonzero(host.parts) requires nonzero(host.part) requires nonzero(host.publish_part)
     requires nonzero(host.release_part) requires nonzero(host.publish_position)
     requires nonzero(presence.drop_payload);
-
-struct ResolutionHost {
-    bootstrap.ownership_position::Host positions;
-    cfn<void,address> release_position;
-    cfn<void,address,Selection,bootstrap.ownership_presence::Host> relation;
-    cfn<u32,address,address> truth;
-    cfn<void,address,address,u32> assume;
-    cfn<void,address> leave;
-};
-extern "C" address resolve_position(address value, address context, ResolutionHost resolver,
-    bootstrap.ownership_presence::Host presence) on cpu
-    requires nonzero(resolver.positions.equal)
-    requires nonzero(resolver.positions.transfer)
-    requires nonzero(resolver.positions.clone_position)
-    requires nonzero(resolver.release_position)
-    requires nonzero(resolver.relation)
-    requires nonzero(resolver.truth)
-    requires nonzero(resolver.assume)
-    requires nonzero(resolver.leave)
-    requires nonzero(presence.drop_payload);

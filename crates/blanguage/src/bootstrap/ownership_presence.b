@@ -892,9 +892,9 @@ void add_task_control(address rows,u64 stride,TaskControlRow row) on cpu require
     unsafe_position<TaskControlRow>(slot)=row;
 }
 
-extern "C" void task_source_controls(u64 sources,address env_values,u64 env_count,address context,TaskControlHost host) on cpu
-    requires nonzero(host.required)
-    requires nonzero(host.add_case) requires nonzero(host.append) {
+extern "C" void task_source_controls(address active_clauses,u64 sources,address env_values,u64 env_count,
+    address context,cfn<address,address,u64> required_fn,cfn<void,address,TaskControlValue> append_fn) on cpu
+    requires nonzero(required_fn) requires nonzero(append_fn) {
     OrderedTree controls=OrderedTree(address(),0u64,0u64,0u64);
     let rows=address_of(controls);
     let stride=size_of<TaskControlCell>();
@@ -907,7 +907,7 @@ extern "C" void task_source_controls(u64 sources,address env_values,u64 env_coun
     u64 valid=0u64;
     u64 source=0u64;
     while(source<sources) {
-        let required=host.required(context,source);
+        let required=required_fn(context,source);
         if(required!=address()) {
             valid+=1u64;
             FactCursor facts=fact_tree_kind_range(required,u32(FactKind::Boolean),u32(FactKind::Boolean));
@@ -939,16 +939,26 @@ extern "C" void task_source_controls(u64 sources,address env_values,u64 env_coun
             entry=ordered_tree_step(rows,stride,address_of(cursor),0);
         }
         if(valid!=0u64 && votes==valid) {
+            ConditionCases cond = ConditionCases(clause_impossible(), clause_impossible());
             u64 remaining=votes;
             while(remaining!=0u64) {
                 let row=unsafe_position<TaskControlRow>(begin);
-                host.add_case(context,row.source,row.truth);
+                let src_clause=unsafe_position<address>(unsafe_address(address_bits(active_clauses)+row.source*size_of<address>()));
+                if(row.truth==0) {
+                    let prev=cond.no;
+                    cond.no=combine_clause_either(prev,src_clause);
+                    clause_release(prev);
+                } else {
+                    let prev=cond.yes;
+                    cond.yes=combine_clause_either(prev,src_clause);
+                    clause_release(prev);
+                }
                 begin=ordered_tree_step(rows,stride,address_of(cases),0);
                 remaining-=1u64;
             }
-            host.append(context,TaskControlValue(register,address()));
+            append_fn(context,TaskControlValue(register,address(),address_of(cond)));
         } else if(value!=address()) {
-            host.append(context,TaskControlValue(register,value));
+            append_fn(context,TaskControlValue(register,value,address()));
         }
     }
     fact_tree_clear(rows);
@@ -984,4 +994,466 @@ extern "C" void finish_output_guards(address values,address declared,usize count
         }
         index+=1u64;
     }
+}
+
+address slot_address(address array, u64 index) on cpu {
+    return unsafe_address(address_bits(array) + index * size_of<address>());
+}
+
+address initialized_position(bootstrap.ownership_position::Host positions) on cpu
+    requires nonzero(positions.transfer) {
+    return make_position(PositionNode(0, 0u64, 0u64, 0u64, absent_index(), address(), 0u64),
+        address(), address(), address(), positions);
+}
+
+address pair_condition(address pair, address layout) on cpu {
+    let width = unsafe_position<PresenceView>(layout).width;
+    return unsafe_address(address_bits(pair) + width);
+}
+
+address alloc_assumed_pair(address current_presence, address branch_when, u32 invert, Host presence) on cpu
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.condition_substitute)
+    requires nonzero(presence.input_offset) {
+    let width = unsafe_position<PresenceView>(presence.layout).width;
+    let pair = HeapAlloc(GetProcessHeap(), 0, width + size_of<ConditionCases>());
+    unsafe_position<PresenceTag>(pair) = PresenceTag::None;
+    if (current_presence != address()) {
+        clone_presence(pair, current_presence, presence);
+    } else {
+        write_truth(pair, 1, presence.layout, presence.drop_payload);
+    }
+    combine_cloned(pair, branch_when, 0, invert, presence);
+    let cond = pair_condition(pair, presence.layout);
+    unsafe_position<ConditionCases>(cond) = ConditionCases(address(), address());
+    condition(cond, pair, presence);
+    return pair;
+}
+
+void free_assumed_pair(address pair, Host presence) on cpu
+    requires nonzero(presence.drop_payload) {
+    release_cases(unsafe_position<ConditionCases>(pair_condition(pair, presence.layout)));
+    write_truth(pair, 0, presence.layout, presence.drop_payload);
+    HeapFree(GetProcessHeap(), 0, pair);
+}
+
+u32 presence_truth_in(address when, address current_condition, address builder,
+    cfn<u32,address,address,address> condition_truth, Host presence) on cpu
+    requires nonzero(condition_truth)
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.condition_substitute)
+    requires nonzero(presence.input_offset) {
+    ConditionCases when_cond = ConditionCases(address(), address());
+    condition(address_of(when_cond), when, presence);
+    let result = condition_truth(builder, address_of(when_cond), current_condition);
+    release_cases(when_cond);
+    return result;
+}
+
+address finish_indexed_items(PositionNode shape, address items, bootstrap.ownership_position::Host positions,
+    cfn<void,address> release_position) on cpu
+    requires nonzero(positions.equal)
+    requires nonzero(positions.transfer)
+    requires nonzero(release_position) {
+    let first = unsafe_position<address>(slot_address(items, 0u64));
+    bool uniform = true;
+    u64 at = 1u64;
+    while (at < shape.count) {
+        if (positions.equal(first, unsafe_position<address>(slot_address(items, at))) == 0) {
+            uniform = false;
+            break;
+        }
+        at += 1u64;
+    }
+    if (uniform) {
+        at = 1u64;
+        while (at < shape.count) {
+            release_position(unsafe_position<address>(slot_address(items, at)));
+            at += 1u64;
+        }
+        HeapFree(GetProcessHeap(), 0, items);
+        return first;
+    }
+    let built = make_position(PositionNode(10, 0u64, 0u64, 0u64, shape.index, address(), shape.count),
+        address(), address(), items, positions);
+    HeapFree(GetProcessHeap(), 0, items);
+    return built;
+}
+
+struct IndexedChoicesScan { address choices; u64 proven_at; bool proven; };
+
+IndexedChoicesScan scan_indexed_choices(PositionNode shape, address cur_c, address builder,
+    cfn<u32,address,address,address> condition_truth, Host presence) on cpu
+    requires nonzero(condition_truth)
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.condition_substitute)
+    requires nonzero(presence.input_offset) {
+    let choices = HeapAlloc(GetProcessHeap(), 0, shape.count * size_of<address>());
+    u64 at = 0u64;
+    while (at < shape.count) {
+        let slot = alloc_presence(presence.layout);
+        relation(slot, Selection(0, shape.index, PositionIndex(1, u32(at), address(), 0u64)), presence);
+        let truth = presence_truth_in(slot, cur_c, builder, condition_truth, presence);
+        if (truth == 1) {
+            free_presence(slot, presence.layout, presence.drop_payload);
+            u64 j = 0u64;
+            while (j < at) {
+                let prev = unsafe_position<address>(slot_address(choices, j));
+                if (prev != address()) { free_presence(prev, presence.layout, presence.drop_payload); }
+                j += 1u64;
+            }
+            HeapFree(GetProcessHeap(), 0, choices);
+            return IndexedChoicesScan(address(), at, true);
+        }
+        if (truth == 2) {
+            unsafe_position<address>(slot_address(choices, at)) = slot;
+        } else {
+            free_presence(slot, presence.layout, presence.drop_payload);
+            unsafe_position<address>(slot_address(choices, at)) = address();
+        }
+        at += 1u64;
+    }
+    return IndexedChoicesScan(choices, 0u64, false);
+}
+
+u64 skip_absent_choices(address choices, address items, u64 start, u64 count,
+    bootstrap.ownership_position::Host positions) on cpu
+    requires nonzero(positions.transfer) {
+    u64 at = start;
+    while (at < count && unsafe_position<address>(slot_address(choices, at)) == address()) {
+        unsafe_position<address>(slot_address(items, at)) = initialized_position(positions);
+        at += 1u64;
+    }
+    return at;
+}
+
+struct ResolveFrame {
+    address source;
+    PositionNode shape;
+    u32 stage;
+    u64 at;
+    address left;
+    address choices;
+    address items;
+    address saved_presence;
+    address saved_condition;
+    address owned_pair;
+};
+
+struct ResolveStack { address data; usize depth; usize cap; };
+
+void push_resolve_frame(inout ResolveStack stack, ResolveFrame frame) on cpu {
+    if (stack.depth == stack.cap) {
+        stack.cap = stack.cap == 0u64 ? 16u64 : stack.cap * 2u64;
+        stack.data = stack.data == address()
+            ? HeapAlloc(GetProcessHeap(), 0, stack.cap * size_of<ResolveFrame>())
+            : HeapReAlloc(GetProcessHeap(), 0, stack.data, stack.cap * size_of<ResolveFrame>());
+    }
+    unsafe_position<ResolveFrame>(unsafe_address(address_bits(stack.data) + stack.depth * size_of<ResolveFrame>())) = frame;
+    stack.depth += 1u64;
+}
+
+extern "C" address resolve_position(address value, address initial_presence, address initial_condition,
+    address builder, bootstrap.ownership_position::Host positions, cfn<void,address> release_position,
+    cfn<u32,address,address,address> condition_truth, Host presence) on cpu
+    requires nonzero(positions.equal)
+    requires nonzero(positions.transfer)
+    requires nonzero(positions.clone_position)
+    requires nonzero(release_position)
+    requires nonzero(condition_truth)
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.condition_substitute)
+    requires nonzero(presence.input_offset) {
+    let view = positions.positions;
+    ResolveStack stack = ResolveStack(address(), 0u64, 0u64);
+    address cur_node = value;
+    address cur_p = initial_presence;
+    address cur_c = initial_condition;
+    address result = address();
+    bool descending = true;
+    while (true) {
+        if (descending) {
+            let shape = inspect_position(cur_node, view);
+            if (shape.kind == 11) {
+                let truth = presence_truth_in(shape.condition, cur_c, builder, condition_truth, presence);
+                if (truth != 2) {
+                    cur_node = position_child(cur_node, truth == 1 ? 0u64 : 1u64, view);
+                } else {
+                    let next_pair = alloc_assumed_pair(cur_p, shape.condition, 0, presence);
+                    push_resolve_frame(stack, ResolveFrame(cur_node, shape, 0, 0u64, address(), address(), address(), cur_p, cur_c, next_pair));
+                    cur_p = next_pair;
+                    cur_c = pair_condition(next_pair, presence.layout);
+                    cur_node = position_child(cur_node, 0u64, view);
+                }
+            } else if (shape.kind == 12) {
+                push_resolve_frame(stack, ResolveFrame(cur_node, shape, 2, 0u64, address(), address(), address(), cur_p, cur_c, address()));
+                cur_node = position_child(cur_node, 0u64, view);
+            } else if (shape.kind != 10) {
+                result = positions.clone_position(cur_node);
+                descending = false;
+            } else {
+                let scan = scan_indexed_choices(shape, cur_c, builder, condition_truth, presence);
+                if (scan.proven) {
+                    cur_node = position_child(cur_node, scan.proven_at, view);
+                } else {
+                    let items = HeapAlloc(GetProcessHeap(), 0, shape.count * size_of<address>());
+                    let at = skip_absent_choices(scan.choices, items, 0u64, shape.count, positions);
+                    if (at == shape.count) {
+                        HeapFree(GetProcessHeap(), 0, scan.choices);
+                        result = finish_indexed_items(shape, items, positions, release_position);
+                        descending = false;
+                    } else {
+                        let when = unsafe_position<address>(slot_address(scan.choices, at));
+                        unsafe_position<address>(slot_address(scan.choices, at)) = address();
+                        let next_pair = alloc_assumed_pair(cur_p, when, 0, presence);
+                        free_presence(when, presence.layout, presence.drop_payload);
+                        push_resolve_frame(stack, ResolveFrame(cur_node, shape, 4, at, address(), scan.choices, items, cur_p, cur_c, next_pair));
+                        cur_p = next_pair;
+                        cur_c = pair_condition(next_pair, presence.layout);
+                        cur_node = position_child(cur_node, at, view);
+                    }
+                }
+            }
+        } else {
+            if (stack.depth == 0u64) { break; }
+            let slot = unsafe_address(address_bits(stack.data) + (stack.depth - 1u64) * size_of<ResolveFrame>());
+            ResolveFrame frame = unsafe_position<ResolveFrame>(slot);
+            if (frame.owned_pair != address()) {
+                free_assumed_pair(frame.owned_pair, presence);
+                frame.owned_pair = address();
+            }
+            cur_p = frame.saved_presence;
+            cur_c = frame.saved_condition;
+            if (frame.stage == 0) {
+                frame.left = result;
+                frame.stage = 1;
+                let next_pair = alloc_assumed_pair(cur_p, frame.shape.condition, 1, presence);
+                frame.owned_pair = next_pair;
+                unsafe_position<ResolveFrame>(slot) = frame;
+                cur_p = next_pair;
+                cur_c = pair_condition(next_pair, presence.layout);
+                cur_node = position_child(frame.source, 1u64, view);
+                descending = true;
+            } else if (frame.stage == 1) {
+                let choice = select(frame.shape.condition, frame.left, result, positions.equal);
+                if (choice == 0) { release_position(result); result = frame.left; }
+                else if (choice == 1) { release_position(frame.left); }
+                else {
+                    result = make_position(PositionNode(11, 0u64, 0u64, 0u64, absent_index(), frame.shape.condition, 2u64),
+                        frame.left, result, address(), positions);
+                }
+                stack.depth -= 1u64;
+            } else if (frame.stage == 2) {
+                frame.left = result;
+                frame.stage = 3;
+                unsafe_position<ResolveFrame>(slot) = frame;
+                cur_node = position_child(frame.source, 1u64, view);
+                descending = true;
+            } else if (frame.stage == 3) {
+                let choice = both(frame.left, result, positions.equal);
+                if (choice == 0) { release_position(result); result = frame.left; }
+                else if (choice == 1) { release_position(frame.left); }
+                else {
+                    result = make_position(PositionNode(12, 0u64, 0u64, 0u64, absent_index(), address(), 2u64),
+                        frame.left, result, address(), positions);
+                }
+                stack.depth -= 1u64;
+            } else {
+                unsafe_position<address>(slot_address(frame.items, frame.at)) = result;
+                let next_at = skip_absent_choices(frame.choices, frame.items, frame.at + 1u64, frame.shape.count, positions);
+                if (next_at < frame.shape.count) {
+                    let when = unsafe_position<address>(slot_address(frame.choices, next_at));
+                    unsafe_position<address>(slot_address(frame.choices, next_at)) = address();
+                    let next_pair = alloc_assumed_pair(cur_p, when, 0, presence);
+                    free_presence(when, presence.layout, presence.drop_payload);
+                    frame.at = next_at;
+                    frame.owned_pair = next_pair;
+                    unsafe_position<ResolveFrame>(slot) = frame;
+                    cur_p = next_pair;
+                    cur_c = pair_condition(next_pair, presence.layout);
+                    cur_node = position_child(frame.source, next_at, view);
+                    descending = true;
+                } else {
+                    HeapFree(GetProcessHeap(), 0, frame.choices);
+                    result = finish_indexed_items(frame.shape, frame.items, positions, release_position);
+                    stack.depth -= 1u64;
+                }
+            }
+        }
+    }
+    if (stack.data != address()) { HeapFree(GetProcessHeap(), 0, stack.data); }
+    return result;
+}
+
+bool initialization_matches(PositionNode position, InitializationFilter filter) on cpu {
+    if (filter.kind == 0) { return position.kind == 2 || position.kind == 3; }
+    if (position.owner != filter.owner || position.word != filter.word) { return false; }
+    if (filter.kind == 7) { return position.kind == 7; }
+    if (filter.kind == 8) { return position.kind == 7 || position.kind == 8; }
+    return position.kind == 9 && position.member == filter.member
+        && (filter.indexed != 0 || position.index.kind == 0);
+}
+
+struct EffectWalk {
+    address context;
+    address remaining;
+    PositionIndex wanted;
+    cfn<u32,address,address,address> effect;
+};
+
+struct EffectFrame { address position; ConditionCases cond; bool owns; };
+
+bool apply_field_cover(address remaining_slot, ConditionCases when, PositionIndex wanted, PositionIndex actual,
+    Host presence) on cpu
+    requires nonzero(presence.condition_query) {
+    address old_rem = unsafe_position<address>(remaining_slot);
+    address next_rem = address();
+    if (wanted.kind != 0 && actual.kind != 0 && compare_position_index(wanted, actual) != 0) {
+        ConditionCases eq_c = ConditionCases(address(), address());
+        index_condition(address_of(eq_c), Selection(0, wanted, actual));
+        address combined_no = combine_clause_either(when.no, eq_c.no);
+        release_cases(eq_c);
+        next_rem = combine_clause_both(old_rem, combined_no);
+        clause_release(combined_no);
+    } else {
+        next_rem = combine_clause_both(old_rem, when.no);
+    }
+    clause_release(old_rem);
+    unsafe_position<address>(remaining_slot) = next_rem;
+    return clause_possible(remaining_slot, presence.condition_query) == 0;
+}
+
+bool walk_effect_iter(address root_pos, ConditionCases root_cond, EffectWalk walk, InitializationFilter filter,
+    PositionView view, Host presence) on cpu
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.condition_substitute)
+    requires nonzero(presence.input_offset)
+    requires nonzero(presence.condition_query) {
+    usize cap = 16u64;
+    usize len = 1u64;
+    address buf = HeapAlloc(GetProcessHeap(), 0, cap * size_of<EffectFrame>());
+    unsafe_position<EffectFrame>(buf) = EffectFrame(root_pos, root_cond, false);
+    bool done = false;
+    while (len > 0u64) {
+        len -= 1u64;
+        EffectFrame cur = unsafe_position<EffectFrame>(unsafe_address(address_bits(buf) + len * size_of<EffectFrame>()));
+        PositionNode shape = inspect_position(cur.position, view);
+        if (initialization_matches(shape, filter)) {
+            if (walk.remaining != address()) {
+                done = apply_field_cover(walk.remaining, cur.cond, walk.wanted, shape.index, presence);
+            } else {
+                done = walk.effect != cfn<u32,address,address,address>()
+                    && walk.effect(walk.context, cur.position, address_of(cur.cond)) != 0;
+            }
+        } else if (shape.kind == 10 || shape.kind == 11 || shape.kind == 12) {
+            if (len + shape.count > cap) {
+                while (len + shape.count > cap) { cap *= 2u64; }
+                buf = HeapReAlloc(GetProcessHeap(), 0, buf, cap * size_of<EffectFrame>());
+            }
+            if (shape.kind == 12) {
+                u64 rem = shape.count;
+                while (rem > 0u64) {
+                    rem -= 1u64;
+                    clause_retain(cur.cond.no);
+                    clause_retain(cur.cond.yes);
+                    unsafe_position<EffectFrame>(unsafe_address(address_bits(buf) + len * size_of<EffectFrame>())) =
+                        EffectFrame(position_child(cur.position, rem, view), cur.cond, true);
+                    len += 1u64;
+                }
+            } else if (shape.kind == 11) {
+                ConditionCases wc = ConditionCases(address(), address());
+                condition(address_of(wc), shape.condition, presence);
+                unsafe_position<EffectFrame>(unsafe_address(address_bits(buf) + len * size_of<EffectFrame>())) =
+                    EffectFrame(position_child(cur.position, 1u64, view), join_cases(cur.cond, flipped(wc), 0), true);
+                len += 1u64;
+                unsafe_position<EffectFrame>(unsafe_address(address_bits(buf) + len * size_of<EffectFrame>())) =
+                    EffectFrame(position_child(cur.position, 0u64, view), join_cases(cur.cond, wc, 0), true);
+                len += 1u64;
+                release_cases(wc);
+            } else {
+                u64 rem = shape.count;
+                while (rem > 0u64) {
+                    rem -= 1u64;
+                    ConditionCases bc = ConditionCases(address(), address());
+                    index_condition(address_of(bc), Selection(0, shape.index, PositionIndex(1, u32(rem), address(), 0u64)));
+                    unsafe_position<EffectFrame>(unsafe_address(address_bits(buf) + len * size_of<EffectFrame>())) =
+                        EffectFrame(position_child(cur.position, rem, view), join_cases(cur.cond, bc, 0), true);
+                    len += 1u64;
+                    release_cases(bc);
+                }
+            }
+        }
+        if (cur.owns) { release_cases(cur.cond); }
+        if (done) { break; }
+    }
+    while (len > 0u64) {
+        len -= 1u64;
+        EffectFrame f = unsafe_position<EffectFrame>(unsafe_address(address_bits(buf) + len * size_of<EffectFrame>()));
+        if (f.owns) { release_cases(f.cond); }
+    }
+    HeapFree(GetProcessHeap(), 0, buf);
+    return done;
+}
+
+u32 walk_effect_set(address initialized, address root_condition, EffectWalk walk, InitializationFilter filter,
+    bootstrap.ownership_position::Host host, Host presence) on cpu
+    requires nonzero(host.iterate)
+    requires nonzero(host.next)
+    requires nonzero(host.drop_iterator)
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.condition_substitute)
+    requires nonzero(presence.input_offset)
+    requires nonzero(presence.condition_query) {
+    ConditionCases root = unsafe_position<ConditionCases>(root_condition);
+    address iterator = host.iterate(initialized, address());
+    bool done = false;
+    while (true) {
+        PositionItem item = host.next(iterator);
+        if (item.present == 0) { break; }
+        done = walk_effect_iter(item.node, root, walk, filter, host.positions, presence);
+        if (done) { break; }
+    }
+    host.drop_iterator(iterator);
+    return done ? 1 : 0;
+}
+
+extern "C" u32 visit_initialization_effects(address initialized, address root_condition, address context,
+    InitializationFilter filter, bootstrap.ownership_position::Host host,
+    cfn<u32,address,address,address> effect, Host presence) on cpu
+    requires nonzero(host.iterate)
+    requires nonzero(host.next)
+    requires nonzero(host.drop_iterator)
+    requires nonzero(effect)
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.condition_substitute)
+    requires nonzero(presence.input_offset)
+    requires nonzero(presence.condition_query) {
+    return walk_effect_set(initialized, root_condition,
+        EffectWalk(context, address(), absent_index(), effect), filter, host, presence);
+}
+
+extern "C" u32 cover_field_set(address initialized, address root_condition, address remaining_slot,
+    PositionIndex wanted, InitializationFilter filter, bootstrap.ownership_position::Host host,
+    Host presence) on cpu
+    requires nonzero(host.iterate)
+    requires nonzero(host.next)
+    requires nonzero(host.drop_iterator)
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.condition_substitute)
+    requires nonzero(presence.input_offset)
+    requires nonzero(presence.condition_query) {
+    return walk_effect_set(initialized, root_condition,
+        EffectWalk(address(), remaining_slot, wanted, cfn<u32,address,address,address>()), filter, host, presence);
+}
+
+extern "C" u32 cover_field_position(address position, address root_condition, address remaining_slot,
+    PositionIndex wanted, InitializationFilter filter, PositionView view,
+    Host presence) on cpu
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.condition_substitute)
+    requires nonzero(presence.input_offset)
+    requires nonzero(presence.condition_query) {
+    ConditionCases root = unsafe_position<ConditionCases>(root_condition);
+    return walk_effect_iter(position, root,
+        EffectWalk(address(), remaining_slot, wanted, cfn<u32,address,address,address>()), filter, view, presence) ? 1 : 0;
 }

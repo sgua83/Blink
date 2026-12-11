@@ -981,7 +981,7 @@ address intersect(address a, address b, Host host) on cpu
 }
 
 extern "C" address merge_initialization(address exits, usize count, address conditions, usize condition_count,
-    usize condition_stride, Host host, InitializationHost initialization) on cpu
+    usize condition_stride, Host host, cfn<void,address,address> publish, cfn<void,address> drop_positions) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
@@ -989,11 +989,12 @@ extern "C" address merge_initialization(address exits, usize count, address cond
     requires nonzero(host.iterate)
     requires nonzero(host.next)
     requires nonzero(host.drop_iterator)
+    requires nonzero(host.transfer)
+    requires nonzero(host.clone_position)
     requires nonzero(host.fresh_set)
     requires nonzero(host.insert_set)
-    requires nonzero(initialization.retain_conditional)
-    requires nonzero(initialization.append_conditional)
-    requires nonzero(initialization.drop_positions) {
+    requires nonzero(publish)
+    requires nonzero(drop_positions) {
     address common = intersect(
         unsafe_position<address>(exits),
         unsafe_position<address>(unsafe_address(address_bits(exits) + size_of<address>())),
@@ -1003,25 +1004,47 @@ extern "C" address merge_initialization(address exits, usize count, address cond
         address previous = common;
         address exit_set = unsafe_position<address>(unsafe_address(address_bits(exits) + i * size_of<address>()));
         common = intersect(previous, exit_set, host);
-        initialization.drop_positions(previous);
+        drop_positions(previous);
         i += 1u64;
     }
 
     // Each exit must subtract the same unconditional result before any
     // conditional positions are added to it.
-    i = 0u64;
-    while (i < condition_count) {
-        address exit_set = unsafe_position<address>(unsafe_address(address_bits(exits) + i * size_of<address>()));
-        initialization.retain_conditional(exit_set, common);
-        i += 1u64;
-    }
+    PositionFrames pending = PositionFrames(address(), 0u64);
+    usize pending_count = 0u64;
     i = 0u64;
     while (i < condition_count) {
         address exit_set = unsafe_position<address>(unsafe_address(address_bits(exits) + i * size_of<address>()));
         address when = unsafe_address(address_bits(conditions) + i * condition_stride);
-        initialization.append_conditional(exit_set, when, common);
+        PresenceTag kind = unsafe_position<PresenceTag>(when);
+        address iterator = host.iterate(exit_set, common);
+        while (true) {
+            PositionItem item = host.next(iterator);
+            if (item.present == 0) { break; }
+            address built = address();
+            if (position_kind(item.node) == 0 || kind == PresenceTag::All) {
+                built = host.clone_position(item.node);
+            } else if (kind == PresenceTag::None) {
+                built = make_position(PositionNode(0, 0u64, 0u64, 0u64, absent_index(), address(), 0u64),
+                    address(), address(), address(), host);
+            } else {
+                address right = make_position(PositionNode(0, 0u64, 0u64, 0u64, absent_index(), address(), 0u64),
+                    address(), address(), address(), host);
+                built = make_position(PositionNode(11, 0u64, 0u64, 0u64, absent_index(), when, 2u64),
+                    host.clone_position(item.node), right, address(), host);
+            }
+            unsafe_position<address>(reserve_position_frame(pending, pending_count, size_of<address>())) = built;
+            pending_count += 1u64;
+        }
+        host.drop_iterator(iterator);
         i += 1u64;
     }
+    usize at = 0u64;
+    while (at < pending_count) {
+        publish(common, unsafe_position<address>(position_frame(pending.data, at, size_of<address>())));
+        at += 1u64;
+    }
+    release_position_frames(pending);
     return common;
 }
 
@@ -1098,62 +1121,6 @@ extern "C" void array_initialization(address candidates, usize candidate_count, 
             }
         }
     }
-}
-
-
-bool initialization_matches(PositionNode position, InitializationFilter filter) on cpu {
-    if (filter.kind == 0) { return position.kind == 2 || position.kind == 3; }
-    if (position.owner != filter.owner || position.word != filter.word) { return false; }
-    if (filter.kind == 7) { return position.kind == 7; }
-    if (filter.kind == 8) { return position.kind == 7 || position.kind == 8; }
-    return position.kind == 9 && position.member == filter.member
-        && (filter.indexed != 0 || position.index.kind == 0);
-}
-bool visit_effect(address position, address context, InitializationFilter filter, Host host, InitializationEffectsHost sink) on cpu
-    requires nonzero(sink.enter)
-    requires nonzero(sink.leave)
-    requires nonzero(sink.effect) {
-    PositionNode shape = inspect_position(position,host.positions);
-    if (initialization_matches(shape, filter)) { return sink.effect(context, position, shape.index) != 0; }
-    if (shape.kind == 10 || shape.kind == 11 || shape.kind == 12) {
-        bool branches = shape.kind != 12;
-        u64 at = 0u64;
-        while (at < shape.count) {
-            if (branches) { sink.enter(context, shape, at); }
-            bool done = visit_effect(position_child(position, at,host.positions), context, filter, host, sink);
-            if (branches) { sink.leave(context); }
-            if (done) { return true; }
-            at += 1u64;
-        }
-    }
-    return false;
-}
-
-extern "C" u32 visit_initialization_position(address position, address context,
-    InitializationFilter filter, Host host, InitializationEffectsHost sink) on cpu
-    requires nonzero(sink.enter)
-    requires nonzero(sink.leave)
-    requires nonzero(sink.effect) {
-    return visit_effect(position,context,filter,host,sink) ? 1 : 0;
-}
-extern "C" u32 visit_initialization_effects(address initialized, address context,
-    InitializationFilter filter, Host host, InitializationEffectsHost sink) on cpu
-    requires nonzero(host.iterate)
-    requires nonzero(host.next)
-    requires nonzero(host.drop_iterator)
-    requires nonzero(sink.enter)
-    requires nonzero(sink.leave)
-    requires nonzero(sink.effect) {
-    address iterator = host.iterate(initialized, unsafe_address(0u64));
-    bool done = false;
-    while (true) {
-        PositionItem item = host.next(iterator);
-        if (item.present == 0) { break; }
-        done = visit_effect(item.node, context, filter, host, sink);
-        if (done) { break; }
-    }
-    host.drop_iterator(iterator);
-    return done ? 1 : 0;
 }
 
 

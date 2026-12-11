@@ -16,6 +16,7 @@ struct PayloadOffsets {
     usize data_length;
     usize data_ownership;
     usize data_access;
+    usize data_elements;
     usize value_uniform;
     usize value_ty;
 };
@@ -92,7 +93,7 @@ extern "C" LoopNeed loop_step(address state,u32 compatible,PayloadHost host) on 
     requires nonzero(host.child);
 enum LoopDatasetNeed:u32 { Mismatch=0; Inactive=1; Residency=2; Elements=3; };
 extern "C" LoopDatasetNeed loop_dataset_start(address before,address after,address inputs,address context,
-    address path,u32 before_modeled,u32 after_modeled,
+    address path,address before_elements,address after_elements,
     cfn<u32,address,address,address,address,bootstrap.ownership_presence::Host> compatible,
     cfn<u32,address,address,address> active_path,bootstrap.ownership_presence::Host presence) on cpu
     requires nonzero(compatible) requires nonzero(active_path);
@@ -142,7 +143,6 @@ extern "C" u32 resources(Item item,address context,cfn<u32,address,address> visi
 
 struct Alternative { address owner; address choice; address when; };
 struct SelectionHost {
-    cfn<Alternative,address,u64> alternative;
     cfn<void,address,address,bootstrap.ownership_presence::Host> ownership_presence;
     cfn<void,address,address,bootstrap.ownership_presence::Host> ownership_from_presence;
     cfn<void,address,address,bootstrap.ownership_presence::Host> clone_presence;
@@ -161,9 +161,8 @@ extern "C" u32 resource_paths(Item item, u32 live, u32 independent, address cont
     requires nonzero(visit)
     requires nonzero(types.inspect);
 
-extern "C" void select_presence(Item target,address inputs,u64 count,SelectionHost host,
+extern "C" void select_presence(Item target,address inputs,address alternatives,u64 count,SelectionHost host,
     PayloadHost values,bootstrap.ownership_presence::Host presence) on cpu
-    requires nonzero(host.alternative)
     requires nonzero(host.ownership_presence)
     requires nonzero(host.ownership_from_presence)
     requires nonzero(host.clone_presence)
@@ -251,9 +250,7 @@ extern "C" void join_returned(Item left,Item right,JoinStorage stored,address ch
     requires nonzero(presence_host.drop_payload);
 
 extern "C" void retain_presence(PayloadPair pair,address presence,u32 take_right,
-    cfn<PayloadPair,PayloadPair> dataset,PayloadHost values,DataPresenceHost data,
-    bootstrap.ownership_presence::Host presence_host) on cpu
-    requires nonzero(dataset)
+    PayloadHost values,DataPresenceHost data,bootstrap.ownership_presence::Host presence_host) on cpu
     requires nonzero(values.count)
     requires nonzero(values.child)
     requires nonzero(data.ownership_either)
