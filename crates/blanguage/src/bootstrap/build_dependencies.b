@@ -139,29 +139,31 @@ void digest_reference_result(inout DigestState state, ReferenceKey key, u32 impo
 }
 
 void digest_dependency_prefix(inout DigestState state, u64 declaration_count, u32 imported, ReferenceHost host) on cpu
-    requires nonzero(host.next_symbol) requires nonzero(host.symbol) {
-    DigestField symbol = host.next_symbol(host.symbol_stream);
-    while (address_bits(symbol.bytes) != 0u64) {
+    requires nonzero(host.symbol) {
+    u64 index = 0u64;
+    while (index < host.symbol_count) {
+        DigestField symbol = unsafe_position<DigestField>(at(host.symbols, index * size_of<DigestField>()));
         digest_symbol(state, symbol, imported, host);
-        symbol = host.next_symbol(host.symbol_stream);
+        index += 1u64;
     }
     digest_field(state, DigestField(address_of(declaration_count), 8u64));
 }
 
-extern "C" void dependency_digest(u64 declaration_count, u32 imported, ReferenceHost host,
-    ReferenceEntries entries, address output) on cpu
-    requires nonzero(host.next_symbol) requires nonzero(entries.next) requires nonzero(entries.name)
+extern "C" void dependency_digest(address entries, u64 declaration_count,
+    cfn<NameBytes,address,u64> import_name, u32 imported, ReferenceHost host, address output) on cpu
+    requires nonzero(import_name)
     requires nonzero(host.symbol) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
     requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
     requires nonzero(host.type_set_names.visible) {
     DigestState state = sha256_start();
     digest_dependency_prefix(state, declaration_count, imported, host);
-    ReferenceKey key = entries.next(entries.stream);
-    while (address_bits(key.name.bytes) != 0u64) {
-        digest_reference_encoding(state, key, entries.name);
-        digest_reference_result(state, key, imported, host, entries.name);
-        key = entries.next(entries.stream);
+    u64 index = 0u64;
+    while (index < declaration_count) {
+        ReferenceKey key = unsafe_position<ReferenceKey>(at(entries, index * size_of<ReferenceKey>()));
+        digest_reference_encoding(state, key, import_name);
+        digest_reference_result(state, key, imported, host, import_name);
+        index += 1u64;
     }
     sha256_finish(state, output);
 }
@@ -188,7 +190,6 @@ extern "C" NameBytes cached_import_name(address context, u64 index) on cpu {
 
 extern "C" bool matches_dependency_reuse(DigestField declarations, u64 count, u32 imported,
     ReferenceHost host, address expected) on cpu
-    requires nonzero(host.next_symbol)
     requires nonzero(host.symbol) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
     requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
@@ -293,8 +294,9 @@ void plan_source_region(address regions, address source, SourceScope scope, cfn<
     if (scope == SourceScope::Signatures) { unsafe_position<SourceRegion>(slot).include_signatures = 1; }
 }
 
-void emit_source_digest(address regions, SourceContent source, NameBytes name, SourceScope scope, SourceHost host) on cpu
-    requires nonzero(host.path_order) requires nonzero(host.text_range) requires nonzero(host.emit_source) {
+void write_source_digest(address regions, SourceContent source, NameBytes name, SourceScope scope,
+    SourceHost host, address rows, inout u64 count) on cpu
+    requires nonzero(host.path_order) requires nonzero(host.text_range) {
     DigestField prefix = source.text;
     SignatureSpan signatures = SignatureSpan(address(), 0u64);
     if (scope != SourceScope::Full) {
@@ -304,19 +306,23 @@ void emit_source_digest(address regions, SourceContent source, NameBytes name, S
         prefix = host.text_range(source.source, 0u64, end);
         if (scope == SourceScope::Signatures) { signatures = region.rows; }
     }
-    array<u64,4> fingerprint = array<u64,4>(0u64, 0u64, 0u64, 0u64);
-    address output = address_of(fingerprint[0]);
-    sha256_source(prefix, signatures, output);
-    host.emit_source(host.output, SourceFile(source.source, DigestField(name.bytes, name.length)),
-        scope, output);
+    address slot = at(rows, count * size_of<CapturedSourceRow>());
+    unsafe_position<CapturedSourceRow>(slot).source = source.source;
+    unsafe_position<CapturedSourceRow>(slot).module_name = DigestField(name.bytes, name.length);
+    unsafe_position<CapturedSourceRow>(slot).scope = scope;
+    unsafe_position<CapturedSourceRow>(slot).reserved = 0;
+    sha256_source(prefix, signatures, at(slot, 32u64));
+    count += 1u64;
 }
 
-extern "C" void capture_sources(read Catalog modules, DigestField root, SourceHost host, u32 exports) on cpu
+extern "C" CapturedSources capture_sources(
+    read Catalog modules, DigestField root,
+    address definitions, u64 definition_count,
+    address requirements, u64 requirement_count,
+    SourceHost host, u32 exports
+) on cpu
     requires nonzero(host.module_sources)
-    requires nonzero(host.next_definition) requires nonzero(host.next_requirement)
-    requires nonzero(host.path_order) requires nonzero(host.text_range)
-    requires nonzero(host.emit_source)
-    requires nonzero(host.emit_requirement) {
+    requires nonzero(host.path_order) requires nonzero(host.text_range) {
     OrderedTree table = OrderedTree(address(), 0u64, 0u64, 0u64);
     let regions = address_of(table);
     u64 index = 0u64;
@@ -333,8 +339,10 @@ extern "C" void capture_sources(read Catalog modules, DigestField root, SourceHo
         index += 1u64;
     }
 
-    SourceDefinition definition = host.next_definition(host.declarations);
-    while (definition.source != address()) {
+    index = 0u64;
+    while (index < definition_count) {
+        SourceDefinition definition = unsafe_position<SourceDefinition>(
+            at(definitions, index * size_of<SourceDefinition>()));
         let slot = source_region(regions, definition.source, host.path_order).entry;
         if (slot != address()) {
             let region = unsafe_position<SourceRegion>(slot);
@@ -345,18 +353,22 @@ extern "C" void capture_sources(read Catalog modules, DigestField root, SourceHo
                 append_source_signature(slot, SourceSignature(definition.name, signature));
             }
         }
-        definition = host.next_definition(host.declarations);
+        index += 1u64;
     }
 
+    address out_sources = modules.count == 0u64 ? address() : alloc_bytes(modules.count * 2u64 * size_of<CapturedSourceRow>());
+    u64 out_source_count = 0u64;
     for (implementation in 0..2) {
         index = 0u64;
         while (index < modules.count) {
             Entry entry = ordered_entry(modules.ordered, index);
             ModuleSources files = host.module_sources(entry.value);
             if (implementation == 0) {
-                emit_source_digest(regions, files.interface, entry.name, interface_scope(entry.name, root), host);
+                write_source_digest(regions, files.interface, entry.name, interface_scope(entry.name, root),
+                    host, out_sources, out_source_count);
             } else if (separate_implementation(files, host.path_order)) {
-                emit_source_digest(regions, files.implementation, entry.name, SourceScope::Signatures, host);
+                write_source_digest(regions, files.implementation, entry.name, SourceScope::Signatures,
+                    host, out_sources, out_source_count);
             }
             index += 1u64;
         }
@@ -364,15 +376,29 @@ extern "C" void capture_sources(read Catalog modules, DigestField root, SourceHo
 
     release_source_regions(regions);
 
-    if (exports != 0) {
-        SourceRequirement row = host.next_requirement(host.requirements);
-        while (address_bits(row.name.bytes) != 0u64) {
+    address out_requirements = address();
+    u64 out_requirement_count = 0u64;
+    if (exports != 0 && requirement_count != 0u64) {
+        out_requirements = alloc_bytes(requirement_count * size_of<CapturedRequirementRow>());
+        index = 0u64;
+        while (index < requirement_count) {
+            SourceRequirement row = unsafe_position<SourceRequirement>(
+                at(requirements, index * size_of<SourceRequirement>()));
             if (row.root != 0 && row.public != 0) {
-                host.emit_requirement(host.output, row.name, row.execution);
+                unsafe_position<CapturedRequirementRow>(
+                    at(out_requirements, out_requirement_count * size_of<CapturedRequirementRow>())) =
+                    CapturedRequirementRow(row.name, row.execution);
+                out_requirement_count += 1u64;
             }
-            row = host.next_requirement(host.requirements);
+            index += 1u64;
         }
     }
+    return CapturedSources(out_sources, out_source_count, out_requirements, out_requirement_count);
+}
+
+extern "C" void release_captured_sources(CapturedSources captured) on cpu {
+    if (captured.sources != address()) { free_bytes(captured.sources); }
+    if (captured.requirements != address()) { free_bytes(captured.requirements); }
 }
 
 address declaration_slot(OrderedTree tree, u64 stride, u64 offset) on cpu {

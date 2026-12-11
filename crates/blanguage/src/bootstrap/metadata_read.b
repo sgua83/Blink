@@ -2,6 +2,7 @@ module bootstrap.metadata_read;
 
 extern "C" address realloc(address memory,u64 bytes) on cpu from "ucrtbase.dll";
 import blink.windows.coff;
+import blink.windows.memory;
 import bootstrap.metadata;
 
 ReadBytes empty() on cpu {return ReadBytes(unsafe_address(0u64),0u64);}
@@ -345,135 +346,10 @@ const u32 MANIFEST_UTF8 = 11;
 const u32 MANIFEST_SELECTION = 12;
 const u32 MANIFEST_DECLARATION = 13;
 const u32 MANIFEST_TRAILING = 14;
+const u32 MANIFEST_ALLOC = 15;
 
-// The first format error ends the cursor and prevents another record from reaching the receiver.
-struct ManifestScan { MetaCursor cursor; u32 status; address expected; bool same_source; };
-
-void manifest_json<const N:u32>(ManifestWriter out, array<u8,N> text) on cpu
-    requires nonzero(out.append) {
-    out.append(out.output,ReadBytes(address_of(text[0]),u64(N)));
-}
-
-u8 json_hex_digit(u8 digit) on cpu {
-    return digit < u8(10) ? u8(48) + digit : u8(87) + digit;
-}
-
-void manifest_json_hex(ManifestWriter out, ReadBytes bytes) on cpu
-    requires nonzero(out.append) {
-    manifest_json(out,"\"");
-    u64 index=0u64;
-    while(index<bytes.length){
-        u8 byte=unsafe_position<u8>(at(bytes.bytes,index));
-        manifest_json(out,array<u8,2>(json_hex_digit(byte>>4),json_hex_digit(byte&u8(15))));
-        index+=1u64;
-    }
-    manifest_json(out,"\"");
-}
-
-void manifest_json_text(ManifestWriter out, ReadBytes text) on cpu
-    requires nonzero(out.append) {
-    manifest_json(out,"\"");
-    u64 start=0u64;
-    u64 index=0u64;
-    while(index<text.length){
-        u8 byte=unsafe_position<u8>(at(text.bytes,index));
-        if(byte<u8(32)||byte==u8(34)||byte==u8(92)){
-            if(start<index){out.append(out.output,ReadBytes(at(text.bytes,start),index-start));}
-            if(byte==u8(34)){manifest_json(out,"\\\"");}
-            else if(byte==u8(92)){manifest_json(out,"\\\\");}
-            else if(byte==u8(10)){manifest_json(out,"\\n");}
-            else if(byte==u8(13)){manifest_json(out,"\\r");}
-            else if(byte==u8(9)){manifest_json(out,"\\t");}
-            else{
-                manifest_json(out,array<u8,6>(u8(92),u8(117),u8(48),u8(48),
-                    json_hex_digit(byte>>4),json_hex_digit(byte&u8(15))));
-            }
-            start=index+1u64;
-        }
-        index+=1u64;
-    }
-    if(start<index){out.append(out.output,ReadBytes(at(text.bytes,start),index-start));}
-    manifest_json(out,"\"");
-}
-
-void manifest_json_number(ManifestWriter out, u32 value) on cpu
-    requires nonzero(out.append) {
-    u32 remaining=value;
-    u32 place=1000000000;
-    while(place>1 && remaining<place){place/=10;}
-    while(place!=0){
-        u32 digit=remaining/place;
-        remaining-=digit*place;
-        place/=10;
-        manifest_json(out,array<u8,1>(u8(48+digit)));
-    }
-}
-
-void manifest_json_path(ManifestReceiver out, ReadBytes path) on cpu
-    requires nonzero(out.json.append) requires nonzero(out.valid_text) {
-    manifest_json(out.json,"{\"text\":");
-    if(out.valid_text(out.context,path,0)!=0){manifest_json_text(out.json,path);}
-    else{manifest_json(out.json,"null");}
-    manifest_json(out.json,",\"encoded_bytes\":");
-    manifest_json_hex(out.json,path);
-    manifest_json(out.json,"}");
-}
-
-void manifest_json_identity(ManifestReceiver out, ManifestIdentity identity) on cpu
-    requires nonzero(out.json.append) requires nonzero(out.valid_text) {
-    manifest_json(out.json,"{\"kind\":\"build_inputs\",\"artifact_sha256\":");
-    manifest_json_hex(out.json,out.artifact_digest);
-    manifest_json(out.json,",\"path_encoding\":\"rust_os_str_encoded_bytes\",\"input\":");
-    manifest_json_path(out,identity.path);
-    manifest_json(out.json,",\"root\":");
-    manifest_json_path(out,identity.root);
-    manifest_json(out.json,",\"working_directory\":");
-    manifest_json_path(out,identity.working_directory);
-    manifest_json(out.json,",\"module\":");
-    manifest_json_text(out.json,identity.module_name);
-    manifest_json(out.json,",\"compiler\":");
-    manifest_json_text(out.json,identity.compiler);
-    manifest_json(out.json,",\"max_parameter_bytes\":");
-    manifest_json_number(out.json,identity.max_parameter_bytes);
-    manifest_json(out.json,",\"selection\":{");
-}
-
-void manifest_json_selection(ManifestWriter out,u32 tag,ReadBytes entry,ReadBytes other) on cpu
-    requires nonzero(out.append) {
-    if(tag==0){manifest_json(out,"\"kind\":\"application\",\"entry\":");}
-    else if(tag==2){manifest_json(out,"\"kind\":\"algorithm_library\",\"entry\":");}
-    else{manifest_json(out,"\"kind\":\"entry_image\",\"entry\":");}
-    manifest_json_text(out,entry);
-    if(tag!=0){
-        if(tag==2){manifest_json(out,",\"prefix\":");}
-        else{manifest_json(out,",\"target\":");}
-        manifest_json_text(out,other);
-    }
-}
-
-void manifest_json_declaration(ManifestWriter out,u32 tag,ReadBytes name,ReadBytes module_name) on cpu
-    requires nonzero(out.append) {
-    manifest_json(out,"{\"kind\":");
-    if(tag==0){manifest_json(out,"\"constant\"");}
-    else if(tag==1){manifest_json(out,"\"record\"");}
-    else if(tag==2){manifest_json(out,"\"type_set\"");}
-    else if(tag==3){manifest_json(out,"\"external\"");}
-    else if(tag==4){manifest_json(out,"\"value_name\"");}
-    else if(tag==5){manifest_json(out,"\"record_name\"");}
-    else if(tag==6){manifest_json(out,"\"type_set_name\"");}
-    else if(tag==7){manifest_json(out,"\"implementation\"");}
-    else{manifest_json(out,"\"compiled_contract\"");}
-    manifest_json(out,",\"name\":");
-    manifest_json_text(out,name);
-    if(tag>=4 && tag<=6){
-        manifest_json(out,",\"module\":");
-        manifest_json_text(out,module_name);
-        manifest_json(out,",\"imports\":[");
-    }else if(tag==8){
-        manifest_json(out,",\"provider\":");
-        manifest_json_text(out,module_name);
-    }
-}
+struct ManifestScan { MetaCursor cursor; ReadBytes invalid_text; u32 status; address expected; bool same_source; };
+struct ManifestCounts { u64 sources; u64 requirements; u64 declarations; u64 names; };
 
 bool comparing_manifest(ManifestScan scan) on cpu {
     return scan.same_source && address_bits(scan.expected) != 0u64;
@@ -483,7 +359,7 @@ bool equal_manifest_bytes(ReadBytes left, ReadBytes right) on cpu {
     if (left.length != right.length) { return false; }
     u64 i = 0u64;
     while (i < left.length) {
-        if (unsafe_position<u8>(at(left.bytes,i)) != unsafe_position<u8>(at(right.bytes,i))) { return false; }
+        if (unsafe_position<u8>(at(left.bytes, i)) != unsafe_position<u8>(at(right.bytes, i))) { return false; }
         i += 1u64;
     }
     return true;
@@ -491,255 +367,264 @@ bool equal_manifest_bytes(ReadBytes left, ReadBytes right) on cpu {
 
 bool equal_manifest_identity(ManifestIdentity left, ManifestIdentity right) on cpu {
     return left.max_parameter_bytes == right.max_parameter_bytes
-        && equal_manifest_bytes(left.path,right.path) && equal_manifest_bytes(left.root,right.root)
-        && equal_manifest_bytes(left.module_name,right.module_name) && equal_manifest_bytes(left.compiler,right.compiler);
+        && equal_manifest_bytes(left.path, right.path) && equal_manifest_bytes(left.root, right.root)
+        && equal_manifest_bytes(left.module_name, right.module_name) && equal_manifest_bytes(left.compiler, right.compiler);
 }
-
 
 u64 manifest_number(inout ManifestScan scan, u64 width) on cpu {
     if (scan.status != 0) { return 0u64; }
-    MetaWord field = number(scan.cursor,width,8);
+    MetaWord field = number(scan.cursor, width, 8);
     scan.status = field.error;
     return field.value;
 }
 
 ReadBytes manifest_bytes(inout ManifestScan scan, bool text) on cpu {
     if (scan.status != 0) { return empty(); }
-    MetaField field = resource_range(scan.cursor,text);
+    MetaField field = resource_range(scan.cursor, text);
     scan.status = field.error;
     return field.value;
 }
 
-ReadBytes manifest_text(inout ManifestScan scan, ManifestReceiver receiver) on cpu
-    requires nonzero(receiver.valid_text) {
-    ReadBytes field = manifest_bytes(scan,true);
-    if (scan.status == 0 && receiver.valid_text(receiver.context,field,1) == 0) {
+ReadBytes manifest_text(inout ManifestScan scan) on cpu {
+    ReadBytes field = manifest_bytes(scan, true);
+    if (scan.status == 0 && !metadata_valid_utf8(field.bytes, field.length)) {
         scan.status = MANIFEST_UTF8;
+        scan.invalid_text = field;
     }
     return field;
 }
 
 address manifest_digest(inout ManifestScan scan) on cpu {
     if (scan.status != 0) { return unsafe_address(0u64); }
-    MetaField field = take_range(scan.cursor,32u64,false);
+    MetaField field = take_range(scan.cursor, 32u64, false);
     scan.status = field.error;
     return field.value.bytes;
 }
 
 address manifest_native_digest(inout ManifestScan scan) on cpu {
-    u64 present = manifest_number(scan,1u64);
+    u64 present = manifest_number(scan, 1u64);
     if (present == 0u64) { return unsafe_address(0u64); }
     if (present == 1u64) { return manifest_digest(scan); }
     scan.status = 10;
     return unsafe_address(0u64);
 }
 
-void manifest_names(inout ManifestScan scan, ManifestReceiver receiver, bool instances) on cpu
-    requires nonzero(receiver.valid_text) requires nonzero(receiver.name)
-    requires nonzero(receiver.current_name) requires nonzero(receiver.json.append) {
-    u64 count = manifest_number(scan,8u64);
+void free_if_present(handle heap, address ptr) on cpu {
+    if (ptr != address()) { HeapFree(heap, 0, ptr); }
+}
+
+extern "C" void release_manifest_decoded(address decoded) on cpu {
+    if (decoded == address()) { return; }
+    handle heap = GetProcessHeap();
+    free_if_present(heap, unsafe_position<ManifestDecoded>(decoded).sources);
+    free_if_present(heap, unsafe_position<ManifestDecoded>(decoded).requirements);
+    free_if_present(heap, unsafe_position<ManifestDecoded>(decoded).declarations);
+    free_if_present(heap, unsafe_position<ManifestDecoded>(decoded).names);
+    HeapFree(heap, 0, decoded);
+}
+
+u64 scan_manifest_names(inout ManifestScan scan, bool instances) on cpu {
+    u64 count = manifest_number(scan, 8u64);
     if (instances && comparing_manifest(scan)) {
         scan.same_source = count == unsafe_position<ManifestExpected>(scan.expected).selection.instance_count;
     }
     u64 index = 0u64;
     while (index < count && scan.status == 0) {
-        ReadBytes name = manifest_text(scan,receiver);
-        if (scan.status == 0 && scan.same_source) {
-            if (instances && comparing_manifest(scan)) {
-                address names = unsafe_position<ManifestExpected>(scan.expected).selection.instances;
-                scan.same_source = equal_manifest_bytes(name,receiver.current_name(names,index));
-            } else if (receiver.json.output != address()) {
-                if(index!=0u64){manifest_json(receiver.json,",");}
-                manifest_json_text(receiver.json,name);
-            } else if (scan.expected == address()) {
-                receiver.name(receiver.context,name);
-            }
+        ReadBytes name = manifest_text(scan);
+        if (scan.status == 0 && instances && comparing_manifest(scan)) {
+            address names = unsafe_position<ManifestExpected>(scan.expected).selection.instances;
+            ReadBytes current = unsafe_position<ReadBytes>(at(names, index * size_of<ReadBytes>()));
+            scan.same_source = equal_manifest_bytes(name, current);
         }
         index += 1u64;
     }
+    return count;
 }
 
-void manifest_selection(inout ManifestScan scan, ManifestReceiver receiver) on cpu
-    requires nonzero(receiver.valid_text) requires nonzero(receiver.name)
-    requires nonzero(receiver.selection) requires nonzero(receiver.current_name)
-    requires nonzero(receiver.json.append) {
-    u32 tag = u32(manifest_number(scan,4u64));
-    if (tag > 3) { scan.status = MANIFEST_SELECTION; return; }
+u64 scan_manifest_selection(inout ManifestScan scan) on cpu {
+    u32 tag = u32(manifest_number(scan, 4u64));
+    if (tag > 3) { scan.status = MANIFEST_SELECTION; return 0u64; }
     if (comparing_manifest(scan)) {
         scan.same_source = tag == unsafe_position<ManifestExpected>(scan.expected).selection.tag;
     }
-    ReadBytes entry = empty();
-    ReadBytes target = empty();
-    if (tag == 1) {
-        if(receiver.json.output!=address()){manifest_json(receiver.json,"\"kind\":\"module\",\"instances\":[");}
-        manifest_names(scan,receiver,true);
-    } else {
-        entry = manifest_text(scan,receiver);
-        if (tag != 0) { target = manifest_text(scan,receiver); }
+    if (tag == 1) { return scan_manifest_names(scan, true); }
+    ReadBytes entry = manifest_text(scan);
+    ReadBytes target = tag != 0 ? manifest_text(scan) : empty();
+    if (scan.status == 0 && comparing_manifest(scan)) {
+        ManifestChoice choice = unsafe_position<ManifestExpected>(scan.expected).selection;
+        scan.same_source = equal_manifest_bytes(entry, choice.first)
+            && (tag == 0 || equal_manifest_bytes(target, choice.second));
     }
-    if (scan.status == 0) {
-        if (comparing_manifest(scan)) {
-            ManifestChoice choice = unsafe_position<ManifestExpected>(scan.expected).selection;
-            if (tag != 1) {
-                scan.same_source = equal_manifest_bytes(entry,choice.first)
-                    && (tag == 0 || equal_manifest_bytes(target,choice.second));
-            }
-        } else if (receiver.json.output != address()) {
-            if(tag==1){manifest_json(receiver.json,"]");}
-            else{manifest_json_selection(receiver.json,tag,entry,target);}
-        } else if (address_bits(scan.expected) == 0u64) {
-            receiver.selection(receiver.context,ManifestVariant(entry,target,tag));
-        }
-    }
+    return 0u64;
 }
 
-void manifest_declaration(inout ManifestScan scan, ManifestReceiver receiver,u64 index) on cpu
-    requires nonzero(receiver.valid_text) requires nonzero(receiver.name)
-    requires nonzero(receiver.declaration) requires nonzero(receiver.current_name)
-    requires nonzero(receiver.json.append) {
-    u32 tag = u32(manifest_number(scan,4u64));
-    if (tag > 8) { scan.status = MANIFEST_DECLARATION; return; }
-    ReadBytes name = manifest_text(scan,receiver);
-    ReadBytes module_name = empty();
-    bool has_imports=tag>=4 && tag<=6;
-    if(has_imports || tag==8){module_name=manifest_text(scan,receiver);}
-    if(scan.status==0 && receiver.json.output!=address()){
-        if(index!=0u64){manifest_json(receiver.json,",");}
-        manifest_json_declaration(receiver.json,tag,name,module_name);
-    }
-    if(has_imports){manifest_names(scan,receiver,false);}
-    if(scan.status==0 && scan.same_source){
-        if(receiver.json.output!=address()){
-            if(has_imports){manifest_json(receiver.json,"]");}
-            manifest_json(receiver.json,"}");
-        } else if (scan.expected == address()) {
-            receiver.declaration(receiver.context,ManifestVariant(name,module_name,tag));
-        }
-    }
-}
-
-void manifest_source(inout ManifestScan scan, ManifestReceiver receiver, u64 index) on cpu
-    requires nonzero(receiver.valid_text) requires nonzero(receiver.source) requires nonzero(receiver.current_source)
-    requires nonzero(receiver.json.append) {
-    ReadBytes module_name = manifest_text(scan,receiver);
-    ReadBytes path = manifest_bytes(scan,false);
-    ReadBytes scope = manifest_text(scan,receiver);
+void scan_manifest_source(inout ManifestScan scan, u64 index) on cpu {
+    ReadBytes module_name = manifest_text(scan);
+    ReadBytes path = manifest_bytes(scan, false);
+    ReadBytes scope = manifest_text(scan);
     address fingerprint = manifest_digest(scan);
-    if (scan.status == 0) {
-        if (comparing_manifest(scan)) {
-            ManifestReadSource current = receiver.current_source(unsafe_position<ManifestExpected>(scan.expected).context,index);
-            scan.same_source = equal_manifest_bytes(module_name,current.module_name)
-                && equal_manifest_bytes(path,current.path) && equal_manifest_bytes(scope,current.scope)
-                && equal_manifest_bytes(ReadBytes(fingerprint,32u64),ReadBytes(current.fingerprint,32u64));
-        } else if(receiver.json.output!=address()){
-            if(index!=0u64){manifest_json(receiver.json,",");}
-            manifest_json(receiver.json,"{\"module\":");
-            manifest_json_text(receiver.json,module_name);
-            manifest_json(receiver.json,",\"path\":");
-            manifest_json_path(receiver,path);
-            manifest_json(receiver.json,",\"scope\":");
-            manifest_json_text(receiver.json,scope);
-            manifest_json(receiver.json,",\"fingerprint\":");
-            manifest_json_hex(receiver.json,ReadBytes(fingerprint,32u64));
-            manifest_json(receiver.json,"}");
-        } else if (address_bits(scan.expected) == 0u64) {
-            receiver.source(receiver.context,ManifestReadSource(module_name,path,scope,fingerprint));
-        }
+    if (scan.status == 0 && comparing_manifest(scan)) {
+        address expected_sources = unsafe_position<ManifestExpected>(scan.expected).sources;
+        ManifestReadSource current = unsafe_position<ManifestReadSource>(
+            at(expected_sources, index * size_of<ManifestReadSource>()));
+        scan.same_source = equal_manifest_bytes(module_name, current.module_name)
+            && equal_manifest_bytes(path, current.path) && equal_manifest_bytes(scope, current.scope)
+            && equal_manifest_bytes(ReadBytes(fingerprint, 32u64), ReadBytes(current.fingerprint, 32u64));
     }
 }
 
-void manifest_requirement(inout ManifestScan scan, ManifestReceiver receiver, u64 index) on cpu
-    requires nonzero(receiver.valid_text) requires nonzero(receiver.requirement) requires nonzero(receiver.current_requirement)
-    requires nonzero(receiver.json.append) {
-    ReadBytes name = manifest_text(scan,receiver);
-    ReadBytes kind = manifest_text(scan,receiver);
-    if (scan.status == 0) {
-        if (comparing_manifest(scan)) {
-            ManifestReadRequirement current = receiver.current_requirement(unsafe_position<ManifestExpected>(scan.expected).context,index);
-            scan.same_source = equal_manifest_bytes(name,current.name) && equal_manifest_bytes(kind,current.kind);
-        } else if(receiver.json.output!=address()){
-            if(index!=0u64){manifest_json(receiver.json,",");}
-            manifest_json(receiver.json,"{\"name\":");
-            manifest_json_text(receiver.json,name);
-            manifest_json(receiver.json,",\"requirement\":");
-            manifest_json_text(receiver.json,kind);
-            manifest_json(receiver.json,"}");
-        } else if (address_bits(scan.expected) == 0u64) {
-            receiver.requirement(receiver.context,ManifestReadRequirement(name,kind));
-        }
+void scan_manifest_requirement(inout ManifestScan scan, u64 index) on cpu {
+    ReadBytes name = manifest_text(scan);
+    ReadBytes kind = manifest_text(scan);
+    if (scan.status == 0 && comparing_manifest(scan)) {
+        address expected_reqs = unsafe_position<ManifestExpected>(scan.expected).requirements;
+        ManifestReadRequirement current = unsafe_position<ManifestReadRequirement>(
+            at(expected_reqs, index * size_of<ManifestReadRequirement>()));
+        scan.same_source = equal_manifest_bytes(name, current.name) && equal_manifest_bytes(kind, current.kind);
     }
 }
 
-ManifestIdentity manifest_identity(inout ManifestScan scan, ManifestReceiver receiver) on cpu
-    requires nonzero(receiver.valid_text) {
-    ReadBytes path = manifest_bytes(scan,false);
-    ReadBytes root = manifest_bytes(scan,false);
-    ReadBytes working_directory = manifest_bytes(scan,false);
-    ReadBytes module_name = manifest_text(scan,receiver);
-    ReadBytes compiler = manifest_text(scan,receiver);
-    u32 max_parameter_bytes = u32(manifest_number(scan,4u64));
-    return ManifestIdentity(path,root,working_directory,module_name,compiler,max_parameter_bytes);
+u64 scan_manifest_declaration(inout ManifestScan scan) on cpu {
+    u32 tag = u32(manifest_number(scan, 4u64));
+    if (tag > 8) { scan.status = MANIFEST_DECLARATION; return 0u64; }
+    manifest_text(scan);
+    bool has_imports = tag >= 4 && tag <= 6;
+    if (has_imports || tag == 8) { manifest_text(scan); }
+    if (has_imports) { return scan_manifest_names(scan, false); }
+    return 0u64;
 }
 
-ManifestReadResult manifest_records(inout ManifestScan scan, ManifestReceiver receiver) on cpu
-    requires nonzero(receiver.valid_text) requires nonzero(receiver.name)
-    requires nonzero(receiver.selection) requires nonzero(receiver.source)
-    requires nonzero(receiver.requirement) requires nonzero(receiver.declaration)
-    requires nonzero(receiver.current_name) requires nonzero(receiver.current_source)
-    requires nonzero(receiver.current_requirement) requires nonzero(receiver.json.append) {
-    ManifestIdentity identity = manifest_identity(scan,receiver);
-    if (comparing_manifest(scan)) {
-        scan.same_source = equal_manifest_identity(identity,unsafe_position<ManifestExpected>(scan.expected).identity);
-    } else if (scan.status==0 && receiver.json.output!=address()) {
-        manifest_json_identity(receiver,identity);
-    }
-    manifest_selection(scan,receiver);
-    if(scan.status==0 && receiver.json.output!=address()){manifest_json(receiver.json,"},\"sources\":[");}
-    u64 sources = manifest_number(scan,8u64);
-    if (comparing_manifest(scan)) {
-        scan.same_source = sources == unsafe_position<ManifestExpected>(scan.expected).source_count;
-    }
+ManifestIdentity manifest_identity(inout ManifestScan scan) on cpu {
+    ReadBytes path = manifest_bytes(scan, false);
+    ReadBytes root = manifest_bytes(scan, false);
+    ReadBytes working_directory = manifest_bytes(scan, false);
+    ReadBytes module_name = manifest_text(scan);
+    ReadBytes compiler = manifest_text(scan);
+    u32 max_parameter_bytes = u32(manifest_number(scan, 4u64));
+    return ManifestIdentity(path, root, working_directory, module_name, compiler, max_parameter_bytes);
+}
+
+address alloc_exact_rows(handle heap, u64 count, u64 stride, inout u32 status) on cpu requires nonzero(stride) {
+    if (status != 0 || count == 0u64) { return address(); }
+    if (count > 18446744073709551615u64 / stride) { status = 9; return address(); }
+    address rows = HeapAlloc(heap, 0, count * stride);
+    if (rows == address()) { status = MANIFEST_ALLOC; return address(); }
+    return rows;
+}
+
+u64 fill_names(inout MetaCursor cursor, address names_out, inout u64 name_cursor) on cpu {
+    u64 count = number(cursor, 8u64, 8).value;
     u64 index = 0u64;
-    while (index < sources && scan.status == 0) {
-        manifest_source(scan,receiver,index);
+    while (index < count) {
+        ReadBytes name = resource_range(cursor, true).value;
+        unsafe_position<ReadBytes>(at(names_out, name_cursor * size_of<ReadBytes>())) = name;
+        name_cursor += 1u64;
         index += 1u64;
     }
-    if(scan.status==0 && receiver.json.output!=address()){
-        manifest_json(receiver.json,"],\"public_execution_requirements\":[");
+    return count;
+}
+
+void skip_manifest_identity(inout MetaCursor cursor) on cpu {
+    resource_range(cursor, false);
+    resource_range(cursor, false);
+    resource_range(cursor, false);
+    resource_range(cursor, true);
+    resource_range(cursor, true);
+    number(cursor, 4u64, 8);
+}
+
+ManifestSelection decode_manifest_selection(inout MetaCursor cursor, address name_rows, inout u64 name_cursor) on cpu {
+    u32 sel_tag = u32(number(cursor, 4u64, 8).value);
+    ReadBytes sel_first = empty();
+    ReadBytes sel_second = empty();
+    u64 sel_instances = 0u64;
+    if (sel_tag == 1) {
+        sel_instances = fill_names(cursor, name_rows, name_cursor);
+    } else {
+        sel_first = resource_range(cursor, true).value;
+        if (sel_tag != 0) { sel_second = resource_range(cursor, true).value; }
     }
-    u64 requirements = manifest_number(scan,8u64);
-    if (comparing_manifest(scan)) {
-        scan.same_source = requirements == unsafe_position<ManifestExpected>(scan.expected).requirement_count;
-    }
-    index = 0u64;
-    while (index < requirements && scan.status == 0) {
-        manifest_requirement(scan,receiver,index);
+    return ManifestSelection(
+        MetadataBytes(sel_first.bytes, sel_first.length),
+        MetadataBytes(sel_second.bytes, sel_second.length),
+        sel_tag == 1 ? name_rows : address(), sel_instances, sel_tag);
+}
+
+void decode_manifest_sources(inout MetaCursor cursor, address src_rows) on cpu {
+    u64 sources = number(cursor, 8u64, 8).value;
+    u64 index = 0u64;
+    while (index < sources) {
+        ReadBytes module_name = resource_range(cursor, true).value;
+        ReadBytes path = resource_range(cursor, false).value;
+        ReadBytes scope = resource_range(cursor, true).value;
+        address fingerprint = take_range(cursor, 32u64, false).value.bytes;
+        unsafe_position<ManifestReadSource>(at(src_rows, index * size_of<ManifestReadSource>())) =
+            ManifestReadSource(module_name, path, scope, fingerprint);
         index += 1u64;
     }
-    address imports_digest = manifest_digest(scan);
-    address native_digest = manifest_native_digest(scan);
-    if(scan.status==0 && receiver.json.output!=address()){
-        manifest_json(receiver.json,"],\"imports_fingerprint\":");
-        manifest_json_hex(receiver.json,ReadBytes(imports_digest,32u64));
-        manifest_json(receiver.json,",\"native_fingerprint\":");
-        if(native_digest==address()){manifest_json(receiver.json,"null");}
-        else{manifest_json_hex(receiver.json,ReadBytes(native_digest,32u64));}
-        manifest_json(receiver.json,",\"declarations\":[");
+}
+
+void decode_manifest_requirements(inout MetaCursor cursor, address req_rows) on cpu {
+    u64 requirements = number(cursor, 8u64, 8).value;
+    u64 index = 0u64;
+    while (index < requirements) {
+        ReadBytes name = resource_range(cursor, true).value;
+        ReadBytes kind = resource_range(cursor, true).value;
+        unsafe_position<ManifestReadRequirement>(at(req_rows, index * size_of<ManifestReadRequirement>())) =
+            ManifestReadRequirement(name, kind);
+        index += 1u64;
     }
-    u64 declarations = manifest_number(scan,8u64);
-    let first_declaration = scan.cursor.position;
-    index=0u64;
-    while (index<declarations && scan.status == 0) {
-        manifest_declaration(scan,receiver,index);
-        index+=1u64;
+}
+
+void decode_manifest_declarations(inout MetaCursor cursor, address decl_rows, address name_rows, inout u64 name_cursor) on cpu {
+    take_range(cursor, 32u64, false);
+    u64 has_native = number(cursor, 1u64, 8).value;
+    if (has_native != 0u64) { take_range(cursor, 32u64, false); }
+    u64 declarations = number(cursor, 8u64, 8).value;
+    u64 index = 0u64;
+    while (index < declarations) {
+        u32 tag = u32(number(cursor, 4u64, 8).value);
+        ReadBytes name = resource_range(cursor, true).value;
+        ReadBytes module_name = empty();
+        bool has_imports = tag >= 4 && tag <= 6;
+        if (has_imports || tag == 8) { module_name = resource_range(cursor, true).value; }
+        u64 import_start = name_cursor;
+        u64 import_count = has_imports ? fill_names(cursor, name_rows, name_cursor) : 0u64;
+        unsafe_position<ManifestDecodedDeclaration>(at(decl_rows, index * size_of<ManifestDecodedDeclaration>())) =
+            ManifestDecodedDeclaration(MetadataBytes(name.bytes, name.length),
+                MetadataBytes(module_name.bytes, module_name.length), import_start, import_count, tag);
+        index += 1u64;
     }
-    if (scan.status == 0 && scan.cursor.position != scan.cursor.input.length) {
-        scan.status = MANIFEST_TRAILING;
+}
+
+address decode_validated_manifest(ReadBytes payload, ManifestCounts counts, inout u32 status) on cpu {
+    handle heap = GetProcessHeap();
+    address decoded = HeapAlloc(heap, 8, size_of<ManifestDecoded>());
+    if (decoded == address()) { status = MANIFEST_ALLOC; return address(); }
+    address src_rows = alloc_exact_rows(heap, counts.sources, size_of<ManifestReadSource>(), status);
+    address req_rows = alloc_exact_rows(heap, counts.requirements, size_of<ManifestReadRequirement>(), status);
+    address decl_rows = alloc_exact_rows(heap, counts.declarations, size_of<ManifestDecodedDeclaration>(), status);
+    address name_rows = alloc_exact_rows(heap, counts.names, size_of<ReadBytes>(), status);
+    unsafe_position<ManifestDecoded>(decoded).sources = src_rows;
+    unsafe_position<ManifestDecoded>(decoded).source_count = counts.sources;
+    unsafe_position<ManifestDecoded>(decoded).requirements = req_rows;
+    unsafe_position<ManifestDecoded>(decoded).requirement_count = counts.requirements;
+    unsafe_position<ManifestDecoded>(decoded).declarations = decl_rows;
+    unsafe_position<ManifestDecoded>(decoded).declaration_count = counts.declarations;
+    unsafe_position<ManifestDecoded>(decoded).names = name_rows;
+    unsafe_position<ManifestDecoded>(decoded).name_count = counts.names;
+    if (status != 0) {
+        release_manifest_decoded(decoded);
+        return address();
     }
-    if(scan.status==0 && receiver.json.output!=address()){manifest_json(receiver.json,"]}");}
-    let bytes = ReadBytes(at(scan.cursor.input.bytes, first_declaration), scan.cursor.position - first_declaration);
-    return ManifestReadResult(identity, imports_digest, native_digest, ManifestReferences(bytes, declarations),
-        u32(scan.same_source), scan.status);
+    MetaCursor cursor = MetaCursor(payload, 0u64);
+    u64 name_cursor = 0u64;
+    skip_manifest_identity(cursor);
+    unsafe_position<ManifestDecoded>(decoded).selection = decode_manifest_selection(cursor, name_rows, name_cursor);
+    decode_manifest_sources(cursor, src_rows);
+    decode_manifest_requirements(cursor, req_rows);
+    decode_manifest_declarations(cursor, decl_rows, name_rows, name_cursor);
+    return decoded;
 }
 
 extern "C" CachedManifestKey next_cached_manifest_key(inout MetaCursor cursor) on cpu {
@@ -765,24 +650,80 @@ extern "C" CachedManifestKey next_cached_manifest_key(inout MetaCursor cursor) o
     return CachedManifestKey(encoding, name, module_name, imports, count, tag);
 }
 
-extern "C" ManifestReadResult read_manifest(ReadBytes input, ManifestReceiver receiver, address expected) on cpu
-    requires nonzero(receiver.valid_text) requires nonzero(receiver.name)
-    requires nonzero(receiver.selection) requires nonzero(receiver.source)
-    requires nonzero(receiver.requirement) requires nonzero(receiver.declaration)
-    requires nonzero(receiver.current_name) requires nonzero(receiver.current_source)
-    requires nonzero(receiver.current_requirement) requires nonzero(receiver.json.append) {
-    MetaCursor cursor = MetaCursor(input,0u64);
-    MetaWord signature = number(cursor,8u64,8);
+u64 scan_manifest_sources(inout ManifestScan scan) on cpu {
+    u64 sources = manifest_number(scan, 8u64);
+    if (comparing_manifest(scan)) {
+        scan.same_source = sources == unsafe_position<ManifestExpected>(scan.expected).source_count;
+    }
+    u64 index = 0u64;
+    while (index < sources && scan.status == 0) {
+        scan_manifest_source(scan, index);
+        index += 1u64;
+    }
+    return sources;
+}
+
+u64 scan_manifest_requirements(inout ManifestScan scan) on cpu {
+    u64 requirements = manifest_number(scan, 8u64);
+    if (comparing_manifest(scan)) {
+        scan.same_source = requirements == unsafe_position<ManifestExpected>(scan.expected).requirement_count;
+    }
+    u64 index = 0u64;
+    while (index < requirements && scan.status == 0) {
+        scan_manifest_requirement(scan, index);
+        index += 1u64;
+    }
+    return requirements;
+}
+
+u64 scan_manifest_declarations(inout ManifestScan scan, u64 declarations) on cpu {
+    u64 names = 0u64;
+    u64 index = 0u64;
+    while (index < declarations && scan.status == 0) {
+        names += scan_manifest_declaration(scan);
+        index += 1u64;
+    }
+    return names;
+}
+
+extern "C" ManifestReadResult read_manifest(ReadBytes input, u32 decode, address expected) on cpu {
+    MetaCursor cursor = MetaCursor(input, 0u64);
+    MetaWord signature = number(cursor, 8u64, 8);
     if (signature.error != 0 || signature.value != BUILD_MANIFEST_MAGIC) {
-        ManifestIdentity identity = ManifestIdentity(empty(),empty(),empty(),empty(),empty(),0);
+        ManifestIdentity identity = ManifestIdentity(empty(), empty(), empty(), empty(), empty(), 0);
         address absent = unsafe_address(0u64);
-        return ManifestReadResult(identity,absent,absent,ManifestReferences(empty(),0u64),0,MANIFEST_ABSENT);
+        return ManifestReadResult(identity, absent, absent, ManifestReferences(empty(), 0u64),
+            address(), empty(), 0, MANIFEST_ABSENT);
     }
-    ReadBytes payload = ReadBytes(at(input.bytes,cursor.position),input.length-cursor.position);
-    ManifestScan scan = ManifestScan(MetaCursor(payload,0u64),0,expected,true);
-    ManifestReadResult result = manifest_records(scan,receiver);
-    if (expected != address() && result.status == 0 && result.same_source == 0) {
-        result.status = MANIFEST_ABSENT;
+    ReadBytes payload = ReadBytes(at(input.bytes, cursor.position), input.length - cursor.position);
+    ManifestScan scan = ManifestScan(MetaCursor(payload, 0u64), empty(), 0, expected, true);
+
+    ManifestIdentity identity = manifest_identity(scan);
+    if (comparing_manifest(scan)) {
+        scan.same_source = equal_manifest_identity(identity, unsafe_position<ManifestExpected>(scan.expected).identity);
     }
-    return result;
+    u64 total_names = scan_manifest_selection(scan);
+    u64 sources = scan_manifest_sources(scan);
+    u64 requirements = scan_manifest_requirements(scan);
+    address imports_digest = manifest_digest(scan);
+    address native_digest = manifest_native_digest(scan);
+    u64 declarations = manifest_number(scan, 8u64);
+    let first_declaration = scan.cursor.position;
+    total_names += scan_manifest_declarations(scan, declarations);
+    if (scan.status == 0 && scan.cursor.position != scan.cursor.input.length) {
+        scan.status = MANIFEST_TRAILING;
+    }
+
+    address decoded = address();
+    if (scan.status == 0 && decode != 0) {
+        ManifestCounts counts = ManifestCounts(sources, requirements, declarations, total_names);
+        decoded = decode_validated_manifest(payload, counts, scan.status);
+    }
+    u32 status = scan.status;
+    if (expected != address() && status == 0 && !scan.same_source) {
+        status = MANIFEST_ABSENT;
+    }
+    let bytes = ReadBytes(at(scan.cursor.input.bytes, first_declaration), scan.cursor.position - first_declaration);
+    return ManifestReadResult(identity, imports_digest, native_digest, ManifestReferences(bytes, declarations),
+        decoded, scan.invalid_text, u32(scan.same_source), status);
 }

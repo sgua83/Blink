@@ -28,9 +28,9 @@ struct FunctionReference {
 struct ReferenceNamespace { address catalog; cfn<u32,address> visible; };
 
 struct ReferenceHost {
-    address symbol_stream;
+    address symbols;
+    u64 symbol_count;
     address context;
-    cfn<DigestField,address> next_symbol;
     cfn<CompiledSymbol,address,DigestField> ensures memory(read) symbol;
     cfn<FunctionReference,address,DigestField> ensures memory(read) function;
     cfn<DigestField,address,DigestField> ensures memory(read) record;
@@ -41,21 +41,15 @@ struct ReferenceHost {
     ReferenceNamespace type_set_names;
 };
 
-struct ReferenceEntries {
-    address stream;
-    cfn<ReferenceKey,address> next;
-    cfn<NameBytes,address,u64> name;
-};
-
-extern "C" void dependency_digest(u64 declaration_count, u32 imported, ReferenceHost host, ReferenceEntries entries, address output) on cpu
-    requires nonzero(host.next_symbol) requires nonzero(entries.next) requires nonzero(entries.name)
+extern "C" void dependency_digest(address entries, u64 declaration_count,
+    cfn<NameBytes,address,u64> import_name, u32 imported, ReferenceHost host, address output) on cpu
+    requires nonzero(import_name)
     requires nonzero(host.symbol) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
     requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
     requires nonzero(host.type_set_names.visible);
 
 extern "C" bool matches_dependency_reuse(DigestField declarations, u64 count, u32 imported, ReferenceHost host, address expected) on cpu
-    requires nonzero(host.next_symbol)
     requires nonzero(host.symbol) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
     requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
@@ -63,7 +57,6 @@ extern "C" bool matches_dependency_reuse(DigestField declarations, u64 count, u3
 
 struct SourceContent { address source; DigestField text; };
 struct ModuleSources { SourceContent interface; SourceContent implementation; };
-struct SourceFile { address source; DigestField name; };
 
 struct SourceDefinition {
     address source; DigestField name; u64 start; u64 signature_end; u32 constant; u32 external;
@@ -73,24 +66,41 @@ struct SourceRequirement { DigestField name; u32 public; u32 root; u32 execution
 enum SourceScope : u32 { Full = 0; Preamble = 1; Signatures = 2; };
 
 struct SourceHost {
-    address output;
-    address declarations;
-    address requirements;
     cfn<ModuleSources,address> ensures memory(read) module_sources;
-    cfn<SourceDefinition,address> next_definition;
-    cfn<SourceRequirement,address> next_requirement;
     cfn<i32,address,address> path_order;
     cfn<DigestField,address,u64,u64> ensures memory(read) text_range;
-    cfn<void,address,SourceFile,SourceScope,address> emit_source;
-    cfn<void,address,DigestField,u32> emit_requirement;
 };
 
-extern "C" void capture_sources(read Catalog modules, DigestField root, SourceHost host, u32 exports) on cpu
+struct CapturedSourceRow {
+    address source;
+    DigestField module_name;
+    SourceScope scope;
+    u32 reserved;
+    array<u8,32> fingerprint;
+};
+
+struct CapturedRequirementRow {
+    DigestField name;
+    u32 execution;
+};
+
+struct CapturedSources {
+    address sources;
+    u64 source_count;
+    address requirements;
+    u64 requirement_count;
+};
+
+extern "C" CapturedSources capture_sources(
+    read Catalog modules, DigestField root,
+    address definitions, u64 definition_count,
+    address requirements, u64 requirement_count,
+    SourceHost host, u32 exports
+) on cpu
     requires nonzero(host.module_sources)
-    requires nonzero(host.next_definition) requires nonzero(host.next_requirement)
-    requires nonzero(host.path_order) requires nonzero(host.text_range)
-    requires nonzero(host.emit_source)
-    requires nonzero(host.emit_requirement);
+    requires nonzero(host.path_order) requires nonzero(host.text_range);
+
+extern "C" void release_captured_sources(CapturedSources captured) on cpu;
 
 extern "C" void insert_input_declaration(address owner, u32 bytes, address row,
     cfn<i32,address,address> compare, cfn<void,address,address> store) on cpu

@@ -68,23 +68,49 @@ struct BuildManifest {
     MetadataBytes path; MetadataBytes root; MetadataBytes working_directory;
     MetadataBytes module_name; MetadataBytes compiler;
     u32 max_parameter_bytes; ManifestSelection selection;
-    address context; u64 source_count; u64 requirement_count;
+    address sources; u64 source_count;
+    address requirements; u64 requirement_count;
     address imports_digest; address native_digest;
     address declarations; u64 declaration_count;
 };
-struct ManifestHost {
-    cfn<MetadataBytes,address,u64> ensures memory(read) name;
-    cfn<ManifestSource,address,u64> ensures memory(read) source;
-    cfn<ManifestRequirement,address,u64> ensures memory(read) requirement;
-    cfn<ManifestDeclaration,address> declaration;
+
+struct ManifestDecodedDeclaration {
+    MetadataBytes name;
+    MetadataBytes module_name;
+    u64 import_start;
+    u64 import_count;
+    u32 tag;
 };
 
-struct BuildManifestWriter {
-    address output;
-    cfn<void,address,MetadataBytes> append;
+struct ManifestDecoded {
+    ManifestSelection selection;
+    address sources;
+    u64 source_count;
+    address requirements;
+    u64 requirement_count;
+    address declarations;
+    u64 declaration_count;
+    address names;
+    u64 name_count;
 };
 
-// The destination consumes each field synchronously from the original values.
-extern "C" void encode_build_manifest(BuildManifest input, ManifestHost host, BuildManifestWriter writer) on cpu
-    requires nonzero(host.name) requires nonzero(host.source)
-    requires nonzero(host.requirement) requires nonzero(host.declaration) requires nonzero(writer.append);
+struct ManifestJsonInput {
+    MetadataBytes path;
+    MetadataBytes root;
+    MetadataBytes working_directory;
+    MetadataBytes module_name;
+    MetadataBytes compiler;
+    u32 max_parameter_bytes;
+    address imports_digest;
+    address native_digest;
+    MetadataBytes artifact_digest;
+    address decoded;
+};
+
+extern "C" bool metadata_valid_utf8(address bytes, u64 length) on cpu;
+
+// Encodes flat manifest inputs into a single native-heap buffer owned by the caller.
+extern "C" HostBytes encode_build_manifest(BuildManifest input) on cpu;
+
+// Renders a decoded manifest into UTF-8 JSON owned by the caller.
+extern "C" HostBytes encode_manifest_json(ManifestJsonInput input) on cpu;

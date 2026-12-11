@@ -66,13 +66,13 @@ struct ManifestIdentity {
     ReadBytes compiler;
     u32 max_parameter_bytes;
 };
-struct ManifestVariant { ReadBytes first; ReadBytes second; u32 tag; };
+struct ManifestChoice { ReadBytes first; ReadBytes second; address instances; u64 instance_count; u32 tag; };
 struct ManifestReadSource { ReadBytes module_name; ReadBytes path; ReadBytes scope; address fingerprint; };
 struct ManifestReadRequirement { ReadBytes name; ReadBytes kind; };
-struct ManifestChoice { ReadBytes first; ReadBytes second; address instances; u64 instance_count; u32 tag; };
 struct ManifestExpected {
     ManifestIdentity identity; ManifestChoice selection;
-    address context; u64 source_count; u64 requirement_count;
+    address sources; u64 source_count;
+    address requirements; u64 requirement_count;
 };
 struct ManifestReferences { ReadBytes bytes; u64 count; };
 struct CachedManifestKey {
@@ -88,6 +88,8 @@ struct ManifestReadResult {
     address imports_digest;
     address native_digest;
     ManifestReferences declarations;
+    address decoded;
+    ReadBytes invalid_text;
     u32 same_source;
     u32 status;
 };
@@ -95,27 +97,6 @@ struct ManifestReadResult {
 // Consume one row from a declaration range returned by a successful manifest read.
 extern "C" CachedManifestKey next_cached_manifest_key(inout MetaCursor cursor) on cpu;
 
-struct ManifestWriter { address output; cfn<void,address,ReadBytes> append; };
-
-// The receiver builds the original records synchronously. All fields borrow input.
-struct ManifestReceiver {
-    address context;
-    cfn<u32,address,ReadBytes,u32> valid_text;
-    cfn<void,address,ReadBytes> name;
-    cfn<void,address,ManifestVariant> selection;
-    cfn<void,address,ManifestReadSource> source;
-    cfn<void,address,ManifestReadRequirement> requirement;
-    cfn<void,address,ManifestVariant> declaration;
-    cfn<ReadBytes,address,u64> current_name;
-    cfn<ManifestReadSource,address,u64> current_source;
-    cfn<ManifestReadRequirement,address,u64> current_requirement;
-    ManifestWriter json;
-    ReadBytes artifact_digest;
-};
-// With an expected identity, an incompatible source is absent from the reuse path.
-extern "C" ManifestReadResult read_manifest(ReadBytes input, ManifestReceiver receiver, address expected) on cpu
-    requires nonzero(receiver.valid_text) requires nonzero(receiver.name)
-    requires nonzero(receiver.selection) requires nonzero(receiver.source)
-    requires nonzero(receiver.requirement) requires nonzero(receiver.declaration)
-    requires nonzero(receiver.current_name) requires nonzero(receiver.current_source)
-    requires nonzero(receiver.current_requirement) requires nonzero(receiver.json.append);
+// decode == 0: match expected source; decode != 0: decode flat tables into result.decoded.
+extern "C" ManifestReadResult read_manifest(ReadBytes input, u32 decode, address expected) on cpu;
+extern "C" void release_manifest_decoded(address decoded) on cpu;
