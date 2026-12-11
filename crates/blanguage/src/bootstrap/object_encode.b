@@ -228,7 +228,19 @@ extern "C" ObjectCoffEncoded object_store_encode_coff(
 extern "C" u32 object_store_with_coff_plan(
     address obj, address context, cfn<void,address,address> consume
 ) on cpu requires nonzero(consume) {
-    u64 sec_count = unsafe_position<ObjectStore>(obj).sections.count;
+    Rows secs = unsafe_position<ObjectStore>(obj).sections;
+    u64 sec_count = secs.count;
+    bool has_code = false;
+    u64 ci = 0u64;
+    while (ci < sec_count) {
+        ObjSection sec = unsafe_position<ObjSection>(obj_row_ptr(secs.data, ci, size_of<ObjSection>()));
+        if ((sec.flags & 0x20) != 0) { has_code = true; break; }
+        ci += 1u64;
+    }
+    if (!has_code) {
+        consume(context, address());
+        return 0;
+    }
     address secs_buf = sec_count > 0u64 ? obj_must_alloc_bytes(sec_count * size_of<CoffSection>()) : address();
     if (sec_count > 0u64) {
         fill_coff_sections(obj, secs_buf);

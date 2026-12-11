@@ -66,11 +66,6 @@ struct ObjSectionLayout {
     address code;
 };
 
-struct ObjLayouts {
-    address rows;
-    u64 count;
-};
-
 struct ObjectStore {
     address arena;
     u32 kind;
@@ -103,12 +98,9 @@ struct ObjectStore {
 
 struct ObjHeaderView {
     u32 kind; // 0 = Application, 1 = Library, 2 = Module
-    u32 stack_bytes;
+    u32 has_archive;
     BindingBytes name;
     BindingBytes interface;
-    BindingBytes prefix;
-    BindingBytes header;
-    BindingBytes binding;
     address requirements;
     u64 requirement_count;
     address symbols;
@@ -116,19 +108,9 @@ struct ObjHeaderView {
     address imports;
     u64 import_count;
     u64 section_count;
-    u32 has_archive;
-    u32 has_resource;
     BindingBytes archive_bytes;
-    address libraries;
-    u64 library_count;
-    address exports;
-    u64 export_count;
-    BindingBytes res_prefix;
-    u32 res_types;
-    u32 res_programs;
-    BindingBytes res_abi;
-    u32 has_code_section;
-    u32 reserved;
+    address layouts;
+    u64 layout_count;
 };
 
 // Helpers shared by object_coff / object_link / object_build
@@ -186,7 +168,6 @@ extern "C" void object_store_add_frame(
 ) on cpu;
 extern "C" void object_store_set_layouts(address obj, address layouts, u64 count) on cpu;
 extern "C" void object_store_set_factory_layout(address obj, u64 code_section) on cpu;
-extern "C" ObjLayouts object_store_layouts(address obj) on cpu;
 
 // Inspection & runtime library splice
 extern "C" ObjHeaderView object_store_header(address obj) on cpu;

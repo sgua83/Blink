@@ -313,9 +313,31 @@ void restore_interface_symbols_into(address obj, address ro_ptr, address contrac
     }
 }
 
+RestoreError flatten_restore_error(RestoreObjectStatus st, u32 bad_utf8, ReadBytes utf8) on cpu {
+    ReadBytes none = ReadBytes(address(), 0u64);
+    if (st.format != 0) { return RestoreError(1, st.format, none); }
+    if (st.object != 0) { return RestoreError(2, st.object, none); }
+    if (st.metadata != 0) { return RestoreError(3, st.metadata, none); }
+    if (bad_utf8 != 0) { return RestoreError(8, 1, utf8); }
+    return RestoreError(0, 0, none);
+}
+
+void destroy_handle_prefix(address handles, u64 count) on cpu {
+    u64 j = 0u64;
+    while (j < count) {
+        object_store_destroy(unsafe_position<address>(obj_row_ptr(handles, j, size_of<address>())));
+        j += 1u64;
+    }
+    free_bytes(handles);
+}
+
+ReadBytes slice_input(ReadBytes input, ObjectArchiveRange r) on cpu {
+    return ReadBytes(unsafe_address(address_bits(input.bytes) + r.start), r.length);
+}
+
 extern "C" RestoredObjectHandle object_store_restore(
     ReadBytes input,
-    ReadBytes headers,
+    ReadBytes section_headers,
     ReadBytes native_name,
     address reuse_state,
     u64 format,
@@ -326,17 +348,26 @@ extern "C" RestoredObjectHandle object_store_restore(
     cfn<void,address,address,u64> release_contract
 ) on cpu {
     ReadBytes none = ReadBytes(address(), 0u64);
-    RestoreObjectStatus ok_status = RestoreObjectStatus(0, 0, 0);
+    RestoreError ok_err = RestoreError(0, 0, none);
+    ReadBytes resolved_headers = section_headers;
+    if (reuse_state == address() && resolved_headers.bytes == address()) {
+        ReadRange hdr = headers(input);
+        if (hdr.error != 0) {
+            return RestoredObjectHandle(address(), RestoreError(1, hdr.error, none), none);
+        }
+        resolved_headers = hdr.bytes;
+    }
+
     address libs_owner = address();
     address reused_libs = address();
     u64 reused_lib_count = 0u64;
     u32 has_reused_libs = 0;
     if (reuse_state != address()) {
         RestoredObject libs_ro = restore_from_reuse(reuse_state, none, none, none, format, RestoreMode::LibrariesOnly);
-        if (libs_ro.status.format != 0 || libs_ro.status.object != 0 || libs_ro.status.metadata != 0 || libs_ro.has_invalid_utf8 != 0) {
-            RestoredObjectHandle fail = RestoredObjectHandle(address(), libs_ro.status, libs_ro.has_invalid_utf8, 0, 0, 0, libs_ro.invalid_utf8);
+        RestoreError err = flatten_restore_error(libs_ro.status, libs_ro.has_invalid_utf8, libs_ro.invalid_utf8);
+        if (err.group != 0) {
             release_restored_object(libs_ro.owner);
-            return fail;
+            return RestoredObjectHandle(address(), err, none);
         }
         u64 li = 0u64;
         while (li < libs_ro.library_count) {
@@ -345,7 +376,8 @@ extern "C" RestoredObjectHandle object_store_restore(
             u32 io_status = 0;
             if (!check_reuse_library(lib, missing, io_status)) {
                 release_restored_object(libs_ro.owner);
-                return RestoredObjectHandle(address(), ok_status, 0, 0, missing, io_status, none);
+                RestoreError lib_err = io_status != 0 ? RestoreError(10, io_status, none) : RestoreError(11, 1, none);
+                return RestoredObjectHandle(address(), lib_err, none);
             }
             li += 1u64;
         }
@@ -355,12 +387,12 @@ extern "C" RestoredObjectHandle object_store_restore(
         has_reused_libs = 1;
     }
 
-    RestoredObject ro = restore_from_reuse(reuse_state, input, headers, native_name, format, mode);
-    if (ro.status.format != 0 || ro.status.object != 0 || ro.status.metadata != 0 || ro.has_invalid_utf8 != 0) {
-        RestoredObjectHandle fail = RestoredObjectHandle(address(), ro.status, ro.has_invalid_utf8, 0, 0, 0, ro.invalid_utf8);
+    RestoredObject ro = restore_from_reuse(reuse_state, input, resolved_headers, native_name, format, mode);
+    RestoreError ro_err = flatten_restore_error(ro.status, ro.has_invalid_utf8, ro.invalid_utf8);
+    if (ro_err.group != 0) {
         release_restored_object(libs_owner);
         release_restored_object(ro.owner);
-        return fail;
+        return RestoredObjectHandle(address(), ro_err, none);
     }
 
     address obj = object_store_create();
@@ -375,7 +407,7 @@ extern "C" RestoredObjectHandle object_store_restore(
             object_store_destroy(obj);
             release_restored_object(libs_owner);
             release_restored_object(ro.owner);
-            return RestoredObjectHandle(address(), ok_status, 0, 1, 0, 0, none);
+            return RestoredObjectHandle(address(), RestoreError(9, 1, none), none);
         }
     }
 
@@ -393,5 +425,138 @@ extern "C" RestoredObjectHandle object_store_restore(
 
     release_restored_object(libs_owner);
     release_restored_object(ro.owner);
-    return RestoredObjectHandle(obj, ok_status, 0, 0, 0, 0, none);
+    return RestoredObjectHandle(obj, ok_err, none);
+}
+
+extern "C" RestoredObjectBatch object_store_restore_interfaces(
+    ReadBytes input,
+    u64 format,
+    address contract_ctx,
+    cfn<DecodedContract,address,ReadBytes,u32> decode_contract,
+    cfn<void,address,address,u64> release_contract
+) on cpu {
+    ReadBytes none = ReadBytes(address(), 0u64);
+    RestoreError ok_err = RestoreError(0, 0, none);
+    ObjectArchiveRead ok_arch = ObjectArchiveRead(0, 0u64, ObjectArchiveRange(0u64, 0u64));
+    if (!object_archive_has_signature(input)) {
+        RestoredObjectHandle one = object_store_restore(
+            input, none, none, address(), format, RestoreMode::InterfaceOnly, 0,
+            contract_ctx, decode_contract, release_contract
+        );
+        if (one.error.group != 0) {
+            return RestoredObjectBatch(address(), 0u64, one.error, ok_arch, none);
+        }
+        address handles = obj_must_alloc_bytes(size_of<address>());
+        unsafe_position<address>(handles) = one.object;
+        return RestoredObjectBatch(handles, 1u64, ok_err, ok_arch, none);
+    }
+
+    ObjectArchiveList list = object_archive_list_members(input);
+    if (list.read.error != 0) {
+        object_archive_release_members(list.members);
+        return RestoredObjectBatch(address(), 0u64, ok_err, list.read, none);
+    }
+    address handles = list.count > 0u64 ? obj_must_alloc_bytes(list.count * size_of<address>()) : address();
+    u64 i = 0u64;
+    while (i < list.count) {
+        ObjectArchiveMember m = unsafe_position<ObjectArchiveMember>(
+            obj_row_ptr(list.members, i, size_of<ObjectArchiveMember>())
+        );
+        RestoredObjectHandle one = object_store_restore(
+            slice_input(input, m.body), none, none, address(), format, RestoreMode::InterfaceOnly, 0,
+            contract_ctx, decode_contract, release_contract
+        );
+        if (one.error.group != 0) {
+            destroy_handle_prefix(handles, i);
+            ReadBytes mname = slice_input(input, m.name);
+            object_archive_release_members(list.members);
+            return RestoredObjectBatch(address(), 0u64, one.error, ok_arch, mname);
+        }
+        unsafe_position<address>(obj_row_ptr(handles, i, size_of<address>())) = one.object;
+        i += 1u64;
+    }
+    object_archive_release_members(list.members);
+    return RestoredObjectBatch(handles, list.count, ok_err, ok_arch, none);
+}
+
+extern "C" RestoredObjectBatch object_store_restore_library(
+    address library,
+    ReadBytes input,
+    u64 format,
+    u32 is_native,
+    RestoreMode mode,
+    address contract_ctx,
+    cfn<DecodedContract,address,ReadBytes,u32> decode_contract,
+    cfn<void,address,address,u64> release_contract
+) on cpu {
+    ReadBytes none = ReadBytes(address(), 0u64);
+    RestoreError ok_err = RestoreError(0, 0, none);
+    ObjectArchiveRead ok_arch = ObjectArchiveRead(0, 0u64, ObjectArchiveRange(0u64, 0u64));
+    u64 total = object_library_member_count(library);
+    address handles = total > 0u64 ? obj_must_alloc_bytes(total * size_of<address>()) : address();
+    u64 out_count = 0u64;
+    u64 i = 0u64;
+    while (i < total) {
+        ObjectArchiveMemberState st = object_library_member(library, i);
+        if (st.available != 0) {
+            ReadBytes mname = slice_input(input, st.member.name);
+            ReadBytes mbody = slice_input(input, st.member.body);
+            u32 eff_native = mode == RestoreMode::InterfaceOnly ? 0 : is_native;
+            RestoreMode eff_mode = eff_native != 0 ? RestoreMode::LinkNoStack : mode;
+            ReadBytes eff_name = eff_native != 0 ? mname : none;
+            RestoredObjectHandle one = object_store_restore(
+                mbody, none, eff_name, address(), format, eff_mode, eff_native,
+                contract_ctx, decode_contract, release_contract
+            );
+            if (one.error.group != 0) {
+                destroy_handle_prefix(handles, out_count);
+                return RestoredObjectBatch(address(), 0u64, one.error, ok_arch, mname);
+            }
+            unsafe_position<address>(obj_row_ptr(handles, out_count, size_of<address>())) = one.object;
+            out_count += 1u64;
+        }
+        i += 1u64;
+    }
+    return RestoredObjectBatch(handles, out_count, ok_err, ok_arch, none);
+}
+
+extern "C" RestoredObjectHandle object_store_extract_library_member(
+    address library,
+    ReadBytes input,
+    ReadBytes symbol,
+    u64 format,
+    u32 is_native,
+    RestoreMode mode,
+    address contract_ctx,
+    cfn<DecodedContract,address,ReadBytes,u32> decode_contract,
+    cfn<void,address,address,u64> release_contract
+) on cpu {
+    ReadBytes none = ReadBytes(address(), 0u64);
+    ObjectArchiveSelection sel = object_library_take(library, symbol);
+    if (sel.result == 0) {
+        return RestoredObjectHandle(address(), RestoreError(11, 1, none), none);
+    }
+    if (sel.result != 1) {
+        return RestoredObjectHandle(address(), RestoreError(12, 1, none), none);
+    }
+    ReadBytes mname = slice_input(input, sel.member.name);
+    ReadBytes mbody = slice_input(input, sel.member.body);
+    RestoreMode eff_mode = is_native != 0 ? RestoreMode::LinkNoStack : mode;
+    ReadBytes eff_name = is_native != 0 ? mname : none;
+    RestoredObjectHandle one = object_store_restore(
+        mbody, none, eff_name, address(), format, eff_mode, is_native,
+        contract_ctx, decode_contract, release_contract
+    );
+    if (one.error.group != 0) {
+        return RestoredObjectHandle(address(), one.error, mname);
+    }
+    if (unsafe_position<ObjectStore>(one.object).kind != 2) {
+        object_store_destroy(one.object);
+        return RestoredObjectHandle(address(), RestoreError(13, 1, none), mname);
+    }
+    return one;
+}
+
+extern "C" void release_restored_batch(address handles) on cpu {
+    free_bytes(handles);
 }

@@ -150,13 +150,24 @@ struct RestoredObject {
     u64 call_count;
     address owner;
 };
+struct RestoreError {
+    u32 group;
+    u32 code;
+    ReadBytes invalid_utf8;
+};
+
+struct ObjectArchiveRange { u64 start; u64 length; };
+struct ObjectArchiveMember { ObjectArchiveRange name; ObjectArchiveRange body; };
+struct ObjectArchiveRead { u32 error; u64 at; ObjectArchiveRange invalid_name; };
+struct ObjectArchiveList { address members; u64 count; ObjectArchiveRead read; };
+struct ObjectArchiveMemberState { ObjectArchiveMember member; u32 available; };
+struct ObjectArchiveSelection { ObjectArchiveMember member; u32 result; };
+
 struct ReusePrepared {
     address state;
     address import_rows;
     u64 import_count;
-    RestoreObjectStatus status;
-    u32 has_invalid_utf8;
-    ReadBytes invalid_utf8;
+    RestoreError error;
 };
 extern "C" MetaPrefix read_metadata_prefix(inout MetaCursor cursor, u64 format) on cpu;
 extern "C" RestoredObject restore_object(RestoreSource source) on cpu;
@@ -165,6 +176,12 @@ extern "C" RestoredObject restore_from_reuse(address reuse_state, ReadBytes inpu
 extern "C" ReusePrepared begin_reuse_inputs(ReadBytes input, ReadBytes headers, u64 format) on cpu;
 extern "C" void release_reuse_inputs(address state) on cpu;
 extern "C" void release_restored_object(address owner) on cpu;
+extern "C" bool object_archive_has_signature(ReadBytes input) on cpu;
+extern "C" ObjectArchiveList object_archive_list_members(ReadBytes input) on cpu;
+extern "C" void object_archive_release_members(address members) on cpu;
+extern "C" u64 object_library_member_count(address library) on cpu;
+extern "C" ObjectArchiveMemberState object_library_member(address library, u64 index) on cpu;
+extern "C" ObjectArchiveSelection object_library_take(address library, ReadBytes name) on cpu;
 
 // Write the 69 ASCII bytes of the cache filename into the caller's buffer.
 extern "C" void entry_image_name(DigestField source, DigestField root, DigestField entry,

@@ -1,19 +1,24 @@
-//! 编译完成的 Windows x64 COFF 目标文件；机器码、重定位及运行库依赖在编译阶段确定。
-mod coff;
-pub(crate) use coff::{CoffError, NativeArchiveStatus};
-pub(crate) mod stack {
-    pub(crate) use super::coff::stack_report::{report, report_selected};
-}
-pub(crate) use coff::Reader as ObjectReader;
-pub(crate) use coff::ReadBuild as CoffBuildInputs;
+//! 编译完成的 Windows x64 COFF 目标文件与纯 B 对象存储薄句柄；机器码、重定位及运行库依赖在编译阶段确定。
 use crate::file_bytes::FileBytes;
 use std::{collections::BTreeMap, ffi::c_void, ops::{Deref, Range}, path::Path, ptr::{self, NonNull}, slice, sync::Arc};
+
+const FORMAT: u32 = 95;
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Copy)]
 pub(crate) enum ReadMode {
     Full,
     Link { stack: bool },
+}
+
+impl ReadMode {
+    fn restore_code(self) -> u32 {
+        match self {
+            Self::Full => 0,
+            Self::Link { stack: false } => 1,
+            Self::Link { stack: true } => 2,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -33,6 +38,100 @@ impl BindingBytes {
     pub(crate) unsafe fn as_str<'a>(self) -> &'a str {
         unsafe { std::str::from_utf8_unchecked(self.as_bytes()) }
     }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct CoffError(u32);
+
+impl CoffError {
+    pub(crate) fn check(self) -> Result<()> { check_object_error(0, self.0) }
+}
+
+#[repr(C)]
+pub(crate) struct NativeArchiveStatus {
+    archive: u32,
+    imports: u32,
+    coff: CoffError,
+}
+
+impl NativeArchiveStatus {
+    pub(crate) fn check(self) -> Result<()> {
+        self.coff.check()?;
+        check_object_error(6, self.imports)?;
+        check_object_error(5, self.archive)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct CoffBuildInputs {
+    bytes: BindingBytes,
+    present: u64,
+    error: u32,
+}
+
+impl CoffBuildInputs {
+    /// The record must come from this same unchanged artifact.
+    pub(crate) unsafe fn input(self, _artifact: &[u8]) -> Result<Option<&[u8]>> {
+        check_object_error(1, self.error)?;
+        Ok((self.present != 0).then(|| unsafe { self.bytes.as_bytes() }))
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RestoreError {
+    group: u32,
+    code: u32,
+    invalid_utf8: BindingBytes,
+}
+
+impl RestoreError {
+    fn check(self, contract_error: Option<Box<dyn std::error::Error>>, member: BindingBytes) -> Result<bool> {
+        let result = match self.group {
+            0 => return Ok(true),
+            8 => Err(std::str::from_utf8(unsafe { self.invalid_utf8.as_bytes() }).unwrap_err().into()),
+            9 => Err(contract_error.unwrap()),
+            10 => Err(std::io::Error::from_raw_os_error(self.code as i32).into()),
+            11 => return Ok(false),
+            12 => return Err("静态库目录未指向对象成员".into()),
+            13 => return Err(format!("静态库成员 {} 不是独立模块", unsafe { member.as_str() }).into()),
+            group => check_object_error(group, self.code),
+        };
+        if let Err(error) = result {
+            if member.length != 0 {
+                return Err(format!("静态库成员 {}：{error}", unsafe { member.as_str() }).into());
+            }
+            return Err(error);
+        }
+        Ok(true)
+    }
+}
+
+fn check_object_error(group: u32, code: u32) -> Result<()> {
+    if code == 0 {
+        return Ok(());
+    }
+    if group == 3 && code == 1 {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "failed to fill whole buffer").into());
+    }
+    let mut buf = [0u8; 256];
+    let len = unsafe { format_object_error(group, code, buf.as_mut_ptr(), buf.len()) };
+    Err(unsafe { std::str::from_utf8_unchecked(&buf[..len]) }.to_owned().into())
+}
+
+fn check_archive_read(bytes: &[u8], result: ArchiveReadResult) -> Result<()> {
+    if result.error == 0 {
+        return Ok(());
+    }
+    if result.error == 11 && result.invalid_name.length > 0 {
+        let range = result.invalid_name.start..result.invalid_name.start + result.invalid_name.length;
+        return Err(std::str::from_utf8(&bytes[range]).unwrap_err().into());
+    }
+    let mut buf = [0u8; 256];
+    let len = unsafe { format_archive_read_error(result, buf.as_mut_ptr(), buf.len()) };
+    Err(unsafe { std::str::from_utf8_unchecked(&buf[..len]) }.to_owned().into())
 }
 
 #[derive(Clone, Copy)]
@@ -63,12 +162,9 @@ pub(crate) struct ObjRequirement {
 #[repr(C)]
 pub(crate) struct ObjHeaderView {
     pub(crate) kind: u32, // 0 = Application, 1 = Library, 2 = Module
-    pub(crate) stack_bytes: u32,
+    pub(crate) has_archive: u32,
     pub(crate) name: BindingBytes,
     pub(crate) interface: BindingBytes,
-    pub(crate) prefix: BindingBytes,
-    pub(crate) header: BindingBytes,
-    pub(crate) binding: BindingBytes,
     pub(crate) requirements: *const ObjRequirement,
     pub(crate) requirement_count: u64,
     pub(crate) symbols: *const ObjSymbol,
@@ -76,20 +172,61 @@ pub(crate) struct ObjHeaderView {
     pub(crate) imports: *const ObjImport,
     pub(crate) import_count: u64,
     pub(crate) section_count: u64,
-    pub(crate) has_archive: u32,
-    pub(crate) has_resource: u32,
     pub(crate) archive_bytes: BindingBytes,
-    pub(crate) libraries: *const BindingBytes,
-    pub(crate) library_count: u64,
-    pub(crate) exports: *const BindingBytes,
-    pub(crate) export_count: u64,
-    pub(crate) res_prefix: BindingBytes,
-    pub(crate) res_types: u32,
-    pub(crate) res_programs: u32,
-    pub(crate) res_abi: BindingBytes,
-    pub(crate) has_code_section: u32,
-    pub(crate) reserved: u32,
+    pub(crate) layouts: *const c_void,
+    pub(crate) layout_count: u64,
 }
+
+#[repr(C)]
+struct ObjectCoffEncoded {
+    bytes: FileBytes,
+    metadata_error: u32,
+    coff_error: CoffError,
+    conflict: BindingBytes,
+}
+
+#[repr(C)]
+struct ReadRange { bytes: BindingBytes, error: u32 }
+
+#[repr(C)]
+struct ReuseName { name: BindingBytes, defined: u64 }
+
+#[repr(C)]
+struct ReusePrepared {
+    state: *mut c_void,
+    import_rows: *const ReuseName,
+    import_count: usize,
+    error: RestoreError,
+}
+
+#[repr(C)]
+struct DecodedContract { ok: u32, reserved: u32, bytes: *const u8, length: u64 }
+
+#[repr(C)]
+struct RestoredObjectHandle { object: *mut c_void, error: RestoreError, failed_member: BindingBytes }
+
+#[repr(C)]
+struct RestoredObjectBatch {
+    handles: *mut *mut c_void,
+    count: usize,
+    error: RestoreError,
+    archive_read: ArchiveReadResult,
+    failed_member: BindingBytes,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ArchiveRange { start: usize, length: usize }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ArchiveReadResult { error: u32, at: usize, invalid_name: ArchiveRange }
+
+#[repr(C)]
+struct ArchiveLoad { library: *mut c_void, read: ArchiveReadResult }
+
+type DecodeContractFn = unsafe extern "C" fn(*mut c_void, BindingBytes, u32) -> DecodedContract;
+type ReleaseContractFn = unsafe extern "C" fn(*mut c_void, *const u8, u64);
 
 unsafe extern "C" {
     #[link_name = "bootstrap.object_store::object_store_destroy"]
@@ -105,6 +242,180 @@ unsafe extern "C" {
     #[cfg(feature = "compiler")]
     #[link_name = "bootstrap.object_store::release_entry_archive_exports"]
     fn release_entry_archive_exports(packed_exports: *mut c_void);
+    #[link_name = "bootstrap.object_encode::object_store_encode_coff"]
+    fn object_store_encode_coff(
+        obj: *mut c_void, format: u64, build_bytes: BindingBytes, has_build: u32,
+    ) -> ObjectCoffEncoded;
+    #[cfg(feature = "compiler")]
+    #[link_name = "bootstrap.object_encode::object_store_with_coff_plan"]
+    fn object_store_with_coff_plan(
+        obj: *mut c_void, context: *mut c_void, consume: unsafe extern "C" fn(*mut c_void, *const c_void),
+    ) -> CoffError;
+    #[link_name = "bootstrap.native_import::format_object_error"]
+    fn format_object_error(group: u32, code: u32, out: *mut u8, cap: usize) -> usize;
+    #[link_name = "bootstrap.native_import::format_archive_read_error"]
+    fn format_archive_read_error(result: ArchiveReadResult, out: *mut u8, cap: usize) -> usize;
+    #[link_name = "blink.windows.coff::headers"]
+    fn read_headers(input: BindingBytes) -> ReadRange;
+    #[link_name = "blink.windows.coff::build_inputs"]
+    fn read_build_inputs(input: BindingBytes, headers: BindingBytes) -> CoffBuildInputs;
+    #[link_name = "bootstrap.object_read::begin_reuse_inputs"]
+    fn begin_reuse_inputs(input: BindingBytes, headers: BindingBytes, format: u64) -> ReusePrepared;
+    #[link_name = "bootstrap.object_read::release_reuse_inputs"]
+    fn release_reuse_inputs(state: *mut c_void);
+    #[link_name = "bootstrap.object_restore::object_store_restore"]
+    fn object_store_restore(
+        input: BindingBytes, headers: BindingBytes, native_name: BindingBytes, reuse_state: *mut c_void,
+        format: u64, mode: u32, is_native: u32, contract_ctx: *mut c_void,
+        decode_contract: Option<DecodeContractFn>, release_contract: Option<ReleaseContractFn>,
+    ) -> RestoredObjectHandle;
+    #[link_name = "bootstrap.object_restore::object_store_restore_interfaces"]
+    fn object_store_restore_interfaces(
+        input: BindingBytes, format: u64, contract_ctx: *mut c_void,
+        decode_contract: Option<DecodeContractFn>, release_contract: Option<ReleaseContractFn>,
+    ) -> RestoredObjectBatch;
+    #[link_name = "bootstrap.object_restore::object_store_restore_library"]
+    fn object_store_restore_library(
+        library: *mut c_void, input: BindingBytes, format: u64, is_native: u32, mode: u32,
+        contract_ctx: *mut c_void, decode_contract: Option<DecodeContractFn>, release_contract: Option<ReleaseContractFn>,
+    ) -> RestoredObjectBatch;
+    #[link_name = "bootstrap.object_restore::object_store_extract_library_member"]
+    fn object_store_extract_library_member(
+        library: *mut c_void, input: BindingBytes, symbol: BindingBytes, format: u64, is_native: u32, mode: u32,
+        contract_ctx: *mut c_void, decode_contract: Option<DecodeContractFn>, release_contract: Option<ReleaseContractFn>,
+    ) -> RestoredObjectHandle;
+    #[link_name = "bootstrap.object_restore::release_restored_batch"]
+    fn release_restored_batch(handles: *mut *mut c_void);
+    #[link_name = "bootstrap.archive::has_signature"]
+    fn archive_has_signature(bytes: *const u8, length: usize) -> bool;
+    #[link_name = "bootstrap.archive::load"]
+    fn archive_load(bytes: *const u8, length: usize, recognized: bool) -> ArchiveLoad;
+    #[link_name = "bootstrap.archive::library_destroy"]
+    fn library_destroy(library: *mut c_void);
+}
+
+unsafe extern "C" fn decode_contract_cb(
+    ctx: *mut c_void, raw: BindingBytes, same_producer: u32,
+) -> DecodedContract {
+    let error_slot = unsafe { &mut *ctx.cast::<Option<Box<dyn std::error::Error>>>() };
+    match crate::codec::contracts::compiled_function::read_function_contract(
+        unsafe { raw.as_bytes() }, same_producer != 0,
+    ) {
+        Ok(bytes) if bytes.is_empty() => DecodedContract { ok: 1, reserved: 0, bytes: ptr::null(), length: 0 },
+        Ok(bytes) => {
+            let boxed = bytes.into_boxed_slice();
+            let len = boxed.len();
+            DecodedContract { ok: 1, reserved: 0, bytes: Box::into_raw(boxed) as *const u8, length: len as u64 }
+        }
+        Err(error) => {
+            *error_slot = Some(error);
+            DecodedContract { ok: 0, reserved: 0, bytes: ptr::null(), length: 0 }
+        }
+    }
+}
+
+unsafe extern "C" fn release_contract_cb(_ctx: *mut c_void, raw_ptr: *const u8, len: u64) {
+    if !raw_ptr.is_null() {
+        drop(unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(raw_ptr.cast_mut(), len as usize)) });
+    }
+}
+
+fn finish_restored(
+    out: RestoredObjectHandle, contract_error: Option<Box<dyn std::error::Error>>, backing: Option<ObjectBytes>,
+) -> Result<Option<Object>> {
+    if !out.error.check(contract_error, out.failed_member)? {
+        return Ok(None);
+    }
+    let handle = NonNull::new(out.object).expect("B object_store_restore returned null");
+    Ok(Some(unsafe { Object::from_handle(handle, backing) }))
+}
+
+fn finish_batch(
+    bytes: &[u8], batch: RestoredObjectBatch, contract_error: Option<Box<dyn std::error::Error>>, backing: Option<&ObjectBytes>,
+) -> Result<Vec<Object>> {
+    check_archive_read(bytes, batch.archive_read)?;
+    batch.error.check(contract_error, batch.failed_member)?;
+    let handles = if batch.count == 0 { &[] } else { unsafe { slice::from_raw_parts(batch.handles, batch.count) } };
+    let objects = handles.iter().map(|&raw| {
+        let handle = NonNull::new(raw).expect("B batch restore returned null");
+        unsafe { Object::from_handle(handle, backing.cloned()) }
+    }).collect();
+    unsafe { release_restored_batch(batch.handles); }
+    Ok(objects)
+}
+
+fn restore_object(
+    bytes: &[u8], headers: Option<&[u8]>, reuse_state: *mut c_void, mode: u32, backing: Option<ObjectBytes>,
+) -> Result<Option<Object>> {
+    let mut contract_error: Option<Box<dyn std::error::Error>> = None;
+    let out = unsafe {
+        object_store_restore(
+            BindingBytes::from_slice(bytes),
+            headers.map_or(BindingBytes::EMPTY, BindingBytes::from_slice),
+            BindingBytes::EMPTY, reuse_state, u64::from(FORMAT), mode, 0,
+            ptr::from_mut(&mut contract_error).cast(),
+            Some(decode_contract_cb), Some(release_contract_cb),
+        )
+    };
+    finish_restored(out, contract_error, backing)
+}
+
+struct OwnedReuse(ReusePrepared);
+impl Drop for OwnedReuse {
+    fn drop(&mut self) { unsafe { release_reuse_inputs(self.0.state); } }
+}
+
+pub(crate) struct ReuseInputs<'a> {
+    reuse: OwnedReuse,
+    reader: ObjectReader<'a, ObjectBytes>,
+}
+
+impl<'a> ReuseInputs<'a> {
+    pub(crate) fn imports(&self) -> impl Iterator<Item = &'a str> + '_ {
+        (0..self.reuse.0.import_count).map(|index| unsafe { (*self.reuse.0.import_rows.add(index)).name.as_str() })
+    }
+
+    pub(crate) fn restore(self) -> Result<Option<Object>> {
+        restore_object(
+            self.reader.bytes.as_ref(), Some(self.reader.headers),
+            self.reuse.0.state, 0, Some(self.reader.bytes.clone()),
+        )
+    }
+}
+
+/// 同一COFF包络的借用视图；构建调用先消费输入记录，命中后才消费代码ABI。
+pub(crate) struct ObjectReader<'a, Input: ?Sized = [u8]> {
+    bytes: &'a Input,
+    headers: &'a [u8],
+}
+
+impl<'a, Input: AsRef<[u8]> + ?Sized> ObjectReader<'a, Input> {
+    pub(crate) fn new(bytes: &'a Input) -> Result<Self> {
+        let headers = unsafe { read_headers(BindingBytes::from_slice(bytes.as_ref())) };
+        check_object_error(1, headers.error)?;
+        Ok(Self { bytes, headers: unsafe { headers.bytes.as_bytes() } })
+    }
+
+    pub(crate) fn build_inputs(&self) -> Result<Option<&'a [u8]>> {
+        let bytes = self.bytes.as_ref();
+        let input = unsafe { read_build_inputs(BindingBytes::from_slice(bytes), BindingBytes::from_slice(self.headers)) };
+        unsafe { input.input(bytes) }
+    }
+}
+
+impl<'a> ObjectReader<'a, ObjectBytes> {
+    /// 借用判等所需的名称，等采用后再恢复完整对象。
+    pub(crate) fn reuse_inputs(self) -> Result<ReuseInputs<'a>> {
+        let reuse = OwnedReuse(unsafe {
+            begin_reuse_inputs(
+                BindingBytes::from_slice(self.bytes.as_ref()),
+                BindingBytes::from_slice(self.headers),
+                u64::from(FORMAT),
+            )
+        });
+        reuse.0.error.check(None, BindingBytes::EMPTY)?;
+        Ok(ReuseInputs { reuse, reader: self })
+    }
 }
 
 #[cfg(feature = "compiler")]
@@ -112,7 +423,7 @@ unsafe extern "C" {
 pub(crate) struct EntryArchive {
     bytes: *mut u8,
     length: usize,
-    error: ArchiveError,
+    error: u32,
     exports: *mut u8,
     exports_length: u64,
     export_count: u64,
@@ -222,7 +533,7 @@ impl Object {
     #[cfg(feature = "compiler")]
     pub(crate) fn attach_archive(&mut self, mut archive: EntryArchive, runtime: bool) -> Result<()> {
         let bytes = unsafe { FileBytes::from_heap(std::mem::replace(&mut archive.bytes, ptr::null_mut()), archive.length) };
-        archive.error.check()?;
+        check_object_error(5, archive.error)?;
         let exports = std::mem::replace(&mut archive.exports, ptr::null_mut());
         unsafe {
             object_store_attach_entry_archive(
@@ -234,12 +545,10 @@ impl Object {
         Ok(())
     }
 
-    #[cfg(feature = "compiler")]
-    pub(crate) fn has_code_section(&self) -> bool { self.header().has_code_section != 0 }
-
     pub fn stack_report(&self, budget: Option<u64>) -> String {
         stack::report(self, budget, crate::resource::RUNTIME_LIBRARY)
     }
+
     pub fn write(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             crate::file_bytes::create_dir_all(parent)?;
@@ -247,28 +556,229 @@ impl Object {
         crate::file_bytes::write(path, &self.coff_bytes()?)?;
         Ok(())
     }
-    pub(crate) fn coff_bytes(&self) -> Result<Vec<u8>> {
-        coff::encode(self)
+
+    fn encode_coff(&self, build: Option<&[u8]>) -> Result<Vec<u8>> {
+        let build_bytes = build.map_or(BindingBytes::EMPTY, BindingBytes::from_slice);
+        let encoded = unsafe {
+            object_store_encode_coff(self.handle(), u64::from(FORMAT), build_bytes, u32::from(build.is_some()))
+        };
+        if encoded.metadata_error == 4 {
+            let name = unsafe { encoded.conflict.as_str() };
+            return Err(format!("对象内模块接口冲突 {name}").into());
+        }
+        check_object_error(4, encoded.metadata_error)?;
+        encoded.coff_error.check()?;
+        Ok(encoded.bytes.to_vec())
     }
+
+    pub(crate) fn coff_bytes(&self) -> Result<Vec<u8>> { self.encode_coff(None) }
+
     pub fn read(path: &Path) -> Result<Self> {
-        coff::decode(&ObjectBytes::read(path)?, ReadMode::Full)
+        let bytes = ObjectBytes::read(path)?;
+        Ok(restore_object(&bytes, None, ptr::null_mut(), 0, Some(bytes.clone()))?.unwrap())
     }
-    pub(crate) fn build_bytes(&self, inputs: &[u8]) -> Result<Vec<u8>> {
-        coff::encode_build(self, Some(inputs))
-    }
+
+    pub(crate) fn build_bytes(&self, inputs: &[u8]) -> Result<Vec<u8>> { self.encode_coff(Some(inputs)) }
 }
 
 #[cfg(feature = "compiler")]
-pub use coff::facts::{CodeSelection, code_facts, code_facts_with_observations, source_facts};
+pub use facts::{CodeSelection, code_facts, code_facts_with_observations, source_facts};
 
 #[cfg(feature = "compiler")]
 impl Object {
     /// Captures original generated code ranges as independent material, without compiling code.
-    /// This request borrows the original payloads through the physical COFF binding plan.
-    /// Executable object metadata and the attached runtime archive are outside this capture.
-    /// Capture returns an error if a code section lacks its original producer layout.
     pub fn code_observations(&self) -> Result<Vec<u8>> {
-        coff::facts::capture(self)
+        facts::capture(self)
+    }
+}
+
+#[cfg(feature = "compiler")]
+mod facts {
+    use super::*;
+    use crate::native::ArtifactSink;
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum CodeSelection<'a> {
+        CodeSections,
+        /// The original COFF section number, starting at one.
+        Section(usize),
+        /// An exact, defined function symbol; aliases do not determine a new function end.
+        Function(&'a str),
+    }
+
+    #[repr(u32)]
+    enum QueryTargetKind { CodeSections, Section, Function }
+
+    #[repr(C)]
+    struct QueryTarget { name: BindingBytes, number: usize, kind: QueryTargetKind }
+
+    #[repr(C)]
+    struct QueryRange { start: usize, end: usize, source: u32 }
+
+    #[repr(C)]
+    struct QueryInput {
+        artifact: BindingBytes,
+        material: BindingBytes,
+        context: *mut c_void,
+        decode: unsafe extern "C" fn(*mut c_void, usize, usize, BindingBytes, ArtifactSink) -> bool,
+    }
+
+    #[repr(u32)]
+    #[allow(dead_code)]
+    enum Issue { Ready, Message, Physical, Instruction, Source, Utf8 }
+
+    #[repr(C)]
+    struct QueryResult {
+        source: crate::native::material::SavedSourceError,
+        format: u32,
+        status: Issue,
+    }
+
+    #[repr(C)]
+    struct ObservationOutput {
+        bytes: FileBytes,
+        diagnostic: FileBytes,
+        error: QueryResult,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.coff_observation::write_coff_report"]
+        fn write_report(input: QueryInput, range: QueryRange, target: QueryTarget) -> ObservationOutput;
+        #[link_name = "bootstrap.coff_observation::write_coff_observations"]
+        fn write_coff_observations(plan: *const c_void, layouts: *const c_void, layout_count: u64) -> ObservationOutput;
+    }
+
+    impl QueryResult {
+        fn result(self, diagnostic: FileBytes, error: Option<Box<dyn std::error::Error>>) -> Result<()> {
+            match self.status {
+                Issue::Ready => Ok(()),
+                Issue::Message => Err(std::str::from_utf8(&diagnostic)?.to_owned().into()),
+                Issue::Physical => check_object_error(1, self.format),
+                Issue::Instruction => Err(error.unwrap()),
+                Issue::Source => unsafe { self.source.check("COFF observation working memory allocation failed") },
+                Issue::Utf8 => Err(unsafe { self.source.utf8_error() }),
+            }
+        }
+    }
+
+    unsafe extern "C" fn decode_instructions(
+        context: *mut c_void, section: usize, start: usize, raw: BindingBytes, output: ArtifactSink,
+    ) -> bool {
+        let error = unsafe { &mut *context.cast::<Option<Box<dyn std::error::Error>>>() };
+        match crate::native::append_instructions(unsafe { raw.as_bytes() }, start as u64, output) {
+            Ok(()) => true,
+            Err(decoded) => {
+                *error = Some(format!("COFF section {}: {}", section + 1, crate::native::DecodeError {
+                    offset: start + decoded.offset, ip: decoded.ip, reason: decoded.reason,
+                }).into());
+                false
+            }
+        }
+    }
+
+    /// Inspects original physical COFF records without source, compilation, loading, or execution.
+    pub fn code_facts(bytes: &[u8], selection: CodeSelection<'_>) -> Result<String> {
+        query(bytes, selection, None, None)
+    }
+
+    /// Reads explicitly supplied producer material and verifies it against the physical object.
+    pub fn code_facts_with_observations(bytes: &[u8], selection: CodeSelection<'_>, material: &[u8]) -> Result<String> {
+        query(bytes, selection, Some(material), None)
+    }
+
+    /// Queries all original source records intersecting a section-relative byte range.
+    pub fn source_facts(bytes: &[u8], selection: CodeSelection<'_>, range: Range<usize>, material: Option<&[u8]>) -> Result<String> {
+        query(bytes, selection, material, Some(range))
+    }
+
+    fn query(bytes: &[u8], selection: CodeSelection<'_>, material: Option<&[u8]>, range: Option<Range<usize>>) -> Result<String> {
+        let target = match selection {
+            CodeSelection::CodeSections => QueryTarget { name: BindingBytes::EMPTY, number: 0, kind: QueryTargetKind::CodeSections },
+            CodeSelection::Section(number) => QueryTarget { name: BindingBytes::EMPTY, number, kind: QueryTargetKind::Section },
+            CodeSelection::Function(name) => QueryTarget { name: BindingBytes::from_str(name), number: 0, kind: QueryTargetKind::Function },
+        };
+        let mut decode_error: Option<Box<dyn std::error::Error>> = None;
+        let input = QueryInput {
+            artifact: BindingBytes::from_slice(bytes),
+            material: material.map_or(BindingBytes::EMPTY, BindingBytes::from_slice),
+            context: ptr::from_mut(&mut decode_error).cast(),
+            decode: decode_instructions,
+        };
+        let range = range.map_or(QueryRange { start: 0, end: 0, source: 0 },
+            |range| QueryRange { start: range.start, end: range.end, source: 1 });
+        let output = unsafe { write_report(input, range, target) };
+        output.error.result(output.diagnostic, decode_error)?;
+        Ok(std::str::from_utf8(&output.bytes)?.to_owned())
+    }
+
+    struct CaptureCtx {
+        layouts: *const c_void,
+        layout_count: u64,
+        result: Option<Result<Vec<u8>>>,
+    }
+
+    unsafe extern "C" fn capture_plan_cb(ctx: *mut c_void, plan: *const c_void) {
+        let state = unsafe { &mut *ctx.cast::<CaptureCtx>() };
+        let output = unsafe { write_coff_observations(plan, state.layouts, state.layout_count) };
+        state.result = Some(output.error.result(output.diagnostic, None).map(|()| output.bytes.to_vec()));
+    }
+
+    pub(super) fn capture(object: &Object) -> Result<Vec<u8>> {
+        let hdr = object.header();
+        let mut ctx = CaptureCtx { layouts: hdr.layouts, layout_count: hdr.layout_count, result: None };
+        unsafe { object_store_with_coff_plan(object.handle(), ptr::from_mut(&mut ctx).cast(), capture_plan_cb) }.check()?;
+        ctx.result.unwrap()
+    }
+}
+
+pub(crate) mod stack {
+    use super::{BindingBytes, Object};
+    use crate::{file_bytes::FileBytes, linker::CombineIssue};
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Report {
+        name: BindingBytes, budget: u64, reserve: u64, has_budget: u32, has_reserve: u32,
+        runtime: u32, runtime_library: BindingBytes,
+    }
+
+    #[repr(C)]
+    struct StackReportOutput { bytes: FileBytes, issue: CombineIssue }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.object_link::object_store_stack_report"]
+        fn object_store_stack_report(
+            obj: *mut c_void, budget: u64, has_budget: u32, runtime_library: BindingBytes,
+        ) -> StackReportOutput;
+        #[link_name = "bootstrap.object_link::object_store_selected_stack_report"]
+        fn object_store_selected_stack_report(product: *mut c_void, report: Report) -> StackReportOutput;
+    }
+
+    pub(crate) fn report(object: &Object, budget: Option<u64>, runtime_library: &str) -> String {
+        let output = unsafe {
+            object_store_stack_report(
+                object.handle(), budget.unwrap_or(0), u32::from(budget.is_some()),
+                BindingBytes::from_str(runtime_library),
+            )
+        };
+        unsafe { std::str::from_utf8_unchecked(&output.bytes) }.to_owned()
+    }
+
+    pub(crate) fn report_selected(
+        product: *mut c_void, name: &str, budget: Option<u64>, reserve: Option<u64>, runtime: bool,
+    ) -> crate::linker::Result<String> {
+        let req = Report {
+            name: BindingBytes::from_str(name),
+            budget: budget.unwrap_or(0),
+            reserve: reserve.unwrap_or(0),
+            has_budget: budget.is_some().into(),
+            has_reserve: reserve.is_some().into(),
+            runtime: runtime.into(),
+            runtime_library: BindingBytes::EMPTY,
+        };
+        let output = unsafe { object_store_selected_stack_report(product, req) };
+        output.issue.result()?;
+        Ok(unsafe { std::str::from_utf8_unchecked(&output.bytes) }.to_owned())
     }
 }
 
@@ -435,42 +945,33 @@ mod emission {
             }
         }
         let handle = NonNull::new(built.object).expect("B object_build_emitted returned null");
-        let object = unsafe { Object::from_handle(handle, None) };
         Ok(BuiltObject {
-            object,
+            object: unsafe { Object::from_handle(handle, None) },
             factory_entries: built.factory_entries,
             factory_entry_count: built.factory_entry_count,
         })
     }
 }
 
-fn has_signature(bytes: &[u8]) -> bool {
-    unsafe { archive_has_signature(bytes.as_ptr(), bytes.len()) }
-}
-
 pub enum Input {
     Object(Object),
     Library(Library),
 }
+
 impl Input {
     pub fn read(path: &Path) -> Result<Self> {
         ObjectBytes::read(path)?.decode_input(ReadMode::Full, Self::Object, Self::Library)
     }
+
     /// 编译导入已有模块接口；不重编库成员。
     pub fn objects(self) -> Result<Vec<Object>> {
         match self {
             Self::Object(object) => Ok(vec![object]),
-            Self::Library(library) => (0..library.member_count())
-                .filter_map(|index| {
-                    let member=library.member(index);
-                    (member.available!=0).then(|| {
-                        let (name,bytes)=library.member_bytes(member.member);
-                        member_object(name, &bytes, library.native, ReadMode::Full)
-                    })
-                }).collect(),
+            Self::Library(library) => library.restore_all(0, true),
         }
     }
 }
+
 /// The compiled declarations and contracts consumed by source compilation.
 pub struct CompiledInterface(pub(crate) Object);
 
@@ -478,37 +979,22 @@ impl CompiledInterface {
     /// Reads source-facing interfaces in the original COFF input order.
     pub fn read(path: &Path) -> Result<Vec<Self>> {
         let bytes = FileBytes::read_path(path)?;
-        if !has_signature(&bytes) {
-            return Ok(vec![read_interface(&bytes)?]);
-        }
-        let members = list_archive_members(&bytes)?;
-        let mut interfaces = Vec::with_capacity(members.as_slice().len());
-        for member in members.as_slice() {
-            interfaces.push(read_member_interface(
-                member.name.validated_name(&bytes), member.body.bytes(&bytes),
-            )?);
-        }
-        Ok(interfaces)
+        let mut contract_error: Option<Box<dyn std::error::Error>> = None;
+        let batch = unsafe {
+            object_store_restore_interfaces(
+                BindingBytes::from_slice(&bytes), u64::from(FORMAT),
+                ptr::from_mut(&mut contract_error).cast(),
+                Some(decode_contract_cb), Some(release_contract_cb),
+            )
+        };
+        Ok(finish_batch(&bytes, batch, contract_error, None)?.into_iter().map(Self).collect())
     }
-}
-
-fn read_interface(bytes: &[u8]) -> Result<CompiledInterface> {
-    Ok(CompiledInterface(coff::Reader::new(bytes)?.interface()?))
-}
-
-fn read_member_interface(name: &str, bytes: &[u8]) -> Result<CompiledInterface> {
-    read_interface(bytes).map_err(|error| format!("静态库成员 {name}：{error}").into())
-}
-
-#[derive(Clone)]
-enum Storage {
-    Captured(Arc<FileBytes>),
 }
 
 // The original snapshot owns storage. Each consumer holds the range it reads.
 #[derive(Clone)]
 pub(crate) struct ObjectBytes {
-    storage: Storage,
+    storage: Arc<FileBytes>,
     range: Range<usize>,
 }
 
@@ -523,7 +1009,7 @@ impl ObjectBytes {
 
     pub(crate) fn captured(bytes: FileBytes) -> Self {
         let range = 0..bytes.len();
-        Self { storage: Storage::Captured(Arc::new(bytes)), range }
+        Self { storage: Arc::new(bytes), range }
     }
 
     pub(crate) fn decode_input<Output>(
@@ -532,14 +1018,15 @@ impl ObjectBytes {
         object: impl FnOnce(Object) -> Output,
         library: impl FnOnce(Library) -> Output,
     ) -> Result<Output> {
-        if has_signature(&self) {
+        if unsafe { archive_has_signature(self.as_ptr(), self.len()) } {
             Ok(library(Library::decode(self, false)?))
         } else {
-            Ok(object(coff::decode(&self, mode)?))
+            let restored = restore_object(&self, None, ptr::null_mut(), mode.restore_code(), Some(self.clone()))?.unwrap();
+            Ok(object(restored))
         }
     }
 
-    pub(super) fn slice(&self, range: Range<usize>) -> Self {
+    fn slice(&self, range: Range<usize>) -> Self {
         let start = self.range.start;
         Self { storage: self.storage.clone(), range: start + range.start..start + range.end }
     }
@@ -547,151 +1034,142 @@ impl ObjectBytes {
 
 impl Deref for ObjectBytes {
     type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        let Storage::Captured(bytes) = &self.storage;
-        &bytes[self.range.clone()]
-    }
+    fn deref(&self) -> &[u8] { &self.storage[self.range.clone()] }
 }
 
 impl AsRef<[u8]> for ObjectBytes {
     fn as_ref(&self) -> &[u8] { self }
 }
 
-fn member_object(name: &str, bytes: &ObjectBytes, native: bool, mode: ReadMode) -> Result<Object> {
-    (if native { coff::Reader::new(bytes)?.native(name) } else { coff::decode(bytes, mode) })
-        .map_err(|error| format!("静态库成员 {name}：{error}").into())
-}
 pub struct Library {
-    directory: NonNull<std::ffi::c_void>,
+    directory: NonNull<c_void>,
     bytes: ObjectBytes,
     native: bool,
-}
-impl Library {
-    pub(crate) fn interfaces(&self) -> impl Iterator<Item = Result<CompiledInterface>> + '_ {
-        (0..self.member_count()).filter_map(move |index| {
-            let member = self.member(index);
-            (member.available != 0).then(|| {
-                let member = member.member;
-                read_member_interface(member.name.validated_name(&self.bytes), member.body.bytes(&self.bytes))
-            })
-        })
-    }
 }
 
 // The compiler moves this unique directory into its native worker. B keeps
 // only CRT allocations and immutable input ranges; mutation requires &mut Self.
 unsafe impl Send for Library {}
 impl Drop for Library {
-    fn drop(&mut self) { unsafe {library_destroy(self.directory.as_ptr());} }
+    fn drop(&mut self) { unsafe { library_destroy(self.directory.as_ptr()); } }
 }
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct ArchiveRange { pub(super) start: usize, pub(super) length: usize }
-impl ArchiveRange {
-    fn range(self) -> Range<usize> { self.start..self.start + self.length }
-    pub(super) fn bytes<'a>(&self, bytes: &'a [u8]) -> &'a [u8] { &bytes[self.range()] }
-    fn validated_name<'a>(&self, bytes: &'a [u8]) -> &'a str {
-        // B hands off this name only after the UTF-8 receiver accepts it.
-        unsafe { std::str::from_utf8_unchecked(self.bytes(bytes)) }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ArchiveReadMember { name: ArchiveRange, body: ArchiveRange }
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct ArchiveReadResult { pub(super) error: u32, pub(super) at: usize, pub(super) invalid_name: ArchiveRange }
-#[repr(C)]
-struct ArchiveMemberList { members: *mut ArchiveReadMember, count: usize, read: ArchiveReadResult }
-impl ArchiveMemberList {
-    fn as_slice(&self) -> &[ArchiveReadMember] {
-        if self.count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.members, self.count) } }
-    }
-}
-impl Drop for ArchiveMemberList {
-    fn drop(&mut self) { unsafe { release_member_list(self.members); } }
-}
-#[repr(C)]
-struct ArchiveLoad {
-    library: *mut std::ffi::c_void,
-    read: ArchiveReadResult,
-}
-unsafe extern "C" {
-    #[link_name = "bootstrap.archive::has_signature"]
-    fn archive_has_signature(bytes: *const u8, length: usize) -> bool;
-    #[link_name = "bootstrap.archive::load"]
-    fn archive_load(bytes: *const u8, length: usize, recognized: bool) -> ArchiveLoad;
-    #[link_name = "bootstrap.archive::list_members"]
-    fn archive_list_members(bytes: *const u8, length: usize) -> ArchiveMemberList;
-    #[link_name = "bootstrap.archive::release_member_list"]
-    fn release_member_list(members: *mut ArchiveReadMember);
-    #[link_name="bootstrap.archive::library_member_count"]
-    fn library_member_count(library:*mut std::ffi::c_void)->usize;
-    #[link_name="bootstrap.archive::library_member"]
-    fn library_member(library:*mut std::ffi::c_void,index:usize)->ArchiveMemberState;
-    #[link_name="bootstrap.archive::library_take"]
-    fn library_take(library:*mut std::ffi::c_void,name:*const u8,length:usize)->ArchiveSelection;
-    #[link_name="bootstrap.archive::library_destroy"]
-    fn library_destroy(library:*mut std::ffi::c_void);
-}
-#[repr(C)]
-struct ArchiveMemberState {member:ArchiveReadMember,available:u32}
-#[repr(C)]
-struct ArchiveSelection {member:ArchiveReadMember,result:u32}
 
 impl Library {
-    pub(crate) fn native(bytes:ObjectBytes)->Result<Self> {
+    pub(crate) fn native(bytes: ObjectBytes) -> Result<Self> {
         Self::decode(bytes, true)
     }
+
     fn decode(bytes: ObjectBytes, native: bool) -> Result<Self> {
-        // File input passed archive classification. The embedded range arrives from its COFF section.
-        let recognized = !native;
-        let result = unsafe { archive_load(bytes.as_ptr(), bytes.len(), recognized) };
-        coff::check_archive_read(&bytes, result.read)?;
-        // Successful load transfers the directory while the original bytes stay owned here.
+        let result = unsafe { archive_load(bytes.as_ptr(), bytes.len(), !native) };
+        check_archive_read(&bytes, result.read)?;
         let directory = unsafe { NonNull::new_unchecked(result.library) };
         Ok(Self { directory, bytes, native })
     }
-    fn member_count(&self)->usize {unsafe{library_member_count(self.directory.as_ptr())}}
-    fn member(&self,index:usize)->ArchiveMemberState {unsafe{library_member(self.directory.as_ptr(),index)}}
-    fn member_bytes(&self,member:ArchiveReadMember)->(&str,ObjectBytes) {
-        (member.name.validated_name(&self.bytes),self.bytes.slice(member.body.range()))
+
+    fn restore_all(&self, mode: u32, keep_backing: bool) -> Result<Vec<Object>> {
+        let mut contract_error: Option<Box<dyn std::error::Error>> = None;
+        let batch = unsafe {
+            object_store_restore_library(
+                self.directory.as_ptr(), BindingBytes::from_slice(&self.bytes),
+                u64::from(FORMAT), u32::from(self.native), mode,
+                ptr::from_mut(&mut contract_error).cast(),
+                Some(decode_contract_cb), Some(release_contract_cb),
+            )
+        };
+        finish_batch(&self.bytes, batch, contract_error, keep_backing.then_some(&self.bytes))
     }
+
+    pub(crate) fn interfaces(&self) -> impl Iterator<Item = Result<CompiledInterface>> + '_ {
+        match self.restore_all(3, false) {
+            Ok(objects) => objects.into_iter().map(|obj| Ok(CompiledInterface(obj))).collect::<Vec<_>>().into_iter(),
+            Err(error) => vec![Err(error)].into_iter(),
+        }
+    }
+
     pub(crate) fn extract(&mut self, symbol: &str, stack_output: bool) -> Result<Option<Object>> {
-        let selected=unsafe{library_take(self.directory.as_ptr(),symbol.as_ptr(),symbol.len())};
-        match selected.result {
-            0=>return Ok(None),
-            1=>{},
-            _=>return Err("静态库目录未指向对象成员".into()),
-        }
-        let (name,bytes)=self.member_bytes(selected.member);
-        let object=member_object(name, &bytes, self.native, ReadMode::Link { stack: stack_output })?;
-        if !object.is_module() {
-            return Err(format!("静态库成员 {name} 不是独立模块").into());
-        }
-        Ok(Some(object))
+        let mode = ReadMode::Link { stack: stack_output }.restore_code();
+        let mut contract_error: Option<Box<dyn std::error::Error>> = None;
+        let out = unsafe {
+            object_store_extract_library_member(
+                self.directory.as_ptr(), BindingBytes::from_slice(&self.bytes), BindingBytes::from_str(symbol),
+                u64::from(FORMAT), u32::from(self.native), mode,
+                ptr::from_mut(&mut contract_error).cast(),
+                Some(decode_contract_cb), Some(release_contract_cb),
+            )
+        };
+        finish_restored(out, contract_error, Some(self.bytes.clone()))
     }
-}
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub(super) struct ArchiveError(u32);
-impl ArchiveError {
-    pub(super) fn check(self) -> Result<()> { coff::check_object_error(5, self.0) }
 }
 
-fn list_archive_members(source: &[u8]) -> Result<ArchiveMemberList> {
-    let list = unsafe { archive_list_members(source.as_ptr(), source.len()) };
-    coff::check_archive_read(source, list.read)?;
-    Ok(list)
+#[repr(u32)]
+#[expect(dead_code, reason = "B archive writer produces these outcomes")]
+enum ArchivePathKind {
+    Output = 0,
+    Message = 1,
+    ReadIo = 2,
+    InvalidUtf8 = 3,
+}
+
+#[repr(C)]
+struct ArchivePathOutcome {
+    kind: ArchivePathKind,
+    open_status: u32,
+    write: crate::file_bytes::HostWriteResult,
+    read_kind: u32,
+    read_code: u32,
+    message: FileBytes,
+    member_name: FileBytes,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.native_import::write_archive_paths"]
+    fn write_archive_paths(
+        input: *const crate::file_bytes::UnitSpan,
+        count: usize,
+        output: crate::file_bytes::UnitSpan,
+        format: u64,
+        runtime: BindingBytes,
+        native: u32,
+    ) -> ArchivePathOutcome;
+}
+
+fn file_archive(inputs: &[impl AsRef<Path>], output: &Path, native: bool) -> Result<()> {
+    use crate::file_bytes::{UnitSpan, host_path};
+
+    let inputs = inputs.iter().map(|path| host_path(path.as_ref())).collect::<std::io::Result<Vec<_>>>()?;
+    let paths = inputs.iter().map(|units| UnitSpan::terminated(units)).collect::<Vec<_>>();
+    let output = host_path(output)?;
+    let runtime = BindingBytes::from_str(crate::resource::RUNTIME_LIBRARY);
+    let outcome = unsafe {
+        write_archive_paths(
+            paths.as_ptr(), paths.len(), UnitSpan::terminated(&output),
+            u64::from(FORMAT), runtime, u32::from(native),
+        )
+    };
+    match outcome.kind {
+        ArchivePathKind::Output => Ok(outcome.write.into_result()?),
+        ArchivePathKind::Message => Err(unsafe { std::str::from_utf8_unchecked(&outcome.message) }.to_owned().into()),
+        ArchivePathKind::ReadIo => Err(crate::file_bytes::artifact_read_error(
+            outcome.open_status, outcome.read_kind, outcome.read_code,
+        ).into()),
+        ArchivePathKind::InvalidUtf8 => {
+            let err = std::str::from_utf8(&outcome.message).unwrap_err();
+            if outcome.member_name.is_empty() {
+                Err(err.into())
+            } else {
+                let member = unsafe { std::str::from_utf8_unchecked(&outcome.member_name) };
+                Err(format!("静态库成员 {member}：{err}").into())
+            }
+        }
+    }
 }
 
 /// 将已编译模块保存为标准 COFF 静态库；原对象字节保持。
 pub fn archive(inputs: &[impl AsRef<Path>], path: &Path) -> Result<()> {
-    coff::file_archive(inputs, path, false)
+    file_archive(inputs, path, false)
 }
 
 /// Publish the compiled modules and native import members for static host linking.
 pub fn host_archive(inputs: &[impl AsRef<Path>], path: &Path) -> Result<()> {
-    coff::file_archive(inputs, path, true)
+    file_archive(inputs, path, true)
 }

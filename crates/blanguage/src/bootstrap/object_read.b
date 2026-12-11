@@ -1994,36 +1994,87 @@ extern "C" RestoredObject restore_from_reuse(address reuse_state, ReadBytes inpu
     return restore_object(source);
 }
 
+RestoreError collapse_restore_status(u32 fmt, u32 obj, u32 meta, u32 bad_utf8, ReadBytes utf8) on cpu {
+    if (fmt != 0) { return RestoreError(1, fmt, empty_bytes()); }
+    if (obj != 0) { return RestoreError(2, obj, empty_bytes()); }
+    if (meta != 0) { return RestoreError(3, meta, empty_bytes()); }
+    if (bad_utf8 != 0) { return RestoreError(8, 1, utf8); }
+    return RestoreError(0, 0, empty_bytes());
+}
+
 extern "C" ReusePrepared begin_reuse_inputs(ReadBytes input, ReadBytes headers, u64 format) on cpu {
     ObjectParts parts = ObjectParts(empty_bytes(), empty_bytes(), 0u64);
     ReadSymbols table = ReadSymbols(empty_bytes(), 0u64, 0u64, 0);
     ObjectScanStatus scan = object_metadata_sections(input, headers, 1, parts, table);
     if (scan.error != 0 || scan.invalid_utf8.bytes != address()) {
-        return ReusePrepared(address(), address(), 0u64, RestoreObjectStatus(scan.error, 0, 0),
-            u32(scan.invalid_utf8.bytes != address()), scan.invalid_utf8);
+        return ReusePrepared(address(), address(), 0u64,
+            collapse_restore_status(scan.error, 0, 0, u32(scan.invalid_utf8.bytes != address()), scan.invalid_utf8));
     }
     if (parts.metadata.bytes == address()) {
-        return ReusePrepared(address(), address(), 0u64, RestoreObjectStatus(0, 18, 0), 0, empty_bytes());
+        return ReusePrepared(address(), address(), 0u64, RestoreError(2, 18, empty_bytes()));
     }
     MetaCursor cursor = MetaCursor(parts.metadata, 0u64);
     MetaPrefix prefix = read_metadata_prefix(cursor, format);
     if (prefix.header.error != 0) {
-        return ReusePrepared(address(), address(), 0u64, RestoreObjectStatus(0, 0, prefix.header.error), 0, empty_bytes());
+        return ReusePrepared(address(), address(), 0u64, RestoreError(3, prefix.header.error, empty_bytes()));
     }
     ReuseRead read = reuse_import_names(input, table, cursor, prefix.binding_count);
     if (read.metadata_error != 0 || read.object_error != 0 || read.invalid_utf8.bytes != address()) {
         free(read.names.rows);
-        return ReusePrepared(address(), address(), 0u64, RestoreObjectStatus(read.object_error, 0, read.metadata_error),
-            u32(read.invalid_utf8.bytes != address()), read.invalid_utf8);
+        return ReusePrepared(address(), address(), 0u64,
+            collapse_restore_status(read.object_error, 0, read.metadata_error, u32(read.invalid_utf8.bytes != address()), read.invalid_utf8));
     }
     address ptr = malloc(size_of<ReuseState>());
     if (ptr == address()) {
         free(read.names.rows);
-        return ReusePrepared(address(), address(), 0u64, RestoreObjectStatus(0, 24, 0), 0, empty_bytes());
+        return ReusePrepared(address(), address(), 0u64, RestoreError(2, 24, empty_bytes()));
     }
     unsafe_position<ReuseState>(ptr) = ReuseState(input, headers, read.table, prefix, cursor,
         read.names, u32(parts.runtime.bytes != address()));
-    return ReusePrepared(ptr, read.names.rows, read.names.count, RestoreObjectStatus(0, 0, 0), 0, empty_bytes());
+    return ReusePrepared(ptr, read.names.rows, read.names.count, RestoreError(0, 0, empty_bytes()));
+}
+
+extern "C" bool object_archive_has_signature(ReadBytes input) on cpu {
+    return has_signature(input.bytes, input.length);
+}
+
+extern "C" ObjectArchiveList object_archive_list_members(ReadBytes input) on cpu {
+    ArchiveMemberList list = list_members(input.bytes, input.length);
+    return ObjectArchiveList(
+        list.members,
+        list.count,
+        ObjectArchiveRead(list.read.error, list.read.at, ObjectArchiveRange(list.read.invalid_name.start, list.read.invalid_name.length))
+    );
+}
+
+extern "C" void object_archive_release_members(address members) on cpu {
+    release_member_list(members);
+}
+
+extern "C" u64 object_library_member_count(address library) on cpu {
+    return library_member_count(library);
+}
+
+extern "C" ObjectArchiveMemberState object_library_member(address library, u64 index) on cpu {
+    ArchiveMemberState st = library_member(library, index);
+    return ObjectArchiveMemberState(
+        ObjectArchiveMember(
+            ObjectArchiveRange(st.member.name.start, st.member.name.length),
+            ObjectArchiveRange(st.member.body.start, st.member.body.length)
+        ),
+        st.available
+    );
+}
+
+extern "C" ObjectArchiveSelection object_library_take(address library, ReadBytes name) on cpu {
+    ArchiveSelection sel = library_take(library, name.bytes, name.length);
+    return ObjectArchiveSelection(
+        ObjectArchiveMember(
+            ObjectArchiveRange(sel.member.name.start, sel.member.name.length),
+            ObjectArchiveRange(sel.member.body.start, sel.member.body.length)
+        ),
+        sel.result
+    );
 }
 
 extern "C" void release_reuse_inputs(address state) on cpu {

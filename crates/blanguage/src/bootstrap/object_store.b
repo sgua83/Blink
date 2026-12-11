@@ -359,31 +359,15 @@ extern "C" void object_store_set_factory_layout(address obj, u64 code_section) o
     }
 }
 
-extern "C" ObjLayouts object_store_layouts(address obj) on cpu {
-    Rows rows = unsafe_position<ObjectStore>(obj).layouts;
-    return ObjLayouts(rows.data, rows.count);
-}
-
 extern "C" ObjHeaderView object_store_header(address obj) on cpu {
     ObjectStore st = unsafe_position<ObjectStore>(obj);
-    u32 has_code = 0;
-    u64 i = 0u64;
-    while (i < st.sections.count) {
-        ObjSection sec = unsafe_position<ObjSection>(obj_row_ptr(st.sections.data, i, size_of<ObjSection>()));
-        if ((sec.flags & 0x20) != 0) { has_code = 1; break; }
-        i += 1u64;
-    }
     return ObjHeaderView(
-        st.kind, st.stack_bytes, st.name, st.interface, st.prefix, st.header, st.binding,
+        st.kind, st.has_archive, st.name, st.interface,
         st.requirements.data, st.requirements.count,
         st.symbols.data, st.symbols.count,
         st.imports.data, st.imports.count,
-        st.sections.count,
-        st.has_archive, st.has_resource, st.archive_bytes,
-        st.libraries.data, st.libraries.count,
-        st.exports.data, st.exports.count,
-        st.res_prefix, st.res_types, st.res_programs, st.res_abi,
-        has_code, 0
+        st.sections.count, st.archive_bytes,
+        st.layouts.data, st.layouts.count
     );
 }
 
