@@ -132,36 +132,6 @@ extern "C" ExportOutcome export_program_artifacts(ExportTarget target, ExportSpa
     requires nonzero(host.cpu_stage)
     requires nonzero(host.native.decode) requires nonzero(host.native.origin) requires nonzero(host.layout_json);
 
-struct DispatchOutcome {
-    CompileError error;
-    u32 open_status;
-    u32 read_kind;
-    u32 read_code;
-    u64 error_index;
-};
-
-struct CompileDispatchHost {
-    address context;
-    cfn<void,address> version;
-    cfn<void,address,EncodedBytes,ArtifactInput,address> inputs;
-    cfn<void,address,CompileCommand> raw_query;
-    cfn<void,address,SpirvByteEncoding> spirv;
-    cfn<void,address,address,address,cfn<void,address,address,address,address>> with_compiler;
-    cfn<void,address,address,address,address> typed_query;
-    cfn<void,address,address,address,address> object;
-    cfn<void,address,address,address,address> program_command;
-    cfn<void,address,address,address,address> bootstrap_build;
-};
-
-// Arguments are borrowed for the synchronous command; parsed operands are owned by B.
-extern "C" DispatchOutcome run_compile_command(address arguments,address paths,u64 count,
-    CompileDispatchHost host) on cpu
-    requires nonzero(host.version)
-    requires nonzero(host.inputs) requires nonzero(host.raw_query)
-    requires nonzero(host.spirv) requires nonzero(host.with_compiler)
-    requires nonzero(host.typed_query) requires nonzero(host.object) requires nonzero(host.program_command)
-    requires nonzero(host.bootstrap_build);
-
 struct BootstrapBytes { address data; u64 count; };
 struct BootstrapModuleView {
     BootstrapBytes source;
@@ -187,30 +157,6 @@ extern "C" void release_bootstrap_plan(address owner) on cpu;
 
 enum ProgramRequest:u32 { Check=0; All=1; Entry=2; };
 struct ProgramResults { u64 count; u32 generics; u32 success; };
-struct ProgramOutcome { u32 missing_output; u32 io_kind; u32 io_status; };
-struct ProgramCommandHost {
-    address context;
-    cfn<ProgramResults,address,ProgramRequest,u64> compile;
-    cfn<u32,address> report_generics;
-    cfn<u32,address,u64,u32> describe;
-    cfn<u32,address,OutputDirectory,u64> export_program_artifacts;
-    cfn<void,address> report_library;
-};
-extern "C" ProgramOutcome run_program_command(
-    CompileCommand command, address paths, u64 arguments, u64 entry, u64 output, ProgramCommandHost host
-) on cpu
-    requires nonzero(host.compile) requires nonzero(host.report_generics) requires nonzero(host.describe)
-    requires nonzero(host.export_program_artifacts) requires nonzero(host.report_library);
-
-struct ObjectCommandHost {
-    cfn<u32,address,u64> import_interface;
-    cfn<void,address,address> compile;
-};
-
-// The parsed import indices and command line are borrowed for this call.
-extern "C" CompileError run_object_command(address command, address imports, u64 count,
-    address context, ObjectCommandHost host) on cpu
-    requires nonzero(host.import_interface) requires nonzero(host.compile);
 
 enum CodeInput:u32 { Entry=0; Image=1; Object=2; };
 enum CodeQuery:u32 { Code=0; Source=1; };
@@ -241,7 +187,6 @@ struct IrCommandLine {
     u64 instances;
 };
 
-enum QueryPathKind:u32 { Source=0; Root=1; Import=2; };
 enum CodeOperation:u32 {
     EntryCode=0; EntrySource=1; ImageCode=2; ImageSource=3;
     ObjectCode=4; ObjectObservedCode=5; ObjectSource=6;
@@ -256,37 +201,53 @@ struct CodeRequest {
 };
 struct IrSelection {
     EntryMode mode;
+    u64 first_arg;
     u64 arguments;
     u64 entry;
     u64 function;
     u64 stage;
     u64 has_stage;
 };
-struct QueryPathView { EncodedBytes data; u32 text; };
 struct QueryValue { EncodedBytes json; EncodedBytes name; u64 offset; u32 ready; };
-struct QueryOutcome {
-    EncodedBytes output;
+
+struct DispatchOutcome {
     CompileError error;
     u32 open_status;
     u32 read_kind;
     u32 read_code;
+    u32 io_kind;
+    u32 io_status;
+    u32 missing_output;
     u64 error_index;
 };
-struct QueryHost {
+
+struct CompileDispatchHost {
     address context;
-    cfn<u32,address,QueryPathKind,u64> resolve;
-    cfn<QueryPathView,address,QueryPathKind,u64> path;
-    cfn<u32,address,u64> import_interface;
+    cfn<void,address,EncodedBytes,ArtifactInput,address> inputs;
+    cfn<void,address,SpirvByteEncoding> spirv;
+    cfn<u32,address,address,address> create_compiler;
+    cfn<u32,address,OutputDirectory> import_interface;
     cfn<QueryValue,address,CodeRequest,EncodedBytes,EncodedBytes,u32> code;
-    cfn<QueryValue,address,IrSelection,address,u64> ir;
-    cfn<QueryValue,address,u64,u64,u64> layout;
+    cfn<QueryValue,address,OutputDirectory,OutputDirectory,IrSelection,address,u64> ir;
+    cfn<QueryValue,address,OutputDirectory,OutputDirectory,u64,u64,u64> layout;
     cfn<QueryValue,address,EncodedBytes,u64> x64;
+    cfn<void,address,address,address> compile_object;
+    cfn<ProgramResults,address,ProgramRequest,u64,u64,u64> compile_programs;
+    cfn<u32,address> report_generics;
+    cfn<EncodedBytes,address,u64> describe_program;
+    cfn<u32,address,OutputDirectory,u64,EncodedBytes> export_program;
+    cfn<void,address> bootstrap_build;
 };
 
-extern "C" QueryOutcome run_observation_query(CompileCommand command,address arguments,address paths,u64 count,QueryHost host) on cpu
-    requires nonzero(host.resolve) requires nonzero(host.path)
-    requires nonzero(host.import_interface)
-    requires nonzero(host.code) requires nonzero(host.ir) requires nonzero(host.layout) requires nonzero(host.x64);
+// Arguments are borrowed for the synchronous command; parsed operands and resolved paths are owned by B.
+extern "C" DispatchOutcome run_compile_command(address arguments,address paths,u64 count,
+    EncodedBytes version,CompileDispatchHost host) on cpu
+    requires nonzero(host.inputs) requires nonzero(host.spirv) requires nonzero(host.create_compiler)
+    requires nonzero(host.import_interface) requires nonzero(host.code) requires nonzero(host.ir)
+    requires nonzero(host.layout) requires nonzero(host.x64) requires nonzero(host.compile_object)
+    requires nonzero(host.compile_programs) requires nonzero(host.report_generics)
+    requires nonzero(host.describe_program) requires nonzero(host.export_program)
+    requires nonzero(host.bootstrap_build);
 
 struct LayoutCommandLine {
     CompileError error;
