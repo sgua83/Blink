@@ -202,6 +202,7 @@ mod origin {
     }
     /// Only the immutable origin facts of a consumed operation, never its IR or values.
     #[derive(Clone, Debug, Default)]
+    #[repr(C)]
     pub struct OperationOrigin {
         pub(crate) source_site: Option<std::sync::Arc<SourceSite>>,
         pub(crate) generated_origin: Option<std::sync::Arc<GeneratedOrigin>>,
@@ -246,6 +247,7 @@ mod origin {
     #[repr(u32)]
     pub enum ReuseResult { Value, Quotient, Remainder }
     #[derive(Clone, Debug)]
+    #[repr(C)]
     pub struct ExpressionReuse {
         pub(crate) result: ReuseResult,
         pub(crate) paired_input: bool,
@@ -261,6 +263,7 @@ mod origin {
         pub fn ir_json(&self) -> String { super::query::report_record(self) }
     }
     #[derive(Clone, Debug)]
+    #[repr(C)]
     pub struct LocalReadForward {
         pub(crate) result_index: usize,
         pub(crate) result_count: usize,
@@ -275,6 +278,7 @@ mod origin {
         pub fn ir_json(&self) -> String { super::query::report_record(self) }
     }
     #[derive(Clone, Debug)]
+    #[repr(C)]
     pub struct IndexedStoreReadForward {
         pub(crate) result_index: usize,
         pub(crate) result_count: usize,
@@ -4511,10 +4515,11 @@ pub struct Stage {
     pub tiles: Vec<Tile>,
 }
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct Tile {
     pub source: TileSource,
-    pub ty: Ty,
     pub width: u32,
+    pub ty: Ty,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u32)]

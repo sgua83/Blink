@@ -31,15 +31,6 @@ void wire_position(ArtifactSink sink,SourcePoint point) on cpu requires nonzero(
     wire_word(sink,point.column);
 }
 
-void wire_position_value(ArtifactSink sink,IrValue value) on cpu requires nonzero(sink.append) {
-    let present=value.kind==ValueKind::Position;
-    wire_bool(sink,present);
-    if(present){
-        wire_word(sink,value.word);
-        wire_word(sink,value.detail);
-    }
-}
-
 struct HexDigestCollector {
     array<u8,32> digest;
     u32 nibbles;
@@ -112,13 +103,12 @@ void wire_definition_row(ArtifactSink sink,IrFields row,bool declaration,IrHost 
     let name_val=row_value(row,1);
     let path_val=row_value(row,2+shift);
     let digest_val=row_value(row,3+shift);
-    let source_len=row_value(row,4+shift);
-    let span_start=row_value(row,7+shift);
-    let span_end=row_value(row,8+shift);
-    let pos_first=row_value(row,11+shift);
-    let pos_last=row_value(row,12+shift);
-    let utf16_val=row_value(row,13+shift);
-    let bytes_val=row_value(row,14+shift);
+    let source_val=row_value(row,4+shift);
+    let span_start=row_value(row,5+shift);
+    let span_end=row_value(row,6+shift);
+    let utf16_val=row_value(row,7+shift);
+    let bytes_val=row_value(row,8+shift);
+    let span=source_span(source_val.data,span_start.word,span_end.word);
 
     wire_text(sink,EncodedBytes(module_val.data,module_val.word));
     wire_text(sink,EncodedBytes(name_val.data,name_val.word));
@@ -134,11 +124,11 @@ void wire_definition_row(ArtifactSink sink,IrFields row,bool declaration,IrHost 
     host.raw(digest_val,address_of(hex_sink));
     sink.append(sink.context,address_of(hex.digest[0]),32u64);
 
-    wire_word(sink,source_len.word);
+    wire_word(sink,source_val.word);
     wire_word(sink,span_start.word);
     wire_word(sink,span_end.word);
-    wire_position_value(sink,pos_first);
-    wire_position_value(sink,pos_last);
+    wire_position(sink,span.first);
+    wire_position(sink,span.last);
 
     let is_utf16=utf16_val.kind==ValueKind::List;
     u32 path_kind=is_utf16 ? 0 : 1;
@@ -160,14 +150,27 @@ void wire_inline_link(ArtifactSink sink,IrFields row,IrHost host) on cpu
     requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(sink.append) {
     let origin=row_value(row,0);
     let instance=row_value(row,1);
+    let start_byte=row_value(row,2).word;
+    let end_byte=row_value(row,3).word;
     let has_source=origin.kind==ValueKind::Record;
+    address source_data=address();
     wire_bool(sink,has_source);
-    if(has_source){wire_definition_row(sink,host.project(origin),false,host);}
+    if(has_source){
+        let orig=host.project(origin);
+        source_data=row_value(orig,4).data;
+        wire_definition_row(sink,orig,false,host);
+    }
     wire_optional_text(sink,EncodedBytes(instance.data,instance.word),instance.kind==ValueKind::Text);
-    wire_word(sink,row_value(row,4).word);
-    wire_word(sink,row_value(row,5).word);
-    wire_position_value(sink,row_value(row,8));
-    wire_position_value(sink,row_value(row,9));
+    wire_word(sink,start_byte);
+    wire_word(sink,end_byte);
+    if(has_source){
+        let span=source_span(source_data,start_byte,end_byte);
+        wire_position(sink,span.first);
+        wire_position(sink,span.last);
+    }else{
+        wire_bool(sink,false);
+        wire_bool(sink,false);
+    }
 }
 
 void wire_domain_link(ArtifactSink sink,IrFields row,IrHost host) on cpu
@@ -176,14 +179,27 @@ void wire_domain_link(ArtifactSink sink,IrFields row,IrHost host) on cpu
     let origin=row_value(row,1);
     let instance=row_value(row,2);
     let target=row_value(row,3);
+    let start_byte=row_value(row,4).word;
+    let end_byte=row_value(row,5).word;
     let has_source=origin.kind==ValueKind::Record;
+    address source_data=address();
     wire_bool(sink,has_source);
-    if(has_source){wire_definition_row(sink,host.project(origin),false,host);}
+    if(has_source){
+        let orig=host.project(origin);
+        source_data=row_value(orig,4).data;
+        wire_definition_row(sink,orig,false,host);
+    }
     wire_optional_text(sink,EncodedBytes(instance.data,instance.word),instance.kind==ValueKind::Text);
-    wire_word(sink,row_value(row,6).word);
-    wire_word(sink,row_value(row,7).word);
-    wire_position_value(sink,row_value(row,10));
-    wire_position_value(sink,row_value(row,11));
+    wire_word(sink,start_byte);
+    wire_word(sink,end_byte);
+    if(has_source){
+        let span=source_span(source_data,start_byte,end_byte);
+        wire_position(sink,span.first);
+        wire_position(sink,span.last);
+    }else{
+        wire_bool(sink,false);
+        wire_bool(sink,false);
+    }
     wire_text(sink,EncodedBytes(target.data,target.word));
     wire_tag(sink,u32(transition.word));
 }
@@ -202,9 +218,13 @@ extern "C" void write_source_site_row(IrFields row,IrHost host,ArtifactSink sink
     let syntax=row_value(row,0);
     let origin=row_value(row,1);
     let instance=row_value(row,2);
-    let inlines=row_value(row,4);
-    let domains=row_value(row,6);
-    wire_definition_row(sink,host.project(origin),false,host);
+    let inlines=row_value(row,3);
+    let domains=row_value(row,4);
+    let start_byte=row_value(row,5).word;
+    let end_byte=row_value(row,6).word;
+    let orig=host.project(origin);
+    let source_data=row_value(orig,4).data;
+    wire_definition_row(sink,orig,false,host);
     wire_optional_text(sink,EncodedBytes(instance.data,instance.word),instance.kind==ValueKind::Text);
     wire_tag(sink,u32(syntax.word));
     wire_word(sink,inlines.word);
@@ -221,10 +241,11 @@ extern "C" void write_source_site_row(IrFields row,IrHost host,ArtifactSink sink
         wire_domain_link(sink,host.project(IrValue(item,0u64,0u64,ValueKind::Record,domains.role)),host);
         index+=1u64;
     }
-    wire_word(sink,row_value(row,9).word);
-    wire_word(sink,row_value(row,10).word);
-    wire_position_value(sink,row_value(row,13));
-    wire_position_value(sink,row_value(row,14));
+    wire_word(sink,start_byte);
+    wire_word(sink,end_byte);
+    let span=source_span(source_data,start_byte,end_byte);
+    wire_position(sink,span.first);
+    wire_position(sink,span.last);
 }
 
 extern "C" void write_source_fact(SourceFactKind kind,address node,IrHost host,ArtifactSink sink) on cpu

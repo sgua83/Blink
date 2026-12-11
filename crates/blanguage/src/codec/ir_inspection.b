@@ -1,4 +1,5 @@
 module codec.ir_inspection;
+import blink.text_core;
 
 // Labels follow the report shapes and field order consumed by the SDK.
 const array<u8,6604> LABEL_TEXT="prefix_countbindingwordselectionregionoffsetbytesprefix_relationdomaindomain_regioncountelement_rangescalarintervalsknown_bitselement_indextargetlocalbaselendataconstantvaluewordsindexviewaddressstridepointeraliasestilereferencestorageexternallibrarysymboldefinednameindirectregistertypeorigininput_registersaccesssource_parameterinstancesitegenerated_parameterimplicit_frameimplicit_frame_argumentparameter_argumentvaluesmemory_accessaliastextureelementparameterStoreAddSubExchangeMinMaxAndOrXorLoadCompareExchangeexpecteddesiredfailureAnyClosestregistersFAddFSubFMulFDivIAddISubIMulShiftLeftShiftRightLogicalShiftRightArithmeticComparepredicateQuotientdstRemainderBothquotientremainderbitsTextureSampleresultcoordinatelodsource_sitegenerated_originTextureSizelevelTextureBindingAddressTextureLevelsTextureAddressTextureFormatTextureReadTextureFetchLoadIndexedsourceStoreIndexedAtomicoperationorderAppendacceptedTileBarrierTilePublishTileCollectiveoperatorresultsTileLengthTileLaneTileLoadSubgroupargumentPrintCallargumentsmemorymemory_useerrorViewLoadRayQueryscenedirectionminimummaximumcull_back_facesConstantFunctionAddressPositionAddressBufferStrideIndexUniformLoadLocalslotStoreLocalLoadLocalIndexedStoreLocalIndexedUnaryaBinarybIntegerDividesrcdivisorCastMathargsSelectconditionIfyesnoLooptestbodyBreakContinueScopeExitRaiseCleanupcomponentend_componentvalue_irentry_originlocalsinputsoutputscodefunction_irfalliblesource_originparametersreductionsource_wordtarget_wordreduction_specfieldscustom_reductionsource_typeprojectidentitycombineMapReduceCustomReduceCustomScanhead_wordCustomSegmentedReduceSegmentedReduceScanExclusiveCompactflagsflag_wordcount_wordStableSortkeyskeywidthinputpublishedstage_irprefixboundary_beforeoperation_sourcereadswritescross_accessprefix_guaranteeselement_guaranteestilesreduction_kernel_irstageinvariant_endinitialize_endproject_endinvariantsprojectedinitialleftrighttexture_bindingdimensionformatsame_lengthprogram_irinterfacesource_stagesaccelerationstexturesprefix_requirementselement_requirementslength_requirementsstagesresourcestypesprogramsresource_programprogramapplication_irfunctionsimportsmodule_irexportssource_definitionmoduledefinitionsource_pathsource_sha256source_bytesspan_unitspan_rangestart_byteend_bytecolumn_unitposition_basestartendpath_utf16path_bytessource_declarationdeclarationrepresentationinline_sitedomain_sitetransitionsource_syntaxsyntaxinlined_at_orderinlined_atdomain_path_orderdomain_pathvalue_entryparameter_index_basecapture_parameter_startcapturesvalue_captureoperation_originstage_for_boundexpressionevaluationstage_for_iterationreturnedcallsexpansionexpression_reuse_inputinput_resultslocal_read_forward_inputresult_indexresult_countindexed_store_read_forward_inputstorereadinput_read_forwardinput_indexreduction_input_read_forwardrolecomponent_indexeliminated_valueresult_typesinteger_division_resultseliminated_private_writecomponent_countindex_typebyte_offsetlower_bitsupper_bitsreasontriggercpu_texture_samplesampledefinition_instanceinteger_division_inputsexpression_reuseretainedreusedlocal_read_forwardresult_index_baseindexed_store_read_forwardindexed_read_reuselocal_input_forwardinput_index_basereduction_input_forwardcomponent_index_baseeliminated_operationsoperationsempty_map_removalstage_fusioninteger_division_result_pruneoutput_resultsreduction_uniform_extractpartitionuniform_operand_countunary_constant_foldinput_bitsresult_bitsbinary_constant_foldresult_scalarleft_bitsright_bitsleft_component_indexleft_component_countright_component_indexright_component_countcast_constant_foldsource_scalartarget_scalarbitcast_constant_foldminmax_known_valueinterval_orderinterval_boundsleft_rangesright_rangesleft_constant_presentright_constant_presentsame_valuebasiscomparison_known_valuefalse_possibletrue_possiblemodule_constant_evaluationstage_constant_evaluationstage_if_selectionstage_for_expansionstatementcounterfirstlastiterationsdomain_entrycontextstage_constant_referencedomain_call_literalcalldeclaration_referencecontract_conditionF32U32I32BoolU64I64F64U8I8U16I16ValueReadWriteInOutAtomicRelaxedAcquireReleaseAcquireReleaseEqualNotEqualLessGreaterLessEqualGreaterEqualReduceSumScanExclusiveSumReduceMinReduceMaxScanExclusiveMinScanExclusiveMaxReduceBitAndReduceBitOrReduceBitXorScanExclusiveBitAndScanExclusiveBitOrScanExclusiveBitXorLaneSizeIdElectAnyAllCountPrefixCountBroadcastFirstShuffleShuffleXorShuffleUpShuffleDownSumExclusiveSumMinMaxBitAndBitOrBitXorExclusiveBitAndExclusiveBitOrExclusiveBitXorFloatNegateSignedNegateUnsignedNegateLogicalNotBitNotBitcastAbsFloorSinCosPowExpLogExp2Log2SqrtMinMaxCeilSumMinMaxBitAndBitOrBitXorAscendingDescendingComputeCpuGpuutf8_bytehalf_openunicode_scalaroutermost_firstdirectindexedinclusivescalar_numericfloat_bit_orderstatementexpressionplaceparametersourcecompiled_interfaceexpandedcompiledvaluequotientremaindersourceleftrightquotientremainderTextureStoreparallel_indexclear_prefixapplication_entryapplication_entry_callframe_error_receiverframe_error_contextframe_createframe_readinessframe_failure_exitframe_destroydataset_allocatedataset_initialize_cursordataset_initialize_conditiondataset_initialize_calldataset_initialize_writedataset_initialize_advancedataset_initialize_loopdataset_bind_slotsdataset_assign_slotsdataset_releasedataset_drop_cursordataset_drop_conditiondataset_drop_indexdataset_drop_element_readdataset_drop_advancedataset_drop_loopuser_owned_dropconditional_drop_branchconditional_drop_conditionvariant_drop_branchvariant_drop_conditiondataset_resize_filldataset_resize_calldataset_addressdataset_storage_addressdataset_root_addressdataset_offset_addressdataset_write_addressdataset_access_layoutdataset_field_layoutdataset_projection_addressdataset_uploaddataset_downloadapplication_domain_calldomain_entrydomain_call_literaldomain_part_calldataset_call_argumentdataset_borrow_stride_castcpu_texture_samplearray_parameter_storeinteger_division_pairexpression_reuselocal_read_forwardindexed_store_read_forwardindexed_read_reuseunused_operationsempty_map_removalstage_fusioninteger_division_result_prunereduction_uniform_extractunary_constant_foldbinary_constant_foldcast_constant_foldbitcast_constant_foldminmax_known_valuecomparison_known_valuemodule_constant_evaluationstage_constant_evaluationstage_if_selectionstage_for_expansionstage_constant_referencedeclaration_referencecontract_conditiondataset_initialize_completedataset_resize_completedataset_write_completedataset_call_completedataset_element_dropidentityprojectcombineConstantUniformBufferStrideUnaryBinaryCastMathSelectConstantIntegerDividesingleton_rangezero_condition";
@@ -217,6 +218,62 @@ void hex_word(IrSink sink,u64 word) on cpu requires nonzero(sink.append) {
     literal(sink,"\"");
 }
 
+struct OptionalSourceSpan { SourceSpan span; u32 present; };
+
+void write_source_point(IrSink sink,SourcePoint point) on cpu requires nonzero(sink.append) {
+    literal(sink,"{\"line\":");
+    write_u64(sink,point.line);
+    literal(sink,",\"column\":");
+    write_u64(sink,point.column);
+    literal(sink,"}");
+}
+
+IrValue protocol_field(u32 shape,u32 key,u64 scalar) on cpu {
+    if(key==263){return enumeration(11,0u64);}
+    if(key==264){return enumeration(11,1u64);}
+    if(key==267){return enumeration(11,2u64);}
+    if(key==268){return number(1u64);}
+    if(key==281||key==283){return enumeration(11,3u64);}
+    if(key==286||key==330||key==334||key==336){return number(0u64);}
+    if(key==363){return enumeration(11,6u64);}
+    if(key==362){
+        if(shape==178){return enumeration(11,7u64);}
+        if(scalar==3u64){return nil();}
+        return enumeration(11,scalar==0u64||scalar==6u64 ? 8u64 : 7u64);
+    }
+    if(key==17&&shape==156){return enumeration(11,4u64);}
+    if(key==17&&shape==157){return enumeration(11,5u64);}
+    return missing();
+}
+
+OptionalSourceSpan resolve_shape_span(read IrFields fields,cfn<IrFields,IrValue> project) on cpu
+    requires nonzero(project) {
+    let zero=SourcePoint(0u64,0u64,0u64);
+    let none=OptionalSourceSpan(SourceSpan(zero,zero),0);
+    let s=fields.shape;
+    if(s==140){return OptionalSourceSpan(source_span(fields.values[4].data,fields.values[5].word,fields.values[6].word),1);}
+    if(s==141){return OptionalSourceSpan(source_span(fields.values[5].data,fields.values[6].word,fields.values[7].word),1);}
+    if(s==142){
+        if(fields.values[0].kind!=ValueKind::Record){return none;}
+        let orig=project(fields.values[0]);
+        return OptionalSourceSpan(source_span(orig.values[4].data,fields.values[2].word,fields.values[3].word),1);
+    }
+    if(s==143){
+        if(fields.values[1].kind!=ValueKind::Record){return none;}
+        let orig=project(fields.values[1]);
+        return OptionalSourceSpan(source_span(orig.values[4].data,fields.values[4].word,fields.values[5].word),1);
+    }
+    if(s==144){
+        let orig=project(fields.values[1]);
+        return OptionalSourceSpan(source_span(orig.values[4].data,fields.values[5].word,fields.values[6].word),1);
+    }
+    if(s==188){
+        let decl=project(fields.values[0]);
+        return OptionalSourceSpan(source_span(decl.values[5].data,fields.values[2].word,fields.values[3].word),1);
+    }
+    return none;
+}
+
 void write_fields(IrFields fields,IrSink sink,IrHost host) on cpu requires nonzero(sink.append)
     requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
     let shapes=address_of(SHAPE_OFFSETS[0]);
@@ -225,6 +282,7 @@ void write_fields(IrFields fields,IrSink sink,IrHost host) on cpu requires nonze
     let kind=word_at(keys,start);
     let values=address_of(fields.values[0]);
     let count=u64(word_at(shapes,u64(fields.shape)+1u64))-start-1u64;
+    let span=resolve_shape_span(fields,host.project);
     let tuple=kind==0;
     bool separated=!tuple&&kind!=0xffffffff;
     if(tuple){literal(sink,"[");}
@@ -236,12 +294,29 @@ void write_fields(IrFields fields,IrSink sink,IrHost host) on cpu requires nonze
         }
     }
     u64 index=0u64;
+    u64 data_index=0u64;
     while(index<count){
-        let value=unsafe_position<IrValue>(at(values,index*size_of<IrValue>()));
+        let key=word_at(keys,start+index+1u64);
+        if(!tuple&&(key==269||key==270)){
+            if(separated){literal(sink,",");}
+            write_label(sink,key);
+            literal(sink,":");
+            if(span.present!=0){write_source_point(sink,key==269 ? span.span.first : span.span.last);}
+            else{literal(sink,"null");}
+            separated=true;
+            index+=1u64;
+            continue;
+        }
+        IrValue value=tuple ? missing() : protocol_field(fields.shape,key,fields.values[2].word);
+        if(value.kind==ValueKind::Missing){
+            value=unsafe_position<IrValue>(at(values,data_index*size_of<IrValue>()));
+            data_index+=1u64;
+            if(!tuple&&key==262){value=number(value.word);}
+        }
         if(value.kind!=ValueKind::Missing){
             if(separated){literal(sink,",");}
             if(!tuple){
-                write_label(sink,word_at(keys,start+index+1u64));
+                write_label(sink,key);
                 literal(sink,":");
             }
             write_value(value,sink,host);
@@ -280,12 +355,15 @@ IrValue record_list(Span span,u32 role) on cpu {return span_value(span,ValueKind
 IrValue optional_register(Span span) on cpu {
     return span.count==0u64 ? nil() : number(codec.ir_dataflow::word_at(span,0u64));
 }
+IrValue optional_u32(Span span) on cpu {
+    return span.count==0u64 ? nil() : number(u64(unsafe_position<u32>(span.data)));
+}
 IrValue components(Span registers,Span offsets) on cpu {
     return IrValue(registers.data,registers.count,address_bits(offsets.data),ValueKind::ComponentList,u32(registers.stride));
 }
 IrFields empty_row(u32 shape) on cpu {
-    array<IrValue,21> values;
-    for(i in 0..21){values[i]=missing();}
+    array<IrValue,18> values;
+    for(i in 0..18){values[i]=missing();}
     return IrFields(values,shape,0);
 }
 IrFields row<const N:u32>(u32 shape,read array<IrValue,N> values) on cpu {
@@ -363,10 +441,28 @@ struct NativePrefix { usize binding; u32 word; };
 struct NativeLocal { usize end; address ty; };
 struct NativeReduction { usize source; u32 source_word; usize target; u32 target_word; };
 struct NativeTileSource { u32 tag; usize binding; u32 word; };
+struct NativeTileHead { NativeTileSource source; u32 width; u32 pad; };
 struct NativeResourceProgram { address target; address program_ptr; };
 struct NativeOriginCapture { usize parameter; address site; };
+struct NativeOperationOrigin { address source_site; address generated_origin; };
+struct NativeExpressionReuse { u32 result; u8 paired_input; NativeOperationOrigin origin; };
+struct NativeLocalReadForward { usize result_index; usize result_count; u32 result; NativeOperationOrigin origin; };
+struct NativeIndexedStoreReadForward { usize result_index; usize result_count; u32 result; NativeOperationOrigin store; NativeOperationOrigin read; };
+const u32 N_OPERATION=19;
 const u32 N_BINARY_OP=33;
 const u32 N_SORT_KEY=42;
+
+IrFields operation_row(address op,View v) on cpu {
+    if(v.tag==0){return empty_row(118);}
+    if(v.tag==1){return row(119,array<IrValue,1>(record(Node(op,0),30)));}
+    if(v.tag==2){return row(120,array<IrValue,1>(record(v.left,31)));}
+    if(v.tag==3){return row(121,array<IrValue,2>(record(v.left,31),optional_u32(v.second)));}
+    if(v.tag==4){return row(122,array<IrValue,3>(record(v.left,31),number(u64(unsafe_position<u32>(v.second.data))),IrValue(address(),v.c,v.d,ValueKind::Prefix,0)));}
+    if(v.tag==5){return row(123,array<IrValue,3>(record(Node(op,0),30),number(u64(unsafe_position<u32>(v.second.data))),record(Node(at(v.second.data,8u64),0),0)));}
+    if(v.tag==6){return row(124,array<IrValue,4>(record(Node(at(op,8u64),0),29),raw_type(v.left),enumeration(8,u64(unsafe_position<u32>(v.right.data))),optional_u32(v.second)));}
+    if(v.tag==7){return row(125,array<IrValue,6>(number(v.a),number(v.c),number(v.d),number(v.b),number(codec.ir_dataflow::word_at(v.first,0u64)),number(u64(unsafe_position<u32>(v.second.data)))));}
+    return row(126,array<IrValue,3>(number(v.a),number(v.b),record_list(v.second,33)));
+}
 
 IrFields indexed_row(View v) on cpu {
     if(v.tag==0){return row(11,array<IrValue,2>(number(v.a),number(v.b)));}
@@ -375,13 +471,69 @@ IrFields indexed_row(View v) on cpu {
     return row(14,array<IrValue,2>(number(v.a),number(v.b)));
 }
 
-IrFields project_record(IrValue value,IrHost host) on cpu
-    requires nonzero(host.project) requires nonzero(host.ir.inspect) {
+TileSummary inspect_tile(address tile) on cpu {
+    let head=unsafe_position<NativeTileHead>(tile);
+    return TileSummary(head.source.tag,head.source.binding,head.source.word,at(tile,size_of<NativeTileHead>()),head.width);
+}
+
+IrFields project_native_record(IrValue value,cfn<IrFields,IrValue> project) on cpu requires nonzero(project) {
     let role=value.role;
     if(role==0||role==1){
         let p=unsafe_position<NativePrefix>(value.data);
         return row(role,array<IrValue,2>(number(p.binding),number(u64(p.word))));
     }
+    if(role==26){
+        let local=unsafe_position<NativeLocal>(value.data);
+        return row(112,array<IrValue,2>(number(local.end),raw_type(Node(local.ty,0))));
+    }
+    if(role==29){
+        let red=unsafe_position<NativeReduction>(value.data);
+        return row(115,array<IrValue,4>(number(red.source),number(u64(red.source_word)),number(red.target),number(u64(red.target_word))));
+    }
+    if(role==34){
+        let tile=unsafe_position<NativeTileHead>(value.data);
+        let source=address_of(unsafe_position<NativeTileHead>(value.data).source);
+        return row(128,array<IrValue,3>(record(Node(source,0),35),raw_type(Node(at(value.data,size_of<NativeTileHead>()),0)),number(u64(tile.width))));
+    }
+    if(role==35){
+        let ts=unsafe_position<NativeTileSource>(value.data);
+        if(ts.tag==0){return row(129,array<IrValue,2>(number(ts.binding),number(u64(ts.word))));}
+        return empty_row(130);
+    }
+    if(role==42){
+        let rp=unsafe_position<NativeResourceProgram>(value.data);
+        return row(137,array<IrValue,2>(enumeration(10,u64(unsafe_position<u32>(rp.target))),record(Node(rp.program_ptr,0),40)));
+    }
+    if(role==51){
+        let oc=unsafe_position<NativeOriginCapture>(value.data);
+        if(oc.site==address()){return row(146,array<IrValue,2>(number(oc.parameter),nil()));}
+        return row(146,array<IrValue,2>(number(oc.parameter),record(Node(oc.site,0),49)));
+    }
+    if(role==55){
+        let er=unsafe_position<NativeExpressionReuse>(value.data);
+        IrValue inputs=er.paired_input!=u8(0)
+            ? IrValue(address(),2u64,4u64,ValueKind::LabelList,15)
+            : IrValue(value.data,1u64,4u64,ValueKind::LabelList,15);
+        let origin=address_of(unsafe_position<NativeExpressionReuse>(value.data).origin);
+        return row(150,array<IrValue,3>(enumeration(15,u64(er.result)),inputs,record(Node(origin,0),52)));
+    }
+    if(role==56){
+        let lr=unsafe_position<NativeLocalReadForward>(value.data);
+        let origin=address_of(unsafe_position<NativeLocalReadForward>(value.data).origin);
+        return row(151,array<IrValue,4>(number(lr.result_index),number(lr.result_count),enumeration(15,u64(lr.result)),record(Node(origin,0),52)));
+    }
+    if(role==57){
+        let ir=unsafe_position<NativeIndexedStoreReadForward>(value.data);
+        let store=address_of(unsafe_position<NativeIndexedStoreReadForward>(value.data).store);
+        let read_origin=address_of(unsafe_position<NativeIndexedStoreReadForward>(value.data).read);
+        return row(152,array<IrValue,5>(number(ir.result_index),number(ir.result_count),enumeration(15,u64(ir.result)),record(Node(store,0),52),record(Node(read_origin,0),52)));
+    }
+    return project(value);
+}
+
+IrFields project_record(IrValue value,IrHost host) on cpu
+    requires nonzero(host.project) requires nonzero(host.ir.inspect) {
+    let role=value.role;
     if(role==6){
         let v=codec.ir_dataflow::inspect_c_node(Node(value.data,N_MEMORY_ALIAS));
         if(v.tag==0){return row(7,array<IrValue,2>(number(v.a),number(v.b)));}
@@ -433,37 +585,20 @@ IrFields project_record(IrValue value,IrHost host) on cpu
         if(v.tag==0){return row(60,array<IrValue,1>(hex_value(v.a)));}
         return row(61,array<IrValue,1>(number(v.a)));
     }
-    if(role==26){
-        let local=unsafe_position<NativeLocal>(value.data);
-        return row(112,array<IrValue,2>(number(local.end),raw_type(Node(local.ty,0))));
+    if(role==30){
+        let v=host.ir.inspect(Node(value.data,N_OPERATION));
+        return row(116,array<IrValue,3>(record(Node(at(value.data,8u64),0),29),raw_type(v.left),enumeration(8,u64(unsafe_position<u32>(v.right.data)))));
     }
-    if(role==29){
-        let red=unsafe_position<NativeReduction>(value.data);
-        return row(115,array<IrValue,4>(number(red.source),number(u64(red.source_word)),number(red.target),number(u64(red.target_word))));
-    }
+    if(role==32){return operation_row(value.data,host.ir.inspect(Node(value.data,N_OPERATION)));}
     if(role==33){
         let v=host.ir.inspect(Node(value.data,N_SORT_KEY));
         return row(127,array<IrValue,3>(number(v.a),enumeration(0,u64(v.tag)),enumeration(9,v.d)));
-    }
-    if(role==35){
-        let ts=unsafe_position<NativeTileSource>(value.data);
-        if(ts.tag==0){return row(129,array<IrValue,2>(number(ts.binding),number(u64(ts.word))));}
-        return empty_row(130);
     }
     if(role==39){
         let v=host.ir.inspect(Node(value.data,N_LENGTH_RELATION));
         return row(134,array<IrValue,2>(number(v.a),number(v.b)));
     }
-    if(role==42){
-        let rp=unsafe_position<NativeResourceProgram>(value.data);
-        return row(137,array<IrValue,2>(enumeration(10,u64(unsafe_position<u32>(rp.target))),record(Node(rp.program_ptr,0),40)));
-    }
-    if(role==51){
-        let oc=unsafe_position<NativeOriginCapture>(value.data);
-        if(oc.site==address()){return row(146,array<IrValue,2>(number(oc.parameter),nil()));}
-        return row(146,array<IrValue,2>(number(oc.parameter),record(Node(oc.site,0),49)));
-    }
-    return host.project(value);
+    return project_native_record(value,host.project);
 }
 
 void write_instruction(address instruction,IrSink sink,IrHost host) on cpu
@@ -495,7 +630,7 @@ void write_borrowed_list(IrValue value,IrSink sink,IrHost host) on cpu
             else if(value.kind==ValueKind::RawList){host.raw(IrValue(item,0u64,0u64,ValueKind::Raw,value.role),address_of(sink));}
             else if(value.kind==ValueKind::LabelList){
                 let start=word_at(address_of(ENUM_LABELS[0]),u64(value.role));
-                let tag=value.detail==1u64 ? u32(unsafe_position<u8>(item)) : unsafe_position<u32>(item);
+                let tag=value.data==address() ? u32(index+1u64) : (value.detail==1u64 ? u32(unsafe_position<u8>(item)) : unsafe_position<u32>(item));
                 write_label(sink,start+tag);
             }
             else{write_fields(project_record(IrValue(item,0u64,0u64,ValueKind::Record,value.role),host),sink,host);}
@@ -524,20 +659,6 @@ void write_value(IrValue value,IrSink sink,IrHost host) on cpu requires nonzero(
         literal(sink,"[");
         host.visit(value,address_of(sink));
         literal(sink,"]");
-        return;
-    }
-    if(value.kind==ValueKind::Position){
-        literal(sink,"{\"line\":");
-        write_u64(sink,value.word);
-        literal(sink,",\"column\":");
-        write_u64(sink,value.detail);
-        literal(sink,"}");
-        return;
-    }
-    if(value.kind==ValueKind::IntervalOrder){
-        // The Scalar wire values are shared with the existing label table.
-        if(value.word==3u64){literal(sink,"null");}
-        else{write_label(sink,value.word==0u64||value.word==6u64 ? 488 : 487);}
         return;
     }
     if(value.kind==ValueKind::Raw){host.raw(value,address_of(sink));return;}

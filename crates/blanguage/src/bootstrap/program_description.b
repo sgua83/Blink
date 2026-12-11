@@ -3,7 +3,6 @@ import codec.type_layout;
 import bootstrap.ordered_tree;
 
 struct SummaryPrefix { usize binding; u32 word; };
-struct SummaryTileSource { u32 tag; usize binding; u32 word; };
 
 void text(ReportSink sink,ReportText value) on cpu requires nonzero(sink.append) {
     sink.append(sink.context,value.data,value.length);
@@ -191,8 +190,7 @@ void describe_stage_tiles(address context,cfn<u64,address,u64,u32> tile_budget,
     let owner = address_of(used);
     let present = tile_uses(code,u32(tiles.word != 0u64),host.ir,owner,c_function(include_report_tile));
     if (present != 0) {
-        let first_tile = host.project(IrValue(tiles.data,0u64,0u64,ValueKind::Record,tiles.role));
-        let width = u32(first_tile.values[2].word);
+        let width = inspect_tile(tiles.data).width;
         let bytes = tile_budget(context,stage,width);
         let scratch = tile_scratch_bytes(width,code,registers,host.ir);
         describe_tile_group(sink,used.count,report_tile_phases(code,host.ir),bytes + scratch,scratch,width);
@@ -201,19 +199,18 @@ void describe_stage_tiles(address context,cfn<u64,address,u64,u32> tile_budget,
         while (entry != address()) {
             let item = unsafe_position<u64>(entry);
             let tile_ptr = unsafe_address(address_bits(tiles.data) + item * tiles.detail);
-            let tile_fields = host.project(IrValue(tile_ptr,0u64,0u64,ValueKind::Record,tiles.role));
-            let source = unsafe_position<SummaryTileSource>(tile_fields.values[0].data);
-            if (source.tag == 0) {
+            let tile = inspect_tile(tile_ptr);
+            if (tile.tag == 0) {
                 literal(sink,"      input ");
-                layout_text(sink,layout_interface.buffer(layout_program,source.binding).name);
+                layout_text(sink,layout_interface.buffer(layout_program,tile.binding).name);
                 literal(sink," word ");
-                number(sink,u64(source.word));
+                number(sink,u64(tile.word));
             } else {
                 literal(sink,"      publication ");
                 number(sink,item);
             }
             literal(sink," : ");
-            layout_text(sink,layout_node(tile_fields.values[1].data).name);
+            layout_text(sink,layout_node(tile.ty).name);
             literal(sink,"\n");
             entry = ordered_tree_step(owner,REPORT_TILE_STRIDE,address_of(cursor),0);
         }

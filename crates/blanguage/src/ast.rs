@@ -55,13 +55,6 @@ pub(crate) struct SourcePoint {
     line_start: usize,
 }
 
-#[cfg(feature = "compiler")]
-#[repr(C)]
-pub(crate) struct SourceSpan {
-    pub(crate) first: SourcePoint,
-    pub(crate) last: SourcePoint,
-}
-
 #[repr(C)]
 struct SourceLine {
     point: SourcePoint,
@@ -69,18 +62,8 @@ struct SourceLine {
 }
 
 unsafe extern "C" {
-    #[cfg(feature = "compiler")]
-    #[link_name = "blink.text_core::source_span"]
-    fn resolve_span(input: *const u8, start: usize, end: usize) -> SourceSpan;
     #[link_name = "blink.text_core::source_line"]
     fn resolve_line(input: *const u8, count: usize, offset: usize) -> SourceLine;
-}
-
-#[cfg(feature = "compiler")]
-pub(crate) fn source_span(text: &str, span: Span) -> SourceSpan {
-    let prefix = &text[..span.end];
-    let start = prefix[..span.start].len();
-    unsafe { resolve_span(prefix.as_ptr(), start, prefix.len()) }
 }
 
 fn source_line(text: &str, offset: usize) -> SourceLine {

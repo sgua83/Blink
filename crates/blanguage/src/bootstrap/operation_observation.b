@@ -40,27 +40,7 @@ u32 anchor_variant(u32 shape) on cpu {
 }
 
 u32 ir_slot(OperationNode kind,u32 variant,u32 column) on cpu {
-    if(kind==OperationNode::Eliminated){
-        return variant==0 ? column : column+1;
-    }
-    if(kind==OperationNode::Anchor){
-        if(variant==5||variant==6||variant==8||variant==9){return column+1;}
-        if(variant==14||variant==16){return column>=5 ? column+1 : column;}
-        if(variant==15){return column>=7 ? column+1 : column;}
-        if(variant==17){return column>=4 ? column+1 : column;}
-        if(variant==18){
-            if(column>=10){return column+3;}
-            if(column>=3){return column+2;}
-            return column;
-        }
-        if(variant==19){
-            if(column>=11){return column+3;}
-            if(column>=3){return column+2;}
-            return column;
-        }
-        if(variant==28&&column==2){return 1;}
-    }
-    return column;
+    return kind==OperationNode::Anchor&&variant==28&&column==2 ? 1 : column;
 }
 
 void write_scalar_field(IrValue value,OperationNode kind,OperationHost host,ArtifactSink sink) on cpu
@@ -407,7 +387,7 @@ extern "C" OperationLayout operation_layout(OperationNode kind,u32 variant) on c
 
 void write_operation_record(address node,OperationNode kind,OperationHost host,ArtifactSink sink) on cpu
     requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw) requires nonzero(host.span) requires nonzero(sink.append) {
-    let projected=host.ir.project(IrValue(node,0u64,0u64,ValueKind::Record,ir_record_kind(kind)));
+    let projected=project_native_record(IrValue(node,0u64,0u64,ValueKind::Record,ir_record_kind(kind)),host.ir.project);
     u32 variant=0;
     if(kind==OperationNode::Anchor){
         variant=anchor_variant(projected.shape);

@@ -138,7 +138,6 @@ enum Label {
     CollectiveOperator = 8,
     SortOrder = 9,
     Target = 10,
-    OriginProtocol = 11,
     SourceSyntax = 12,
     SourceRepresentation = 13,
     DomainTransition = 14,
@@ -164,8 +163,6 @@ enum ValueKind {
     Record = 7,
     List = 8,
     Raw = 9,
-    Position = 10,
-    IntervalOrder = 11,
     InstructionList = 13,
     RegisterList = 14,
     RecordList = 15,
@@ -192,18 +189,7 @@ enum Shape {
     ReferenceArgument = 27,
     ValueCode = 113,
     Function = 114,
-    ReductionSpec = 116,
     CustomReduction = 117,
-    Map = 118,
-    Reduce = 119,
-    CustomReduce = 120,
-    CustomScan = 121,
-    CustomSegmentedReduce = 122,
-    SegmentedReduce = 123,
-    ScanExclusive = 124,
-    Compact = 125,
-    StableSort = 126,
-    Tile = 128,
     Stage = 131,
     ReductionKernel = 132,
     TextureBinding = 133,
@@ -220,9 +206,6 @@ enum Shape {
     OperationOrigin = 147,
     StageForBound = 148,
     StageForIteration = 149,
-    ExpressionReuse = 150,
-    LocalReadForward = 151,
-    IndexedStoreReadForward = 152,
     InputReadForward = 153,
     ReductionInputReadForward = 154,
     EliminatedValue = 155,
@@ -315,9 +298,6 @@ impl ReportRecord for FunctionBody {
 }
 impl ReportRecord for Reduction {
     const KIND: Record = Record::Reduction;
-}
-impl ReportRecord for ReductionSpec {
-    const KIND: Record = Record::ReductionSpec;
 }
 impl ReportRecord for CustomReduction {
     const KIND: Record = Record::CustomReduction;
@@ -499,14 +479,6 @@ impl Value {
     }
 
     #[cfg(feature = "compiler")]
-    fn position(point: &crate::ast::SourcePoint) -> Self {
-        Self {
-            detail: point.column as u64,
-            ..Self::word(ValueKind::Position, point.line as u64)
-        }
-    }
-
-    #[cfg(feature = "compiler")]
     fn origin_intervals(values: &[(Bits, Bits)]) -> Self {
         Self::slice_value(values, ValueKind::RecordList, Record::OriginInterval as u32)
     }
@@ -612,7 +584,7 @@ macro_rules! compiler_value {
 
 #[repr(C)]
 pub(crate) struct Row {
-    values: [Value; 21],
+    values: [Value; 18],
     shape: Shape,
     used: u32,
 }
@@ -621,7 +593,7 @@ impl Row {
     fn new(shape: Shape, values: impl AsRef<[Value]>) -> Self {
         let values = values.as_ref();
         let mut row = Self {
-            values: [Value::MISSING; 21],
+            values: [Value::MISSING; 18],
             shape,
             used: values.len() as u32,
         };
@@ -702,20 +674,6 @@ impl OriginalReport for crate::ast::Source {
 }
 
 #[cfg(feature = "compiler")]
-#[repr(u32)]
-enum OriginProtocol {
-    Utf8Byte = 0,
-    HalfOpen = 1,
-    UnicodeScalar = 2,
-    OutermostFirst = 3,
-    Direct = 4,
-    Indexed = 5,
-    Inclusive = 6,
-    ScalarNumeric = 7,
-    FloatBitOrder = 8,
-}
-
-#[cfg(feature = "compiler")]
 #[repr(C)]
 struct OriginCapture<'a> {
     parameter: usize,
@@ -772,18 +730,6 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
             describe_stage_for_iteration(unsafe { value.get::<StageForIteration>() })
         }
         #[cfg(feature = "compiler")]
-        Record::ExpressionReuse => {
-            describe_expression_reuse(unsafe { value.get::<ExpressionReuse>() })
-        }
-        #[cfg(feature = "compiler")]
-        Record::LocalReadForward => {
-            describe_local_read_forward(unsafe { value.get::<LocalReadForward>() })
-        }
-        #[cfg(feature = "compiler")]
-        Record::IndexedStoreReadForward => {
-            describe_indexed_store_read_forward(unsafe { value.get::<IndexedStoreReadForward>() })
-        }
-        #[cfg(feature = "compiler")]
         Record::InputReadForward => {
             describe_input_read_forward(unsafe { value.get::<InputReadForward>() })
         }
@@ -827,12 +773,9 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
         Record::Argument => describe_argument(unsafe { value.get::<CallArgument>() }),
         Record::ValueCode => describe_value_code(unsafe { value.get::<ValueCode>() }),
         Record::Function => describe_function(unsafe { value.get::<FunctionBody>() }),
-        Record::ReductionSpec => describe_reduction_spec(unsafe { value.get::<ReductionSpec>() }),
         Record::CustomReduction => {
             describe_custom_reduction(unsafe { value.get::<CustomReduction>() })
         }
-        Record::Operation => describe_operation(unsafe { value.get::<Operation>() }),
-        Record::Tile => describe_tile(unsafe { value.get::<Tile>() }),
         Record::Stage => describe_stage(unsafe { value.get::<Stage>() }),
         #[cfg(feature = "compiler")]
         Record::ReductionKernel => {
@@ -855,9 +798,12 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
         #[cfg(feature = "compiler")]
         Record::Module => describe_module(unsafe { value.get::<crate::module::Module>() }),
         Record::Prefix | Record::Selection | Record::Reference | Record::Local
-        | Record::Reduction | Record::SortKey | Record::TileBinding => unreachable!(),
+        | Record::Reduction | Record::ReductionSpec | Record::Operation | Record::SortKey
+        | Record::Tile | Record::TileBinding => unreachable!(),
         #[cfg(feature = "compiler")]
-        Record::SameLength | Record::ResourceProgram | Record::OriginCapture => unreachable!(),
+        Record::SameLength | Record::ResourceProgram | Record::OriginCapture
+        | Record::ExpressionReuse | Record::LocalReadForward
+        | Record::IndexedStoreReadForward => unreachable!(),
     }
 }
 
@@ -1158,18 +1104,6 @@ fn describe_function(value: &FunctionBody) -> Row {
     )
 }
 
-fn describe_reduction_spec(value: &ReductionSpec) -> Row {
-    let v = value;
-    Row::new(
-        Shape::ReductionSpec,
-        [
-            Value::node(&v.fields),
-            Value::raw(&v.ty),
-            label!(Label::CollectiveOperator, v.operator),
-        ],
-    )
-}
-
 fn describe_custom_reduction(value: &CustomReduction) -> Row {
     let v = value;
     Row::new(
@@ -1184,73 +1118,6 @@ fn describe_custom_reduction(value: &CustomReduction) -> Row {
             Value::node(&v.identity),
             Value::node(&v.combine),
         ],
-    )
-}
-
-fn describe_operation(value: &Operation) -> Row {
-    match value {
-        Operation::Map => Row::new(Shape::Map, []),
-        Operation::Reduce(v) => Row::new(Shape::Reduce, [Value::node(v)]),
-        Operation::CustomReduce(v) => Row::new(Shape::CustomReduce, [Value::node(v)]),
-        Operation::CustomScan(v) => Row::new(
-            Shape::CustomScan,
-            [
-                Value::node(&v.values),
-                v.head_word
-                    .as_ref()
-                    .map_or(Value::NULL, |number| number!(*number)),
-            ],
-        ),
-        Operation::CustomSegmentedReduce(v) => Row::new(
-            Shape::CustomSegmentedReduce,
-            [
-                Value::node(&v.values),
-                number!(v.head_word),
-                Value::node(&v.count),
-            ],
-        ),
-        Operation::SegmentedReduce(v) => Row::new(
-            Shape::SegmentedReduce,
-            [
-                Value::node(&v.values),
-                number!(v.head_word),
-                Value::node(&v.count),
-            ],
-        ),
-        Operation::ScanExclusive(v) => Row::new(
-            Shape::ScanExclusive,
-            [
-                Value::node(&v.values),
-                Value::raw(&v.ty),
-                label!(Label::CollectiveOperator, v.operator),
-                v.head_word
-                    .as_ref()
-                    .map_or(Value::NULL, |number| number!(*number)),
-            ],
-        ),
-        Operation::Compact(v) => Row::new(
-            Shape::Compact,
-            [
-                number!(v.source),
-                number!(v.flags),
-                number!(v.flag_word),
-                number!(v.target),
-                number!(v.count),
-                number!(v.count_word),
-            ],
-        ),
-        Operation::StableSort(v) => Row::new(
-            Shape::StableSort,
-            [number!(v.source), number!(v.target), Value::records(&v.keys)],
-        ),
-    }
-}
-
-fn describe_tile(value: &Tile) -> Row {
-    let v = value;
-    Row::new(
-        Shape::Tile,
-        [Value::node(&v.source), Value::raw(&v.ty), number!(v.width)],
     )
 }
 
@@ -1392,26 +1259,18 @@ fn describe_module(value: &crate::module::Module) -> Row {
 
 #[cfg(feature = "compiler")]
 fn describe_source_origin(value: &SourceOrigin) -> Row {
-    let v = value;
-    let source = v.source();
-    let span = v.span();
-    let coordinates = crate::ast::source_span(&source.text, span);
+    let source = value.source();
+    let span = value.span();
     Row::new(
         Shape::SourceOrigin,
         [
-            Value::text(v.module()),
-            Value::text(v.definition()),
+            Value::text(value.module()),
+            Value::text(value.definition()),
             source.path.to_str().map_or(Value::NULL, Value::text),
             Value::raw(source),
-            number!(source.text.len()),
-            label!(Label::OriginProtocol, OriginProtocol::Utf8Byte),
-            label!(Label::OriginProtocol, OriginProtocol::HalfOpen),
+            Value::text(&source.text),
             number!(span.start),
             number!(span.end),
-            label!(Label::OriginProtocol, OriginProtocol::UnicodeScalar),
-            number!(1),
-            Value::position(&coordinates.first),
-            Value::position(&coordinates.last),
             path_utf16(&source.path),
             path_bytes(&source.path),
         ],
@@ -1420,27 +1279,19 @@ fn describe_source_origin(value: &SourceOrigin) -> Row {
 
 #[cfg(feature = "compiler")]
 fn describe_source_declaration(value: &SourceDeclaration) -> Row {
-    let v = value;
-    let source = v.source();
-    let span = v.span();
-    let coordinates = crate::ast::source_span(&source.text, span);
+    let source = value.source();
+    let span = value.span();
     Row::new(
         Shape::SourceDeclaration,
         [
-            Value::text(v.module()),
-            Value::text(v.declaration()),
-            label!(Label::SourceRepresentation, v.representation()),
+            Value::text(value.module()),
+            Value::text(value.declaration()),
+            label!(Label::SourceRepresentation, value.representation()),
             source.path.to_str().map_or(Value::NULL, Value::text),
             Value::raw(source),
-            number!(source.text.len()),
-            label!(Label::OriginProtocol, OriginProtocol::Utf8Byte),
-            label!(Label::OriginProtocol, OriginProtocol::HalfOpen),
+            Value::text(&source.text),
             number!(span.start),
             number!(span.end),
-            label!(Label::OriginProtocol, OriginProtocol::UnicodeScalar),
-            number!(1),
-            Value::position(&coordinates.first),
-            Value::position(&coordinates.last),
             path_utf16(&source.path),
             path_bytes(&source.path),
         ],
@@ -1449,101 +1300,61 @@ fn describe_source_declaration(value: &SourceDeclaration) -> Row {
 
 #[cfg(feature = "compiler")]
 fn describe_inline_site(value: &InlineSite) -> Row {
-    let v = value;
-    let span = v.span();
-    let coordinates = v
-        .origin()
-        .map(|origin| crate::ast::source_span(&origin.source().text, span));
+    let span = value.span();
     Row::new(
         Shape::InlineSite,
         [
-            v.origin().map_or(Value::NULL, Value::node),
-            v.instance().map_or(Value::NULL, Value::text),
-            label!(Label::OriginProtocol, OriginProtocol::Utf8Byte),
-            label!(Label::OriginProtocol, OriginProtocol::HalfOpen),
+            value.origin().map_or(Value::NULL, Value::node),
+            value.instance().map_or(Value::NULL, Value::text),
             number!(span.start),
             number!(span.end),
-            label!(Label::OriginProtocol, OriginProtocol::UnicodeScalar),
-            number!(1),
-            coordinates
-                .as_ref()
-                .map_or(Value::NULL, |p| Value::position(&p.first)),
-            coordinates
-                .as_ref()
-                .map_or(Value::NULL, |p| Value::position(&p.last)),
         ],
     )
 }
 
 #[cfg(feature = "compiler")]
 fn describe_domain_site(value: &DomainSite) -> Row {
-    let v = value;
-    let span = v.span();
-    let coordinates = v
-        .origin()
-        .map(|origin| crate::ast::source_span(&origin.source().text, span));
+    let span = value.span();
     Row::new(
         Shape::DomainSite,
         [
-            label!(Label::DomainTransition, v.transition()),
-            v.origin().map_or(Value::NULL, Value::node),
-            v.instance().map_or(Value::NULL, Value::text),
-            Value::text(v.target()),
-            label!(Label::OriginProtocol, OriginProtocol::Utf8Byte),
-            label!(Label::OriginProtocol, OriginProtocol::HalfOpen),
+            label!(Label::DomainTransition, value.transition()),
+            value.origin().map_or(Value::NULL, Value::node),
+            value.instance().map_or(Value::NULL, Value::text),
+            Value::text(value.target()),
             number!(span.start),
             number!(span.end),
-            label!(Label::OriginProtocol, OriginProtocol::UnicodeScalar),
-            number!(1),
-            coordinates
-                .as_ref()
-                .map_or(Value::NULL, |p| Value::position(&p.first)),
-            coordinates
-                .as_ref()
-                .map_or(Value::NULL, |p| Value::position(&p.last)),
         ],
     )
 }
 
 #[cfg(feature = "compiler")]
 fn describe_source_site(value: &SourceSite) -> Row {
-    let v = value;
-    let span = v.span();
-    let coordinates = crate::ast::source_span(&v.origin().source().text, span);
+    let span = value.span();
     Row::new(
         Shape::SourceSite,
         [
-            label!(Label::SourceSyntax, v.syntax()),
-            Value::node(v.origin()),
-            v.instance().map_or(Value::NULL, Value::text),
-            label!(Label::OriginProtocol, OriginProtocol::OutermostFirst),
-            Value::records(v.inlined_at()),
-            label!(Label::OriginProtocol, OriginProtocol::OutermostFirst),
-            Value::records(v.domain_path()),
-            label!(Label::OriginProtocol, OriginProtocol::Utf8Byte),
-            label!(Label::OriginProtocol, OriginProtocol::HalfOpen),
+            label!(Label::SourceSyntax, value.syntax()),
+            Value::node(value.origin()),
+            value.instance().map_or(Value::NULL, Value::text),
+            Value::records(value.inlined_at()),
+            Value::records(value.domain_path()),
             number!(span.start),
             number!(span.end),
-            label!(Label::OriginProtocol, OriginProtocol::UnicodeScalar),
-            number!(1),
-            Value::position(&coordinates.first),
-            Value::position(&coordinates.last),
         ],
     )
 }
 
 #[cfg(feature = "compiler")]
 fn describe_value_code_entry(value: &ValueCodeEntry) -> Row {
-    let v = value;
     Row::new(
         Shape::ValueCodeEntry,
         [
-            v.definition().map_or(Value::NULL, Value::node),
-            Value::text(v.instance()),
-            v.reference().map_or(Value::NULL, Value::node),
-            number!(0),
-            number!(v.capture_parameter_start()),
-            Value::iterator(List::OriginCaptures, v),
+            value.definition().map_or(Value::NULL, Value::node),
+            Value::text(value.instance()),
+            value.reference().map_or(Value::NULL, Value::node),
+            number!(value.capture_parameter_start()),
+            Value::iterator(List::OriginCaptures, value),
         ],
     )
 }
@@ -1589,48 +1400,6 @@ fn describe_stage_for_iteration(value: &StageForIteration) -> Row {
 }
 
 #[cfg(feature = "compiler")]
-fn describe_expression_reuse(value: &ExpressionReuse) -> Row {
-    let v = value;
-    Row::new(
-        Shape::ExpressionReuse,
-        [
-            label!(Label::ReuseResult, v.result()),
-            Value::labels(Label::ReuseResult, v.input_results()),
-            Value::node(v.origin()),
-        ],
-    )
-}
-
-#[cfg(feature = "compiler")]
-fn describe_local_read_forward(value: &LocalReadForward) -> Row {
-    let v = value;
-    Row::new(
-        Shape::LocalReadForward,
-        [
-            number!(v.result_index()),
-            number!(v.result_count()),
-            label!(Label::ReuseResult, v.result()),
-            Value::node(v.origin()),
-        ],
-    )
-}
-
-#[cfg(feature = "compiler")]
-fn describe_indexed_store_read_forward(value: &IndexedStoreReadForward) -> Row {
-    let v = value;
-    Row::new(
-        Shape::IndexedStoreReadForward,
-        [
-            number!(v.result_index()),
-            number!(v.result_count()),
-            label!(Label::ReuseResult, v.result()),
-            Value::node(v.store()),
-            Value::node(v.read()),
-        ],
-    )
-}
-
-#[cfg(feature = "compiler")]
 fn describe_input_read_forward(value: &InputReadForward) -> Row {
     let v = value;
     Row::new(
@@ -1671,11 +1440,7 @@ fn describe_eliminated_operation(value: &EliminatedOperation) -> Row {
         ),
         EliminatedOperation::DirectPrivateWrite { scalar, origin } => Row::new(
             Shape::EliminatedDirectWrite,
-            [
-                label!(Label::OriginProtocol, OriginProtocol::Direct),
-                label!(Label::Scalar, *scalar),
-                Value::node(origin),
-            ],
+            [label!(Label::Scalar, *scalar), Value::node(origin)],
         ),
         EliminatedOperation::IndexedPrivateWrite {
             component_count,
@@ -1686,7 +1451,6 @@ fn describe_eliminated_operation(value: &EliminatedOperation) -> Row {
         } => Row::new(
             Shape::EliminatedIndexedWrite,
             [
-                label!(Label::OriginProtocol, OriginProtocol::Indexed),
                 number!(*component_count),
                 label!(Label::Scalar, *index_type),
                 number!(*byte_offset),
@@ -1741,11 +1505,11 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
         ),
         GenerationAnchor::LocalReadForward { retained, reads } => Row::new(
             Shape::AnchorLocalReadForward,
-            [number!(0), Value::node(retained), Value::records(reads)],
+            [Value::node(retained), Value::records(reads)],
         ),
         GenerationAnchor::IndexedStoreReadForward { retained, reads } => Row::new(
             Shape::AnchorIndexedStoreReadForward,
-            [number!(0), Value::node(retained), Value::records(reads)],
+            [Value::node(retained), Value::records(reads)],
         ),
         GenerationAnchor::IndexedReadReuse { retained, reused } => Row::new(
             Shape::AnchorIndexedReadReuse,
@@ -1754,7 +1518,6 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
         GenerationAnchor::LocalInputForward { retained, inputs } => Row::new(
             Shape::AnchorLocalInputForward,
             [
-                number!(0),
                 retained.as_deref().map_or(Value::NULL, Value::node),
                 Value::records(inputs),
             ],
@@ -1762,7 +1525,6 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
         GenerationAnchor::ReductionInputForward { retained, inputs } => Row::new(
             Shape::AnchorReductionInputForward,
             [
-                number!(0),
                 retained.as_deref().map_or(Value::NULL, Value::node),
                 Value::records(inputs),
             ],
@@ -1829,7 +1591,6 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
                 label!(Label::Scalar, *scalar),
                 Value::hex(*input_bits),
                 Value::hex(*result_bits),
-                number!(0),
                 number!(*component_index),
                 number!(*component_count),
             ],
@@ -1859,7 +1620,6 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
                 Value::hex(*left_bits),
                 Value::hex(*right_bits),
                 Value::hex(*result_bits),
-                number!(0),
                 number!(*left_component_index),
                 number!(*left_component_count),
                 number!(*right_component_index),
@@ -1885,7 +1645,6 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
                 label!(Label::Scalar, *target_scalar),
                 Value::hex(*input_bits),
                 Value::hex(*result_bits),
-                number!(0),
                 number!(*component_index),
                 number!(*component_count),
             ],
@@ -1904,7 +1663,6 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
                 label!(Label::Scalar, *source_scalar),
                 label!(Label::Scalar, *target_scalar),
                 Value::hex(*bits),
-                number!(0),
                 number!(*component_index),
                 number!(*component_count),
             ],
@@ -1932,8 +1690,6 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
                 expression.as_deref().map_or(Value::NULL, Value::node),
                 Value::text(operation),
                 label!(Label::Scalar, *scalar),
-                label!(Label::OriginProtocol, OriginProtocol::ScalarNumeric),
-                label!(Label::OriginProtocol, OriginProtocol::Inclusive),
                 Value::origin_intervals(left_ranges),
                 Value::origin_intervals(right_ranges),
                 Value::boolean(*left_constant_present),
@@ -1941,7 +1697,6 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
                 Value::boolean(*same_value),
                 Value::hex(*result_bits),
                 label!(Label::IntegerKnownValueBasis, *basis),
-                number!(0),
                 number!(*left_component_index),
                 number!(*left_component_count),
                 number!(*right_component_index),
@@ -1975,8 +1730,6 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
                 expression.as_deref().map_or(Value::NULL, Value::node),
                 Value::text(operation),
                 label!(Label::Scalar, *scalar),
-                Value::word(ValueKind::IntervalOrder, *scalar as u64),
-                label!(Label::OriginProtocol, OriginProtocol::Inclusive),
                 left_ranges
                     .as_deref()
                     .map_or(Value::NULL, Value::origin_intervals),
@@ -1989,7 +1742,6 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
                 Value::hex(*result_bits),
                 Value::boolean(*false_possible),
                 Value::boolean(*true_possible),
-                number!(0),
                 number!(*left_component_index),
                 number!(*left_component_count),
                 number!(*right_component_index),
@@ -2094,24 +1846,15 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
             declaration,
             span,
             retained,
-        } => {
-            let coordinates = crate::ast::source_span(&declaration.source().text, *span);
-            Row::new(
-                Shape::AnchorContractCondition,
-                [
-                    Value::node(declaration.as_ref()),
-                    Value::node(retained),
-                    label!(Label::OriginProtocol, OriginProtocol::Utf8Byte),
-                    label!(Label::OriginProtocol, OriginProtocol::HalfOpen),
-                    number!(span.start),
-                    number!(span.end),
-                    label!(Label::OriginProtocol, OriginProtocol::UnicodeScalar),
-                    number!(1),
-                    Value::position(&coordinates.first),
-                    Value::position(&coordinates.last),
-                ],
-            )
-        }
+        } => Row::new(
+            Shape::AnchorContractCondition,
+            [
+                Value::node(declaration.as_ref()),
+                Value::node(retained),
+                number!(span.start),
+                number!(span.end),
+            ],
+        ),
     }
 }
 
