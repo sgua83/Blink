@@ -1652,49 +1652,6 @@ mod x64 {
     const BUFFER_BYTES: u32 = std::mem::size_of::<BufferAddress>() as u32;
     const BUFFER_STRIDE: u32 = std::mem::offset_of!(BufferAddress, stride) as u32;
 
-    unsafe extern "C" {
-        #[link_name = "bootstrap.native_entries::emit_map_entry"]
-        fn emit_map_entry(input: MapRangeInput, host: MapRangeHost, source: MapEntrySource) -> RangeBodyProduct;
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct ColorLayout { end: u64, gpr: u32, xmm: u32 }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct ColorPositions { rows: Span, registers: usize }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SavedLayout { gpr_base: u64, xmm_base: u64, gpr: u32, xmm: u32 }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct FrameSaveLayout { saved: SavedLayout, count: usize, end: u64 }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct ScalarValueHost {
-        ir: dataflow::Host,
-        positions: ColorPositions,
-        registers: *const Scalar,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct TileSlots { tiles: Span, placed: Span }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct IndexedAddressHost {
-        values: ScalarValueHost,
-        tiles: TileSlots,
-        buffer_bytes: u32,
-        stride_field: u32,
-        workgroup: u32,
-    }
-
     #[repr(C)]
     struct LocalDeclaration { end: usize, scalars: Span, offsets: Span, size: u32, alignment: u32 }
 
@@ -1727,25 +1684,31 @@ mod x64 {
         scalar: unsafe extern "C" fn(*const std::ffi::c_void, PrivateSlot) -> Scalar,
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct EntryFrame {
-        graph: *mut std::ffi::c_void,
-        scalar: ColorLayout,
-        storage: FrameSaveLayout,
-        data_end: u64,
-        private_slots: Span,
-        addresses: IndexedAddressHost,
-        uses_r15: u32,
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.native_entries::prepare_scalar_frame"]
-        fn prepare_scalar_frame(source: EntryFrameSource, inputs: Span, outputs: Span) -> EntryFrame;
+        fn prepare_scalar_frame(source: EntryFrameSource, inputs: Span, outputs: Span) -> *mut c_void;
         #[link_name = "bootstrap.native_entries::prepare_map_frame"]
-        fn prepare_map_frame(source: EntryFrameSource, tile_scope: u32, phases: TileEntryPhases) -> EntryFrame;
+        fn prepare_map_frame(source: EntryFrameSource, tile_scope: u32, phases: TileEntryPhases) -> *mut c_void;
         #[link_name = "bootstrap.native_entries::release_entry_frame"]
-        fn release_entry_frame(frame: EntryFrame);
+        fn release_entry_frame(frame: *mut c_void);
+        #[link_name = "bootstrap.native_entries::emit_map_entry"]
+        fn emit_map_entry(frame: *mut c_void, input: MapEntryInput, host: EntryEmitter) -> RangeBodyProduct;
+        #[link_name = "bootstrap.native_entries::emit_function_entry"]
+        fn emit_function_entry(
+            frame: *mut c_void, context: *mut c_void, input: FunctionEntryInput,
+            publish: unsafe extern "C" fn(*mut c_void, *const AbiRecord, u32), host: EntryEmitter,
+        ) -> RangeBodyProduct;
+        #[link_name = "bootstrap.native_entries::begin_collective"]
+        fn begin_collective(pass: Pass, value_bytes: u32, has_head: u32, counted: u32, buffers: usize) -> CollectivePlan;
+        #[link_name = "bootstrap.native_entries::release_collective"]
+        fn release_collective(state: *mut c_void);
+        #[link_name = "bootstrap.native_entries::prepare_collective_body"]
+        fn prepare_collective_body(state: *mut c_void, input: RangeInput, context: *mut c_void,
+            writer: RangeHost, placement: RangePlacement);
+        #[link_name = "bootstrap.native_entries::emit_custom_entry"]
+        fn emit_custom_entry(
+            frame: *mut c_void, state: *mut c_void, code: Span, summary: Span, host: EntryEmitter,
+        ) -> RangeBodyProduct;
     }
 
     struct TileFacts<'a, 'code> {
@@ -1765,7 +1728,7 @@ mod x64 {
     }
 
     struct NativeFrame<'a> {
-        result: EntryFrame,
+        frame: *mut c_void,
         _tile_shared: dataflow::TileLayout,
         borrowed: std::marker::PhantomData<(&'a [Scalar], &'a [Tile])>,
     }
@@ -1774,7 +1737,7 @@ mod x64 {
         fn prepare(
             code: Span, registers: Span, ir: dataflow::Host, locals: &std::collections::BTreeMap<usize, Ty>,
             live: &mut PrivateSlots, tiles: &'a [Tile], workgroup: u32, mut shared: dataflow::TileLayout,
-            produce: impl FnOnce(EntryFrameSource) -> EntryFrame,
+            produce: impl FnOnce(EntryFrameSource) -> *mut c_void,
         ) -> Self {
             let declarations: Vec<LocalDeclaration> = locals.iter().map(|(&end, ty)| LocalDeclaration {
                 end,
@@ -1795,8 +1758,8 @@ mod x64 {
                 tiles: Span::slice(tiles), shared: Span::mutable(&mut shared), workgroup,
                 buffer_bytes: BUFFER_BYTES, stride_field: BUFFER_STRIDE,
             };
-            let result = produce(source);
-            Self { result, _tile_shared: shared, borrowed: std::marker::PhantomData }
+            let frame = produce(source);
+            Self { frame, _tile_shared: shared, borrowed: std::marker::PhantomData }
         }
 
         fn scalar(
@@ -1806,15 +1769,11 @@ mod x64 {
             Self::prepare(code, registers, ir, locals, &mut live, &[], Stage::DEFAULT_WORKGROUP_WIDTH, Default::default(),
                 |source| unsafe { prepare_scalar_frame(source, inputs, outputs) })
         }
-
-        fn take_graph(&mut self) -> *mut std::ffi::c_void {
-            std::mem::replace(&mut self.result.graph, std::ptr::null_mut())
-        }
     }
 
     impl Drop for NativeFrame<'_> {
         fn drop(&mut self) {
-            unsafe { release_entry_frame(self.result) };
+            unsafe { release_entry_frame(self.frame) };
         }
     }
 
@@ -1838,6 +1797,24 @@ mod x64 {
             }
         }
 
+        fn host(
+            &mut self,
+            ir: dataflow::Host,
+            publish: unsafe extern "C" fn(Slot, *const Inst, NativeOperationRange),
+            component_offsets: (u32, u32),
+        ) -> EntryEmitter {
+            EntryEmitter {
+                emitter: std::ptr::from_mut(self).cast(),
+                code: self.native.handle(),
+                ir, publish, observe: observe_parallel,
+                reads: self.tile_reads,
+                abi_scalar_offset: component_offsets.0,
+                abi_field_offset: component_offsets.1,
+                textures: Span::slice(self.textures),
+                buffer_count: self.buffer_count,
+            }
+        }
+
         fn finish(mut self) -> NativeCode {
             self.native.set_emitted(self.operation_ranges, self.function_abi);
             self.native
@@ -1851,7 +1828,7 @@ mod x64 {
     /// 所有范围共用RangeEntry：buffers、uniforms、end、begin、output，返回执行状态。
     /// 算法输出（包括计数）只写第五参数，map及无摘要续阶段不读取该指针。
     #[repr(C)]
-    struct MapRangeInput {
+    struct MapEntryInput {
         code: Span,
         inputs: Span,
         phase_count: usize,
@@ -1859,14 +1836,8 @@ mod x64 {
         word: u32,
         selected: u32,
         tile_scope: u32,
-        storage: FrameSaveLayout,
-        data_end: u64,
-    }
-
-    #[repr(C)]
-    struct MapEntrySource {
-        graph: Slot,
-        scalar: ColorLayout,
+        plan: *const c_void,
+        phase: unsafe extern "C" fn(*const c_void, usize) -> TilePhase,
         strides: Span,
         written: Span,
     }
@@ -1885,14 +1856,6 @@ mod x64 {
             self.status.result()?;
             Ok(emitter.finish())
         }
-    }
-
-    #[repr(C)]
-    struct MapRangeHost {
-        emitter: Slot,
-        plan: *const std::ffi::c_void,
-        scalar: ScalarHost,
-        phase: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> TilePhase,
     }
 
     unsafe extern "C" fn map_range_phase(plan: *const c_void, index: usize) -> TilePhase {
@@ -1929,32 +1892,26 @@ mod x64 {
         let (binding, word, selected) = stage.selection.map_or((0, 0, 0), |selection| {
             (selection.binding, selection.word, 1)
         });
-        let input = MapRangeInput {
+        let input = MapEntryInput {
             code: Span::slice(&code),
             inputs: Span::slice(inputs),
             phase_count: phases.len(),
             binding, word, selected, tile_scope: u32::from(tile_scope),
-            storage: e.frame.result.storage, data_end: e.frame.result.data_end,
+            plan: std::ptr::from_ref(&phases).cast(),
+            phase: map_range_phase,
+            strides: Span::field(&program.buffers, |buffer| &buffer.stride),
+            written: Span::slice(&stage.writes),
         };
-        let graph = e.frame.take_graph();
-        let emitter = std::ptr::from_mut(&mut e).cast();
-        let emitted = unsafe {
-            emit_map_entry(input, MapRangeHost {
-                emitter,
-                plan: std::ptr::from_ref(&phases).cast(),
-                scalar: ScalarHost::new(emitter),
-                phase: map_range_phase,
-            }, MapEntrySource {
-                graph,
-                scalar: e.frame.result.scalar,
-                strides: Span::field(&program.buffers, |buffer| &buffer.stride),
-                written: Span::slice(&stage.writes),
-            })
-        };
+        let host = e.host(dataflow::HOST, publish_scalar, TUPLE_OFFSETS);
+        let emitted = unsafe { emit_map_entry(e.frame.frame, input, host) };
         emitted.finish(e, "原生 tile 栈帧超过 x64 范围函数 ABI")
     }
 
     type Slot = *mut c_void;
+    const TUPLE_OFFSETS: (u32, u32) = (
+        std::mem::offset_of!((Scalar, u32), 0) as u32,
+        std::mem::offset_of!((Scalar, u32), 1) as u32,
+    );
 
     unsafe fn emitter<'a, 'b>(slot: Slot) -> &'a mut Emitter<'b> {
         unsafe { &mut *slot.cast() }
@@ -1978,15 +1935,6 @@ mod x64 {
     #[repr(C)]
     struct NativeOperationRange { start: usize, end: usize, nested: u32 }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct TileBodyHost {
-        reads: Span,
-        private_slots: Span,
-        stack_end: u32,
-        observe: unsafe extern "C" fn(Slot, *const AbiRecord),
-    }
-
     unsafe extern "C" fn observe_parallel(slot: Slot, record: *const AbiRecord) {
         let e = unsafe { emitter(slot) };
         let origin = Some(e.range_origin.clone());
@@ -1995,12 +1943,13 @@ mod x64 {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct ScalarHost {
+    struct EntryEmitter {
+        emitter: Slot,
         code: *mut c_void,
+        ir: dataflow::Host,
         publish: unsafe extern "C" fn(Slot, *const Inst, NativeOperationRange),
-        addresses: IndexedAddressHost,
-        literals: *mut c_void,
-        tile: TileBodyHost,
+        observe: unsafe extern "C" fn(Slot, *const AbiRecord),
+        reads: Span,
         abi_scalar_offset: u32,
         abi_field_offset: u32,
         textures: Span,
@@ -2021,25 +1970,6 @@ mod x64 {
         publish_operation(slot, range, OperationOrigin::default());
     }
 
-    impl ScalarHost {
-        unsafe fn new(slot: Slot) -> Self {
-            let emitter = slot.cast::<Emitter<'_>>();
-            let e = unsafe { &*emitter };
-            Self {
-                code: e.native.handle(),
-                publish: publish_scalar,
-                addresses: e.frame.result.addresses,
-                literals: std::ptr::null_mut(),
-                tile: TileBodyHost { reads: e.tile_reads, private_slots: e.frame.result.private_slots,
-                    stack_end: e.frame.result.storage.end as u32, observe: observe_parallel },
-                abi_scalar_offset: std::mem::offset_of!((Scalar, u32), 0) as u32,
-                abi_field_offset: std::mem::offset_of!((Scalar, u32), 1) as u32,
-                textures: Span::slice(e.textures),
-                buffer_count: e.buffer_count,
-            }
-        }
-    }
-
     pub(crate) fn emit_application(body: &ValueCode) -> Result<NativeCode, &'static str> {
         emit_value(body, &[], Some(&Ty::scalar(Scalar::U32)), false, None, None)
     }
@@ -2055,26 +1985,13 @@ mod x64 {
     }
 
     #[repr(C)]
-    struct FunctionCodeInput {
-        storage: FrameSaveLayout,
+    struct FunctionEntryInput {
         code: dataflow::Span,
-        emitter: *mut c_void,
         result: Node,
-        flags: u32,
+        fallible: u32,
         parameters: dataflow::Span,
         inputs: dataflow::Span,
         outputs: dataflow::Span,
-    }
-
-    #[repr(C)]
-    struct FunctionCode { oversized: u32, status: ScalarBodyStatus }
-
-    unsafe extern "C" {
-        #[link_name = "bootstrap.x64_instruction::emit_function_code"]
-        fn emit_function_code(
-            context: *mut c_void, input: FunctionCodeInput,
-            publish: unsafe extern "C" fn(*mut c_void, *const AbiRecord, u32), scalar: ScalarHost,
-        ) -> FunctionCode;
     }
 
     struct FunctionEmission<'a, 'ir> {
@@ -2101,8 +2018,7 @@ mod x64 {
         let (code, registers) = reads::place(&body.code, &body.registers, &[]);
         let source = ValueSource { code: Span::slice(&code), registers: Span::slice(&registers),
             locals: &body.locals, inputs: Span::slice(&body.inputs), outputs: Span::slice(&body.outputs),
-            ir: dataflow::HOST, publish: publish_scalar,
-            component_offsets: (std::mem::offset_of!((Scalar, u32), 0) as u32, std::mem::offset_of!((Scalar, u32), 1) as u32) };
+            ir: dataflow::HOST, publish: publish_scalar, component_offsets: TUPLE_OFFSETS };
         let param_nodes: Vec<Node> = parameters.iter().map(|parameter| match &parameter.kind {
             CallParameterKind::Value(ty) => Node::ty(ty),
             CallParameterKind::Reference { .. } => Node::EMPTY,
@@ -2167,33 +2083,22 @@ mod x64 {
     ) -> Result<NativeCode, &'static str> {
         let frame = NativeFrame::scalar(source.code, source.registers, source.ir, source.locals,
             PrivateSlots::default(), source.inputs, source.outputs);
-        let flags = u32::from(fallible) | (frame.result.uses_r15 << 1);
         let abi = FunctionAbi { definition: definition.cloned(), instance: instance.map(str::to_owned), ranges: Vec::new() };
         let mut e = Emitter::entry(frame, Some(abi), &[], 0);
-
-        let emitter = std::ptr::from_mut(&mut e);
-        let input = FunctionCodeInput {
-            storage: e.frame.result.storage,
+        let input = FunctionEntryInput {
             code: source.code,
-            emitter: emitter.cast(),
             result: result.map_or(Node::EMPTY, Node::ty),
-            flags,
+            fallible: u32::from(fallible),
             parameters: Span::slice(param_nodes),
             inputs: source.inputs,
             outputs: source.outputs,
         };
-        let mut emission = FunctionEmission { emitter, parameters };
-        let mut scalar = unsafe { ScalarHost::new(emitter.cast()) };
-        scalar.publish = source.publish;
-        (scalar.abi_scalar_offset, scalar.abi_field_offset) = source.component_offsets;
+        let host = e.host(source.ir, source.publish, source.component_offsets);
+        let mut emission = FunctionEmission { emitter: std::ptr::from_mut(&mut e), parameters };
         let compiled = unsafe {
-            emit_function_code(std::ptr::from_mut(&mut emission).cast(), input, publish_function, scalar)
+            emit_function_entry(e.frame.frame, std::ptr::from_mut(&mut emission).cast(), input, publish_function, host)
         };
-        if compiled.oversized != 0 {
-            return Err("应用栈帧超出x64地址编码");
-        }
-        compiled.status.result()?;
-        Ok(e.finish())
+        compiled.finish(e, "应用栈帧超出x64地址编码")
     }
 
     #[repr(u32)]
@@ -2223,20 +2128,17 @@ mod x64 {
     pub fn emit_custom_segmented_finish(program: &Program, index: usize) -> Result<NativeCode, &'static str> {
         program::emit_custom_entry(program, index, Pass::SegmentFinish, "分段摘要与段尾代码需要自定义分段归约阶段")
     }
-    #[derive(Clone, Copy)]
     #[repr(C)]
-    struct RangePlan {
+    struct CollectivePlan {
+        state: *mut c_void,
         project: u32,
         identity: u32,
-        apply: u32,
-        finish: u32,
-        packed: u32,
-        prefix: u32,
-        publish: u32,
-        payload_bytes: u32,
-        summary_words: usize,
-        summary_extra: usize,
         buffer_count: usize,
+    }
+
+    struct OwnedCollective(CollectivePlan);
+    impl Drop for OwnedCollective {
+        fn drop(&mut self) { unsafe { release_collective(self.0.state); } }
     }
 
     #[repr(C)]
@@ -2272,13 +2174,6 @@ mod x64 {
         blocks: RangeBlocks,
     }
 
-    #[repr(C)]
-    struct RangeBody {
-        ends: [usize; 2],
-        carry: usize,
-        break_on_head: u32,
-    }
-
     #[allow(dead_code)]
     #[repr(u32)]
     enum RangeType { U32, Bool, Value }
@@ -2296,18 +2191,10 @@ mod x64 {
         size: unsafe extern "C" fn(*const Vec<Inst>) -> usize,
     }
 
-    unsafe extern "C" {
-        #[link_name = "bootstrap.cpu_range::cpu_range_plan"]
-        fn cpu_range_plan(pass: Pass, value_bytes: u32, has_head: u32, counted: u32, buffers: usize) -> RangePlan;
-        #[link_name = "bootstrap.native_entries::prepare_collective_body"]
-        fn prepare_collective_body(input: RangeInput, plan: RangePlan, context: *mut c_void,
-            writer: RangeHost, placement: RangePlacement) -> RangeBody;
-    }
-
     #[repr(C)]
     struct RangePlacement {
         live: *mut PrivateSlots,
-        place: unsafe extern "C" fn(*mut c_void, *mut RangeBody) -> Span,
+        place: unsafe extern "C" fn(*mut c_void, *mut [usize; 2]) -> Span,
     }
 
     struct RangeWriter<'a> {
@@ -2348,27 +2235,11 @@ mod x64 {
         unsafe { &*block }.len()
     }
 
-    unsafe extern "C" fn place_collective_reads(context: *mut c_void, phases: *mut RangeBody) -> Span {
+    unsafe extern "C" fn place_collective_reads(context: *mut c_void, ends: *mut [usize; 2]) -> Span {
         let writer = unsafe { &mut *context.cast::<RangeWriter<'_>>() };
         let code = unsafe { &mut *writer.code };
-        reads::place_phases(code, writer.registers, writer.writes, unsafe { &mut (*phases).ends });
+        reads::place_phases(code, writer.registers, writer.writes, unsafe { &mut *ends });
         Span::slice(code)
-    }
-
-    #[repr(C)]
-    struct CustomRangeInput {
-        code: Span,
-        summary: Span,
-        body: RangeBody,
-        plan: RangePlan,
-        storage: FrameSaveLayout,
-    }
-
-    unsafe extern "C" {
-        #[link_name = "bootstrap.x64_instruction::emit_custom_range"]
-        fn emit_custom_range(
-            emitter: *mut c_void, input: CustomRangeInput, scalar: ScalarHost,
-        ) -> RangeBodyProduct;
     }
 
     fn emit_custom(
@@ -2382,9 +2253,11 @@ mod x64 {
         let private = program.buffers.len();
         let counted = count.is_some();
         let has_head = u32::from(head_word.is_some());
-        let plan = unsafe { cpu_range_plan(pass, r.ty.size, has_head, u32::from(counted), private) };
+        let collective = OwnedCollective(unsafe {
+            begin_collective(pass, r.ty.size, has_head, u32::from(counted), private)
+        });
         let stage = &program.stages[index];
-        let kernel = crate::optimize::prepare_cpu_reduction(r, plan.project, plan.identity);
+        let kernel = crate::optimize::prepare_cpu_reduction(r, collective.0.project, collective.0.identity);
         let mut lowered = kernel.stage;
         let [_, mut project, mut combine] = kernel.parts;
 
@@ -2420,18 +2293,14 @@ mod x64 {
             emit: range_emit, move_block: crate::optimize::move_code, take: dataflow::take_block,
             size: range_size,
         };
-        let body = unsafe {
-            prepare_collective_body(input, plan, std::ptr::from_mut(&mut writer).cast(), host, placement)
-        };
+        unsafe {
+            prepare_collective_body(collective.0.state, input, std::ptr::from_mut(&mut writer).cast(), host, placement);
+        }
         let frame = NativeFrame::scalar(Span::slice(&lowered.code), Span::slice(&lowered.registers), dataflow::HOST, &lowered.locals, live, Span::EMPTY, Span::EMPTY);
-        let mut e = Emitter::entry(frame, None, &program.textures, plan.buffer_count);
-        let emitter = std::ptr::from_mut(&mut e);
-        let input = CustomRangeInput {
-            code: Span::slice(&lowered.code), summary: Span::slice(&r.ty.components),
-            body, plan, storage: e.frame.result.storage,
-        };
+        let mut e = Emitter::entry(frame, None, &program.textures, collective.0.buffer_count);
+        let host = e.host(dataflow::HOST, publish_scalar, TUPLE_OFFSETS);
         let emitted = unsafe {
-            emit_custom_range(emitter.cast(), input, ScalarHost::new(emitter.cast()))
+            emit_custom_entry(e.frame.frame, collective.0.state, Span::slice(&lowered.code), Span::slice(&r.ty.components), host)
         };
         emitted.finish(e, "原生集合栈帧超过 x64 范围函数 ABI")
     }
