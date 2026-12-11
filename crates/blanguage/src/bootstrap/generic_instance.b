@@ -10,21 +10,99 @@ NameBytes text(StorageView storage,Text value) on cpu {
 }
 u64 smaller(u64 left,u64 right) on cpu {return left<right ? left : right;}
 
-extern "C" Need walk_specialization(address root,address state,Host host,address context,RecordNames names) on cpu
+struct SpecializationHandle {
+    SpecializeCursor root;
+    WalkState state;
+};
+
+address active_match(address handle) on cpu {
+    let matches = unsafe_position<SpecializationHandle>(handle).state.matches;
+    return at(matches.data, (matches.count - 1u64) * size_of<MatchCursor>());
+}
+
+extern "C" address specialization_start(SignatureNode function,u64 actual_count,Optional<u64> explicit_count) on cpu {
+    let handle = alloc_bytes(size_of<SpecializationHandle>());
+    unsafe_position<SpecializationHandle>(handle) = SpecializationHandle(
+        specialize_start(function,actual_count,explicit_count),
+        walk_state_start()
+    );
+    return handle;
+}
+
+extern "C" void specialization_drop(address handle) on cpu {
+    if (handle != address()) {
+        walk_state_drop(address_of(unsafe_position<SpecializationHandle>(handle).state));
+        free_bytes(handle);
+    }
+}
+
+extern "C" SpecializationStep specialization_advance(
+    address handle,SpecializationReply reply,Host host,address context,RecordNames names) on cpu
     requires nonzero(host.actual) requires nonzero(host.explicit_argument)
     requires nonzero(host.same_type) requires nonzero(host.keep_type) requires nonzero(host.push_type)
     requires nonzero(host.child) requires nonzero(host.element) requires nonzero(host.view)
     requires nonzero(host.dataset_syntax) requires nonzero(host.cfn_slot) requires nonzero(host.track_record_name)
     requires nonzero(names.directory.visible) {
-    while(true) {
-        if(unsafe_position<WalkState>(state).matches.count==0u64) {
-            let need=specialize_step(root,state,host,context);
-            if(need!=Need::Done) { return need; }
-        } else {
-            let need=step_active_match(root,state,host,context,names);
-            if(need!=Need::Done) { return need; }
+    let root = address_of(unsafe_position<SpecializationHandle>(handle).root);
+    let state = address_of(unsafe_position<SpecializationHandle>(handle).state);
+    match(reply) {
+        SpecializationReply::None() {}
+        SpecializationReply::Scalar(value) {
+            if (unsafe_position<WalkState>(state).matches.count == 0u64) {
+                unsafe_position<SpecializeCursor>(root).scalar = value;
+            } else {
+                unsafe_position<MatchCursor>(active_match(handle)).scalar = value;
+            }
+        }
+        SpecializationReply::Actual(info) {
+            unsafe_position<MatchCursor>(active_match(handle)).actual = info;
+        }
+        SpecializationReply::Child(info) {
+            unsafe_position<MatchCursor>(active_match(handle)).next_actual = info;
         }
     }
+    Need need = Need::Done;
+    while(need == Need::Done) {
+        if(unsafe_position<WalkState>(state).matches.count==0u64) {
+            need=specialize_step(root,state,host,context);
+        } else {
+            need=step_active_match(root,state,host,context,names);
+        }
+    }
+    if (need == Need::ExplicitType) {
+        let cur = unsafe_position<SpecializeCursor>(root);
+        return SpecializationStep::ExplicitType(SemanticQuery(cur.semantic,cur.unit));
+    }
+    if (need == Need::ExplicitDataset) {
+        return SpecializationStep::ExplicitDataset(unsafe_position<SpecializeCursor>(root).semantic);
+    }
+    if (need == Need::FamilyCurrent) {
+        return SpecializationStep::FamilyCurrent(unsafe_position<SpecializeCursor>(root).index);
+    }
+    if (need == Need::FamilyActual) {
+        let m = unsafe_position<MatchCursor>(active_match(handle));
+        return SpecializationStep::FamilyActual(FamilyQuery(m.index,m.actual.value));
+    }
+    if (need == Need::ExplicitValue) {
+        let cur = unsafe_position<SpecializeCursor>(root);
+        return SpecializationStep::ExplicitValue(cur.first_value+cur.index);
+    }
+    if (need == Need::ActualType) {
+        let m = unsafe_position<MatchCursor>(active_match(handle));
+        return SpecializationStep::ActualType(SemanticQuery(m.semantic,m.unit));
+    }
+    if (need == Need::ChildType) {
+        let m = unsafe_position<MatchCursor>(active_match(handle));
+        return SpecializationStep::ChildType(SemanticQuery(m.semantic,m.unit));
+    }
+    if (need == Need::Instantiate) {
+        let values = unsafe_position<WalkState>(state).values;
+        return SpecializationStep::Instantiate(ValueSlice(values.data,values.count));
+    }
+    if (need == Need::SourceArgument) {
+        return SpecializationStep::SourceArgument(unsafe_position<SpecializeCursor>(root).position);
+    }
+    return SpecializationStep::Failed(unsafe_position<WalkState>(state).failure);
 }
 
 u32 tracked_declarations(FunctionNode declaration,u32 tracking) on cpu {

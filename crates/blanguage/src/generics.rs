@@ -571,33 +571,35 @@ mod instance {
     }
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct CursorBuffer {
-        data: *mut c_void,
-        count: u64,
-        capacity: u64,
-    }
+    struct ValueSlice { data: *const u32, count: u64 }
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct WalkState {
-        matches: CursorBuffer,
-        values: CursorBuffer,
-        failure: Failure,
-        has_type: u32,
-    }
-
+    struct FamilyQuery { index: u64, actual: *const c_void }
+    #[repr(C)]
     #[derive(Clone, Copy)]
-    #[repr(u32)]
-    enum SpecializationNeed {
-        ExplicitType = 3,
-        ExplicitDataset = 4,
-        FamilyCurrent = 5,
-        FamilyActual = 6,
-        ExplicitValue = 7,
-        ActualType = 8,
-        ChildType = 9,
-        Instantiate = 11,
-        Failed = 12,
-        SourceArgument = 13,
+    struct SemanticQuery { semantic: SemanticInfo, unit: u32 }
+    #[allow(dead_code)] // Constructed by B.
+    #[derive(Clone, Copy)]
+    #[repr(C, u32)]
+    enum SpecializationStep {
+        ExplicitType(SemanticQuery),
+        ExplicitDataset(SemanticInfo),
+        FamilyCurrent(u64),
+        FamilyActual(FamilyQuery),
+        ExplicitValue(u64),
+        ActualType(SemanticQuery),
+        ChildType(SemanticQuery),
+        Instantiate(ValueSlice),
+        Failed(Failure),
+        SourceArgument(u64),
+    }
+    #[allow(dead_code)] // Read by B.
+    #[repr(C, u32)]
+    enum SpecializationReply {
+        None,
+        Scalar(u32),
+        Actual(TypeInfo),
+        Child(TypeInfo),
     }
     #[derive(Clone, Copy)]
     #[repr(u32)]
@@ -605,50 +607,6 @@ mod instance {
         None,
         Interface,
         CAbiAndInterface,
-    }
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    #[repr(u32)]
-    enum MatchMode {
-        Type,
-        Value,
-    }
-    #[derive(Clone, Copy)]
-    #[repr(C)]
-    struct SpecializeCursor {
-        function: wire::SignatureNode,
-        phase: u32,
-        actual_count: u64,
-        explicit_count: wire::Optional<u64>,
-        explicit_types: u32,
-        first_value: u64,
-        index: u64,
-        position: u64,
-        name: NameBytes,
-        inferred: wire::Optional<u32>,
-        scalar: u32,
-        unit: u32,
-        semantic: SemanticInfo,
-        next: u64,
-        next_actual: TypeInfo,
-    }
-    #[derive(Clone, Copy)]
-    #[repr(C)]
-    struct MatchCursor {
-        mode: MatchMode,
-        phase: u32,
-        offset: u64,
-        actual: TypeInfo,
-        name: NameBytes,
-        index: u64,
-        position: u64,
-        inferred: wire::Optional<u32>,
-        scalar: u32,
-        unit: u32,
-        known: u32,
-        next: u64,
-        next_actual: TypeInfo,
-        semantic: SemanticInfo,
-        next_known: u32,
     }
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -707,20 +665,16 @@ mod instance {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.generic_specialize::specialize_start"]
-        fn specialize_start(
-            function: wire::SignatureNode,
-            actual_count: u64,
-            explicit_count: wire::Optional<u64>,
-        ) -> SpecializeCursor;
-        #[link_name = "bootstrap.generic_match::walk_state_start"]
-        fn walk_state_start() -> WalkState;
-        #[link_name = "bootstrap.generic_match::walk_state_drop"]
-        fn walk_state_drop(state: *mut c_void);
-        #[link_name = "bootstrap.generic_instance::walk_specialization"]
-        fn walk_specialization(
-            root: *mut SpecializeCursor, state: *mut c_void, host: Host, context: *mut c_void, names: RecordNames<'_>,
-        ) -> SpecializationNeed;
+        #[link_name = "bootstrap.generic_instance::specialization_start"]
+        fn specialization_start(
+            function: wire::SignatureNode, actual_count: u64, explicit_count: wire::Optional<u64>,
+        ) -> *mut c_void;
+        #[link_name = "bootstrap.generic_instance::specialization_drop"]
+        fn specialization_drop(handle: *mut c_void);
+        #[link_name = "bootstrap.generic_instance::specialization_advance"]
+        fn specialization_advance(
+            handle: *mut c_void, reply: SpecializationReply, host: Host, context: *mut c_void, names: RecordNames<'_>,
+        ) -> SpecializationStep;
         #[link_name = "bootstrap.generic_instance::bind_instance"]
         fn bind_instance(
             function: wire::SignatureNode,
@@ -886,25 +840,20 @@ mod instance {
     }
 
     struct Specialization<'a, 'b> {
-        data: Box<Frame<'a, 'b>>,
-        cursor: SpecializeCursor,
-        state: WalkState,
+        data: Frame<'a, 'b>,
+        handle: *mut c_void,
     }
 
     impl Drop for Specialization<'_, '_> {
         fn drop(&mut self) {
-            unsafe { walk_state_drop(ptr::from_mut(&mut self.state).cast()) };
+            unsafe { specialization_drop(self.handle) };
         }
     }
 
     impl<'a, 'b> Specialization<'a, 'b> {
         fn new(
-            world: &'a World,
-            key: &'a str,
-            actuals: Actuals<'a, 'b>,
-            explicit: Option<&'a [GenericArgument]>,
-            (source, module, imports): (&'a Source, &'a str, &'a crate::names::Imports),
-            span: Span,
+            world: &'a World, key: &'a str, actuals: Actuals<'a, 'b>, explicit: Option<&'a [GenericArgument]>,
+            (source, module, imports): (&'a Source, &'a str, &'a crate::names::Imports), span: Span,
         ) -> Self {
             let callee = &world.functions[key];
             let count = match &actuals {
@@ -912,41 +861,22 @@ mod instance {
                 Actuals::Projected { count, .. } => *count,
                 Actuals::Source { values, .. } => values.len(),
             };
-            let cursor = unsafe {
-                specialize_start(
-                    callee.function.signature_node(),
-                    count as u64,
-                    wire::Optional {
-                        present: u32::from(explicit.is_some()),
-                        value: explicit.map_or(0, |v| v.len() as u64),
-                    },
-                )
+            let handle = unsafe {
+                specialization_start(callee.function.signature_node(), count as u64, wire::Optional {
+                    present: u32::from(explicit.is_some()),
+                    value: explicit.map_or(0, |v| v.len() as u64),
+                })
             };
             Self {
-                data: Box::new(Frame {
-                    context: Context {
-                        world,
-                        callee,
-                        source,
-                        module,
-                        imports,
-                        span,
-                    },
-                    actuals,
-                    projected: None,
-                    explicit,
-                    current: None,
-                    owned_types: Vec::new(),
-                    types: Vec::new(),
-                }),
-                cursor,
-                state: unsafe { walk_state_start() },
+                data: Frame {
+                    context: Context { world, callee, source, module, imports, span },
+                    actuals, projected: None, explicit, current: None,
+                    owned_types: Vec::new(), types: Vec::new(),
+                },
+                handle,
             }
         }
-        fn active_match(&mut self) -> &mut MatchCursor {
-            unsafe { &mut *self.state.matches.data.cast::<MatchCursor>().add(self.state.matches.count as usize - 1) }
-        }
-        fn advance(&mut self) -> SpecializationNeed {
+        fn advance(&mut self, reply: SpecializationReply) -> SpecializationStep {
             let c = self.data.context;
             let names = RecordNames {
                 directory: c.world.declarations.records.resolution_catalog(),
@@ -955,13 +885,7 @@ mod instance {
                 tracking: u32::from(c.world.build_declarations.is_some()),
             };
             unsafe {
-                walk_specialization(
-                    &mut self.cursor,
-                    ptr::from_mut(&mut self.state).cast(),
-                    HOST,
-                    ptr::from_mut(&mut *self.data).cast(),
-                    names,
-                )
+                specialization_advance(self.handle, reply, HOST, ptr::from_mut(&mut self.data).cast(), names)
             }
         }
     }
@@ -1003,189 +927,140 @@ mod instance {
     }
 
     async fn specialize_actuals<'a, 'b>(
-        world: &'a World,
-        key: &'a str,
-        actuals: Actuals<'a, 'b>,
-        explicit: Option<&'a [GenericArgument]>,
-        context: (&'a Source, &'a str, &'a crate::names::Imports),
-        span: Span,
+        world: &'a World, key: &'a str, actuals: Actuals<'a, 'b>, explicit: Option<&'a [GenericArgument]>,
+        context: (&'a Source, &'a str, &'a crate::names::Imports), span: Span,
     ) -> Result<Instance> {
         let mut query = Specialization::new(world, key, actuals, explicit, context, span);
+        let mut reply = SpecializationReply::None;
         loop {
             let c = query.data.context;
-            let need = query.advance();
-            match need {
-                SpecializationNeed::Failed => return Err(diagnostic(&query.data, query.state.failure)),
-                SpecializationNeed::SourceArgument => {
-                    let index = query.cursor.position as usize;
+            let step = query.advance(reply);
+            reply = SpecializationReply::None;
+            match step {
+                SpecializationStep::Failed(failure) => return Err(diagnostic(&query.data, failure)),
+                SpecializationStep::SourceArgument(position) => {
+                    let index = position as usize;
                     let Actuals::Source { values, read } = &mut query.data.actuals else {
                         unsafe { std::hint::unreachable_unchecked() }
                     };
                     values[index] = Some(read(index).await?);
                 }
-                SpecializationNeed::Instantiate => {
-                    let values = if query.state.values.count == 0 {
+                SpecializationStep::Instantiate(raw) => {
+                    let values = if raw.count == 0 {
                         &[]
                     } else {
-                        unsafe { std::slice::from_raw_parts(query.state.values.data.cast(), query.state.values.count as usize) }
+                        unsafe { std::slice::from_raw_parts(raw.data, raw.count as usize) }
                     };
                     let callee = query.data.context.callee;
                     let types = mem::take(&mut query.data.types);
-                    return unsafe {
-                        world.call(Instantiation::new(world, key, callee, types, values).drive()).await
-                    };
+                    return unsafe { world.call(instantiate(world, key, callee, types, values)).await };
                 }
-                SpecializationNeed::ExplicitType => {
-                    let input = unsafe { semantic(query.cursor.semantic) };
-                    query.data.current = Some(if query.cursor.unit != 0 {
+                SpecializationStep::ExplicitType(req) => {
+                    let input = unsafe { semantic(req.semantic) };
+                    query.data.current = Some(if req.unit != 0 {
                         Ty::unit()
                     } else {
                         unsafe { c.world.call(c.world.ty(input, c.source, c.span, c.module, c.imports)).await }?
                     });
                 }
-                SpecializationNeed::ExplicitDataset => {
-                    let input = unsafe { semantic(query.cursor.semantic) };
+                SpecializationStep::ExplicitDataset(info) => {
+                    let input = unsafe { semantic(info) };
                     let count = unsafe { c.world.call(c.world.shape(&input.count, c.source, c.span, c.module, c.imports)).await }?;
                     query.data.current = Some(Ty::owned_dataset(
-                        query.data.current.take().unwrap().syntax(),
-                        count,
+                        query.data.current.take().unwrap().syntax(), count,
                     ));
                 }
-                SpecializationNeed::FamilyCurrent => {
-                    query.cursor.scalar = u32::from(unsafe { c.world.call(family(
-                        c,
-                        query.cursor.index,
-                        query.data.current.as_ref().unwrap(),
-                        c.callee.function.span(),
-                    )).await }?);
+                SpecializationStep::FamilyCurrent(index) => {
+                    let accepted = unsafe { c.world.call(family(
+                        c, index, query.data.current.as_ref().unwrap(), c.callee.function.span(),
+                    )).await }?;
+                    reply = SpecializationReply::Scalar(u32::from(accepted));
                 }
-                SpecializationNeed::ExplicitValue => {
-                    let input = query.data.explicit.unwrap()
-                        [(query.cursor.first_value + query.cursor.index) as usize]
-                        .borrowed_shape()
-                        .unwrap();
-                    query.cursor.scalar = unsafe { c.world.call(crate::check::borrowed_shape(c.world, Some(input), c.source, c.span, c.module, c.imports)).await }?.unwrap();
+                SpecializationStep::ExplicitValue(index) => {
+                    let input = query.data.explicit.unwrap()[index as usize].borrowed_shape().unwrap();
+                    let value = unsafe { c.world.call(crate::check::borrowed_shape(
+                        c.world, Some(input), c.source, c.span, c.module, c.imports,
+                    )).await }?.unwrap();
+                    reply = SpecializationReply::Scalar(value);
                 }
-                SpecializationNeed::FamilyActual => {
-                    let (index, actual_ptr) = {
-                        let m = query.active_match();
-                        (m.index, m.actual.value)
-                    };
-                    let accepted = unsafe { c.world.call(family(c, index, ty(actual_ptr), c.span)).await }?;
-                    query.active_match().scalar = u32::from(accepted);
+                SpecializationStep::FamilyActual(req) => {
+                    let accepted = unsafe { c.world.call(family(c, req.index, ty(req.actual), c.span)).await }?;
+                    reply = SpecializationReply::Scalar(u32::from(accepted));
                 }
-                SpecializationNeed::ActualType | SpecializationNeed::ChildType => {
-                    let (input_info, unit) = {
-                        let m = query.active_match();
-                        (m.semantic, m.unit)
-                    };
-                    let input = unsafe { semantic(input_info) };
-                    let actual = Box::new(if unit != 0 {
+                step @ (SpecializationStep::ActualType(req) | SpecializationStep::ChildType(req)) => {
+                    let input = unsafe { semantic(req.semantic) };
+                    let actual = Box::new(if req.unit != 0 {
                         Ty::unit()
                     } else {
                         unsafe { c.world.call(c.world.ty(input, c.source, c.span, &c.callee.module, &c.callee.imports)).await }?
                     });
                     let description = TypeInfo::of(&actual);
                     query.data.owned_types.push(actual);
-                    let m = query.active_match();
-                    match need {
-                        SpecializationNeed::ActualType => m.actual = description,
-                        _ => m.next_actual = description,
-                    }
+                    reply = match step {
+                        SpecializationStep::ActualType(_) => SpecializationReply::Actual(description),
+                        _ => SpecializationReply::Child(description),
+                    };
                 }
             }
         }
     }
-    pub(super) struct Instantiation<'a> {
-        world: &'a World,
-        base: &'a str,
-        definition: &'a Arc<Definition>,
-        arguments: Vec<TypeArgument>,
-        values: &'a [u32],
-    }
-    impl<'a> Instantiation<'a> {
-        fn new(
-            world: &'a World,
-            base: &'a str,
-            definition: &'a Arc<Definition>,
-            arguments: Vec<TypeArgument>,
-            values: &'a [u32],
-        ) -> Self {
-            Self { world, base, definition, arguments, values }
-        }
 
-        fn bind(self) -> Result<(Instance, InstanceChecks)> {
-            let mut arguments = self.arguments.into_iter();
-            let mut name = String::new();
-            let mut bindings = Bindings::default();
-            let product = InstanceProduct {
-                key: InstanceName {
-                    base: NameBytes::new(self.base),
-                    type_context: ptr::from_mut(&mut arguments).cast(),
-                    type_name: instance_type_name,
-                    type_count: arguments.len() as u64,
-                    values: self.values.as_ptr(),
-                    value_count: self.values.len() as u64,
-                },
-                name: ptr::from_mut(&mut name).cast(),
-                bindings: ptr::from_mut(&mut bindings.0).cast(),
-            };
-            let result = unsafe {
-                bind_instance(
-                    self.definition.function.signature_node(),
-                    u32::from(self.world.build_declarations.is_some()),
-                    product,
-                    take_type,
-                    release_type,
-                    append_instance_key,
-                )
-            };
-            if result.declarations != 0 {
-                let mut inputs = self.world.build_declarations.as_ref().unwrap().borrow_mut();
-                if (result.declarations & 1) != 0 {
-                    inputs.insert(crate::build::Declaration::Implementation(self.base.into()));
-                }
-                if (result.declarations & 2) != 0 {
-                    inputs.insert(crate::build::Declaration::External(self.base.into()));
-                }
+    fn bind_instance_data(
+        world: &World, base: &str, definition: &Arc<Definition>, arguments: Vec<TypeArgument>, values: &[u32],
+    ) -> Result<(Instance, InstanceChecks)> {
+        let mut arguments = arguments.into_iter();
+        let mut name = String::new();
+        let mut bindings = Bindings::default();
+        let product = InstanceProduct {
+            key: InstanceName {
+                base: NameBytes::new(base),
+                type_context: ptr::from_mut(&mut arguments).cast(),
+                type_name: instance_type_name,
+                type_count: arguments.len() as u64,
+                values: values.as_ptr(),
+                value_count: values.len() as u64,
+            },
+            name: ptr::from_mut(&mut name).cast(),
+            bindings: ptr::from_mut(&mut bindings.0).cast(),
+        };
+        let result = unsafe {
+            bind_instance(
+                definition.function.signature_node(), u32::from(world.build_declarations.is_some()),
+                product, take_type, release_type, append_instance_key,
+            )
+        };
+        if result.declarations != 0 {
+            let mut inputs = world.build_declarations.as_ref().unwrap().borrow_mut();
+            if (result.declarations & 1) != 0 {
+                inputs.insert(crate::build::Declaration::Implementation(base.into()));
             }
-            if result.nonzero_contract.present != 0 {
-                let span = self.definition.function.contracts().at(result.nonzero_contract.value as usize).span();
-                return Err(generic_error(&self.definition.source, span, 2, 0, unsafe { result.nonzero_name.text() }, "", "", 0, 0));
+            if (result.declarations & 2) != 0 {
+                inputs.insert(crate::build::Declaration::External(base.into()));
             }
-            if !matches!(result.checks, InstanceChecks::None) {
-                bindings.check_function(&self.definition.function, &self.definition.source)?;
-            }
-            let instance = Instance {
-                name,
-                definition: self.definition.clone(),
-                bindings: Arc::new(bindings),
-            };
-            Ok((instance, result.checks))
         }
-
-        async fn drive(self) -> Result<Instance> {
-            let world = self.world;
-            let (instance, checks) = self.bind()?;
-            match checks {
-                InstanceChecks::None => return Ok(instance),
-                InstanceChecks::CAbiAndInterface => {
-                    unsafe { world.call(crate::check::external::check_declaration(world, &instance)).await }?;
-                }
-                InstanceChecks::Interface => {}
-            }
-            unsafe { world.call(world.check_interface_types(&instance.definition, &instance.bindings)).await }?;
-            Ok(instance)
+        if result.nonzero_contract.present != 0 {
+            let span = definition.function.contracts().at(result.nonzero_contract.value as usize).span();
+            return Err(generic_error(&definition.source, span, 2, 0, unsafe { result.nonzero_name.text() }, "", "", 0, 0));
         }
+        if !matches!(result.checks, InstanceChecks::None) {
+            bindings.check_function(&definition.function, &definition.source)?;
+        }
+        Ok((Instance { name, definition: definition.clone(), bindings: Arc::new(bindings) }, result.checks))
     }
+
     pub(crate) async fn instantiate(
-        world: &World,
-        base: &str,
-        definition: &Arc<Definition>,
-        arguments: Vec<TypeArgument>,
-        values: &[u32],
+        world: &World, base: &str, definition: &Arc<Definition>, arguments: Vec<TypeArgument>, values: &[u32],
     ) -> Result<Instance> {
-        unsafe { world.call(Instantiation::new(world, base, definition, arguments, values).drive()).await }
+        let (instance, checks) = bind_instance_data(world, base, definition, arguments, values)?;
+        match checks {
+            InstanceChecks::None => return Ok(instance),
+            InstanceChecks::CAbiAndInterface => {
+                unsafe { world.call(crate::check::external::check_declaration(world, &instance)).await }?;
+            }
+            InstanceChecks::Interface => {}
+        }
+        unsafe { world.call(world.check_interface_types(&instance.definition, &instance.bindings)).await }?;
+        Ok(instance)
     }
 
     pub(crate) fn is_open(
@@ -1247,31 +1122,22 @@ unsafe extern "C" fn append_instance_key(output: *mut c_void, part: NameBytes) -
     true
 }
 
-fn with_instance_name<'a, I: ExactSizeIterator<Item = &'a str>, T>(
-    base: &str,
-    mut types: I,
-    values: &[u32],
-    consume: impl FnOnce(InstanceName) -> T,
-) -> T {
-    consume(InstanceName {
-        base: NameBytes::new(base),
-        type_context: std::ptr::from_mut(&mut types).cast(),
-        type_name: next_instance_type::<I>,
-        type_count: types.len() as u64,
-        values: values.as_ptr(),
-        value_count: values.len() as u64,
-    })
-}
-
 pub(crate) fn key<'a, I: IntoIterator<Item = &'a str>>(base: &str, types: I, values: &[u32]) -> String
 where
     I::IntoIter: ExactSizeIterator,
 {
-    with_instance_name(base, types.into_iter(), values, |name| {
-        let mut output = String::with_capacity(base.len() + 2);
-        unsafe { emit_instance_key(name, std::ptr::from_mut(&mut output).cast(), append_instance_key) };
-        output
-    })
+    let mut types = types.into_iter();
+    let name = InstanceName {
+        base: NameBytes::new(base),
+        type_context: std::ptr::from_mut(&mut types).cast(),
+        type_name: next_instance_type::<I::IntoIter>,
+        type_count: types.len() as u64,
+        values: values.as_ptr(),
+        value_count: values.len() as u64,
+    };
+    let mut output = String::with_capacity(base.len() + 2);
+    unsafe { emit_instance_key(name, std::ptr::from_mut(&mut output).cast(), append_instance_key) };
+    output
 }
 
 #[repr(C)]

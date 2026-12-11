@@ -16,7 +16,32 @@ struct BindResult {
     NameBytes nonzero_name;
 };
 
-extern "C" Need walk_specialization(address root,address state,Host host,address context,RecordNames names) on cpu
+struct ValueSlice { address data; u64 count; };
+struct FamilyQuery { u64 index; address actual; };
+struct SemanticQuery { SemanticInfo semantic; u32 unit; };
+enum SpecializationStep:u32 {
+    ExplicitType(SemanticQuery)=0;
+    ExplicitDataset(SemanticInfo)=1;
+    FamilyCurrent(u64)=2;
+    FamilyActual(FamilyQuery)=3;
+    ExplicitValue(u64)=4;
+    ActualType(SemanticQuery)=5;
+    ChildType(SemanticQuery)=6;
+    Instantiate(ValueSlice)=7;
+    Failed(Failure)=8;
+    SourceArgument(u64)=9;
+};
+enum SpecializationReply:u32 {
+    None()=0;
+    Scalar(u32)=1;
+    Actual(TypeInfo)=2;
+    Child(TypeInfo)=3;
+};
+
+extern "C" address specialization_start(SignatureNode function,u64 actual_count,Optional<u64> explicit_count) on cpu;
+extern "C" void specialization_drop(address handle) on cpu;
+extern "C" SpecializationStep specialization_advance(
+    address handle,SpecializationReply reply,Host host,address context,RecordNames names) on cpu
     requires nonzero(host.actual) requires nonzero(host.explicit_argument)
     requires nonzero(host.same_type) requires nonzero(host.keep_type) requires nonzero(host.push_type)
     requires nonzero(host.child) requires nonzero(host.element) requires nonzero(host.view)
