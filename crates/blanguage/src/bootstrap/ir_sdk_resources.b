@@ -3,6 +3,7 @@ import codec.ir_dataflow;
 import codec.type_layout;
 import codec.builtin_type;
 import bootstrap.ir_dataflow;
+import blink.windows.native_rows;
 
 struct SdkResourceEmission { address state; address block; address instruction; };
 
@@ -397,4 +398,196 @@ extern "C" void lower_sdk_resources(read SdkResourceInput input, SdkResourceHost
         sdk_resource_stages(host.stages(input.programs, program_index), input, host);
         program_index += 1u64;
     }
+}
+
+const usize DEAD_SLOT = 18446744073709551615u64;
+
+struct ResourceScanState {
+    address types;
+    usize type_count;
+    address programs;
+    usize program_count;
+    address completions;
+    usize completion_count;
+    address pending;
+    usize pending_count;
+    u32 task_starts;
+};
+
+usize slot_get(address table, usize index) on cpu {
+    return unsafe_position<usize>(unsafe_address(address_bits(table) + index * size_of<usize>()));
+}
+
+void slot_set(address table, usize index, usize value) on cpu {
+    unsafe_position<usize>(unsafe_address(address_bits(table) + index * size_of<usize>())) = value;
+}
+
+void init_dead_slots(address table, usize count) on cpu {
+    usize i = 0u64;
+    while (i < count) {
+        slot_set(table, i, DEAD_SLOT);
+        i += 1u64;
+    }
+}
+
+u32 compact_slots(address table, usize count) on cpu {
+    usize old = 0u64;
+    usize out = 0u64;
+    u32 moved = 0;
+    while (old < count) {
+        if (slot_get(table, old) != DEAD_SLOT) {
+            slot_set(table, old, out);
+            if (old != out) { moved = 1; }
+            out += 1u64;
+        }
+        old += 1u64;
+    }
+    return moved;
+}
+
+Span span_at(Span spans, usize index) on cpu {
+    return unsafe_position<Span>(unsafe_address(address_bits(spans.data) + index * spans.stride));
+}
+
+void scan_resource_block(Span code, Host ir, inout ResourceScanState state) on cpu
+    requires nonzero(ir.inspect) {
+    usize i = 0u64;
+    while (i < code.count) {
+        View inst = ir.inspect(node_at(code, i, N_INSTRUCTION));
+        u32 kind = inst.tag;
+        if (kind == OP_INVOKE) {
+            View invocation = ir.inspect(inst.left);
+            View target = ir.inspect(invocation.left);
+            if (target.tag == 0) {
+                ApplicationResourceSlot resource = application_resource_slot(target.first, target.second);
+                if (resource.kind == ApplicationResourceKind::Allocate && resource.index < state.type_count) {
+                    slot_set(state.types, resource.index, resource.index);
+                } else if (resource.kind == ApplicationResourceKind::Run && resource.index < state.program_count) {
+                    if (slot_get(state.programs, resource.index) == DEAD_SLOT) {
+                        slot_set(state.programs, resource.index, resource.index);
+                        slot_set(state.pending, state.pending_count, resource.index);
+                        state.pending_count += 1u64;
+                    }
+                } else if (resource.kind == ApplicationResourceKind::Complete && resource.index < state.completion_count) {
+                    slot_set(state.completions, resource.index, resource.index);
+                } else if (resource.kind == ApplicationResourceKind::TaskStart) {
+                    state.task_starts = 1;
+                }
+            }
+        } else if (kind == OP_SCOPE || kind == OP_CLEANUP) {
+            scan_resource_block(inst.first, ir, state);
+        } else if (kind == OP_BRANCH || kind == OP_LOOP_VALUE) {
+            scan_resource_block(inst.first, ir, state);
+            scan_resource_block(inst.second, ir, state);
+        }
+        i += 1u64;
+    }
+}
+
+void rewrite_resource_block(Span code, ResourceCompactionHost host, read ResourceScanState state) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.rename) {
+    usize i = 0u64;
+    while (i < code.count) {
+        Node item = node_at(code, i, N_INSTRUCTION);
+        View inst = host.ir.inspect(item);
+        u32 kind = inst.tag;
+        if (kind == OP_INVOKE) {
+            View invocation = host.ir.inspect(inst.left);
+            View target = host.ir.inspect(invocation.left);
+            if (target.tag == 0) {
+                ApplicationResourceSlot resource = application_resource_slot(target.first, target.second);
+                usize mapped = DEAD_SLOT;
+                if (resource.kind == ApplicationResourceKind::Allocate && resource.index < state.type_count) {
+                    mapped = slot_get(state.types, resource.index);
+                } else if (resource.kind == ApplicationResourceKind::Run && resource.index < state.program_count) {
+                    mapped = slot_get(state.programs, resource.index);
+                } else if (resource.kind == ApplicationResourceKind::Complete && resource.index < state.completion_count) {
+                    mapped = slot_get(state.completions, resource.index);
+                }
+                if (mapped != DEAD_SLOT && mapped != resource.index) {
+                    host.rename(item.data, resource.kind, mapped);
+                }
+            }
+        } else if (kind == OP_SCOPE || kind == OP_CLEANUP) {
+            rewrite_resource_block(inst.first, host, state);
+        } else if (kind == OP_BRANCH || kind == OP_LOOP_VALUE) {
+            rewrite_resource_block(inst.first, host, state);
+            rewrite_resource_block(inst.second, host, state);
+        }
+        i += 1u64;
+    }
+}
+
+void scan_stage_list(Span stages, ResourceCompactionHost host, inout ResourceScanState state) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.stage) {
+    usize i = 0u64;
+    while (i < stages.count) {
+        StageCodeSpans spans = host.stage(node_at(stages, i, N_STAGE).data);
+        if (spans.main.count != 0u64) { scan_resource_block(spans.main, host.ir, state); }
+        if (spans.project.count != 0u64) { scan_resource_block(spans.project, host.ir, state); }
+        if (spans.identity.count != 0u64) { scan_resource_block(spans.identity, host.ir, state); }
+        if (spans.combine.count != 0u64) { scan_resource_block(spans.combine, host.ir, state); }
+        i += 1u64;
+    }
+}
+
+void rewrite_stage_list(Span stages, ResourceCompactionHost host, read ResourceScanState state) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.stage) requires nonzero(host.rename) {
+    usize i = 0u64;
+    while (i < stages.count) {
+        StageCodeSpans spans = host.stage(node_at(stages, i, N_STAGE).data);
+        if (spans.main.count != 0u64) { rewrite_resource_block(spans.main, host, state); }
+        if (spans.project.count != 0u64) { rewrite_resource_block(spans.project, host, state); }
+        if (spans.identity.count != 0u64) { rewrite_resource_block(spans.identity, host, state); }
+        if (spans.combine.count != 0u64) { rewrite_resource_block(spans.combine, host, state); }
+        i += 1u64;
+    }
+}
+
+extern "C" u32 compact_application_resources(read ResourceCompactionInput input, ResourceCompactionHost host) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.stages) requires nonzero(host.stage)
+    requires nonzero(host.rename) requires nonzero(host.retain) {
+    address arena = scratch_create();
+    address types = input.type_count != 0u64 ? scratch_alloc(arena, input.type_count * size_of<usize>()) : address();
+    address programs = input.program_count != 0u64 ? scratch_alloc(arena, input.program_count * size_of<usize>()) : address();
+    address completions = input.completion_count != 0u64 ? scratch_alloc(arena, input.completion_count * size_of<usize>()) : address();
+    address pending = input.program_count != 0u64 ? scratch_alloc(arena, input.program_count * size_of<usize>()) : address();
+    init_dead_slots(types, input.type_count);
+    init_dead_slots(programs, input.program_count);
+    init_dead_slots(completions, input.completion_count);
+    ResourceScanState state = ResourceScanState(
+        types, input.type_count, programs, input.program_count,
+        completions, input.completion_count, pending, 0u64, 0
+    );
+    usize block_index = 0u64;
+    while (block_index < input.blocks.count) {
+        scan_resource_block(span_at(input.blocks, block_index), host.ir, state);
+        block_index += 1u64;
+    }
+    while (state.pending_count != 0u64) {
+        state.pending_count -= 1u64;
+        usize program_index = slot_get(state.pending, state.pending_count);
+        scan_stage_list(host.stages(input.programs, program_index), host, state);
+    }
+    u32 moved = compact_slots(state.types, state.type_count)
+        | compact_slots(state.programs, state.program_count)
+        | compact_slots(state.completions, state.completion_count);
+    if (moved != 0) {
+        block_index = 0u64;
+        while (block_index < input.blocks.count) {
+            rewrite_resource_block(span_at(input.blocks, block_index), host, state);
+            block_index += 1u64;
+        }
+        usize program_index = 0u64;
+        while (program_index < state.program_count) {
+            if (slot_get(state.programs, program_index) != DEAD_SLOT) {
+                rewrite_stage_list(host.stages(input.programs, program_index), host, state);
+            }
+            program_index += 1u64;
+        }
+    }
+    host.retain(input.resources, state.types, state.programs, state.completions);
+    u32 task_starts = state.task_starts;
+    scratch_destroy(arena);
+    return task_starts;
 }

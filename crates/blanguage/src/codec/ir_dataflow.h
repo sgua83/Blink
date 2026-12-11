@@ -96,6 +96,8 @@ const u8 NATIVE_BITCAST=u8(5);
 const u32 NATIVE_COMPARE=7;
 const u32 NATIVE_AND=8;
 const u32 NATIVE_OR=9;
+const u32 NATIVE_SHIFT_LEFT=11;
+const u32 NATIVE_SHIFT_RIGHT_LOGICAL=12;
 
 struct NativeEmitter {
     address context;

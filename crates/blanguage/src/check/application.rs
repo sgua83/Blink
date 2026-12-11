@@ -1001,32 +1001,19 @@ mod sdk_resources {
 }
 pub(super) use sdk_resources::lower_sdk_resources;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-#[repr(u32)]
-enum DatasetAddressOrigin { Root, Offset, Layout, Write, Field, BorrowStride }
-
-impl DatasetAddressOrigin {
-    fn reason(self) -> GenerationReason {
-        match self {
-            Self::Root => GenerationReason::DatasetRootAddress,
-            Self::Offset => GenerationReason::DatasetOffsetAddress,
-            Self::Layout => GenerationReason::DatasetAccessLayout,
-            Self::Write => GenerationReason::DatasetWriteAddress,
-            Self::Field => GenerationReason::DatasetFieldLayout,
-            Self::BorrowStride => GenerationReason::DatasetBorrowStrideCast,
-        }
-    }
-}
-
-#[allow(dead_code)]
-#[repr(u32)]
-enum DatasetAddressOp { Constant32, Constant64, Cast32, Cast64, ShiftLeft, ShiftRight, Or, Multiply, Add, Add32 }
+const DATASET_ORIGINS: [GenerationReason; 6] = [
+    GenerationReason::DatasetRootAddress, GenerationReason::DatasetOffsetAddress,
+    GenerationReason::DatasetAccessLayout, GenerationReason::DatasetWriteAddress,
+    GenerationReason::DatasetFieldLayout, GenerationReason::DatasetBorrowStrideCast,
+];
 
 #[repr(C)]
 struct DatasetAddressIr {
-    context: *mut c_void,
-    emit: unsafe extern "C" fn(*mut c_void, DatasetAddressOrigin, DatasetAddressOp, Reg, Reg) -> Reg,
+    builder: *mut c_void,
+    state: *mut c_void,
+    output: *mut InstKind,
+    reg: unsafe extern "C" fn(*mut c_void, Scalar) -> Reg,
+    emit: unsafe extern "C" fn(*mut c_void, u32, *mut InstKind),
 }
 
 #[repr(C)]
@@ -1041,6 +1028,7 @@ struct DatasetWriteComponent { word: u32, bytes: u32 }
 #[repr(C)]
 struct DatasetAddressHost {
     ir: DatasetAddressIr,
+    access: *mut c_void,
     cpu_source: unsafe extern "C" fn(*mut c_void) -> u32,
     acquire: unsafe extern "C" fn(*mut c_void, Reg, u32, Reg, Reg) -> DatasetAddressPair,
 }
@@ -1062,297 +1050,11 @@ struct DatasetMemoryInput {
 #[repr(C)]
 struct DatasetMemoryAddress { registers: [Reg; 2], index: Reg, stride: u32, valid: u32 }
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.operator_types_dataset::generate_dataset_root"]
-    fn generate_dataset_root(root: Reg, direct: u32, host: DatasetAddressHost) -> DatasetAddressPair;
-
-    #[link_name = "bootstrap.operator_types_dataset::generate_dataset_offset"]
-    fn generate_dataset_offset(base: DatasetAddressRegisters, index: Reg, stride: Reg,
-        field: Reg, ir: DatasetAddressIr) -> DatasetAddressRegisters;
-
-    #[link_name = "bootstrap.operator_types_dataset::generate_dataset_memory"]
-    fn generate_dataset_memory(input: DatasetMemoryInput, host: DatasetAddressHost,
-        component: unsafe extern "C" fn(*mut c_void) -> DatasetWriteComponent) -> DatasetMemoryAddress;
-}
-
-struct DatasetAddressEmission<'a, 'w> {
-    builder: &'a mut Builder<'w>,
-    origins: [Option<Arc<GeneratedOrigin>>; 6],
-}
-
-impl<'a, 'w> DatasetAddressEmission<'a, 'w> {
-    fn new(builder: &'a mut Builder<'w>) -> Self {
-        Self { builder, origins: Default::default() }
-    }
-
-    fn emit(&mut self, source: DatasetAddressOrigin, operation: DatasetAddressOp, left: Reg, right: Reg) -> Reg {
-        let origin = self.origins[source as usize].get_or_insert_with(|| Arc::new(GeneratedOrigin {
-            reason: source.reason(),
-            trigger: self.builder.source_site.clone().map(GenerationAnchor::Syntax),
-        })).clone();
-        let builder = &mut self.builder;
-        let scalar = match operation {
-            DatasetAddressOp::Constant32 | DatasetAddressOp::Cast32 | DatasetAddressOp::Add32 => Scalar::U32,
-            _ => Scalar::U64,
-        };
-        let dst = builder.reg(scalar);
-        let instruction = match operation {
-            DatasetAddressOp::Constant32 | DatasetAddressOp::Constant64 => {
-                InstKind::Constant(dst, scalar, scalar.truncate(left as Bits))
-            }
-            DatasetAddressOp::Cast32 | DatasetAddressOp::Cast64 => InstKind::Cast { dst, src: left },
-            DatasetAddressOp::ShiftLeft => InstKind::Binary { dst, op: BinaryOp::ShiftLeft, a: left, b: right },
-            DatasetAddressOp::ShiftRight => InstKind::Binary { dst, op: BinaryOp::ShiftRightLogical, a: left, b: right },
-            DatasetAddressOp::Or => InstKind::Binary { dst, op: BinaryOp::Or, a: left, b: right },
-            DatasetAddressOp::Multiply => InstKind::Binary { dst, op: BinaryOp::IMul, a: left, b: right },
-            DatasetAddressOp::Add | DatasetAddressOp::Add32 => InstKind::Binary { dst, op: BinaryOp::IAdd, a: left, b: right },
-        };
-        builder.code.push(Inst::generated(instruction, origin));
-        dst
-    }
-
-    unsafe extern "C" fn offset_instruction(context: *mut c_void, origin: DatasetAddressOrigin,
-        operation: DatasetAddressOp, left: Reg, right: Reg) -> Reg {
-        unsafe { &mut *context.cast::<Self>() }.emit(origin, operation, left, right)
-    }
-}
-
-struct DatasetAccessEmission<'a, 'w, I> {
-    ir: DatasetAddressEmission<'a, 'w>,
-    handle: Reg,
-    identity: ValueIdentity,
-    span: Span,
-    components: Option<I>,
-    status: Result<()>,
-}
-
-impl<I: Iterator<Item = (Scalar, u32)>> DatasetAccessEmission<'_, '_, I> {
-    fn host(&mut self) -> DatasetAddressHost {
-        DatasetAddressHost {
-            ir: DatasetAddressIr { context: ptr::from_mut(self).cast(), emit: Self::instruction },
-            cpu_source: Self::cpu_source,
-            acquire: Self::acquire,
-        }
-    }
-
-    unsafe extern "C" fn instruction(context: *mut c_void, origin: DatasetAddressOrigin,
-        operation: DatasetAddressOp, left: Reg, right: Reg) -> Reg {
-        unsafe { &mut *context.cast::<Self>() }.ir.emit(origin, operation, left, right)
-    }
-
-    unsafe extern "C" fn cpu_source(context: *mut c_void) -> u32 {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        state.status = state.ir.builder.application_cpu_source(state.identity, state.span);
-        u32::from(state.status.is_ok())
-    }
-
-    unsafe extern "C" fn acquire(context: *mut c_void, start: Reg, bytes: u32, stride: Reg, count: Reg) -> DatasetAddressPair {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        let scalar = |reg, kind| CallArgument::Value {
-            #[cfg(feature = "compiler")] origin: None,
-            dataset_borrow: None, ty: Ty::scalar(kind), values: vec![reg],
-        };
-        match state.ir.builder.emit_application_address(state.handle, state.identity,
-            scalar(start, Scalar::U64), bytes, scalar(stride, Scalar::U64), scalar(count, Scalar::U32), state.span) {
-            Ok(registers) => DatasetAddressPair { registers, valid: 1 },
-            Err(error) => {
-                state.status = Err(error);
-                DatasetAddressPair { registers: [0; 2], valid: 0 }
-            }
-        }
-    }
-
-    fn memory(&mut self, input: DatasetMemoryInput) -> DatasetMemoryAddress {
-        let host = self.host();
-        unsafe { generate_dataset_memory(input, host, Self::component) }
-    }
-
-    unsafe extern "C" fn component(context: *mut c_void) -> DatasetWriteComponent {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        match state.components.as_mut().and_then(Iterator::next) {
-            Some((scalar, word)) => DatasetWriteComponent { word, bytes: scalar.size() },
-            None => DatasetWriteComponent { word: 0, bytes: 0 },
-        }
-    }
-}
-
-unsafe extern "C" fn application_element_source(
-    context: *const c_void, binding: usize,
-) -> prefix::ApplicationElementSource {
-    let data = unsafe { &*context.cast::<&[DataReference]>() };
-    let reference = &data[binding];
-    let empty = reference.length.maximum() == 0;
-    prefix::ApplicationElementSource {
-        layout: std::ptr::from_ref(&reference.data.ty),
-        root_offset: if empty { 0 } else { reference.element_layout().0 },
-        empty: u32::from(empty),
-    }
-}
-
 #[repr(C)]
-struct DomainWriteField {
-    word: u32,
-    bytes: u32,
-}
-
-#[repr(C)]
-struct DomainWriteRegion {
-    start: u32,
-    end: u32,
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.operator_types_dataset::project_domain_write"]
-    fn project_domain_write(fields: *const DomainWriteField, field_count: usize,
-        regions: *const DomainWriteRegion, region_count: usize, root_offset: u32,
-        context: *mut c_void, selected: unsafe extern "C" fn(*mut c_void, usize, u32));
-}
-
-#[derive(Default)]
-struct DomainWriteProjection {
-    components: Vec<usize>,
-    words: Vec<u32>,
-    parts: Vec<(Scalar, u32)>,
-}
-
-impl DomainWriteProjection {
-    fn new(fields: &[(Scalar, u32)], regions: &BTreeSet<(u32, u32)>, root_offset: u32) -> Self {
-        struct Projection<'a> {
-            fields: &'a [(Scalar, u32)],
-            result: DomainWriteProjection,
-        }
-
-        unsafe extern "C" fn selected(context: *mut c_void, component: usize, root_word: u32) {
-            let state = unsafe { &mut *context.cast::<Projection<'_>>() };
-            state.result.components.push(component);
-            state.result.words.push(root_word);
-            state.result.parts.push(state.fields[component]);
-        }
-
-        let field_rows: Vec<DomainWriteField> = fields.iter()
-            .map(|&(scalar, word)| DomainWriteField { word, bytes: scalar.size() }).collect();
-        let region_rows: Vec<DomainWriteRegion> = regions.iter()
-            .map(|&(start, end)| DomainWriteRegion { start, end }).collect();
-        let mut state = Projection { fields, result: Self::default() };
-        unsafe {
-            project_domain_write(field_rows.as_ptr(), field_rows.len(),
-                region_rows.as_ptr(), region_rows.len(), root_offset,
-                ptr::from_mut(&mut state).cast(), selected);
-        }
-        state.result
-    }
-}
+struct DomainWriteRegion { start: u32, end: u32 }
 
 #[repr(C)]
 struct DatasetIoExtent { fields: usize, words: usize, values: usize }
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.operator_types_dataset::generate_application_loads"]
-    fn generate_application_loads(input: DatasetMemoryInput, words: *const u32,
-        extent: DatasetIoExtent, memory: DatasetAddressHost,
-        load: unsafe extern "C" fn(*mut c_void, DatasetMemoryAddress, usize, u32));
-
-    #[link_name = "bootstrap.operator_types_dataset::generate_application_stores"]
-    fn generate_application_stores(input: DatasetMemoryInput, words: *const u32,
-        extent: DatasetIoExtent, memory: DatasetAddressHost,
-        field_width: unsafe extern "C" fn(*const c_void, usize) -> u32,
-        zero: unsafe extern "C" fn(*mut c_void) -> Reg,
-        store: unsafe extern "C" fn(*mut c_void, DatasetMemoryAddress, usize, Reg, u32)) -> u32;
-}
-
-type DatasetElementAddress<'a, 'w> = DatasetAccessEmission<'a, 'w, std::iter::Empty<(Scalar, u32)>>;
-
-enum DatasetElementValues<'a> {
-    Load(&'a Ty, Vec<Reg>),
-    Store(&'a Value),
-}
-
-struct DatasetElementEmission<'a, 'w> {
-    access: DatasetElementAddress<'a, 'w>,
-    values: DatasetElementValues<'a>,
-    generation: Option<Arc<GeneratedOrigin>>,
-}
-
-impl<'a, 'w> DatasetElementEmission<'a, 'w> {
-    fn new(builder: &'a mut Builder<'w>, handle: Reg, identity: ValueIdentity, span: Span,
-        values: DatasetElementValues<'a>, generation: Option<Arc<GeneratedOrigin>>) -> Self {
-        Self {
-            access: DatasetElementAddress {
-                ir: DatasetAddressEmission::new(builder), handle, identity, span,
-                components: None, status: Ok(()),
-            },
-            values,
-            generation,
-        }
-    }
-
-    fn host(&mut self) -> DatasetAddressHost {
-        DatasetAddressHost {
-            ir: DatasetAddressIr { context: ptr::from_mut(self).cast(), emit: Self::address_instruction },
-            cpu_source: Self::cpu_source,
-            acquire: Self::acquire,
-        }
-    }
-
-    unsafe extern "C" fn address_instruction(context: *mut c_void, origin: DatasetAddressOrigin,
-        operation: DatasetAddressOp, left: Reg, right: Reg) -> Reg {
-        unsafe { &mut *context.cast::<Self>() }.access.ir.emit(origin, operation, left, right)
-    }
-
-    unsafe extern "C" fn cpu_source(context: *mut c_void) -> u32 {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        unsafe { DatasetElementAddress::cpu_source(ptr::from_mut(&mut state.access).cast()) }
-    }
-
-    unsafe extern "C" fn acquire(context: *mut c_void, at: Reg, bytes: u32, stride: Reg, count: Reg) -> DatasetAddressPair {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        unsafe { DatasetElementAddress::acquire(ptr::from_mut(&mut state.access).cast(), at, bytes, stride, count) }
-    }
-
-    fn emit(&mut self, kind: InstKind) {
-        let builder = &mut self.access.ir.builder;
-        if let Some(origin) = &self.generation {
-            builder.code.push(Inst::generated(kind, origin.clone()));
-        } else {
-            builder.emit(kind);
-        }
-    }
-
-    unsafe extern "C" fn load(context: *mut c_void, address: DatasetMemoryAddress, ordinal: usize, word: u32) {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        let DatasetElementValues::Load(ty, outputs) = &mut state.values else { unreachable!() };
-        let dst = state.access.ir.builder.reg(ty.components[ordinal].0);
-        outputs.push(dst);
-        state.emit(InstKind::ViewLoad {
-            dst, address: address.registers, index: address.index,
-            stride: ElementStride::Constant(u64::from(address.stride)), word,
-        });
-    }
-
-    unsafe extern "C" fn field_width(context: *const c_void, ordinal: usize) -> u32 {
-        let state = unsafe { &*context.cast::<Self>() };
-        let DatasetElementValues::Store(value) = &state.values else { unreachable!() };
-        value.ty.components[ordinal].0.size()
-    }
-
-    unsafe extern "C" fn zero(context: *mut c_void) -> Reg {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        state.access.ir.builder.constant_with_origin(Scalar::U32, 0, state.generation.clone()).regs[0]
-    }
-
-    unsafe extern "C" fn store(context: *mut c_void, address: DatasetMemoryAddress, ordinal: usize, zero: Reg, word: u32) {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        let DatasetElementValues::Store(value) = &state.values else { unreachable!() };
-        state.emit(InstKind::StoreIndexed {
-            source: IndexedSource::View {
-                address: address.registers, index: address.index,
-                stride: ElementStride::Constant(u64::from(address.stride)),
-            },
-            offset: zero, word, value: value.regs[ordinal],
-        });
-        state.access.ir.origins = Default::default();
-    }
-}
 
 #[repr(C)]
 struct DatasetDescriptorAbi {
@@ -1428,6 +1130,34 @@ struct DatasetStorageRoot { reg: Reg, valid: u32 }
 struct DatasetDescriptor { registers: [Reg; 4], valid: u32 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.operator_types_dataset::generate_dataset_root"]
+    fn generate_dataset_root(root: Reg, direct: u32, host: DatasetAddressHost) -> DatasetAddressPair;
+
+    #[link_name = "bootstrap.operator_types_dataset::generate_dataset_offset"]
+    fn generate_dataset_offset(base: DatasetAddressRegisters, index: Reg, stride: Reg,
+        field: Reg, ir: DatasetAddressIr) -> DatasetAddressRegisters;
+
+    #[link_name = "bootstrap.operator_types_dataset::generate_dataset_memory"]
+    fn generate_dataset_memory(input: DatasetMemoryInput, host: DatasetAddressHost,
+        component_context: *mut c_void,
+        component: unsafe extern "C" fn(*mut c_void) -> DatasetWriteComponent) -> DatasetMemoryAddress;
+
+    #[link_name = "bootstrap.operator_types_dataset::project_domain_write"]
+    fn project_domain_write(fields: dataflow::Span, dataflow: dataflow::Host,
+        regions: *const DomainWriteRegion, region_count: usize, root_offset: u32,
+        context: *mut c_void, selected: unsafe extern "C" fn(*mut c_void, usize, u32));
+
+    #[link_name = "bootstrap.operator_types_dataset::generate_application_loads"]
+    fn generate_application_loads(input: DatasetMemoryInput, words: *const u32,
+        extent: DatasetIoExtent, memory: DatasetAddressHost, load_context: *mut c_void,
+        load: unsafe extern "C" fn(*mut c_void, DatasetMemoryAddress, usize, u32));
+
+    #[link_name = "bootstrap.operator_types_dataset::generate_application_stores"]
+    fn generate_application_stores(input: DatasetMemoryInput, words: *const u32,
+        components: dataflow::Span, dataflow: dataflow::Host, extent: DatasetIoExtent,
+        memory: DatasetAddressHost, store_context: *mut c_void,
+        store: unsafe extern "C" fn(*mut c_void, DatasetMemoryAddress, usize, Reg, u32)) -> u32;
+
     #[link_name = "bootstrap.operator_types_dataset::dataset_descriptor_abi"]
     fn dataset_descriptor_abi(access: u32, invocation: u32, domain_argument: u32) -> DatasetDescriptorAbi;
 
@@ -1436,37 +1166,144 @@ unsafe extern "C" {
 
     #[link_name = "bootstrap.operator_types_dataset::generate_dataset_descriptor"]
     fn generate_dataset_descriptor(input: DatasetDescriptorInput, ir: DatasetAddressIr,
+        storage_context: *mut c_void,
         storage_root: unsafe extern "C" fn(*mut c_void) -> DatasetStorageRoot) -> DatasetDescriptor;
-
-    #[link_name = "bootstrap.operator_types_dataset::generate_dataset_domain"]
-    fn generate_dataset_domain(root: Reg, field: Reg) -> DatasetAddressRegisters;
 
     #[link_name = "bootstrap.operator_types_dataset::generate_dataset_stride_words"]
     fn generate_dataset_stride_words(stride: Reg, ir: DatasetAddressIr) -> DatasetAddressRegisters;
 }
 
-struct DatasetDescriptorEmission<'a, 'w> {
-    ir: DatasetAddressEmission<'a, 'w>,
+fn emit_dataset_inst(builder: &mut Builder<'_>, kind: InstKind, origin: Option<Arc<GeneratedOrigin>>) {
+    if let Some(origin) = origin { builder.code.push(Inst::generated(kind, origin)); } else { builder.emit(kind); }
+}
+
+struct DatasetAddressEmission<'w> {
+    builder: *mut Builder<'w>,
+    origins: [Option<Arc<GeneratedOrigin>>; 6],
+    element: Option<Arc<GeneratedOrigin>>,
+}
+
+impl<'w> DatasetAddressEmission<'w> {
+    fn new(builder: *mut Builder<'w>, element: Option<Arc<GeneratedOrigin>>) -> Self {
+        Self { builder, origins: Default::default(), element }
+    }
+
+    fn ir(&mut self, output: *mut InstKind) -> DatasetAddressIr {
+        DatasetAddressIr {
+            builder: self.builder.cast(), state: ptr::from_mut(self).cast(),
+            output, reg: Builder::native_register, emit: Self::emit,
+        }
+    }
+
+    unsafe extern "C" fn emit(state: *mut c_void, source: u32, output: *mut InstKind) {
+        let state = unsafe { &mut *state.cast::<Self>() };
+        let builder = unsafe { &mut *state.builder };
+        let origin = if let Some(&reason) = DATASET_ORIGINS.get(source as usize) {
+            Some(state.origins[source as usize].get_or_insert_with(|| Arc::new(GeneratedOrigin {
+                reason, trigger: builder.source_site.clone().map(GenerationAnchor::Syntax),
+            })).clone())
+        } else {
+            state.element.clone()
+        };
+        emit_dataset_inst(builder, unsafe { output.read() }, origin);
+    }
+}
+
+struct DatasetAccess<'w> {
+    builder: *mut Builder<'w>,
+    handle: Reg,
+    identity: ValueIdentity,
+    span: Span,
+    status: Result<()>,
+}
+
+impl<'w> DatasetAccess<'w> {
+    fn host(&mut self, ir: DatasetAddressIr) -> DatasetAddressHost {
+        DatasetAddressHost { ir, access: ptr::from_mut(self).cast(), cpu_source: Self::cpu_source, acquire: Self::acquire }
+    }
+
+    unsafe extern "C" fn cpu_source(context: *mut c_void) -> u32 {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        state.status = unsafe { &mut *state.builder }.application_cpu_source(state.identity, state.span);
+        u32::from(state.status.is_ok())
+    }
+
+    unsafe extern "C" fn acquire(context: *mut c_void, start: Reg, bytes: u32, stride: Reg, count: Reg) -> DatasetAddressPair {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        let scalar = |reg, kind| CallArgument::Value {
+            #[cfg(feature = "compiler")] origin: None,
+            dataset_borrow: None, ty: Ty::scalar(kind), values: vec![reg],
+        };
+        match unsafe { &mut *state.builder }.emit_application_address(state.handle, state.identity,
+            scalar(start, Scalar::U64), bytes, scalar(stride, Scalar::U64), scalar(count, Scalar::U32), state.span) {
+            Ok(registers) => DatasetAddressPair { registers, valid: 1 },
+            Err(error) => { state.status = Err(error); DatasetAddressPair { registers: [0; 2], valid: 0 } }
+        }
+    }
+}
+
+unsafe extern "C" fn next_dataset_component<I: Iterator<Item = (Scalar, u32)>>(context: *mut c_void) -> DatasetWriteComponent {
+    match unsafe { &mut *context.cast::<I>() }.next() {
+        Some((scalar, word)) => DatasetWriteComponent { word, bytes: scalar.size() },
+        None => DatasetWriteComponent { word: 0, bytes: 0 },
+    }
+}
+
+unsafe extern "C" fn application_element_source(
+    context: *const c_void, binding: usize,
+) -> prefix::ApplicationElementSource {
+    let data = unsafe { &*context.cast::<&[DataReference]>() };
+    let reference = &data[binding];
+    let empty = reference.length.maximum() == 0;
+    prefix::ApplicationElementSource {
+        layout: std::ptr::from_ref(&reference.data.ty),
+        root_offset: if empty { 0 } else { reference.element_layout().0 },
+        empty: u32::from(empty),
+    }
+}
+
+#[derive(Default)]
+struct DomainWriteProjection {
+    components: Vec<usize>,
+    words: Vec<u32>,
+    parts: Vec<(Scalar, u32)>,
+}
+
+impl DomainWriteProjection {
+    fn new(fields: &[(Scalar, u32)], regions: &BTreeSet<(u32, u32)>, root_offset: u32) -> Self {
+        struct Projection<'a> { fields: &'a [(Scalar, u32)], result: DomainWriteProjection }
+        unsafe extern "C" fn selected(context: *mut c_void, component: usize, root_word: u32) {
+            let state = unsafe { &mut *context.cast::<Projection<'_>>() };
+            state.result.components.push(component);
+            state.result.words.push(root_word);
+            state.result.parts.push(state.fields[component]);
+        }
+        let region_rows: Vec<DomainWriteRegion> = regions.iter()
+            .map(|&(start, end)| DomainWriteRegion { start, end }).collect();
+        let mut state = Projection { fields, result: Self::default() };
+        unsafe {
+            project_domain_write(dataflow::Span::slice(fields), dataflow::HOST,
+                region_rows.as_ptr(), region_rows.len(), root_offset,
+                ptr::from_mut(&mut state).cast(), selected);
+        }
+        state.result
+    }
+}
+
+struct DatasetDescriptorStorage<'a, 'w> {
+    builder: *mut Builder<'w>,
     data: &'a DataReference,
     span: Span,
     status: Result<()>,
 }
 
-impl DatasetDescriptorEmission<'_, '_> {
-    unsafe extern "C" fn instruction(context: *mut c_void, origin: DatasetAddressOrigin,
-        operation: DatasetAddressOp, left: Reg, right: Reg) -> Reg {
-        unsafe { &mut *context.cast::<Self>() }.ir.emit(origin, operation, left, right)
-    }
-
+impl DatasetDescriptorStorage<'_, '_> {
     unsafe extern "C" fn storage_root(context: *mut c_void) -> DatasetStorageRoot {
         let state = unsafe { &mut *context.cast::<Self>() };
-        let builder = &mut state.ir.builder;
+        let builder = unsafe { &mut *state.builder };
         let frame = match builder.application_frame(state.span) {
             Ok(frame) => frame,
-            Err(error) => {
-                state.status = Err(error);
-                return DatasetStorageRoot { reg: 0, valid: 0 };
-            }
+            Err(error) => { state.status = Err(error); return DatasetStorageRoot { reg: 0, valid: 0 }; }
         };
         let origin = Arc::new(GeneratedOrigin {
             reason: GenerationReason::DatasetStorageAddress,
@@ -1723,12 +1560,7 @@ unsafe extern "C" {
         stride: Reg, offset: Reg) -> ApplicationElementStride;
 
     #[link_name = "bootstrap.operator_types_dataset::application_field_words"]
-    fn application_field_words(field: u32, count: usize, layout: *const c_void, output: *mut u32,
-        word: unsafe extern "C" fn(*const c_void, usize) -> u32);
-}
-
-unsafe extern "C" fn application_component_word(layout: *const c_void, index: usize) -> u32 {
-    unsafe { (&*layout.cast::<Ty>()).components[index].1 }
+    fn application_field_words(field: u32, components: dataflow::Span, dataflow: dataflow::Host, output: *mut u32);
 }
 
 fn projected_application_words(ty: &Ty, field: u32) -> Vec<u32> {
@@ -1736,7 +1568,7 @@ fn projected_application_words(ty: &Ty, field: u32) -> Vec<u32> {
     let mut words = Vec::with_capacity(count);
     // B writes one byte offset per component in the original type order.
     unsafe {
-        application_field_words(field, count, ptr::from_ref(ty).cast(), words.as_mut_ptr(), application_component_word);
+        application_field_words(field, dataflow::Span::slice(&ty.components), dataflow::HOST, words.as_mut_ptr());
         words.set_len(count);
     }
     words
@@ -2874,147 +2706,103 @@ pub(crate) async fn compile_application(
 
 #[repr(u32)]
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // Returned by bootstrap.ir_dataflow.
+#[allow(dead_code)] // Returned by bootstrap.ir_sdk_resources.
 enum ApplicationResourceKind { Allocate = 0, Run = 1, Complete = 2, TaskStart = 3, Other = 4 }
 
 #[repr(C)]
-struct ApplicationResourceSlot { kind: ApplicationResourceKind, index: usize }
+struct StageCodeSpans { main: dataflow::Span, project: dataflow::Span, identity: dataflow::Span, combine: dataflow::Span }
+
+#[repr(C)]
+struct ResourceCompactionInput {
+    blocks: dataflow::Span,
+    programs: *mut c_void,
+    resources: *mut c_void,
+    type_count: usize,
+    program_count: usize,
+    completion_count: usize,
+}
+
+#[repr(C)]
+struct ResourceCompactionHost {
+    ir: dataflow::Host,
+    stages: unsafe extern "C" fn(*mut c_void, usize) -> dataflow::Span,
+    stage: unsafe extern "C" fn(*mut c_void) -> StageCodeSpans,
+    rename: unsafe extern "C" fn(*mut c_void, ApplicationResourceKind, usize),
+    retain: unsafe extern "C" fn(*mut c_void, *const usize, *const usize, *const usize),
+}
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_sdk_resources::application_resource_slot"]
-    fn application_resource_slot(library: dataflow::Span, symbol: dataflow::Span) -> ApplicationResourceSlot;
+    #[link_name = "bootstrap.ir_sdk_resources::compact_application_resources"]
+    fn compact_application_resources(input: *const ResourceCompactionInput, host: ResourceCompactionHost) -> u32;
 }
 
-fn resource_calls(code: &mut [Inst], visitor: &mut impl FnMut(&mut ExternalName, ApplicationResourceSlot)) {
-    for instruction in code {
-        match &mut (instruction).kind {
-            InstKind::Call(call) => {
-                if let CallTarget::External(name) = &mut call.target {
-                    let resource = unsafe {
-                        application_resource_slot(
-                            dataflow::Span::slice(name.library.as_bytes()),
-                            dataflow::Span::slice(name.symbol.as_bytes()),
-                        )
-                    };
-                    visitor(name, resource);
-                }
-            }
-            InstKind::Scope(body) | InstKind::Cleanup { body, .. } => resource_calls(body, visitor),
-            InstKind::If { yes, no, .. } => {
-                resource_calls(yes, visitor);
-                resource_calls(no, visitor);
-            }
-            InstKind::Loop {
-                condition, body, ..
-            } => {
-                resource_calls(condition, visitor);
-                resource_calls(body, visitor);
-            }
-            _ => {}
-        }
+unsafe extern "C" fn compaction_program_stages(programs: *mut c_void, index: usize) -> dataflow::Span {
+    dataflow::Span::mutable(&mut unsafe { &mut *programs.cast::<(Target, Program)>().add(index) }.1.stages)
+}
+
+unsafe extern "C" fn compaction_stage_codes(stage: *mut c_void) -> StageCodeSpans {
+    let stage = unsafe { &mut *stage.cast::<Stage>() };
+    let main = dataflow::Span::mutable(&mut stage.code);
+    let values = match &mut stage.operation {
+        Operation::CustomReduce(values) => values,
+        Operation::CustomScan(scan) => &mut scan.values,
+        Operation::CustomSegmentedReduce(reduction) => &mut reduction.values,
+        _ => return StageCodeSpans { main, project: dataflow::Span::EMPTY, identity: dataflow::Span::EMPTY, combine: dataflow::Span::EMPTY },
+    };
+    StageCodeSpans {
+        main,
+        project: values.project.as_mut().map_or(dataflow::Span::EMPTY, |body| dataflow::Span::mutable(&mut body.code)),
+        identity: dataflow::Span::mutable(&mut values.identity.code),
+        combine: dataflow::Span::mutable(&mut values.combine.code),
     }
 }
-fn visit_stage_bodies(
-    stages: &mut [Stage],
-    mut visit: impl FnMut(&mut Vec<Scalar>, &mut BTreeMap<usize, Ty>, &mut Vec<Inst>),
+
+unsafe extern "C" fn rename_resource_call(inst: *mut c_void, kind: ApplicationResourceKind, index: usize) {
+    let InstKind::Call(call) = &mut unsafe { &mut *inst.cast::<Inst>() }.kind else { unreachable!() };
+    let CallTarget::External(name) = &mut call.target else { unreachable!() };
+    let prefix = match kind {
+        ApplicationResourceKind::Allocate => "allocate",
+        ApplicationResourceKind::Run => "run",
+        ApplicationResourceKind::Complete => "complete",
+        _ => unreachable!(),
+    };
+    name.symbol = format!("blink_{prefix}_{index}");
+}
+
+fn retain_mapped<T>(values: &mut Vec<T>, map: *const usize) {
+    let mut index = 0;
+    values.retain(|_| { let keep = unsafe { *map.add(index) } != usize::MAX; index += 1; keep });
+}
+
+unsafe extern "C" fn retain_application_resources(
+    resources: *mut c_void, types: *const usize, programs: *const usize, completions: *const usize,
 ) {
-    for stage in stages {
-        visit(&mut stage.registers, &mut stage.locals, &mut stage.code);
-        let values = match &mut stage.operation {
-            Operation::CustomReduce(values) => values,
-            Operation::CustomScan(scan) => &mut scan.values,
-            Operation::CustomSegmentedReduce(reduction) => &mut reduction.values,
-            _ => continue,
-        };
-        for body in values.project.iter_mut().chain([&mut values.identity, &mut values.combine]) {
-            visit(&mut body.registers, &mut body.locals, &mut body.code);
-        }
-    }
+    let resources = unsafe { &mut *resources.cast::<crate::application::Resources>() };
+    retain_mapped(&mut resources.types, types);
+    retain_mapped(&mut resources.programs, programs);
+    retain_mapped(&mut resources.completions, completions);
 }
+
+const COMPACTION_HOST: ResourceCompactionHost = ResourceCompactionHost {
+    ir: dataflow::HOST, stages: compaction_program_stages, stage: compaction_stage_codes,
+    rename: rename_resource_call, retain: retain_application_resources,
+};
 
 fn declarations(
     codes: &mut [&mut Vec<Inst>],
     mut resources: crate::application::Resources,
 ) -> crate::application::Resources {
-    use ApplicationResourceKind::{Allocate, Complete, Other, Run, TaskStart};
-
-    let mut slots = [
-        vec![None; resources.types.len()],
-        vec![None; resources.programs.len()],
-        vec![None; resources.completions.len()],
-    ];
-    let mut pending = Vec::new();
-    let mut task_starts = false;
-    let mut collect = |code: &mut [Inst], pending: &mut Vec<usize>| {
-        resource_calls(code, &mut |_, resource| match resource.kind {
-            Allocate | Run | Complete => {
-                if let Some(position) = slots[resource.kind as usize].get_mut(resource.index)
-                    && position.replace(resource.index).is_none()
-                    && matches!(resource.kind, Run)
-                {
-                    pending.push(resource.index);
-                }
-            }
-            TaskStart => task_starts = true,
-            Other => {}
-        });
+    let blocks: Vec<dataflow::Span> = codes.iter_mut().map(|code| dataflow::Span::mutable(code)).collect();
+    let input = ResourceCompactionInput {
+        blocks: dataflow::Span::slice(&blocks),
+        programs: resources.programs.as_mut_ptr().cast(),
+        resources: ptr::from_mut(&mut resources).cast(),
+        type_count: resources.types.len(),
+        program_count: resources.programs.len(),
+        completion_count: resources.completions.len(),
     };
-    for code in codes.iter_mut() {
-        collect(code, &mut pending);
-    }
-    while let Some(index) = pending.pop() {
-        visit_stage_bodies(&mut resources.programs[index].1.stages, |_, _, code| {
-            collect(code, &mut pending);
-        });
-    }
-
-    let [types, programs, completions] = &mut slots;
-    let moved_types = compact_resources(&mut resources.types, types);
-    let moved_programs = compact_resources(&mut resources.programs, programs);
-    let moved_completions = compact_resources(&mut resources.completions, completions);
-    if moved_types || moved_programs || moved_completions {
-        let rewrite = |code: &mut [Inst]| {
-            resource_calls(code, &mut |call, resource| {
-                let prefix = match resource.kind {
-                    Allocate => "allocate",
-                    Run => "run",
-                    Complete => "complete",
-                    Other | TaskStart => return,
-                };
-                if let Some(index) = slots[resource.kind as usize].get(resource.index).copied().flatten()
-                    && index != resource.index
-                {
-                    call.symbol = format!("blink_{prefix}_{index}");
-                }
-            });
-        };
-        for code in codes.iter_mut() {
-            rewrite(code);
-        }
-        for (_, program) in &mut resources.programs {
-            visit_stage_bodies(&mut program.stages, |_, _, code| rewrite(code));
-        }
-    }
-    resources.task_starts = task_starts;
+    resources.task_starts = unsafe { compact_application_resources(&input, COMPACTION_HOST) } != 0;
     resources
-}
-
-fn compact_resources<T>(resources: &mut Vec<T>, positions: &mut [Option<usize>]) -> bool {
-    let mut input = 0;
-    let mut output = 0;
-    let mut moved = false;
-    resources.retain(|_| {
-        let old = input;
-        input += 1;
-        if positions[old].is_none() {
-            return false;
-        }
-        positions[old] = Some(output);
-        moved |= old != output;
-        output += 1;
-        true
-    });
-    moved
 }
 pub(super) fn module_resources(
     functions: &mut [FunctionBody],
@@ -4772,12 +4560,12 @@ impl Builder<'_> {
     }
     fn application_root_address(&mut self, root: Reg, identity: ValueIdentity, span: Span) -> Result<[Reg; 2]> {
         let direct = u32::from(self.registers[root] == Scalar::U64);
-        let mut state = DatasetAccessEmission {
-            ir: DatasetAddressEmission::new(self), handle: root, identity, span,
-            components: None::<std::iter::Empty<(Scalar, u32)>>, status: Ok(()),
-        };
-        let address = unsafe { generate_dataset_root(root, direct, state.host()) };
-        state.status?;
+        let builder = ptr::from_mut(self);
+        let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
+        let mut ir = DatasetAddressEmission::new(builder, None);
+        let mut access = DatasetAccess { builder, handle: root, identity, span, status: Ok(()) };
+        let address = unsafe { generate_dataset_root(root, direct, access.host(ir.ir(output.as_mut_ptr()))) };
+        access.status?;
         Ok(address.registers)
     }
 
@@ -4828,11 +4616,9 @@ impl Builder<'_> {
             projected: u32::from(offset.is_some()),
             with_stride: u32::from(with_stride),
         };
-        let mut state = DatasetAddressEmission::new(self);
-        let ir = DatasetAddressIr {
-            context: ptr::from_mut(&mut state).cast(), emit: DatasetAddressEmission::offset_instruction,
-        };
-        let fields = unsafe { generate_dataset_fields(input, ir) };
+        let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
+        let mut state = DatasetAddressEmission::new(ptr::from_mut(self), None);
+        let fields = unsafe { generate_dataset_fields(input, state.ir(output.as_mut_ptr())) };
         (with_stride.then(|| fields.stride.value(stride)), fields.offset.value(offset))
     }
 
@@ -4851,10 +4637,10 @@ impl Builder<'_> {
 
     fn application_domain_argument(&mut self, data: &DataReference) -> CallArgument {
         let offset = self.application_reference_offset(data);
-        let registers = unsafe { generate_dataset_domain(data.root.regs[0], offset.regs[0]) }.registers;
         CallArgument::Value {
             #[cfg(feature = "compiler")] origin: None,
-            dataset_borrow: None, ty: Self::domain_dataset_parameter_type(), values: registers.to_vec(),
+            dataset_borrow: None, ty: Self::domain_dataset_parameter_type(),
+            values: vec![data.root.regs[0], offset.regs[0]],
         }
     }
 
@@ -4871,12 +4657,15 @@ impl Builder<'_> {
             needs_root_wide: u32::from(ty.components[0].0 == Scalar::U64),
             needs_stride_wide: u32::from(ty.components[2].0 == Scalar::U64),
         };
-        let mut state = DatasetDescriptorEmission { ir: DatasetAddressEmission::new(self), data, span, status: Ok(()) };
-        let ir = DatasetAddressIr {
-            context: ptr::from_mut(&mut state).cast(), emit: DatasetDescriptorEmission::instruction,
+        let builder = ptr::from_mut(self);
+        let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
+        let mut ir = DatasetAddressEmission::new(builder, None);
+        let mut storage = DatasetDescriptorStorage { builder, data, span, status: Ok(()) };
+        let descriptor = unsafe {
+            generate_dataset_descriptor(input, ir.ir(output.as_mut_ptr()),
+                ptr::from_mut(&mut storage).cast(), DatasetDescriptorStorage::storage_root)
         };
-        let descriptor = unsafe { generate_dataset_descriptor(input, ir, DatasetDescriptorEmission::storage_root) };
-        state.status?;
+        storage.status?;
         let registers = descriptor.registers;
         let mut root = if registers[0] == data.root.regs[0] { data.root.clone() } else {
             Value { ty: Ty::scalar(Scalar::U64), regs: vec![registers[0]], proof: bounds::Proof::default(),
@@ -4894,19 +4683,15 @@ impl Builder<'_> {
     }
 
     pub(super) fn application_stride_parts(&mut self, stride: &Value) -> [Reg; 2] {
-        let mut state = DatasetAddressEmission::new(self);
-        let ir = DatasetAddressIr {
-            context: ptr::from_mut(&mut state).cast(), emit: DatasetAddressEmission::offset_instruction,
-        };
-        unsafe { generate_dataset_stride_words(stride.regs[0], ir) }.registers
+        let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
+        let mut state = DatasetAddressEmission::new(ptr::from_mut(self), None);
+        unsafe { generate_dataset_stride_words(stride.regs[0], state.ir(output.as_mut_ptr())) }.registers
     }
 
     pub(super) fn offset_application_address(&mut self, address: [Reg; 2], index: Reg, stride: Reg, offset: Reg) -> [Reg; 2] {
-        let mut state = DatasetAddressEmission::new(self);
-        let ir = DatasetAddressIr {
-            context: ptr::from_mut(&mut state).cast(), emit: DatasetAddressEmission::offset_instruction,
-        };
-        unsafe { generate_dataset_offset(DatasetAddressRegisters { registers: address }, index, stride, offset, ir) }.registers
+        let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
+        let mut state = DatasetAddressEmission::new(ptr::from_mut(self), None);
+        unsafe { generate_dataset_offset(DatasetAddressRegisters { registers: address }, index, stride, offset, state.ir(output.as_mut_ptr())) }.registers
     }
 
     fn application_memory_input(&self, handle: Reg, index: Reg, stride: DataStride,
@@ -4922,16 +4707,20 @@ impl Builder<'_> {
         }
     }
 
-    pub(super) fn application_memory(&mut self, handle: Reg, identity: ValueIdentity, index: Reg,
-        stride: DataStride, write: bool, relative: Option<Reg>, components: impl IntoIterator<Item = (Scalar, u32)>,
+    pub(super) fn application_memory<I: IntoIterator<Item = (Scalar, u32)>>(&mut self, handle: Reg, identity: ValueIdentity, index: Reg,
+        stride: DataStride, write: bool, relative: Option<Reg>, components: I,
         span: Span) -> Result<([Reg; 2], Reg, u32)> {
         let input = self.application_memory_input(handle, index, stride, write, relative);
-        let mut state = DatasetAccessEmission {
-            ir: DatasetAddressEmission::new(self), handle, identity, span,
-            components: Some(components.into_iter()), status: Ok(()),
+        let builder = ptr::from_mut(self);
+        let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
+        let mut ir = DatasetAddressEmission::new(builder, None);
+        let mut access = DatasetAccess { builder, handle, identity, span, status: Ok(()) };
+        let mut components = components.into_iter();
+        let target = unsafe {
+            generate_dataset_memory(input, access.host(ir.ir(output.as_mut_ptr())),
+                ptr::from_mut(&mut components).cast(), next_dataset_component::<I::IntoIter>)
         };
-        let target = state.memory(input);
-        state.status?;
+        access.status?;
         assert!(target.valid != 0, "dataset write address requires a component");
         Ok((target.registers, target.index, target.stride))
     }
@@ -4949,32 +4738,60 @@ impl Builder<'_> {
     pub(super) fn read_application_place(&mut self, ty: &Ty, handle: Reg, identity: ValueIdentity,
         index: Reg, stride: DataStride, words: &[u32], span: Span,
         element_read_origin: Option<Arc<GeneratedOrigin>>) -> Result<Value> {
+        struct Load<'a, 'w> { builder: *mut Builder<'w>, ty: &'a Ty, outputs: Vec<Reg>, origin: Option<Arc<GeneratedOrigin>> }
+        unsafe extern "C" fn load(context: *mut c_void, address: DatasetMemoryAddress, ordinal: usize, word: u32) {
+            let state = unsafe { &mut *context.cast::<Load<'_, '_>>() };
+            let builder = unsafe { &mut *state.builder };
+            let dst = builder.reg(state.ty.components[ordinal].0);
+            state.outputs.push(dst);
+            emit_dataset_inst(builder, InstKind::ViewLoad {
+                dst, address: address.registers, index: address.index,
+                stride: ElementStride::Constant(u64::from(address.stride)), word,
+            }, state.origin.clone());
+        }
         let input = self.application_memory_input(handle, index, stride, false, None);
         let extent = DatasetIoExtent { fields: ty.components.len(), words: words.len(), values: 0 };
-        let values = DatasetElementValues::Load(ty, Vec::with_capacity(extent.fields.min(extent.words)));
-        let mut state = DatasetElementEmission::new(self, handle, identity, span, values, element_read_origin);
-        let memory = state.host();
-        unsafe { generate_application_loads(input, words.as_ptr(), extent, memory, DatasetElementEmission::load); }
-        state.access.status?;
-        let DatasetElementValues::Load(_, regs) = state.values else { unreachable!() };
-        Ok(Value { proof: bounds::Proof::default(), literal: false, ty: ty.clone(), regs, uniform: false, constant: None })
+        let builder = ptr::from_mut(self);
+        let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
+        let mut ir = DatasetAddressEmission::new(builder, None);
+        let mut access = DatasetAccess { builder, handle, identity, span, status: Ok(()) };
+        let mut state = Load { builder, ty, outputs: Vec::with_capacity(extent.fields.min(extent.words)), origin: element_read_origin };
+        unsafe {
+            generate_application_loads(input, words.as_ptr(), extent, access.host(ir.ir(output.as_mut_ptr())),
+                ptr::from_mut(&mut state).cast(), load);
+        }
+        access.status?;
+        Ok(Value { proof: bounds::Proof::default(), literal: false, ty: ty.clone(), regs: state.outputs, uniform: false, constant: None })
     }
 
     pub(super) fn write_application_place(&mut self, handle: Reg, identity: ValueIdentity,
         index: Reg, stride: DataStride, words: &[u32], value: Value, span: Span,
         generation: Option<Arc<GeneratedOrigin>>) -> Result<()> {
+        struct Store<'a, 'w> { builder: *mut Builder<'w>, value: &'a Value, origin: Option<Arc<GeneratedOrigin>> }
+        unsafe extern "C" fn store(context: *mut c_void, address: DatasetMemoryAddress, ordinal: usize, zero: Reg, word: u32) {
+            let state = unsafe { &mut *context.cast::<Store<'_, '_>>() };
+            emit_dataset_inst(unsafe { &mut *state.builder }, InstKind::StoreIndexed {
+                source: IndexedSource::View {
+                    address: address.registers, index: address.index,
+                    stride: ElementStride::Constant(u64::from(address.stride)),
+                },
+                offset: zero, word, value: state.value.regs[ordinal],
+            }, state.origin.clone());
+        }
         let input = self.application_memory_input(handle, index, stride, true, None);
         let extent = DatasetIoExtent { fields: value.ty.components.len(), words: words.len(), values: value.regs.len() };
-        let values = DatasetElementValues::Store(&value);
-        let mut state = DatasetElementEmission::new(self, handle, identity, span, values, generation);
-        let memory = state.host();
+        let builder = ptr::from_mut(self);
+        let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
+        let mut ir = DatasetAddressEmission::new(builder, generation.clone());
+        let mut access = DatasetAccess { builder, handle, identity, span, status: Ok(()) };
+        let mut state = Store { builder, value: &value, origin: generation };
         let result = unsafe {
             generate_application_stores(
-                input, words.as_ptr(), extent, memory,
-                DatasetElementEmission::field_width, DatasetElementEmission::zero, DatasetElementEmission::store,
+                input, words.as_ptr(), dataflow::Span::slice(&value.ty.components), dataflow::HOST,
+                extent, access.host(ir.ir(output.as_mut_ptr())), ptr::from_mut(&mut state).cast(), store,
             )
         };
-        state.access.status?;
+        access.status?;
         match result {
             0 => Ok(()),
             1 => Err(app_error(self.scope.source(), span, 3, 3, "")),

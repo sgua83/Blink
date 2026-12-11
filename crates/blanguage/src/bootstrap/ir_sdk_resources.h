@@ -62,3 +62,23 @@ extern "C" void sdk_resource_block(address state,read SdkResourceInput input,
     requires nonzero(host.register) requires nonzero(host.emit)
     requires nonzero(host.call) requires nonzero(host.layout)
     requires nonzero(host.completions) requires nonzero(host.completion);
+
+struct StageCodeSpans { Span main; Span project; Span identity; Span combine; };
+struct ResourceCompactionInput {
+    Span blocks;
+    address programs;
+    address resources;
+    usize type_count;
+    usize program_count;
+    usize completion_count;
+};
+struct ResourceCompactionHost {
+    Host ir;
+    cfn<Span,address,usize> stages;
+    cfn<StageCodeSpans,address> stage;
+    cfn<void,address,ApplicationResourceKind,usize> rename;
+    cfn<void,address,address,address,address> retain;
+};
+extern "C" u32 compact_application_resources(read ResourceCompactionInput input, ResourceCompactionHost host) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.stages) requires nonzero(host.stage)
+    requires nonzero(host.rename) requires nonzero(host.retain);

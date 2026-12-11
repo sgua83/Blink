@@ -211,7 +211,7 @@ c	s	ir_call_effects	bootstrap/ir_call_effects.b	ir_dataflow;shared_ir_dataflow;s
 c	s	ir_failure	bootstrap/ir_failure.b	ir_call_effects;shared_ir_dataflow;native_rows	
 c	s	ir_tiles	bootstrap/ir_tiles.b	ir_rewrite;shared_ir_dataflow;native_rows	
 c	s	ir_reads	bootstrap/ir_reads.b	ir_dataflow;shared_ir_dataflow	
-c	s	ir_sdk_resources	bootstrap/ir_sdk_resources.b	ir_dataflow;shared_ir_dataflow;shared_type_layout	
+c	s	ir_sdk_resources	bootstrap/ir_sdk_resources.b	ir_dataflow;shared_ir_dataflow;shared_type_layout;native_rows	
 c	s	ir_return_alias	bootstrap/ir_return_alias.b	ir_dataflow;shared_ir_dataflow	
 c	s	shader_requirements	bootstrap/shader_requirements.b	shared_type_layout;shared_ir_dataflow;names;native_rows	
 c	s	cpu_range	bootstrap/cpu_range.b	shared_ir_dataflow	
