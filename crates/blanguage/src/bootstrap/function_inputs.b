@@ -93,9 +93,7 @@ u32 align_uniform(u32 bytes, u32 alignment) on cpu {
 }
 
 extern "C" DomainBytes layout_uniforms(u32 buffers, address uniforms, usize count, usize stride,
-    usize size_offset, usize align_offset, u32 texture_row_widths, u32 limit, address context,
-    cfn<void,address,usize,u32> place) on cpu
-    requires nonzero(place) {
+    usize size_offset, usize align_offset, usize offset_offset, u32 texture_row_widths, u32 limit) on cpu {
     u32 bytes = uniform_bytes(buffers);
     usize index = 0u64;
     while (index < count) {
@@ -103,7 +101,7 @@ extern "C" DomainBytes layout_uniforms(u32 buffers, address uniforms, usize coun
         u32 size = unsafe_position<u32>(unsafe_address(base + size_offset));
         u32 alignment = unsafe_position<u32>(unsafe_address(base + align_offset));
         u32 offset = align_uniform(bytes, alignment);
-        place(context, index, offset);
+        unsafe_position<u32>(unsafe_address(base + offset_offset)) = offset;
         bytes = offset + size;
         index += 1u64;
     }
@@ -168,26 +166,26 @@ DomainWorkKind domain_access_error(DomainAccessError error) on cpu {
     return DomainWorkKind::UniformAccess;
 }
 
-DomainWorkKind domain_storage_error(DomainWork work, address context,
-    cfn<u32,address,DomainQuery> ensures memory(read) query, u32 resolved) on cpu
-    requires nonzero(query) {
-    if (resolved != 0 && query(context, DomainQuery::Owns) != 0) { return DomainWorkKind::Owned; }
-    if (work.binding.view_check != 0 && query(context, DomainQuery::Views) != 0) { return DomainWorkKind::Views; }
+DomainWorkKind domain_storage_error(DomainWork work, DomainLayoutFacts layout, u32 resolved) on cpu {
+    if (resolved != 0 && layout.owns != 0) { return DomainWorkKind::Owned; }
+    if (work.binding.view_check != 0 && layout.views != 0) { return DomainWorkKind::Views; }
     if (work.binding.access_error != DomainAccessError::None) { return domain_access_error(work.binding.access_error); }
     return DomainWorkKind::Done;
 }
 
-extern "C" DomainWork domain_parameters(DomainWork previous,usize count,u32 gpu,address context,
-    cfn<DomainInputFields,address,usize> inspect,
-    cfn<u32,address,DomainQuery> ensures memory(read) query,
-    cfn<void,address,usize,DomainPlace> place,
-    codec.value_format::Host types) on cpu requires nonzero(inspect) requires nonzero(query) requires nonzero(place)
+extern "C" DomainWork domain_parameters(DomainWork previous,usize count,u32 gpu,DomainLayoutFacts resolved_layout,
+    address context, cfn<DomainInputFields,address,usize> inspect,
+    codec.value_format::Host types) on cpu requires nonzero(inspect)
     requires nonzero(types.type_name) requires nonzero(types.argument) {
     DomainWork work = previous;
     usize index = work.index;
     u32 resolved = work.kind == DomainWorkKind::Resolve ? 1 : 0;
-    if (work.kind == DomainWorkKind::Texture || work.kind == DomainWorkKind::Dataset) { index += 1u64; }
-    while (index < count) {
+    if (work.kind == DomainWorkKind::Texture || work.kind == DomainWorkKind::Dataset ||
+        work.kind == DomainWorkKind::Acceleration || work.kind == DomainWorkKind::Uniform) {
+        index += 1u64;
+    }
+    if (index < count) {
+        DomainLayoutFacts layout = resolved_layout;
         if (resolved == 0) {
             DomainInputFields input = inspect(context, index);
             Parameter form = input.bound != 0 ? input.form : parameter_form(input.source,types);
@@ -198,57 +196,38 @@ extern "C" DomainWork domain_parameters(DomainWork previous,usize count,u32 gpu,
                     work.kind = domain_access_error(binding.access_error);
                     return work;
                 }
-                if (form == Parameter::Texture) {
-                    place(context, index, DomainPlace::Texture);
-                    work.kind = DomainWorkKind::Texture;
-                    return work;
-                }
-                place(context, index, DomainPlace::Acceleration);
-                index += 1u64;
-                continue;
+                work.kind = form == Parameter::Texture ? DomainWorkKind::Texture : DomainWorkKind::Acceleration;
+                return work;
             }
             if (input.layout == 0) { return work; }
+            layout = input.layout_facts;
         }
-        DomainWorkKind error = domain_storage_error(work, context, query, resolved);
+        DomainWorkKind error = domain_storage_error(work, layout, resolved);
         if (error != DomainWorkKind::Done) {
             work.kind = error;
             return work;
         }
         if (work.form == Parameter::Dataset) {
             work.kind = DomainWorkKind::Dataset;
-            u32 size = query(context, DomainQuery::Size);
-            work.stride = align_uniform(size, query(context, DomainQuery::Alignment));
+            work.stride = align_uniform(layout.size, layout.align);
             return work;
         }
-        place(context, index, DomainPlace::Uniform);
-        resolved = 0;
-        index += 1u64;
+        work.kind = DomainWorkKind::Uniform;
+        return work;
     }
     work.kind = DomainWorkKind::Done;
     return work;
 }
 
-extern "C" DomainStage domain_contracts(u32 parallel, address context,
-    cfn<void,address> declaration, cfn<void,address> inherit) on cpu
-    requires nonzero(declaration) requires nonzero(inherit) {
-    if (parallel != 0) {
-        inherit(context);
-        return DomainStage::Parallel;
-    }
-    declaration(context);
-    return DomainStage::Declaration;
+extern "C" DomainStage domain_contracts(u32 parallel) on cpu {
+    return parallel != 0 ? DomainStage::Parallel : DomainStage::Declaration;
 }
 
-extern "C" DomainFinish domain_finish(usize stages, address calls, usize call_count, usize call_stride,
-    usize stage_offset, u32 standalone, address context,
-    cfn<bool,address,usize> guarantees, cfn<void,address,usize> tail) on cpu
-    requires nonzero(guarantees) requires nonzero(tail) {
-    if (!guarantees(context, stages)) { return DomainFinish::Error; }
+extern "C" DomainFinishPlan domain_finish(address calls, usize call_count, usize call_stride,
+    usize stage_offset, u32 standalone) on cpu {
     usize start = call_count == 0u64 ? 0u64 : unsafe_position<usize>(
         unsafe_address(address_bits(calls) + (call_count - 1u64) * call_stride + stage_offset));
-    tail(context, start);
-    if (standalone != 0 && call_count != 0u64) { return DomainFinish::RequiresModule; }
-    return DomainFinish::Complete;
+    return DomainFinishPlan(start, standalone != 0 && call_count != 0u64 ? 1 : 0);
 }
 
 Dataset dataset_form(u32 ordinary_cpu,u32 by_value) on cpu {
@@ -313,10 +292,10 @@ extern "C" ProgramNeed prepare_program_input(inout u32 phase,address source,code
     return ProgramNeed::Done;
 }
 
-extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,u64 count,address context,
-    cfn<address,address,u64> ensures memory(read) parameter,
+extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,u64 count,
+    address params,usize param_stride,usize ty_offset,address context,
     cfn<u32,address,BindingAction,BindingCursor> apply,
-    codec.value_format::Host types) on cpu requires nonzero(parameter) requires nonzero(apply)
+    codec.value_format::Host types) on cpu requires nonzero(apply)
     requires nonzero(types.type_name) requires nonzero(types.argument) {
     if(cursor.phase==0) {
         if(mode.application!=0&&apply(context,BindingAction::Frame,cursor)==0) { return BindingNeed::Failed; }
@@ -346,7 +325,8 @@ extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,u64
     }
     if(cursor.phase==1) {
         while(cursor.index<count) {
-            cursor.form=parameter_form(parameter(context,cursor.index),types);
+            address param_ty = unsafe_address(address_bits(params) + usize(cursor.index) * param_stride + ty_offset);
+            cursor.form=parameter_form(param_ty,types);
             if(cursor.form==Parameter::Acceleration) {
                 apply(context,BindingAction::Acceleration,cursor);
                 apply(context,BindingAction::Bind,cursor);
@@ -517,31 +497,14 @@ extern "C" u32 prepare_completions(u64 first,address rows,usize count,address co
     }
     return 1;
 }
-extern "C" void prepare_return(u32 application,u32 c_abi,u32 has_result,address context,cfn<u32,address,ReturnAction> apply) on cpu
-    requires nonzero(apply) {
-    if(application!=0&&c_abi==0&&has_result!=0&&apply(context,ReturnAction::Inspect)!=0) {
-        apply(context,ReturnAction::Publish);
-    }
+extern "C" bool prepare_return(u32 application,u32 c_abi,u32 has_result) on cpu {
+    return application!=0&&c_abi==0&&has_result!=0;
 }
 
-extern "C" ApplicationParameterInput prepare_application_dataset(CallAccess access, u8 root_scalar, address context,
-    cfn<u32,address> frame,
-    cfn<usize,address,u8> register,
-    cfn<usize,address> scope) on cpu
-    requires nonzero(frame) requires nonzero(register) requires nonzero(scope) {
+extern "C" ApplicationParameterPlan prepare_application_dataset(CallAccess access) on cpu {
     u32 owned = access == CallAccess::Value ? 1 : 0;
-    if (owned != 0 && frame(context) == 0) {
-        return ApplicationParameterInput(0u64, 0u64, 0u64, access, 0, 0);
-    }
-    usize root = register(context, root_scalar);
-    usize length = register(context, u8(1));
-    usize out_scope = 0u64;
-    u32 output = 0;
-    if (access == CallAccess::Write) {
-        out_scope = scope(context);
-        output = 1;
-    }
-    return ApplicationParameterInput(root, length, out_scope, owned != 0 ? CallAccess::InOut : access, owned, output);
+    u32 output = access == CallAccess::Write ? 1 : 0;
+    return ApplicationParameterPlan(owned != 0 ? CallAccess::InOut : access, owned, output);
 }
 
 extern "C" DatasetParameterRegisters dataset_parameter_registers(usize root, usize length, u32 borrowed,
@@ -559,19 +522,10 @@ extern "C" DatasetParameterRegisters dataset_parameter_registers(usize root, usi
     return DatasetParameterRegisters(array<usize,4>(root,length,stride_reg,offset_reg), 4, stride_word, offset_word);
 }
 
-extern "C" void select_input_storage(address context, cfn<InputValueKind,address> next,
-    cfn<bool,address> ensures memory(read) needs_place,
-    cfn<void,address,InputStorage> select) on cpu
-    requires nonzero(next) requires nonzero(needs_place) requires nonzero(select) {
-    InputValueKind kind = next(context);
-    while (kind != InputValueKind::End) {
-        if (kind == InputValueKind::Array) {
-            select(context, InputStorage::ArrayParameter);
-        } else if (kind == InputValueKind::Value && needs_place(context)) {
-            select(context, InputStorage::Parameter);
-        }
-        kind = next(context);
-    }
+extern "C" InputStorageChoice select_input_storage(InputValueKind kind, u32 needs_place) on cpu {
+    if (kind == InputValueKind::Array) { return InputStorageChoice::ArrayParameter; }
+    if (kind == InputValueKind::Value && needs_place != 0) { return InputStorageChoice::Parameter; }
+    return InputStorageChoice::None;
 }
 
 extern "C" void materialize_local_value(usize first_slot, usize slots, address registers,

@@ -3164,97 +3164,17 @@ fn invalid_kernel_interface(input: DomainInput<'_>) -> Diagnostic {
 #[repr(u32)]
 enum DomainStage { Declaration, Parallel }
 
-#[allow(dead_code)]
-#[repr(u32)]
-enum DomainFinish { Complete, Error, RequiresModule }
+#[repr(C)]
+struct DomainFinishPlan { start: usize, requires_module: u32 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.function_inputs::domain_contracts"]
-    fn native_domain_contracts(
-        parallel: u32,
-        context: *mut std::ffi::c_void,
-        declaration: unsafe extern "C" fn(*mut std::ffi::c_void),
-        inherit: unsafe extern "C" fn(*mut std::ffi::c_void),
-    ) -> DomainStage;
+    fn native_domain_contracts(parallel: u32) -> DomainStage;
     #[link_name = "bootstrap.function_inputs::domain_finish"]
     fn native_domain_finish(
-        stages: usize,
-        calls: *const std::ffi::c_void,
-        call_count: usize,
-        call_stride: usize,
-        stage_offset: usize,
-        standalone: u32,
-        context: *mut std::ffi::c_void,
-        guarantees: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> bool,
-        tail: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
-    ) -> DomainFinish;
-}
-
-struct DomainContracts<'a, 'b> {
-    input: DomainInput<'a>,
-    program: &'b mut Program,
-    roots: &'b BTreeMap<String, Root>,
-    bound: Vec<FunctionContract>,
-    guarantees: Result<Vec<(PrefixRelation, Span)>>,
-}
-
-unsafe extern "C" fn declare_domain_contracts(context: *mut std::ffi::c_void) {
-    let c = unsafe { &mut *context.cast::<DomainContracts<'_, '_>>() };
-    let instance = c.input.owner();
-    let d = &instance.definition;
-    c.bound = instance.contracts().collect();
-    c.guarantees = (|| {
-        c.program.length_requirements = contracts::root_lengths(c.roots, d, &c.bound)?;
-        c.program.prefix_requirements = prefix::requirements(c.program, c.roots, d, &c.bound)?;
-        prefix::declared_guarantees(c.program, c.roots, d, &c.bound)
-    })();
-}
-
-unsafe extern "C" fn inherit_domain_contracts(context: *mut std::ffi::c_void) {
-    let c = unsafe { &mut *context.cast::<DomainContracts<'_, '_>>() };
-    let DomainInput::Parallel { parameters, length_requirements, prefix_requirements, element_requirements, uniform_ranges, .. } = c.input else {
-        unsafe { std::hint::unreachable_unchecked() };
-    };
-    c.program.length_requirements.extend_from_slice(length_requirements);
-    c.program.prefix_requirements.extend_from_slice(prefix_requirements);
-    c.program.element_requirements.extend_from_slice(element_requirements);
-    for (parameter, ranges) in uniform_ranges {
-        if let Some(Root::Uniform(index)) = c.roots.get(&parameters[*parameter].name) {
-            c.program.uniforms[*index].ranges.clone_from(ranges);
-        }
-    }
-}
-
-struct DomainCompletion<'a> {
-    definition: &'a Definition,
-    program: &'a mut Program,
-    facts: &'a prefix::Facts,
-    guarantees: Vec<(PrefixRelation, Span)>,
-    tail_writes: BTreeMap<usize, BTreeSet<(u32, u32)>>,
-    error: Option<Diagnostic>,
-}
-
-unsafe extern "C" fn publish_domain_guarantees(context: *mut std::ffi::c_void, stages: usize) -> bool {
-    let c = unsafe { &mut *context.cast::<DomainCompletion<'_>>() };
-    c.program.source_stages = stages;
-    match prefix::proved_guarantees(
-        c.program, c.definition, c.facts, &std::mem::take(&mut c.guarantees),
-    ) {
-        Ok(guarantees) => {
-            c.program.prefix_guarantees = guarantees;
-            true
-        }
-        Err(error) => {
-            c.error = Some(error);
-            false
-        }
-    }
-}
-
-unsafe extern "C" fn complete_domain_tail(context: *mut std::ffi::c_void, start: usize) {
-    let c = unsafe { &mut *context.cast::<DomainCompletion<'_>>() };
-    c.tail_writes = Program::stage_write_regions(&c.program.stages[start..]);
-    c.program.element_guarantees = c.facts.element_facts(c.program, Some(&c.tail_writes));
+        calls: *const std::ffi::c_void, call_count: usize, call_stride: usize,
+        stage_offset: usize, standalone: u32,
+    ) -> DomainFinishPlan;
 }
 
 async fn expand_domain(
@@ -3303,20 +3223,34 @@ async fn expand_domain(
     }
     program.uniform_bytes = bytes.bytes;
 
-    let mut contract = DomainContracts { input, program: &mut program, roots: &env, bound: Vec::new(), guarantees: Ok(Vec::new()) };
-    let stage = unsafe {
-        native_domain_contracts(
-            u32::from(matches!(input, DomainInput::Parallel { .. })), std::ptr::from_mut(&mut contract).cast(),
-            declare_domain_contracts, inherit_domain_contracts,
-        )
+    let stage = unsafe { native_domain_contracts(u32::from(matches!(input, DomainInput::Parallel { .. }))) };
+    let (bound_contracts, guarantees) = match stage {
+        DomainStage::Declaration => {
+            let instance = input.owner();
+            let bound: Vec<_> = instance.contracts().collect();
+            program.length_requirements = contracts::root_lengths(&env, &instance.definition, &bound)?;
+            program.prefix_requirements = prefix::requirements(&program, &env, &instance.definition, &bound)?;
+            let guarantees = prefix::declared_guarantees(&program, &env, &instance.definition, &bound)?;
+            program.element_requirements = unsafe {
+                world.call(prefix::element_requirements(world, &program.buffers, &env, instance, &bound)).await
+            }?;
+            (bound, guarantees)
+        }
+        DomainStage::Parallel => {
+            let DomainInput::Parallel { parameters, length_requirements, prefix_requirements, element_requirements, uniform_ranges, .. } = input else {
+                unsafe { std::hint::unreachable_unchecked() };
+            };
+            program.length_requirements.extend_from_slice(length_requirements);
+            program.prefix_requirements.extend_from_slice(prefix_requirements);
+            program.element_requirements.extend_from_slice(element_requirements);
+            for (parameter, ranges) in uniform_ranges {
+                if let Some(Root::Uniform(index)) = env.get(&parameters[*parameter].name) {
+                    program.uniforms[*index].ranges.clone_from(ranges);
+                }
+            }
+            (Vec::new(), Vec::new())
+        }
     };
-    let DomainContracts { bound: bound_contracts, guarantees, .. } = contract;
-    let guarantees = guarantees?;
-    if let DomainStage::Declaration = stage {
-        program.element_requirements = unsafe {
-            world.call(prefix::element_requirements(world, &program.buffers, &env, input.owner(), &bound_contracts)).await
-        }?;
-    }
     let mut facts = prefix::Facts::new(&program.prefix_requirements);
     facts.assume_elements(&program);
     let mut calls = Vec::new();
@@ -3335,24 +3269,15 @@ async fn expand_domain(
             }
         }
     }
-    let stages = program.stages.len();
-    let mut completion = DomainCompletion {
-        definition: d, program: &mut program, facts: &facts, guarantees,
-        tail_writes: BTreeMap::new(), error: None,
-    };
+    program.source_stages = program.stages.len();
+    program.prefix_guarantees = prefix::proved_guarantees(&program, d, &facts, &guarantees)?;
     let finish = unsafe {
-        native_domain_finish(
-            stages, calls.as_ptr().cast(), calls.len(), std::mem::size_of::<DomainCall>(),
-            std::mem::offset_of!(DomainCall, stage), standalone,
-            std::ptr::from_mut(&mut completion).cast(), publish_domain_guarantees, complete_domain_tail,
-        )
+        native_domain_finish(calls.as_ptr().cast(), calls.len(), std::mem::size_of::<DomainCall>(),
+            std::mem::offset_of!(DomainCall, stage), standalone)
     };
-    match finish {
-        DomainFinish::Complete => (),
-        DomainFinish::Error => return Err(completion.error.unwrap()),
-        DomainFinish::RequiresModule => return Err(body_error(&d.source, input.span(), 3, 27, "", "")),
-    }
-    let DomainCompletion { tail_writes, .. } = completion;
+    let tail_writes = Program::stage_write_regions(&program.stages[finish.start..]);
+    program.element_guarantees = facts.element_facts(&program, Some(&tail_writes));
+    if finish.requires_module != 0 { return Err(body_error(&d.source, input.span(), 3, 27, "", "")); }
     Ok((ExpandedDomain {
         program, tail_writes, scopes, calls, outputs: facts.outputs, elements: facts.elements,
     }, bound_contracts))
@@ -9190,9 +9115,6 @@ mod function_inputs {
     #[allow(dead_code)]
     #[repr(u32)]
     enum CompletionSource { Input, Returned }
-    #[allow(dead_code)]
-    #[repr(u32)]
-    enum ReturnAction { Inspect, Publish }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.function_inputs::prepare_program_input"]
@@ -9201,8 +9123,8 @@ mod function_inputs {
         #[link_name = "bootstrap.function_inputs::uniform_bytes"]
         fn program_uniform_bytes(buffers: u32) -> u32;
         #[link_name = "bootstrap.function_inputs::prepare_bindings"]
-        fn prepare_bindings(cursor: &mut BindingCursor, mode: Mode, count: u64, context: *mut c_void,
-            parameter: unsafe extern "C" fn(*const c_void, u64) -> *const TypeName,
+        fn prepare_bindings(cursor: &mut BindingCursor, mode: Mode, count: u64,
+            params: *const c_void, param_stride: usize, ty_offset: usize, context: *mut c_void,
             apply: unsafe extern "C" fn(*mut c_void, BindingAction, BindingCursor) -> u32,
             types: SourceTypeHost) -> BindingNeed;
         #[link_name = "bootstrap.function_inputs::prepare_dataset"]
@@ -9215,14 +9137,22 @@ mod function_inputs {
         fn prepare_completions(first: u64, rows: *const c_void, count: usize, context: *mut c_void,
             publish: unsafe extern "C" fn(*mut c_void, usize, CompletionSource, u64, u64) -> u32) -> u32;
         #[link_name = "bootstrap.function_inputs::prepare_return"]
-        fn prepare_return(application: u32, c_abi: u32, result: u32, context: *mut c_void,
-            apply: unsafe extern "C" fn(*mut c_void, ReturnAction) -> u32);
+        fn prepare_return(application: u32, c_abi: u32, result: u32) -> bool;
     }
 
     #[repr(C)]
     pub(super) struct DomainBytes {
         pub bytes: u32,
         pub exceeded: bool,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    #[repr(C)]
+    struct DomainLayoutFacts { owns: u32, views: u32, size: u32, align: u32 }
+    impl DomainLayoutFacts {
+        fn of(ty: &Ty) -> Self {
+            Self { owns: u32::from(ty.owns_resources()), views: u32::from(ty.contains_views()), size: ty.size, align: ty.align }
+        }
     }
 
     #[repr(C)]
@@ -9232,22 +9162,15 @@ mod function_inputs {
         access: Access,
         bound: u32,
         layout: u32,
+        layout_facts: DomainLayoutFacts,
     }
-
-    #[allow(dead_code)]
-    #[repr(u32)]
-    enum DomainPlace { Texture, Acceleration, Uniform }
-
-    #[allow(dead_code)]
-    #[repr(u32)]
-    enum DomainQuery { Owns, Views, Size, Alignment }
 
     #[allow(dead_code)]
     #[derive(PartialEq, Eq)]
     #[repr(u32)]
     enum DomainWorkKind {
         Start, Resolve, Texture, Dataset, Done, Owned, Views,
-        AccelerationAccess, DatasetAccess, UniformAccess,
+        AccelerationAccess, DatasetAccess, UniformAccess, Acceleration, Uniform,
     }
 
     #[repr(C)]
@@ -9259,40 +9182,24 @@ mod function_inputs {
         stride: u32,
     }
 
-    struct DomainParameters<'a, 'b> {
+    struct DomainParameters<'a> {
         parameters: &'a [Param],
         bindings: DomainBindings<'a>,
         layout: Option<Ty>,
-        program: &'b mut Program,
-        roots: &'b mut BTreeMap<String, Root>,
-        entry: Option<&'b mut native_function::DomainEntry>,
-    }
-
-    struct UniformLayout<'a> {
-        uniforms: &'a mut [Uniform],
-        roots: &'a mut BTreeMap<String, Root>,
     }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.function_inputs::layout_uniforms"]
         fn native_layout_uniforms(
-            buffers: u32,
-            uniforms: *const std::ffi::c_void,
-            count: usize,
-            stride: usize,
-            size_offset: usize,
-            align_offset: usize,
-            texture_row_widths: u32,
-            limit: u32,
-            context: *mut std::ffi::c_void,
-            place: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32),
+            buffers: u32, uniforms: *mut std::ffi::c_void, count: usize, stride: usize,
+            size_offset: usize, align_offset: usize, offset_offset: usize,
+            texture_row_widths: u32, limit: u32,
         ) -> DomainBytes;
         #[link_name = "bootstrap.function_inputs::domain_parameters"]
         fn native_domain_parameters(
-            work: DomainWork, count: usize, gpu: u32, context: *mut std::ffi::c_void,
+            work: DomainWork, count: usize, gpu: u32, resolved_layout: DomainLayoutFacts,
+            context: *mut std::ffi::c_void,
             inspect: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> DomainInputFields,
-            query: unsafe extern "C" fn(*const std::ffi::c_void, DomainQuery) -> u32,
-            place: unsafe extern "C" fn(*mut std::ffi::c_void, usize, DomainPlace),
             types: SourceTypeHost,
         ) -> DomainWork;
         #[link_name = "bootstrap.function_inputs::parameter_form"]
@@ -9305,13 +9212,6 @@ mod function_inputs {
         fn native_domain_parameter(source: &TypeName, types: SourceTypeHost, access: Access) -> DomainParameter;
     }
 
-    unsafe extern "C" fn place_uniform(context: *mut std::ffi::c_void, index: usize, offset: u32) {
-        let layout = unsafe { &mut *context.cast::<UniformLayout<'_>>() };
-        let uniform = &mut layout.uniforms[index];
-        uniform.offset = offset;
-        layout.roots.insert(uniform.name.clone(), Root::Uniform(index));
-    }
-
     pub(super) fn layout_uniforms(
         buffers: u32,
         texture_row_widths: u32,
@@ -9319,17 +9219,18 @@ mod function_inputs {
         roots: &mut BTreeMap<String, Root>,
         limit: u32,
     ) -> DomainBytes {
-        let data = uniforms.as_ptr().cast();
-        let count = uniforms.len();
-        let mut layout = UniformLayout { uniforms, roots };
-        unsafe {
+        let bytes = unsafe {
             native_layout_uniforms(
-                buffers, data, count, std::mem::size_of::<Uniform>(),
+                buffers, uniforms.as_mut_ptr().cast(), uniforms.len(), std::mem::size_of::<Uniform>(),
                 std::mem::offset_of!(Uniform, ty) + std::mem::offset_of!(Ty, size),
                 std::mem::offset_of!(Uniform, ty) + std::mem::offset_of!(Ty, align),
-                texture_row_widths, limit, std::ptr::from_mut(&mut layout).cast(), place_uniform,
+                std::mem::offset_of!(Uniform, offset), texture_row_widths, limit,
             )
+        };
+        for (index, uniform) in uniforms.iter().enumerate() {
+            roots.insert(uniform.name.clone(), Root::Uniform(index));
         }
+        bytes
     }
 
     pub(super) fn domain_result(ty: &TypeName) -> bool {
@@ -9354,50 +9255,21 @@ mod function_inputs {
     }
 
     unsafe extern "C" fn inspect_domain_parameter(context: *mut std::ffi::c_void, index: usize) -> DomainInputFields {
-        let inputs = unsafe { &mut *context.cast::<DomainParameters<'_, '_>>() };
+        let inputs = unsafe { &mut *context.cast::<DomainParameters<'_>>() };
         let parameter = &inputs.parameters[index];
         match inputs.bindings.next().flatten() {
             Some(binding) => {
+                let layout_facts = binding.layout.as_ref().map_or(DomainLayoutFacts::default(), DomainLayoutFacts::of);
                 inputs.layout = binding.layout;
                 DomainInputFields {
                     source: ptr::null(), form: binding.form, access: parameter.access,
-                    bound: 1, layout: u32::from(inputs.layout.is_some()),
+                    bound: 1, layout: u32::from(inputs.layout.is_some()), layout_facts,
                 }
             }
             None => DomainInputFields {
                 source: ptr::from_ref(&parameter.ty), form: Parameter::Ordinary, access: parameter.access,
-                bound: 0, layout: 0,
+                bound: 0, layout: 0, layout_facts: DomainLayoutFacts::default(),
             },
-        }
-    }
-
-    unsafe extern "C" fn query_domain_layout(context: *const std::ffi::c_void, query: DomainQuery) -> u32 {
-        let inputs = unsafe { &*context.cast::<DomainParameters<'_, '_>>() };
-        let ty = inputs.layout.as_ref().unwrap();
-        match query {
-            DomainQuery::Owns => u32::from(ty.owns_resources()),
-            DomainQuery::Views => u32::from(ty.contains_views()),
-            DomainQuery::Size => ty.size,
-            DomainQuery::Alignment => ty.align,
-        }
-    }
-
-    unsafe extern "C" fn place_domain_parameter(context: *mut std::ffi::c_void, index: usize, place: DomainPlace) {
-        let inputs = unsafe { &mut *context.cast::<DomainParameters<'_, '_>>() };
-        let parameter = &inputs.parameters[index];
-        match place {
-            DomainPlace::Texture => {
-                inputs.roots.insert(parameter.name.clone(), Root::Texture(inputs.program.textures.len()));
-            }
-            DomainPlace::Acceleration => {
-                inputs.roots.insert(parameter.name.clone(), Root::Acceleration(inputs.program.accelerations.len()));
-                inputs.program.accelerations.push(parameter.name.clone());
-            }
-            DomainPlace::Uniform => {
-                let ty = inputs.layout.take().unwrap();
-                if let Some(entry) = inputs.entry.as_deref_mut() { entry.uniform(&ty); }
-                inputs.program.uniforms.push(Uniform { name: parameter.name.clone(), ty, offset: 0, ranges: Vec::new() });
-            }
         }
     }
 
@@ -9409,7 +9281,7 @@ mod function_inputs {
         bindings: DomainBindings<'_>,
         program: &mut Program,
         roots: &mut BTreeMap<String, Root>,
-        entry: Option<&mut native_function::DomainEntry>,
+        mut entry: Option<&mut native_function::DomainEntry>,
     ) -> Result<()> {
         let count = match &bindings {
             DomainBindings::Owned(bindings) => parameters.len().min(bindings.len()),
@@ -9418,17 +9290,18 @@ mod function_inputs {
         };
         let target = program.target;
         let gpu = u32::from(target == Target::Gpu);
-        let mut inputs = DomainParameters { parameters, bindings, layout: None, program, roots, entry };
+        let mut inputs = DomainParameters { parameters, bindings, layout: None };
         let mut work = DomainWork {
             index: 0, kind: DomainWorkKind::Start, form: Parameter::Ordinary, stride: 0,
             binding: DomainBinding { access_error: DomainAccessError::None, view_check: 0 },
         };
         let (source, module, imports) = (&definition.source, &definition.module, &definition.imports);
         loop {
+            let resolved_layout = inputs.layout.as_ref().map_or(DomainLayoutFacts::default(), DomainLayoutFacts::of);
             work = unsafe {
                 native_domain_parameters(
-                    work, count, gpu, std::ptr::from_mut(&mut inputs).cast(),
-                    inspect_domain_parameter, query_domain_layout, place_domain_parameter, SOURCE_TYPES,
+                    work, count, gpu, resolved_layout, std::ptr::from_mut(&mut inputs).cast(),
+                    inspect_domain_parameter, SOURCE_TYPES,
                 )
             };
             match work.kind {
@@ -9437,27 +9310,36 @@ mod function_inputs {
                     inputs.layout = Some(unsafe {
                         world.call(world.ty(&parameter.ty, source, parameter.span, module, imports)).await
                     }?);
-                    continue;
                 }
                 DomainWorkKind::Texture => {
                     let parameter = &parameters[work.index];
-                    inputs.program.textures.push(unsafe {
+                    roots.insert(parameter.name.clone(), Root::Texture(program.textures.len()));
+                    program.textures.push(unsafe {
                         world.call(texture::binding(world, parameter, parameter.ty.texture_type().unwrap(), target, (source, module, imports))).await
                     }?);
-                    if let Some(entry) = inputs.entry.as_deref_mut() { entry.texture(); }
-                    continue;
+                    if let Some(entry) = entry.as_deref_mut() { entry.texture(); }
+                }
+                DomainWorkKind::Acceleration => {
+                    let parameter = &parameters[work.index];
+                    roots.insert(parameter.name.clone(), Root::Acceleration(program.accelerations.len()));
+                    program.accelerations.push(parameter.name.clone());
+                }
+                DomainWorkKind::Uniform => {
+                    let parameter = &parameters[work.index];
+                    let ty = inputs.layout.take().unwrap();
+                    if let Some(entry) = entry.as_deref_mut() { entry.uniform(&ty); }
+                    program.uniforms.push(Uniform { name: parameter.name.clone(), ty, offset: 0, ranges: Vec::new() });
                 }
                 DomainWorkKind::Dataset => {
                     let parameter = &parameters[work.index];
-                    let binding = inputs.program.buffers.len();
+                    let binding = program.buffers.len();
                     let ty = inputs.layout.take().unwrap();
                     let count = unsafe { world.call(world.shape(&parameter.ty.count, source, parameter.span, module, imports)).await }?;
-                    inputs.program.buffers.push(Buffer {
+                    program.buffers.push(Buffer {
                         name: parameter.name.clone(), access: parameter.access, ty, stride: work.stride, count,
                     });
-                    inputs.roots.insert(parameter.name.clone(), Root::Data(binding, parameter.access));
-                    if let Some(entry) = inputs.entry.as_deref_mut() { entry.dataset(); }
-                    continue;
+                    roots.insert(parameter.name.clone(), Root::Data(binding, parameter.access));
+                    if let Some(entry) = entry.as_deref_mut() { entry.dataset(); }
                 }
                 DomainWorkKind::Done => return Ok(()),
                 DomainWorkKind::Start => unsafe { std::hint::unreachable_unchecked() },
@@ -9717,7 +9599,6 @@ mod function_inputs {
         }
     }
 
-    #[repr(C)]
     pub(super) struct ApplicationParameterInput {
         pub(super) root: Reg,
         pub(super) length: Reg,
@@ -9726,6 +9607,9 @@ mod function_inputs {
         pub(super) owned: u32,
         pub(super) output: u32,
     }
+
+    #[repr(C)]
+    struct ApplicationParameterPlan { access: Access, owned: u32, output: u32 }
 
     #[repr(C)]
     struct DatasetParameterRegisters {
@@ -9737,12 +9621,7 @@ mod function_inputs {
 
     unsafe extern "C" {
         #[link_name = "bootstrap.function_inputs::prepare_application_dataset"]
-        fn prepare_application_dataset(
-            access: Access, root_scalar: Scalar, context: *mut std::ffi::c_void,
-            frame: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32,
-            register: unsafe extern "C" fn(*mut std::ffi::c_void, Scalar) -> Reg,
-            scope: unsafe extern "C" fn(*mut std::ffi::c_void) -> usize,
-        ) -> ApplicationParameterInput;
+        fn prepare_application_dataset(access: Access) -> ApplicationParameterPlan;
 
         #[link_name = "bootstrap.function_inputs::dataset_parameter_registers"]
         fn dataset_parameter_registers(
@@ -9753,37 +9632,13 @@ mod function_inputs {
         ) -> DatasetParameterRegisters;
     }
 
-    struct ApplicationParameterEmission<'a, 'w> {
-        builder: &'a mut Builder<'w>,
-        status: Result<()>,
-    }
-
-    impl ApplicationParameterEmission<'_, '_> {
-        unsafe extern "C" fn frame(context: *mut std::ffi::c_void) -> u32 {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            state.status = state.builder.application_frame(state.builder.scope.span()).map(drop);
-            u32::from(state.status.is_ok())
-        }
-
-        unsafe extern "C" fn register(context: *mut std::ffi::c_void, scalar: Scalar) -> Reg {
-            unsafe { &mut *context.cast::<Self>() }.builder.reg(scalar)
-        }
-
-        unsafe extern "C" fn scope(context: *mut std::ffi::c_void) -> usize {
-            unsafe { &mut *context.cast::<Self>() }.builder.application_output_scope()
-        }
-    }
-
     pub(super) fn application_parameter_input(builder: &mut Builder<'_>, scalar: Scalar, access: Access) -> Result<ApplicationParameterInput> {
-        let mut state = ApplicationParameterEmission { builder, status: Ok(()) };
-        let input = unsafe {
-            prepare_application_dataset(
-                access, scalar, std::ptr::from_mut(&mut state).cast(),
-                ApplicationParameterEmission::frame, ApplicationParameterEmission::register, ApplicationParameterEmission::scope,
-            )
-        };
-        state.status?;
-        Ok(input)
+        let plan = unsafe { prepare_application_dataset(access) };
+        if plan.owned != 0 { builder.application_frame(builder.scope.span())?; }
+        let root = builder.reg(scalar);
+        let length = builder.reg(Scalar::U32);
+        let scope = if plan.output != 0 { builder.application_output_scope() } else { 0 };
+        Ok(ApplicationParameterInput { root, length, scope, access: plan.access, owned: plan.owned, output: plan.output })
     }
 
     unsafe extern "C" fn builder_reg(context: *mut std::ffi::c_void, scalar: Scalar) -> Reg {
@@ -9938,31 +9793,15 @@ mod function_inputs {
     pub(super) fn return_inputs(
         b: &mut Builder<'_>, c_abi: bool, result: Option<&Ty>, parameters: &mut Vec<CallParameter>, inputs: &mut Vec<Reg>,
     ) {
-        fn prepare<F: FnMut(ReturnAction) -> u32>(application: u32, c_abi: u32, result: u32, mut apply: F) {
-            unsafe extern "C" fn apply_action<F: FnMut(ReturnAction) -> u32>(context: *mut c_void, action: ReturnAction) -> u32 {
-                unsafe { (&mut *context.cast::<F>())(action) }
+        if unsafe { prepare_return(u32::from(b.application_entry()), u32::from(c_abi), u32::from(result.is_some())) } {
+            let task_results = result.unwrap().task_components();
+            if !task_results.is_empty() {
+                let address = [b.reg(Scalar::U32), b.reg(Scalar::U32)];
+                b.task_return_source = Some(address);
+                parameters.push(CallParameter::reference(Ty::task_return_layout(&task_results), Access::Write));
+                inputs.extend(address);
             }
-            unsafe { prepare_return(application, c_abi, result, ptr::from_mut(&mut apply).cast(), apply_action::<F>); }
         }
-
-        let mut task_results = None;
-        prepare(u32::from(b.application_entry()), u32::from(c_abi), u32::from(result.is_some()), |action| {
-            match action {
-                ReturnAction::Inspect => {
-                    let values = result.unwrap().task_components();
-                    let present = !values.is_empty();
-                    task_results = Some(values);
-                    u32::from(present)
-                }
-                ReturnAction::Publish => {
-                    let address = [b.reg(Scalar::U32), b.reg(Scalar::U32)];
-                    b.task_return_source = Some(address);
-                    parameters.push(CallParameter::reference(Ty::task_return_layout(&task_results.take().unwrap()), Access::Write));
-                    inputs.extend(address);
-                    0
-                }
-            }
-        });
     }
 
     struct BindingSetup<'a, 'w, 's> {
@@ -9981,11 +9820,6 @@ mod function_inputs {
     }
 
     impl BindingSetup<'_, '_, '_> {
-        unsafe extern "C" fn parameter(context: *const c_void, index: u64) -> *const TypeName {
-            let setup = unsafe { &*context.cast::<Self>() };
-            ptr::from_ref(&setup.bound[index as usize].ty)
-        }
-
         unsafe extern "C" fn apply(context: *mut c_void, action: BindingAction, cursor: BindingCursor) -> u32 {
             let setup = unsafe { &mut *context.cast::<Self>() };
             let b = &mut *setup.b;
@@ -10061,7 +9895,8 @@ mod function_inputs {
         let mut output_contracts = BTreeSet::new();
         loop {
             let need = unsafe { prepare_bindings(&mut cursor, mode, bound_parameters.len() as u64,
-                ptr::from_mut(&mut setup).cast(), BindingSetup::parameter, BindingSetup::apply, SOURCE_TYPES) };
+                bound_parameters.as_ptr().cast(), std::mem::size_of::<Param>(), std::mem::offset_of!(Param, ty),
+                ptr::from_mut(&mut setup).cast(), BindingSetup::apply, SOURCE_TYPES) };
             let index = cursor.index as usize;
             let b = &mut *setup.b;
             match need {
@@ -11767,20 +11602,12 @@ mod array {
     }
 
 
-    #[allow(dead_code)]
     #[repr(u32)]
-    enum InputValueKind { End, Other, Value, Array }
+    enum InputValueKind { Other, Value, Array }
 
     #[allow(dead_code)]
     #[repr(u32)]
-    enum InputStorage { Parameter, ArrayParameter }
-
-    struct InputStorageSelection<'a> {
-        bindings: std::collections::btree_map::Iter<'a, String, Binding>,
-        uses: &'a BindingUses,
-        name: &'a str,
-        selected: Vec<(String, InputStorage)>,
-    }
+    enum InputStorageChoice { None, Parameter, ArrayParameter }
 
     struct LocalValueStorage<'a, 'w> {
         builder: &'a mut Builder<'w>,
@@ -11790,37 +11617,11 @@ mod array {
 
     unsafe extern "C" {
         #[link_name = "bootstrap.function_inputs::select_input_storage"]
-        fn select_input_storage(context: *mut c_void,
-            next: unsafe extern "C" fn(*mut c_void) -> InputValueKind,
-            needs_place: unsafe extern "C" fn(*const c_void) -> bool,
-            select: unsafe extern "C" fn(*mut c_void, InputStorage));
+        fn select_input_storage(kind: InputValueKind, needs_place: u32) -> InputStorageChoice;
 
         #[link_name = "bootstrap.function_inputs::materialize_local_value"]
         fn emit_local_value(first_slot: usize, slots: usize, registers: *const Reg, register_count: usize,
             context: *mut c_void, store: unsafe extern "C" fn(*mut c_void, usize, Reg));
-    }
-
-    unsafe extern "C" fn input_value_kind(context: *mut c_void) -> InputValueKind {
-        let selection = unsafe { &mut *context.cast::<InputStorageSelection<'_>>() };
-        let Some((name, binding)) = selection.bindings.next() else {
-            return InputValueKind::End;
-        };
-        selection.name = name;
-        match binding {
-            Binding::Value(value) if value.ty.contains_arrays() => InputValueKind::Array,
-            Binding::Value(_) => InputValueKind::Value,
-            _ => InputValueKind::Other,
-        }
-    }
-
-    unsafe extern "C" fn input_value_needs_place(context: *const c_void) -> bool {
-        let selection = unsafe { &*context.cast::<InputStorageSelection<'_>>() };
-        selection.uses.needs_place(selection.name)
-    }
-
-    unsafe extern "C" fn select_input_value(context: *mut c_void, kind: InputStorage) {
-        let selection = unsafe { &mut *context.cast::<InputStorageSelection<'_>>() };
-        selection.selected.push((selection.name.to_owned(), kind));
     }
 
     unsafe extern "C" fn store_local_value(context: *mut c_void, slot: usize, register: Reg) {
@@ -11860,17 +11661,18 @@ mod array {
             ((base..end).collect(), base..end)
         }
         pub(super) fn materialize_input_bindings(&mut self) {
-            let mut selection = InputStorageSelection {
-                bindings: self.env.iter(),
-                uses: &self.binding_uses,
-                name: "",
-                selected: Vec::new(),
-            };
-            unsafe {
-                select_input_storage(std::ptr::from_mut(&mut selection).cast(),
-                    input_value_kind, input_value_needs_place, select_input_value);
-            }
-            for (name, kind) in selection.selected {
+            let selected: Vec<_> = self.env.iter().filter_map(|(name, binding)| {
+                let kind = match binding {
+                    Binding::Value(value) if value.ty.contains_arrays() => InputValueKind::Array,
+                    Binding::Value(_) => InputValueKind::Value,
+                    _ => InputValueKind::Other,
+                };
+                match unsafe { select_input_storage(kind, u32::from(self.binding_uses.needs_place(name))) } {
+                    InputStorageChoice::None => None,
+                    choice => Some((name.clone(), choice)),
+                }
+            }).collect();
+            for (name, kind) in selected {
                 let Some(Binding::Value(value)) = self.env.remove(&name) else { unreachable!() };
                 let site = match &self.scope {
                     LexicalScope::Parallel { site, .. } => site.clone(),
@@ -11882,11 +11684,12 @@ mod array {
                     },
                 };
                 let (site, origin) = match kind {
-                    InputStorage::Parameter => (site, None),
-                    InputStorage::ArrayParameter => (None, Some(Arc::new(GeneratedOrigin {
+                    InputStorageChoice::Parameter => (site, None),
+                    InputStorageChoice::ArrayParameter => (None, Some(Arc::new(GeneratedOrigin {
                         reason: GenerationReason::ArrayParameterStore,
                         trigger: site.map(GenerationAnchor::Syntax),
                     }))),
+                    InputStorageChoice::None => unreachable!(),
                 };
                 let mut owner = self.materialize_local_value(value, site, origin);
                 owner.place = owner.place.read_only(LocalRead::Value);

@@ -58,9 +58,7 @@ extern "C" TextureLength texture_length(u32 declared, u32 actual, u32 compare) o
 
 struct DomainBytes { u32 bytes; bool exceeded; };
 extern "C" DomainBytes layout_uniforms(u32 buffers, address uniforms, usize count, usize stride,
-    usize size_offset, usize align_offset, u32 texture_row_widths, u32 limit, address context,
-    cfn<void,address,usize,u32> place) on cpu
-    requires nonzero(place);
+    usize size_offset, usize align_offset, usize offset_offset, u32 texture_row_widths, u32 limit) on cpu;
 
 extern "C" Parameter parameter_form(address source,codec.value_format::Host types) on cpu
     requires nonzero(types.type_name) requires nonzero(types.argument);
@@ -70,31 +68,25 @@ extern "C" bool domain_result(u32 unit, usize arguments, u32 dataset, u32 tile, 
 extern "C" DomainParameter domain_parameter(address source,codec.value_format::Host types,CallAccess access) on cpu
     requires nonzero(types.type_name) requires nonzero(types.argument);
 
-struct DomainInputFields { address source; Parameter form; CallAccess access; u32 bound; u32 layout; };
-enum DomainPlace:u32 { Texture=0; Acceleration=1; Uniform=2; };
-enum DomainQuery:u32 { Owns=0; Views=1; Size=2; Alignment=3; };
+struct DomainLayoutFacts { u32 owns; u32 views; u32 size; u32 align; };
+struct DomainInputFields { address source; Parameter form; CallAccess access; u32 bound; u32 layout; DomainLayoutFacts layout_facts; };
 enum DomainWorkKind:u32 {
     Start=0; Resolve=1; Texture=2; Dataset=3; Done=4;
     Owned=5; Views=6; AccelerationAccess=7; DatasetAccess=8; UniformAccess=9;
+    Acceleration=10; Uniform=11;
 };
 struct DomainWork { usize index; DomainWorkKind kind; DomainBinding binding; Parameter form; u32 stride; };
-extern "C" DomainWork domain_parameters(DomainWork previous,usize count,u32 gpu,address context,
-    cfn<DomainInputFields,address,usize> inspect,
-    cfn<u32,address,DomainQuery> ensures memory(read) query,
-    cfn<void,address,usize,DomainPlace> place,
-    codec.value_format::Host types) on cpu requires nonzero(inspect) requires nonzero(query) requires nonzero(place)
+extern "C" DomainWork domain_parameters(DomainWork previous,usize count,u32 gpu,DomainLayoutFacts resolved_layout,
+    address context, cfn<DomainInputFields,address,usize> inspect,
+    codec.value_format::Host types) on cpu requires nonzero(inspect)
     requires nonzero(types.type_name) requires nonzero(types.argument);
 
 enum DomainStage:u32 { Declaration=0; Parallel=1; };
-extern "C" DomainStage domain_contracts(u32 parallel, address context,
-    cfn<void,address> declaration, cfn<void,address> inherit) on cpu
-    requires nonzero(declaration) requires nonzero(inherit);
+extern "C" DomainStage domain_contracts(u32 parallel) on cpu;
 
-enum DomainFinish:u32 { Complete=0; Error=1; RequiresModule=2; };
-extern "C" DomainFinish domain_finish(usize stages, address calls, usize call_count, usize call_stride,
-    usize stage_offset, u32 standalone, address context,
-    cfn<bool,address,usize> guarantees, cfn<void,address,usize> tail) on cpu
-    requires nonzero(guarantees) requires nonzero(tail);
+struct DomainFinishPlan { usize start; u32 requires_module; };
+extern "C" DomainFinishPlan domain_finish(address calls, usize call_count, usize call_stride,
+    usize stage_offset, u32 standalone) on cpu;
 
 enum ReferenceForm:u32 { Empty=0; Whole=1; Split=2; };
 struct ReferenceLayout { ReferenceForm form; usize count; };
@@ -109,10 +101,10 @@ extern "C" ProgramNeed prepare_program_input(inout u32 phase,address source,code
 struct BindingCursor { u64 index; u64 data; u64 texture; u64 acceleration; u32 phase; Parameter form; };
 enum BindingAction:u32 { Frame=0; Calls=1; Cooperative=2; Acceleration=3; Texture=4; Bind=5; Tile=6; BindElements=7; Resources=8; Arrays=9; Completions=10; };
 enum BindingNeed:u32 { Failed=0; Dataset=1; Type=2; Ordinary=3; Elements=4; Resolve=5; Assume=6; Outputs=7; Done=8; };
-extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,u64 count,address context,
-    cfn<address,address,u64> ensures memory(read) parameter,
+extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,u64 count,
+    address params,usize param_stride,usize ty_offset,address context,
     cfn<u32,address,BindingAction,BindingCursor> apply,
-    codec.value_format::Host types) on cpu requires nonzero(parameter) requires nonzero(apply)
+    codec.value_format::Host types) on cpu requires nonzero(apply)
     requires nonzero(types.type_name) requires nonzero(types.argument);
 
 struct DatasetFacts { u32 ordinary_cpu; u32 by_value; u32 inout; };
@@ -136,16 +128,10 @@ enum CompletionSource:u32 { Input=0; Returned=1; };
 extern "C" u32 prepare_completions(u64 first,address rows,usize count,address context,
     cfn<u32,address,usize,CompletionSource,u64,u64> publish) on cpu
     requires nonzero(publish);
-enum ReturnAction:u32 { Inspect=0; Publish=1; };
-extern "C" void prepare_return(u32 application,u32 c_abi,u32 has_result,address context,cfn<u32,address,ReturnAction> apply) on cpu
-    requires nonzero(apply);
+extern "C" bool prepare_return(u32 application,u32 c_abi,u32 has_result) on cpu;
 
-struct ApplicationParameterInput { usize root; usize length; usize scope; CallAccess access; u32 owned; u32 output; };
-extern "C" ApplicationParameterInput prepare_application_dataset(CallAccess access, u8 root_scalar, address context,
-    cfn<u32,address> frame,
-    cfn<usize,address,u8> register,
-    cfn<usize,address> scope) on cpu
-    requires nonzero(frame) requires nonzero(register) requires nonzero(scope);
+struct ApplicationParameterPlan { CallAccess access; u32 owned; u32 output; };
+extern "C" ApplicationParameterPlan prepare_application_dataset(CallAccess access) on cpu;
 
 struct DatasetParameterRegisters {
     array<usize,4> registers; u32 count; usize stride; usize offset;
@@ -154,12 +140,9 @@ extern "C" DatasetParameterRegisters dataset_parameter_registers(usize root, usi
     address components, usize stride, usize scalar_offset,
     address context, cfn<usize,address,u8> register) on cpu requires nonzero(register);
 
-enum InputValueKind:u32 { End=0; Other=1; Value=2; Array=3; };
-enum InputStorage:u32 { Parameter=0; ArrayParameter=1; };
-extern "C" void select_input_storage(address context, cfn<InputValueKind,address> next,
-    cfn<bool,address> ensures memory(read) needs_place,
-    cfn<void,address,InputStorage> select) on cpu
-    requires nonzero(next) requires nonzero(needs_place) requires nonzero(select);
+enum InputValueKind:u32 { Other=0; Value=1; Array=2; };
+enum InputStorageChoice:u32 { None=0; Parameter=1; ArrayParameter=2; };
+extern "C" InputStorageChoice select_input_storage(InputValueKind kind, u32 needs_place) on cpu;
 
 extern "C" void materialize_local_value(usize first_slot, usize slots, address registers,
     usize register_count, address context, cfn<void,address,usize,usize> store) on cpu
