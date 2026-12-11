@@ -18,25 +18,18 @@ mod image {
         *const BufferAddress, *const u32, u32, u32, *mut u32,
     ) -> *mut std::ffi::c_void;
 
-    #[cfg(feature = "compiler")]
-    #[repr(C)]
-    pub(super) struct BorrowedBytes {
-        pub(super) data: *const std::ffi::c_void,
-        pub(super) length: usize,
-    }
-
-    #[cfg(feature = "compiler")]
-    impl BorrowedBytes {
-        pub(super) fn new<T>(items: &[T]) -> Self {
-            Self { data: items.as_ptr().cast(), length: items.len() }
-        }
-    }
-
     #[derive(Clone, Copy)]
     #[repr(C)]
     pub struct NcBytes {
         pub data: *const u8,
         pub length: usize,
+    }
+
+    #[cfg(feature = "compiler")]
+    impl NcBytes {
+        pub(super) fn of<T>(items: &[T]) -> Self {
+            Self { data: items.as_ptr().cast(), length: items.len() }
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -781,14 +774,14 @@ mod report {
     use crate::{TemplateProgram, codec::ArtifactBuffer, ir::ProgramInterface, resource};
     use std::{ffi::c_void, ops::Range, ptr};
     use instruction_json::{Sink, emit};
-    use image::BorrowedBytes as Bytes;
+    use image::NcBytes as Bytes;
 
     type Addr = *const c_void;
     type Context = *mut c_void;
     type Error = Box<dyn std::error::Error>;
     pub(super) type Result<T> = std::result::Result<T, Error>;
     fn addr<T>(value: &T) -> Addr { ptr::from_ref(value).cast() }
-    fn text(value: &str) -> Bytes { Bytes::new(value.as_bytes()) }
+    fn text(value: &str) -> Bytes { Bytes::of(value.as_bytes()) }
     fn report(build: impl FnOnce(Sink) -> Result<()>) -> Result<String> {
         let mut output = ArtifactBuffer::default();
         build(output.sink())?;
@@ -939,7 +932,7 @@ mod report {
             ImageStage {
                 kind, continuation: if kind == 0 { fields.kind } else { 0 },
                 values: fields.result, words: fields.words, source: fields.source, target: fields.target,
-                first, second, third, initialize: Bytes::new(initialize.map_or(&[], Vec::as_slice)),
+                first, second, third, initialize: Bytes::of(initialize.map_or(&[], Vec::as_slice)),
                 stride: initialize.map_or(0, |_| std::mem::size_of::<NativeCode>()),
             }
         }
@@ -1668,7 +1661,6 @@ mod x64 {
     #[repr(C)]
     struct EntryFrameSource {
         request: *const GraphRequest,
-        ir: dataflow::Host,
         tiles: Span,
         shared: Span,
         workgroup: u32,
@@ -1676,26 +1668,12 @@ mod x64 {
         stride_field: u32,
     }
 
-    #[repr(C)]
-    struct TileEntryPhases {
-        count: usize,
-        context: *const std::ffi::c_void,
-        live: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> Span,
-        scalar: unsafe extern "C" fn(*const std::ffi::c_void, PrivateSlot) -> Scalar,
-    }
-
     unsafe extern "C" {
-        #[link_name = "bootstrap.native_entries::prepare_scalar_frame"]
-        fn prepare_scalar_frame(source: EntryFrameSource, inputs: Span, outputs: Span) -> *mut c_void;
-        #[link_name = "bootstrap.native_entries::prepare_map_frame"]
-        fn prepare_map_frame(source: EntryFrameSource, tile_scope: u32, phases: TileEntryPhases) -> *mut c_void;
-        #[link_name = "bootstrap.native_entries::release_entry_frame"]
-        fn release_entry_frame(frame: *mut c_void);
         #[link_name = "bootstrap.native_entries::emit_map_entry"]
-        fn emit_map_entry(frame: *mut c_void, input: MapEntryInput, host: EntryEmitter) -> RangeBodyProduct;
+        fn emit_map_entry(frame: EntryFrameSource, input: MapEntryInput, host: EntryEmitter) -> RangeBodyProduct;
         #[link_name = "bootstrap.native_entries::emit_function_entry"]
         fn emit_function_entry(
-            frame: *mut c_void, context: *mut c_void, input: FunctionEntryInput,
+            frame: EntryFrameSource, context: *mut c_void, input: FunctionEntryInput,
             publish: unsafe extern "C" fn(*mut c_void, *const AbiRecord, u32), host: EntryEmitter,
         ) -> RangeBodyProduct;
         #[link_name = "bootstrap.native_entries::begin_collective"]
@@ -1704,10 +1682,10 @@ mod x64 {
         fn release_collective(state: *mut c_void);
         #[link_name = "bootstrap.native_entries::prepare_collective_body"]
         fn prepare_collective_body(state: *mut c_void, input: RangeInput, context: *mut c_void,
-            writer: RangeHost, placement: RangePlacement);
+            writer: RangeHost, live: *mut PrivateSlots, place: unsafe extern "C" fn(*mut c_void, *mut [usize; 2]) -> Span);
         #[link_name = "bootstrap.native_entries::emit_custom_entry"]
         fn emit_custom_entry(
-            frame: *mut c_void, state: *mut c_void, code: Span, summary: Span, host: EntryEmitter,
+            frame: EntryFrameSource, state: *mut c_void, summary: Span, host: EntryEmitter,
         ) -> RangeBodyProduct;
     }
 
@@ -1727,54 +1705,35 @@ mod x64 {
         *key.scalar(facts.registers, facts.locals)
     }
 
-    struct NativeFrame<'a> {
-        frame: *mut c_void,
-        _tile_shared: dataflow::TileLayout,
-        borrowed: std::marker::PhantomData<(&'a [Scalar], &'a [Tile])>,
+    fn with_frame_source<R>(
+        code: Span, registers: Span, locals: &std::collections::BTreeMap<usize, Ty>,
+        live: &mut PrivateSlots, tiles: &[Tile], workgroup: u32, shared: &mut dataflow::TileLayout,
+        emit: impl FnOnce(EntryFrameSource) -> R,
+    ) -> R {
+        let declarations: Vec<LocalDeclaration> = locals.iter().map(|(&end, ty)| LocalDeclaration {
+            end,
+            scalars: Span::field(&ty.components, |component| &component.0),
+            offsets: Span::field(&ty.components, |component| &component.1),
+            size: ty.size,
+            alignment: ty.align,
+        }).collect();
+        let empty = PrivateSlots::default();
+        let request = GraphRequest {
+            code, registers,
+            local_slots: locals.last_key_value().map_or(0, |(&end, _)| end),
+            locals: Span::slice(&declarations), live, empty: &empty,
+        };
+        emit(EntryFrameSource {
+            request: &request, tiles: Span::slice(tiles), shared: Span::mutable(shared),
+            workgroup, buffer_bytes: BUFFER_BYTES, stride_field: BUFFER_STRIDE,
+        })
     }
 
-    impl<'a> NativeFrame<'a> {
-        fn prepare(
-            code: Span, registers: Span, ir: dataflow::Host, locals: &std::collections::BTreeMap<usize, Ty>,
-            live: &mut PrivateSlots, tiles: &'a [Tile], workgroup: u32, mut shared: dataflow::TileLayout,
-            produce: impl FnOnce(EntryFrameSource) -> *mut c_void,
-        ) -> Self {
-            let declarations: Vec<LocalDeclaration> = locals.iter().map(|(&end, ty)| LocalDeclaration {
-                end,
-                scalars: Span::field(&ty.components, |component| &component.0),
-                offsets: Span::field(&ty.components, |component| &component.1),
-                size: ty.size,
-                alignment: ty.align,
-            }).collect();
-            let empty = PrivateSlots::default();
-            let request = GraphRequest {
-                code, registers,
-                local_slots: locals.last_key_value().map_or(0, |(&end, _)| end),
-                locals: Span::slice(&declarations), live, empty: &empty,
-            };
-            let source = EntryFrameSource {
-                request: &request,
-                ir,
-                tiles: Span::slice(tiles), shared: Span::mutable(&mut shared), workgroup,
-                buffer_bytes: BUFFER_BYTES, stride_field: BUFFER_STRIDE,
-            };
-            let frame = produce(source);
-            Self { frame, _tile_shared: shared, borrowed: std::marker::PhantomData }
-        }
-
-        fn scalar(
-            code: Span, registers: Span, ir: dataflow::Host, locals: &std::collections::BTreeMap<usize, Ty>,
-            mut live: PrivateSlots, inputs: Span, outputs: Span,
-        ) -> Self {
-            Self::prepare(code, registers, ir, locals, &mut live, &[], Stage::DEFAULT_WORKGROUP_WIDTH, Default::default(),
-                |source| unsafe { prepare_scalar_frame(source, inputs, outputs) })
-        }
-    }
-
-    impl Drop for NativeFrame<'_> {
-        fn drop(&mut self) {
-            unsafe { release_entry_frame(self.frame) };
-        }
+    fn with_scalar_frame<R>(
+        code: Span, registers: Span, locals: &std::collections::BTreeMap<usize, Ty>,
+        live: &mut PrivateSlots, emit: impl FnOnce(EntryFrameSource) -> R,
+    ) -> R {
+        with_frame_source(code, registers, locals, live, &[], Stage::DEFAULT_WORKGROUP_WIDTH, &mut Default::default(), emit)
     }
 
     struct Emitter<'a> {
@@ -1785,14 +1744,13 @@ mod x64 {
         range_origin: OperationOrigin,
         buffer_count: usize,
         textures: &'a [TextureBinding],
-        frame: NativeFrame<'a>,
     }
     impl<'a> Emitter<'a> {
-        fn entry(frame: NativeFrame<'a>, function_abi: Option<super::FunctionAbi>,
+        fn entry(function_abi: Option<super::FunctionAbi>,
             textures: &'a [TextureBinding], buffer_count: usize) -> Self {
             Self {
                 native: NativeCode::for_emission(),
-                operation_ranges: Vec::new(), function_abi, frame,
+                operation_ranges: Vec::new(), function_abi,
                 tile_reads: Span::EMPTY, range_origin: OperationOrigin::default(), buffer_count, textures,
             }
         }
@@ -1829,7 +1787,6 @@ mod x64 {
     /// 算法输出（包括计数）只写第五参数，map及无摘要续阶段不读取该指针。
     #[repr(C)]
     struct MapEntryInput {
-        code: Span,
         inputs: Span,
         phase_count: usize,
         binding: usize,
@@ -1838,6 +1795,8 @@ mod x64 {
         tile_scope: u32,
         plan: *const c_void,
         phase: unsafe extern "C" fn(*const c_void, usize) -> TilePhase,
+        live: unsafe extern "C" fn(*const c_void, usize) -> Span,
+        scalar: unsafe extern "C" fn(*const c_void, PrivateSlot) -> Scalar,
         strides: Span,
         written: Span,
     }
@@ -1859,12 +1818,12 @@ mod x64 {
     }
 
     unsafe extern "C" fn map_range_phase(plan: *const c_void, index: usize) -> TilePhase {
-        unsafe { &*plan.cast::<TilePhases<'_>>() }.phase(index)
+        unsafe { &*plan.cast::<TileFacts<'_, '_>>() }.phases.phase(index)
     }
 
     fn emit_map(
         program: &Program, index: usize, inputs: &crate::ir::dataflow::InputFragments,
-        reads: &[crate::ir::dataflow::TileUse], layout: crate::ir::dataflow::TileLayout,
+        reads: &[crate::ir::dataflow::TileUse], mut layout: crate::ir::dataflow::TileLayout,
     ) -> Result<NativeCode, &'static str> {
         let stage = &program.stages[index];
         let (code, registers) = reads::place(&stage.code, &stage.registers, &stage.writes);
@@ -1874,16 +1833,8 @@ mod x64 {
         let phases = if tile_scope { TilePhases::from_code(&code) } else { TilePhases::empty() };
         let mut live = PrivateSlots::default();
         let facts = TileFacts { registers: &registers, locals: &stage.locals, phases: &phases };
-        let frame = NativeFrame::prepare(Span::slice(&code), Span::slice(&registers), dataflow::HOST,
-            &stage.locals, &mut live, &stage.tiles, workgroup, layout,
-            |source| unsafe {
-                prepare_map_frame(source, u32::from(tile_scope), TileEntryPhases {
-                    count: phases.len(), context: std::ptr::from_ref(&facts).cast(),
-                    live: tile_frame_live, scalar: tile_frame_scalar,
-                })
-            });
         let abi = FunctionAbi { definition: None, instance: None, ranges: Vec::new() };
-        let mut e = Emitter::entry(frame, Some(abi), &program.textures, program.buffers.len());
+        let mut e = Emitter::entry(Some(abi), &program.textures, program.buffers.len());
         e.tile_reads = Span::slice(reads);
         e.range_origin = OperationOrigin {
             source_site: stage.operation_source.clone(),
@@ -1893,17 +1844,20 @@ mod x64 {
             (selection.binding, selection.word, 1)
         });
         let input = MapEntryInput {
-            code: Span::slice(&code),
             inputs: Span::slice(inputs),
             phase_count: phases.len(),
             binding, word, selected, tile_scope: u32::from(tile_scope),
-            plan: std::ptr::from_ref(&phases).cast(),
+            plan: std::ptr::from_ref(&facts).cast(),
             phase: map_range_phase,
+            live: tile_frame_live,
+            scalar: tile_frame_scalar,
             strides: Span::field(&program.buffers, |buffer| &buffer.stride),
             written: Span::slice(&stage.writes),
         };
         let host = e.host(dataflow::HOST, publish_scalar, TUPLE_OFFSETS);
-        let emitted = unsafe { emit_map_entry(e.frame.frame, input, host) };
+        let emitted = with_frame_source(Span::slice(&code), Span::slice(&registers),
+            &stage.locals, &mut live, &stage.tiles, workgroup, &mut layout,
+            |frame| unsafe { emit_map_entry(frame, input, host) });
         emitted.finish(e, "原生 tile 栈帧超过 x64 范围函数 ABI")
     }
 
@@ -1986,7 +1940,6 @@ mod x64 {
 
     #[repr(C)]
     struct FunctionEntryInput {
-        code: dataflow::Span,
         result: Node,
         fallible: u32,
         parameters: dataflow::Span,
@@ -2081,12 +2034,9 @@ mod x64 {
         source: ValueSource<'_>, param_nodes: &[Node], parameters: Option<&[CallParameter]>, result: Option<&Ty>,
         fallible: bool, definition: Option<&SourceOrigin>, instance: Option<&str>,
     ) -> Result<NativeCode, &'static str> {
-        let frame = NativeFrame::scalar(source.code, source.registers, source.ir, source.locals,
-            PrivateSlots::default(), source.inputs, source.outputs);
         let abi = FunctionAbi { definition: definition.cloned(), instance: instance.map(str::to_owned), ranges: Vec::new() };
-        let mut e = Emitter::entry(frame, Some(abi), &[], 0);
+        let mut e = Emitter::entry(Some(abi), &[], 0);
         let input = FunctionEntryInput {
-            code: source.code,
             result: result.map_or(Node::EMPTY, Node::ty),
             fallible: u32::from(fallible),
             parameters: Span::slice(param_nodes),
@@ -2095,9 +2045,11 @@ mod x64 {
         };
         let host = e.host(source.ir, source.publish, source.component_offsets);
         let mut emission = FunctionEmission { emitter: std::ptr::from_mut(&mut e), parameters };
-        let compiled = unsafe {
-            emit_function_entry(e.frame.frame, std::ptr::from_mut(&mut emission).cast(), input, publish_function, host)
-        };
+        let mut live = PrivateSlots::default();
+        let compiled = with_scalar_frame(source.code, source.registers, source.locals, &mut live,
+            |frame| unsafe {
+                emit_function_entry(frame, std::ptr::from_mut(&mut emission).cast(), input, publish_function, host)
+            });
         compiled.finish(e, "应用栈帧超出x64地址编码")
     }
 
@@ -2191,12 +2143,6 @@ mod x64 {
         size: unsafe extern "C" fn(*const Vec<Inst>) -> usize,
     }
 
-    #[repr(C)]
-    struct RangePlacement {
-        live: *mut PrivateSlots,
-        place: unsafe extern "C" fn(*mut c_void, *mut [usize; 2]) -> Span,
-    }
-
     struct RangeWriter<'a> {
         code: *mut Vec<Inst>,
         writes: &'a [usize],
@@ -2281,7 +2227,6 @@ mod x64 {
                 project: &mut project, combine: &mut combine,
             },
         };
-        let placement = RangePlacement { live: &mut live, place: place_collective_reads };
         let mut writer = RangeWriter {
             code, writes: &stage.writes, registers: &mut lowered.registers,
             locals: &mut lowered.locals, reduction: r,
@@ -2294,14 +2239,15 @@ mod x64 {
             size: range_size,
         };
         unsafe {
-            prepare_collective_body(collective.0.state, input, std::ptr::from_mut(&mut writer).cast(), host, placement);
+            prepare_collective_body(collective.0.state, input, std::ptr::from_mut(&mut writer).cast(),
+                host, &mut live, place_collective_reads);
         }
-        let frame = NativeFrame::scalar(Span::slice(&lowered.code), Span::slice(&lowered.registers), dataflow::HOST, &lowered.locals, live, Span::EMPTY, Span::EMPTY);
-        let mut e = Emitter::entry(frame, None, &program.textures, collective.0.buffer_count);
+        let mut e = Emitter::entry(None, &program.textures, collective.0.buffer_count);
         let host = e.host(dataflow::HOST, publish_scalar, TUPLE_OFFSETS);
-        let emitted = unsafe {
-            emit_custom_entry(e.frame.frame, collective.0.state, Span::slice(&lowered.code), Span::slice(&r.ty.components), host)
-        };
+        let emitted = with_scalar_frame(Span::slice(&lowered.code), Span::slice(&lowered.registers),
+            &lowered.locals, &mut live, |frame| unsafe {
+                emit_custom_entry(frame, collective.0.state, Span::slice(&r.ty.components), host)
+            });
         emitted.finish(e, "原生集合栈帧超过 x64 范围函数 ABI")
     }
 }
