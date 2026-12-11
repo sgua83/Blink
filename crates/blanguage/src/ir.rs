@@ -5,6 +5,54 @@ use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, num::NonZeroU64};
 mod origin {
     //! Compiler-only definition facts retain the original immutable source snapshot.
     use crate::ast::{Source, Span};
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    pub struct OriginList<T> { data: *mut T, count: usize, capacity: usize }
+    unsafe impl<T: Send> Send for OriginList<T> {}
+    unsafe impl<T: Sync> Sync for OriginList<T> {}
+    unsafe extern "C" {
+        #[link_name = "codec.ir_origin_store::origin_rows_push"]
+        fn origin_rows_push(rows: *mut c_void, item: *const c_void, stride: usize);
+        #[link_name = "codec.ir_origin_store::origin_rows_clone"]
+        fn origin_rows_clone(rows: *const c_void, stride: usize, clone_item: unsafe extern "C" fn(*const c_void, *mut c_void), out: *mut c_void);
+        #[link_name = "codec.ir_origin_store::origin_rows_release"]
+        fn origin_rows_release(rows: *mut c_void, stride: usize, drop_item: unsafe extern "C" fn(*mut c_void));
+    }
+    impl<T> Default for OriginList<T> {
+        fn default() -> Self { Self { data: std::ptr::null_mut(), count: 0, capacity: 0 } }
+    }
+    impl<T> OriginList<T> {
+        pub(crate) fn push(&mut self, value: T) {
+            let value = std::mem::ManuallyDrop::new(value);
+            unsafe { origin_rows_push(std::ptr::from_mut(self).cast(), std::ptr::from_ref(&*value).cast(), size_of::<T>()); }
+        }
+    }
+    impl<T> std::ops::Deref for OriginList<T> {
+        type Target = [T];
+        fn deref(&self) -> &[T] {
+            if self.count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.data, self.count) } }
+        }
+    }
+    impl<T: std::fmt::Debug> std::fmt::Debug for OriginList<T> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { (**self).fmt(f) }
+    }
+    impl<T: Clone> Clone for OriginList<T> {
+        fn clone(&self) -> Self {
+            unsafe extern "C" fn copy<U: Clone>(src: *const c_void, dst: *mut c_void) {
+                unsafe { dst.cast::<U>().write((&*src.cast::<U>()).clone()); }
+            }
+            let mut out = Self::default();
+            unsafe { origin_rows_clone(std::ptr::from_ref(self).cast(), size_of::<T>(), copy::<T>, std::ptr::from_mut(&mut out).cast()); }
+            out
+        }
+    }
+    impl<T> Drop for OriginList<T> {
+        fn drop(&mut self) {
+            unsafe extern "C" fn drop_slot<U>(slot: *mut c_void) { unsafe { slot.cast::<U>().drop_in_place(); } }
+            unsafe { origin_rows_release(std::ptr::from_mut(self).cast(), size_of::<T>(), drop_slot::<T>); }
+        }
+    }
 
     #[derive(Clone, Debug)]
     pub struct SourceOrigin {
@@ -295,9 +343,10 @@ mod origin {
         pub fn ir_json(&self) -> String { super::query::report_record(self) }
     }
     #[derive(Clone, Debug)]
+    #[repr(C)]
     pub struct InputReadForward {
         pub(crate) input_index: usize,
-        pub(crate) reads: Vec<OperationOrigin>,
+        pub(crate) reads: OriginList<OperationOrigin>,
     }
     impl InputReadForward {
         pub fn input_index(&self) -> usize { self.input_index }
@@ -308,10 +357,11 @@ mod origin {
     #[repr(u32)]
     pub enum ReductionInputRole { Source, Left, Right }
     #[derive(Clone, Debug)]
+    #[repr(C)]
     pub struct ReductionInputReadForward {
         pub(crate) role: ReductionInputRole,
         pub(crate) component_index: usize,
-        pub(crate) reads: Vec<OperationOrigin>,
+        pub(crate) reads: OriginList<OperationOrigin>,
     }
     impl ReductionInputReadForward {
         pub fn role(&self) -> ReductionInputRole { self.role }
@@ -320,10 +370,11 @@ mod origin {
         pub fn ir_json(&self) -> String { super::query::report_record(self) }
     }
     #[derive(Clone, Debug)]
+    #[repr(C, u32)]
     pub enum EliminatedOperation {
         ValueResults {
-            result_types: Vec<super::Scalar>,
-            integer_division_results: Option<Vec<super::IntegerDivisionOp>>,
+            result_types: OriginList<super::Scalar>,
+            integer_division_results: OriginList<super::IntegerDivisionOp>,
             origin: OperationOrigin,
         },
         DirectPrivateWrite { scalar: super::Scalar, origin: OperationOrigin },
@@ -340,7 +391,7 @@ mod origin {
             match self { Self::ValueResults { result_types, .. } => Some(result_types), Self::DirectPrivateWrite { .. } | Self::IndexedPrivateWrite { .. } => None }
         }
         pub fn integer_division_results(&self) -> Option<&[super::IntegerDivisionOp]> {
-            match self { Self::ValueResults { integer_division_results, .. } => integer_division_results.as_deref(), Self::DirectPrivateWrite { .. } | Self::IndexedPrivateWrite { .. } => None }
+            match self { Self::ValueResults { integer_division_results, .. } => (!integer_division_results.is_empty()).then_some(integer_division_results), Self::DirectPrivateWrite { .. } | Self::IndexedPrivateWrite { .. } => None }
         }
         pub fn origin(&self) -> &OperationOrigin {
             match self { Self::ValueResults { origin, .. } | Self::DirectPrivateWrite { origin, .. } | Self::IndexedPrivateWrite { origin, .. } => origin }
@@ -357,21 +408,22 @@ mod origin {
     #[repr(u32)]
     pub enum IntegerKnownValueBasis { SingletonRange, ZeroCondition }
     #[derive(Clone, Debug)]
+    #[repr(C, u32)]
     pub enum GenerationAnchor {
         Syntax(std::sync::Arc<SourceSite>),
         CpuTextureSample { sample: OperationOrigin },
         Definition { origin: Option<std::sync::Arc<SourceOrigin>>, instance: std::sync::Arc<str> },
         IntegerDivisionPair { quotient: OperationOrigin, remainder: OperationOrigin },
-        ExpressionReuse { retained: OperationOrigin, reused: Vec<ExpressionReuse> },
-        LocalReadForward { retained: OperationOrigin, reads: Vec<LocalReadForward> },
-        IndexedStoreReadForward { retained: OperationOrigin, reads: Vec<IndexedStoreReadForward> },
-        IndexedReadReuse { retained: OperationOrigin, reused: Vec<OperationOrigin> },
-        LocalInputForward { retained: Option<std::sync::Arc<GeneratedOrigin>>, inputs: Vec<InputReadForward> },
-        ReductionInputForward { retained: Option<std::sync::Arc<GeneratedOrigin>>, inputs: Vec<ReductionInputReadForward> },
-        EliminatedOperations { retained: Option<std::sync::Arc<GeneratedOrigin>>, operations: Vec<EliminatedOperation> },
-        EmptyMapRemoval { retained: Option<std::sync::Arc<GeneratedOrigin>>, stages: Vec<OperationOrigin> },
-        StageFusion { stages: Vec<OperationOrigin> },
-        IntegerDivisionResultPrune { retained: OperationOrigin, input_results: Vec<super::IntegerDivisionOp>, output_results: Vec<super::IntegerDivisionOp> },
+        ExpressionReuse { retained: OperationOrigin, reused: OriginList<ExpressionReuse> },
+        LocalReadForward { retained: OperationOrigin, reads: OriginList<LocalReadForward> },
+        IndexedStoreReadForward { retained: OperationOrigin, reads: OriginList<IndexedStoreReadForward> },
+        IndexedReadReuse { retained: OperationOrigin, reused: OriginList<OperationOrigin> },
+        LocalInputForward { retained: Option<std::sync::Arc<GeneratedOrigin>>, inputs: OriginList<InputReadForward> },
+        ReductionInputForward { retained: Option<std::sync::Arc<GeneratedOrigin>>, inputs: OriginList<ReductionInputReadForward> },
+        EliminatedOperations { retained: Option<std::sync::Arc<GeneratedOrigin>>, operations: OriginList<EliminatedOperation> },
+        EmptyMapRemoval { retained: Option<std::sync::Arc<GeneratedOrigin>>, stages: OriginList<OperationOrigin> },
+        StageFusion { stages: OriginList<OperationOrigin> },
+        IntegerDivisionResultPrune { retained: OperationOrigin, input_results: OriginList<super::IntegerDivisionOp>, output_results: OriginList<super::IntegerDivisionOp> },
         ReductionUniformExtract { retained: OperationOrigin, partition: ReductionPartition, operation: ReductionUniformOperation, uniform_operand_count: usize },
         UnaryConstantFold {
             expression: Option<std::sync::Arc<SourceSite>>, operation: super::UnaryOp, scalar: super::Scalar,
@@ -444,7 +496,7 @@ mod origin {
         pub(crate) trigger: Option<GenerationAnchor>,
     }
     impl GeneratedOrigin {
-        pub(crate) fn eliminated_operations(origin: &mut Option<std::sync::Arc<Self>>, operations: Vec<EliminatedOperation>) {
+        pub(crate) fn eliminated_operations(origin: &mut Option<std::sync::Arc<Self>>, operations: OriginList<EliminatedOperation>) {
             if !operations.is_empty() {
                 let retained = origin.take();
                 *origin = Some(std::sync::Arc::new(Self {
@@ -456,25 +508,20 @@ mod origin {
 
         pub(crate) fn remove_input_prefix(origin: &mut Option<std::sync::Arc<Self>>, count: usize) {
             type Slot = Option<std::sync::Arc<GeneratedOrigin>>;
-            type Inputs = Vec<InputReadForward>;
-
             unsafe extern "C" {
-                #[link_name = "bootstrap.ir_rewrite::trim_origin_inputs"]
+                #[link_name = "codec.ir_origin_store::trim_origin_inputs"]
                 fn trim(
-                    origin: *mut std::ffi::c_void, prefix: usize,
-                    inspect: unsafe extern "C" fn(*mut std::ffi::c_void, *mut *mut std::ffi::c_void, *mut usize) -> *mut std::ffi::c_void,
-                    index: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> *mut usize,
-                    move_row: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize),
-                    truncate: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
-                    replace: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void),
+                    origin: *mut c_void, prefix: usize,
+                    inspect: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> *mut c_void,
+                    drop_input: unsafe extern "C" fn(*mut c_void),
+                    replace: unsafe extern "C" fn(*mut c_void, *mut c_void),
                 );
             }
-
-            unsafe extern "C" fn inspect(slot: *mut std::ffi::c_void, out_retained: *mut *mut std::ffi::c_void, out_count: *mut usize) -> *mut std::ffi::c_void {
+            unsafe extern "C" fn inspect(slot: *mut c_void, out_retained: *mut *mut c_void) -> *mut c_void {
                 let slot = unsafe { &mut *slot.cast::<Slot>() };
                 match slot.as_mut().and_then(|value| std::sync::Arc::make_mut(value).trigger.as_mut()) {
                     Some(GenerationAnchor::LocalInputForward { retained, inputs }) => {
-                        unsafe { *out_retained = std::ptr::from_mut(retained).cast(); *out_count = inputs.len(); }
+                        unsafe { *out_retained = std::ptr::from_mut(retained).cast(); }
                         std::ptr::from_mut(inputs).cast()
                     }
                     Some(GenerationAnchor::EliminatedOperations { retained, .. }) => {
@@ -484,14 +531,13 @@ mod origin {
                     _ => std::ptr::null_mut(),
                 }
             }
-            unsafe extern "C" fn index(rows: *mut std::ffi::c_void, row: usize) -> *mut usize { unsafe { &mut (&mut *rows.cast::<Inputs>())[row].input_index } }
-            unsafe extern "C" fn move_row(rows: *mut std::ffi::c_void, read: usize, kept: usize) { unsafe { &mut *rows.cast::<Inputs>() }.swap(read, kept); }
-            unsafe extern "C" fn truncate(rows: *mut std::ffi::c_void, kept: usize) { unsafe { &mut *rows.cast::<Inputs>() }.truncate(kept); }
-            unsafe extern "C" fn replace(slot: *mut std::ffi::c_void, retained: *mut std::ffi::c_void) {
+            unsafe extern "C" fn drop_input(item: *mut c_void) {
+                unsafe { item.cast::<InputReadForward>().drop_in_place(); }
+            }
+            unsafe extern "C" fn replace(slot: *mut c_void, retained: *mut c_void) {
                 *unsafe { &mut *slot.cast::<Slot>() } = unsafe { &mut *retained.cast::<Slot>() }.take();
             }
-
-            unsafe { trim(std::ptr::from_mut(origin).cast(), count, inspect, index, move_row, truncate, replace); }
+            unsafe { trim(std::ptr::from_mut(origin).cast(), count, inspect, drop_input, replace); }
         }
 
         pub fn reason(&self) -> GenerationReason { self.reason }
@@ -521,7 +567,7 @@ mod origin {
     }
 }
 #[cfg(feature = "compiler")]
-pub use origin::{SourceOrigin, SourceDeclaration, DeclarationRepresentation, SourceSite, SourceSyntax, InlineSite, DomainSite, DomainTransition, ValueCodeEntry, GeneratedOrigin, GenerationReason, GenerationAnchor, IntegerKnownValueBasis, OperationOrigin, StageForBound, StageForIteration, ExpressionReuse, ReuseResult, LocalReadForward, IndexedStoreReadForward, InputReadForward, ReductionInputRole, ReductionInputReadForward, ReductionPartition, ReductionUniformOperation, EliminatedOperation};
+pub use origin::{OriginList, SourceOrigin, SourceDeclaration, DeclarationRepresentation, SourceSite, SourceSyntax, InlineSite, DomainSite, DomainTransition, ValueCodeEntry, GeneratedOrigin, GenerationReason, GenerationAnchor, IntegerKnownValueBasis, OperationOrigin, StageForBound, StageForIteration, ExpressionReuse, ReuseResult, LocalReadForward, IndexedStoreReadForward, InputReadForward, ReductionInputRole, ReductionInputReadForward, ReductionPartition, ReductionUniformOperation, EliminatedOperation};
 #[cfg(feature = "compiler")]
 pub(crate) use origin::SourceContext;
 pub(crate) mod layout {
@@ -4244,7 +4290,7 @@ impl ReductionKernel {
 impl CustomReduction {
     /// The original CPU and SPIR-V consumers share this B preparation.
     pub fn kernel(&self, stage: &Stage, project: bool, identity: bool) -> ReductionKernel {
-        let mut inputs = Vec::new();
+        let mut inputs = OriginList::default();
         let PreparedReductionKernel {
             stage: body, invariant_end, initialize_end, project_end, source, projected,
             initial, left, right, result,

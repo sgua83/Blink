@@ -444,10 +444,6 @@ struct NativeTileSource { u32 tag; usize binding; u32 word; };
 struct NativeTileHead { NativeTileSource source; u32 width; u32 pad; };
 struct NativeResourceProgram { address target; address program_ptr; };
 struct NativeOriginCapture { usize parameter; address site; };
-struct NativeOperationOrigin { address source_site; address generated_origin; };
-struct NativeExpressionReuse { u32 result; u8 paired_input; NativeOperationOrigin origin; };
-struct NativeLocalReadForward { usize result_index; usize result_count; u32 result; NativeOperationOrigin origin; };
-struct NativeIndexedStoreReadForward { usize result_index; usize result_count; u32 result; NativeOperationOrigin store; NativeOperationOrigin read; };
 const u32 N_OPERATION=19;
 const u32 N_BINARY_OP=33;
 const u32 N_SORT_KEY=42;
@@ -508,25 +504,6 @@ IrFields project_native_record(IrValue value,cfn<IrFields,IrValue> project) on c
         let oc=unsafe_position<NativeOriginCapture>(value.data);
         if(oc.site==address()){return row(146,array<IrValue,2>(number(oc.parameter),nil()));}
         return row(146,array<IrValue,2>(number(oc.parameter),record(Node(oc.site,0),49)));
-    }
-    if(role==55){
-        let er=unsafe_position<NativeExpressionReuse>(value.data);
-        IrValue inputs=er.paired_input!=u8(0)
-            ? IrValue(address(),2u64,4u64,ValueKind::LabelList,15)
-            : IrValue(value.data,1u64,4u64,ValueKind::LabelList,15);
-        let origin=address_of(unsafe_position<NativeExpressionReuse>(value.data).origin);
-        return row(150,array<IrValue,3>(enumeration(15,u64(er.result)),inputs,record(Node(origin,0),52)));
-    }
-    if(role==56){
-        let lr=unsafe_position<NativeLocalReadForward>(value.data);
-        let origin=address_of(unsafe_position<NativeLocalReadForward>(value.data).origin);
-        return row(151,array<IrValue,4>(number(lr.result_index),number(lr.result_count),enumeration(15,u64(lr.result)),record(Node(origin,0),52)));
-    }
-    if(role==57){
-        let ir=unsafe_position<NativeIndexedStoreReadForward>(value.data);
-        let store=address_of(unsafe_position<NativeIndexedStoreReadForward>(value.data).store);
-        let read_origin=address_of(unsafe_position<NativeIndexedStoreReadForward>(value.data).read);
-        return row(152,array<IrValue,5>(number(ir.result_index),number(ir.result_count),enumeration(15,u64(ir.result)),record(Node(store,0),52),record(Node(read_origin,0),52)));
     }
     return project(value);
 }

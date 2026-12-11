@@ -239,7 +239,7 @@ unsafe extern "C" {
 struct ProgramState<'a> {
     program: &'a mut Program,
     worker: &'a crate::compiler::Worker,
-    removed: Vec<OperationOrigin>,
+    removed: OriginList<OperationOrigin>,
     error: Option<std::io::Error>,
 }
 pub fn optimize(program: &mut Program, worker: &crate::compiler::Worker) -> std::io::Result<()> {
@@ -248,7 +248,7 @@ pub fn optimize(program: &mut Program, worker: &crate::compiler::Worker) -> std:
         count: program.stages.len(),
         stride: size_of::<Stage>(),
     };
-    let mut state = ProgramState { program, worker, removed: Vec::new(), error: None };
+    let mut state = ProgramState { program, worker, removed: OriginList::default(), error: None };
     let host = ProgramHost {
         ir: crate::ir::dataflow::HOST, context: ptr::from_mut(&mut state).cast(),
         access: stage_access, truncate: truncate_stages,
@@ -290,9 +290,12 @@ unsafe extern "C" fn fusion_commit(context: *mut c_void, target: usize, source: 
         let kept_origin = OperationOrigin {
             source_site: previous.operation_source.clone(), generated_origin: previous.generated_origin.take(),
         };
+        let mut stages = OriginList::default();
+        stages.push(kept_origin);
+        stages.push(next_origin);
         previous.generated_origin = Some(std::sync::Arc::new(GeneratedOrigin {
             reason: GenerationReason::StageFusion,
-            trigger: Some(GenerationAnchor::StageFusion { stages: vec![kept_origin, next_origin] }),
+            trigger: Some(GenerationAnchor::StageFusion { stages }),
         }));
     }
     retain_stage_guarantees(previous, &stage.write_regions);
@@ -392,7 +395,7 @@ struct EliminateHost {
     collective_rows: unsafe extern "C" fn(*mut TileCollective) -> CollectiveRows,
     resize_collective: unsafe extern "C" fn(*mut TileCollective, usize),
 }
-struct EliminateContext<'a> { registers: &'a [Scalar], removed: &'a mut Vec<EliminatedOperation> }
+struct EliminateContext<'a> { registers: &'a [Scalar], removed: &'a mut OriginList<EliminatedOperation> }
 unsafe extern "C" {
     #[link_name = "bootstrap.dead_values::eliminate_values"]
     fn eliminate_values(code: *mut c_void, roots: Span, context: *mut c_void, host: EliminateHost);
@@ -403,12 +406,12 @@ unsafe extern "C" fn record(context: *mut c_void, instruction: *const Inst, remo
     let origin = OperationOrigin::from_instruction(inst);
     let operation = match removal.kind {
         RemovalKind::Values | RemovalKind::Division => {
-            let mut result_types = Vec::new();
-            let mut integer_division_results = None;
+            let mut result_types = OriginList::default();
+            let mut integer_division_results = OriginList::default();
             crate::ir::dataflow::result_origins(inst, |reg, role| {
                 result_types.push(context.registers[reg]);
                 if let Some(role) = role.division() {
-                    integer_division_results.get_or_insert_with(Vec::new).push(role);
+                    integer_division_results.push(role);
                 }
             });
             EliminatedOperation::ValueResults { result_types, integer_division_results, origin }
@@ -422,9 +425,11 @@ unsafe extern "C" fn record(context: *mut c_void, instruction: *const Inst, remo
 }
 unsafe extern "C" fn prune_origin(instruction: *mut Inst, original: u32, retained: u32) {
     let roles = |mask: u32| {
-        [IntegerDivisionOp::Quotient, IntegerDivisionOp::Remainder].into_iter().enumerate()
-            .filter_map(|(index, role)| (mask & (1u32 << index) != 0).then_some(role))
-            .collect()
+        let mut out = OriginList::default();
+        for (index, role) in [IntegerDivisionOp::Quotient, IntegerDivisionOp::Remainder].into_iter().enumerate() {
+            if mask & (1u32 << index) != 0 { out.push(role); }
+        }
+        out
     };
     let instruction = unsafe { &mut *instruction };
     let origin = OperationOrigin::from_instruction(instruction);
@@ -455,8 +460,8 @@ const ELIMINATE_HOST: EliminateHost = EliminateHost {
 unsafe extern "C" fn discard_prefix(code: *mut c_void, count: usize) {
     drop(unsafe { &mut *code.cast::<Vec<Inst>>() }.drain(..count));
 }
-fn eliminate(code: &mut Vec<Inst>, outputs: &[Reg], registers: &[Scalar]) -> Vec<EliminatedOperation> {
-    let mut removed = Vec::new();
+fn eliminate(code: &mut Vec<Inst>, outputs: &[Reg], registers: &[Scalar]) -> OriginList<EliminatedOperation> {
+    let mut removed = OriginList::default();
     let mut context = EliminateContext { registers, removed: &mut removed };
     unsafe { eliminate_values(ptr::from_mut(code).cast(), Span::slice(outputs), ptr::from_mut(&mut context).cast(), ELIMINATE_HOST); }
     removed
@@ -568,32 +573,12 @@ mod value_flow {
     }
 
     #[repr(C)]
-    struct ResultLocation { index: usize, count: usize, role: ResultRole }
-
     #[derive(Default)]
     struct Origins {
-        expressions: Vec<ExpressionReuse>,
-        local_reads: Vec<LocalReadForward>,
-        indexed_stores: Vec<IndexedStoreReadForward>,
-        indexed_reads: Vec<OperationOrigin>,
-    }
-    unsafe extern "C" fn collect_origin(context: *mut c_void, row: *mut OriginRow, result: ResultLocation) {
-        let state = unsafe { &mut *context.cast::<Origins>() };
-        let row = unsafe { &*row };
-        let origin = unsafe { row.read.assume_init_read() };
-        match row.kind {
-            ReuseKind::Expression => state.expressions.push(ExpressionReuse {
-                result: row.role.reuse(), paired_input: row.paired != 0, origin,
-            }),
-            ReuseKind::LocalRead => state.local_reads.push(LocalReadForward {
-                result_index: result.index, result_count: result.count, result: result.role.reuse(), origin,
-            }),
-            ReuseKind::IndexedStoreRead => state.indexed_stores.push(IndexedStoreReadForward {
-                result_index: result.index, result_count: result.count, result: result.role.reuse(),
-                store: unsafe { row.store.assume_init_read() }, read: origin,
-            }),
-            ReuseKind::IndexedRead => state.indexed_reads.push(origin),
-        }
+        expressions: OriginList<ExpressionReuse>,
+        local_reads: OriginList<LocalReadForward>,
+        indexed_stores: OriginList<IndexedStoreReadForward>,
+        indexed_reads: OriginList<OperationOrigin>,
     }
 
     unsafe extern "C" fn attach_origin(context: *mut c_void, inst: *mut Inst, kind: ReuseKind) {
@@ -627,23 +612,11 @@ mod value_flow {
     #[repr(C)]
     struct Reuse { producer: *const Inst, kind: ReuseKind, role: ResultRole, paired: u32 }
 
-    type CollectOrigin = unsafe extern "C" fn(*mut c_void, *mut OriginRow, ResultLocation);
     type AttachOrigin = unsafe extern "C" fn(*mut c_void, *mut Inst, ReuseKind);
-    type AcceptOrigin = unsafe extern "C" fn(*mut c_void, *mut OriginRow);
-    type FinishReductionInput = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, usize);
-
-    #[repr(C)]
-    struct InputOrigins {
-        reads: *mut c_void,
-        inputs: *mut c_void,
-        accept: AcceptOrigin,
-        finish_input: FinishReductionInput,
-    }
 
     #[repr(C)]
     struct OriginWriter {
         sink: *mut c_void,
-        collect: CollectOrigin,
         attach: AttachOrigin,
     }
 
@@ -658,21 +631,6 @@ mod value_flow {
         origin_stride: usize,
         capture_origin: unsafe extern "C" fn(*mut OriginRow, Reg, *const Inst, Reuse),
         discard_origin: unsafe extern "C" fn(*mut OriginRow),
-    }
-
-    unsafe extern "C" fn finish_reduction_input(
-        reads: *mut c_void, inputs: *mut c_void, position: u32, component_index: usize,
-    ) {
-        let role = match position { 0 => ReductionInputRole::Left, 1 => ReductionInputRole::Right, _ => ReductionInputRole::Source };
-        let reads = std::mem::take(unsafe { &mut *reads.cast::<Vec<OperationOrigin>>() });
-        unsafe { &mut *inputs.cast::<Vec<ReductionInputReadForward>>() }.push(
-            ReductionInputReadForward { role, component_index, reads },
-        );
-    }
-
-    unsafe extern "C" fn accept_input(context: *mut c_void, row: *mut OriginRow) {
-        let origin = unsafe { (*row).read.assume_init_read() };
-        unsafe { &mut *context.cast::<Vec<OperationOrigin>>() }.push(origin);
     }
 
     #[repr(C)]
@@ -693,40 +651,28 @@ mod value_flow {
         fn prepare_reduction(input: ReductionInput, kernel: PrepareHost, consumer: ReductionConsumer,
             flow_rows: unsafe extern "C" fn(*mut c_void) -> ReductionRows,
             move_part: unsafe extern "C" fn(*mut Vec<Inst>, *mut Vec<Inst>),
-            host: Host, writer: OriginWriter, origins: InputOrigins) -> ReductionEnds;
+            host: Host, writer: OriginWriter, inputs: *mut c_void) -> ReductionEnds;
         #[link_name = "bootstrap.stage_fusion_value::impl_value_block"]
-        fn value_block(input: BlockInput, host: Host, writer: OriginWriter, origins: InputOrigins);
-    }
-
-    unsafe extern "C" fn finish_value_input(
-        reads: *mut c_void, inputs: *mut c_void, _: u32, input_index: usize,
-    ) {
-        let reads = std::mem::take(unsafe { &mut *reads.cast::<Vec<OperationOrigin>>() });
-        unsafe { &mut *inputs.cast::<Vec<InputReadForward>>() }.push(InputReadForward { input_index, reads });
+        fn value_block(input: BlockInput, host: Host, writer: OriginWriter, inputs: *mut c_void);
     }
 
     fn run_code(code: &mut Vec<Inst>, registers: &[Scalar], inputs: &[Reg],
-        outputs: &mut [Reg], input_origins: &mut Vec<InputReadForward>) {
+        outputs: &mut [Reg], input_origins: &mut OriginList<InputReadForward>) {
         let mut origins = Origins::default();
-        let mut reads = Vec::<OperationOrigin>::new();
         let input = BlockInput {
             code: ptr::from_mut(code).cast(), registers: Span::slice(registers), inputs: Span::slice(inputs),
             outputs: rewrite::Span::slice(outputs),
         };
-        let writer = OriginWriter { sink: ptr::from_mut(&mut origins).cast(), collect: collect_origin, attach: attach_origin };
-        let sources = InputOrigins {
-            reads: ptr::from_mut(&mut reads).cast(), inputs: ptr::from_mut(input_origins).cast(),
-            accept: accept_input, finish_input: finish_value_input,
-        };
-        unsafe { value_block(input, HOST, writer, sources); }
+        let writer = OriginWriter { sink: ptr::from_mut(&mut origins).cast(), attach: attach_origin };
+        unsafe { value_block(input, HOST, writer, ptr::from_mut(input_origins).cast()); }
     }
 
     pub(super) fn run(code: &mut Vec<Inst>, registers: &[Scalar]) {
-        run_code(code, registers, &[], &mut [], &mut Vec::new());
+        run_code(code, registers, &[], &mut [], &mut OriginList::default());
     }
 
     pub(super) fn run_value(value: &mut ValueCode) {
-        let mut inputs = Vec::new();
+        let mut inputs = OriginList::default();
         run_code(&mut value.code, &value.registers, &value.inputs, &mut value.outputs, &mut inputs);
         if !inputs.is_empty() {
             let retained = value.generated_origin.take();
@@ -817,7 +763,7 @@ mod value_flow {
 
     pub(crate) fn prepare(
         reduction: &CustomReduction, project: bool, identity: bool,
-        inputs: &mut Vec<ReductionInputReadForward>,
+        inputs: &mut OriginList<ReductionInputReadForward>,
     ) -> PreparedReductionKernel {
         let input = ReductionInput::new(reduction, u32::from(project), u32::from(identity));
         let (parts, ends) = assemble(input, ReductionConsumer::Packed, Some(inputs));
@@ -835,7 +781,7 @@ mod value_flow {
     }
 
     fn assemble(
-        input: ReductionInput, consumer: ReductionConsumer, inputs: Option<&mut Vec<ReductionInputReadForward>>,
+        input: ReductionInput, consumer: ReductionConsumer, inputs: Option<&mut OriginList<ReductionInputReadForward>>,
     ) -> (ReductionParts, ReductionEnds) {
         let mut kernel = ReductionParts::default();
         let context = &raw mut kernel;
@@ -847,13 +793,9 @@ mod value_flow {
             clone: clone_partition, push_root, open_part, hoist, close_part: set_code_len,
         };
         let mut origins = Origins::default();
-        let mut reads = Vec::<OperationOrigin>::new();
-        let writer = OriginWriter { sink: ptr::from_mut(&mut origins).cast(), collect: collect_origin, attach: attach_origin };
-        let input_origins = InputOrigins {
-            reads: ptr::from_mut(&mut reads).cast(), inputs: inputs.map_or(ptr::null_mut(), |output| ptr::from_mut(output).cast()),
-            accept: accept_input, finish_input: finish_reduction_input,
-        };
-        let ends = unsafe { prepare_reduction(input, native, consumer, reduction_rows, move_code, HOST, writer, input_origins) };
+        let writer = OriginWriter { sink: ptr::from_mut(&mut origins).cast(), attach: attach_origin };
+        let inputs = inputs.map_or(ptr::null_mut(), |output| ptr::from_mut(output).cast());
+        let ends = unsafe { prepare_reduction(input, native, consumer, reduction_rows, move_code, HOST, writer, inputs) };
         (kernel, ends)
     }
 

@@ -18,19 +18,12 @@ struct VfReuse { address producer; VfReuseKind kind; VfRole role; u32 paired; };
 struct VfResultLocation { u64 index; u64 count; ResultRole role; };
 struct VfOriginWriter {
     address sink;
-    cfn<void,address,address,VfResultLocation> collect;
     cfn<void,address,address,VfReuseKind> attach;
 };
 struct VfBlockInput { address code; Span registers; Span inputs; RewriteSpan outputs; };
 struct VfReductionRows { Span registers; array<RewriteSpan,6> roots; };
 enum ReductionConsumer:u32 { Packed=0; CpuRange=1; Shader=2; };
 struct ReductionEnds { usize invariant_end; usize initialize_end; usize project_end; };
-struct VfInputOrigins {
-    address reads;
-    address inputs;
-    cfn<void,address,address> accept;
-    cfn<void,address,address,u32,u64> finish_input;
-};
 struct VfRows { usize data; u64 count; u64 capacity; };
 struct VfRegisters { VfRows aliases; VfRows locals; };
 struct VfHost {

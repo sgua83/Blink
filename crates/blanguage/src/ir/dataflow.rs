@@ -121,13 +121,6 @@ pub(crate) fn same_length(buffers: &[Buffer], relations: &[(usize, usize)], left
 pub(crate) enum ResultRole { Value, Quotient, Remainder }
 #[cfg(feature = "compiler")]
 impl ResultRole {
-    pub(crate) fn reuse(self) -> ReuseResult {
-        match self {
-            Self::Value => ReuseResult::Value,
-            Self::Quotient => ReuseResult::Quotient,
-            Self::Remainder => ReuseResult::Remainder,
-        }
-    }
     pub(crate) fn division(self) -> Option<IntegerDivisionOp> {
         match self {
             Self::Value => None,

@@ -328,14 +328,13 @@ void vf_walk_values(address block,address values,address expressions,address con
     vf_release(frames);
 }
 
-extern "C" void impl_value_block(VfBlockInput input,VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
+extern "C" void impl_value_block(VfBlockInput input,VfHost host,VfOriginWriter writer,address inputs) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.pair_origin)
     requires nonzero(host.capture_origin) requires nonzero(host.discard_origin)
     requires nonzero(host.instruction_span) requires nonzero(host.truncate)
-    requires nonzero(writer.collect) requires nonzero(writer.attach)
-    requires nonzero(origins.accept) requires nonzero(origins.finish_input) {
+    requires nonzero(writer.attach) {
     VfExpressions expressions=VfExpressions(vf_empty_rows(),vf_empty_rows(),vf_empty_rows());
     VfValues values=vf_empty_values();
     VfOriginBook pending=VfOriginBook(vf_empty_rows(),vf_empty_rows());
@@ -348,8 +347,8 @@ extern "C" void impl_value_block(VfBlockInput input,VfHost host,VfOriginWriter w
     value_retain_origins(RewriteSpan(code.data,code.count,code.stride),book,host.values,host.rewrite,
         host.origin_stride,writer);
     vf_rebind_roots(vf_registers(state),input.outputs);
-    vf_read_input_origins(book,RewriteSpan(input.inputs.data,input.inputs.count,input.inputs.stride),0,
-        host.origin_stride,host.discard_origin,origins);
+    vf_read_input_origins(book,RewriteSpan(input.inputs.data,input.inputs.count,input.inputs.stride),false,0,
+        host.origin_stride,host.discard_origin,inputs);
     value_release_origins(book,host.origin_stride,host.discard_origin);
     vf_release_values(state);
 }
@@ -364,14 +363,13 @@ RewriteSpan vf_reduction_root(address roots,u64 index) on cpu {
 
 struct VfReduction { address parts; Span registers; address roots; };
 
-void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
+void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,address inputs) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.pair_origin)
     requires nonzero(host.capture_origin) requires nonzero(host.discard_origin)
     requires nonzero(host.instruction_span) requires nonzero(host.truncate)
-    requires nonzero(writer.collect) requires nonzero(writer.attach)
-    requires nonzero(origins.accept) requires nonzero(origins.finish_input) {
+    requires nonzero(writer.attach) {
     VfValues entry=vf_empty_values();
     VfExpressions expressions=VfExpressions(vf_empty_rows(),vf_empty_rows(),vf_empty_rows());
     VfOriginBook pending=VfOriginBook(vf_empty_rows(),vf_empty_rows());
@@ -410,12 +408,12 @@ void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,VfInput
             part+=1u64;
         }
     }
-    if(origins.inputs!=address()){
+    if(inputs!=address()){
         // The original input registers still identify the reads waiting for a real input.
         u64 role=0u64;
         while(role<3u64){
             RewriteSpan root=vf_reduction_root(input.roots,role==2u64 ? 0u64 : 3u64+role);
-            vf_read_input_origins(book,root,u32(role),host.origin_stride,host.discard_origin,origins);
+            vf_read_input_origins(book,root,true,u32(role),host.origin_stride,host.discard_origin,inputs);
             role+=1u64;
         }
     }
@@ -430,7 +428,7 @@ void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,VfInput
 
 extern "C" ReductionEnds impl_prepare_reduction(ReductionInput input,ReductionHost kernel,ReductionConsumer consumer,
     cfn<VfReductionRows,address> ensures memory(read) flow_rows,cfn<void,address,address> move_part,
-    VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
+    VfHost host,VfOriginWriter writer,address inputs) on cpu
     requires nonzero(move_part) requires nonzero(kernel.clone)
     requires nonzero(kernel.push_root) requires nonzero(kernel.open_part)
     requires nonzero(kernel.hoist) requires nonzero(kernel.close_part) requires nonzero(flow_rows)
@@ -439,12 +437,11 @@ extern "C" ReductionEnds impl_prepare_reduction(ReductionInput input,ReductionHo
     requires nonzero(host.pair_origin)
     requires nonzero(host.capture_origin) requires nonzero(host.discard_origin)
     requires nonzero(host.instruction_span) requires nonzero(host.truncate)
-    requires nonzero(writer.collect) requires nonzero(writer.attach)
-    requires nonzero(origins.accept) requires nonzero(origins.finish_input) {
+    requires nonzero(writer.attach) {
     reduction_kernel(input,kernel,host.values,host.rewrite);
     VfReductionRows rows=flow_rows(kernel.context);
     array<address,4> parts=array<address,4>(kernel.entry,kernel.parts[0],kernel.parts[1],kernel.parts[2]);
-    value_reduction(VfReduction(address_of(parts),rows.registers,address_of(rows.roots)),host,writer,origins);
+    value_reduction(VfReduction(address_of(parts),rows.registers,address_of(rows.roots)),host,writer,inputs);
     let invariant=host.instruction_span(kernel.entry).count;
     if(consumer==ReductionConsumer::Shader){
         return ReductionEnds(invariant,invariant,invariant);

@@ -554,36 +554,3 @@ extern "C" RewriteView inspect_c_mut(RewriteNode node) on cpu {
     return empty_rewrite_view(0);
 }
 
-extern "C" void trim_origin_inputs(address origin,usize prefix,
- cfn<address,address,address,address> inspect,
- cfn<address,address,usize> index,
- cfn<void,address,usize,usize> move_row,
- cfn<void,address,usize> truncate,
- cfn<void,address,address> replace) on cpu
- requires nonzero(inspect) requires nonzero(index) requires nonzero(move_row)
- requires nonzero(truncate) requires nonzero(replace) {
- address slot=origin;
- while(slot!=address()){
-  address retained=address();
-  usize row_count=0u64;
-  address rows=inspect(slot,address_of(retained),address_of(row_count));
-  if(rows!=address()){
-   usize kept=0u64;
-   usize read=0u64;
-   while(read<row_count){
-    let ordinal=index(rows,read);
-    let value=unsafe_position<usize>(ordinal);
-    if(value>=prefix){
-     unsafe_position<usize>(ordinal)=value-prefix;
-     if(kept!=read){move_row(rows,read,kept);}
-     kept+=1u64;
-    }
-    read+=1u64;
-   }
-   truncate(rows,kept);
-   if(kept==0u64){replace(slot,retained);continue;}
-  }
-  slot=retained;
- }
-}
-

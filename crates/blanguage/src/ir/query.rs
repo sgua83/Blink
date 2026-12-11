@@ -208,27 +208,13 @@ enum Shape {
     OperationOrigin = 147,
     StageForBound = 148,
     StageForIteration = 149,
-    InputReadForward = 153,
-    ReductionInputReadForward = 154,
-    EliminatedValue = 155,
-    EliminatedDirectWrite = 156,
-    EliminatedIndexedWrite = 157,
     OriginInterval = 158,
     GeneratedOrigin = 159,
-    AnchorCpuTextureSample = 160,
     AnchorDefinition = 161,
-    AnchorIntegerDivisionPair = 162,
-    AnchorExpressionReuse = 163,
-    AnchorLocalReadForward = 164,
-    AnchorIndexedStoreReadForward = 165,
-    AnchorIndexedReadReuse = 166,
     AnchorLocalInputForward = 167,
     AnchorReductionInputForward = 168,
     AnchorEliminatedOperations = 169,
     AnchorEmptyMapRemoval = 170,
-    AnchorStageFusion = 171,
-    AnchorIntegerDivisionResultPrune = 172,
-    AnchorReductionUniformExtract = 173,
     AnchorUnaryConstantFold = 174,
     AnchorBinaryConstantFold = 175,
     AnchorCastConstantFold = 176,
@@ -639,6 +625,14 @@ unsafe extern "C" {
     #[cfg(feature = "compiler")]
     #[link_name = "codec.ir_inspection::write_named_report"]
     fn write_named_report(functions: Value, name: Text, out: ArtifactSink, host: Host) -> u32;
+    #[cfg(feature = "compiler")]
+    #[link_name = "codec.ir_origin_inspection::project_origin_record"]
+    fn project_origin_record(value: Value, fallback: unsafe extern "C" fn(Value) -> Row) -> Row;
+}
+
+#[cfg(feature = "compiler")]
+unsafe extern "C" fn project_anchor(value: Value) -> Row {
+    describe_generation_anchor(unsafe { value.get::<GenerationAnchor>() })
 }
 
 #[repr(C)]
@@ -732,18 +726,6 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
             describe_stage_for_iteration(unsafe { value.get::<StageForIteration>() })
         }
         #[cfg(feature = "compiler")]
-        Record::InputReadForward => {
-            describe_input_read_forward(unsafe { value.get::<InputReadForward>() })
-        }
-        #[cfg(feature = "compiler")]
-        Record::ReductionInputReadForward => describe_reduction_input_read_forward(unsafe {
-            value.get::<ReductionInputReadForward>()
-        }),
-        #[cfg(feature = "compiler")]
-        Record::EliminatedOperation => {
-            describe_eliminated_operation(unsafe { value.get::<EliminatedOperation>() })
-        }
-        #[cfg(feature = "compiler")]
         Record::OriginInterval => {
             describe_origin_interval(unsafe { value.get::<(Bits, Bits)>() })
         }
@@ -752,9 +734,13 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
             describe_generated_origin(unsafe { value.get::<GeneratedOrigin>() })
         }
         #[cfg(feature = "compiler")]
-        Record::GenerationAnchor => {
-            describe_generation_anchor(unsafe { value.get::<GenerationAnchor>() })
-        }
+        Record::ExpressionReuse
+        | Record::LocalReadForward
+        | Record::IndexedStoreReadForward
+        | Record::InputReadForward
+        | Record::ReductionInputReadForward
+        | Record::EliminatedOperation
+        | Record::GenerationAnchor => unsafe { project_origin_record(value, project_anchor) },
         Record::Region => describe_region(unsafe { value.get::<(u32, u32)>() }),
         Record::Relation => describe_relation(unsafe { value.get::<PrefixRelation>() }),
         Record::Fact => describe_fact(unsafe { value.get::<ElementFact>() }),
@@ -803,9 +789,7 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
         | Record::Reduction | Record::ReductionSpec | Record::Operation | Record::SortKey
         | Record::Tile | Record::TileBinding => unreachable!(),
         #[cfg(feature = "compiler")]
-        Record::SameLength | Record::ResourceProgram | Record::OriginCapture
-        | Record::ExpressionReuse | Record::LocalReadForward
-        | Record::IndexedStoreReadForward => unreachable!(),
+        Record::SameLength | Record::ResourceProgram | Record::OriginCapture => unreachable!(),
     }
 }
 
@@ -1402,68 +1386,6 @@ fn describe_stage_for_iteration(value: &StageForIteration) -> Row {
 }
 
 #[cfg(feature = "compiler")]
-fn describe_input_read_forward(value: &InputReadForward) -> Row {
-    let v = value;
-    Row::new(
-        Shape::InputReadForward,
-        [number!(v.input_index()), Value::records(v.reads())],
-    )
-}
-
-#[cfg(feature = "compiler")]
-fn describe_reduction_input_read_forward(value: &ReductionInputReadForward) -> Row {
-    let v = value;
-    Row::new(
-        Shape::ReductionInputReadForward,
-        [
-            label!(Label::ReductionInputRole, v.role()),
-            number!(v.component_index()),
-            Value::records(v.reads()),
-        ],
-    )
-}
-
-#[cfg(feature = "compiler")]
-fn describe_eliminated_operation(value: &EliminatedOperation) -> Row {
-    match value {
-        EliminatedOperation::ValueResults {
-            result_types,
-            integer_division_results,
-            origin,
-        } => Row::new(
-            Shape::EliminatedValue,
-            [
-                Value::labels(Label::Scalar, result_types),
-                integer_division_results
-                    .as_deref()
-                    .map_or(Value::NULL, |ops| Value::labels(Label::IntegerDivisionOp, ops)),
-                Value::node(origin),
-            ],
-        ),
-        EliminatedOperation::DirectPrivateWrite { scalar, origin } => Row::new(
-            Shape::EliminatedDirectWrite,
-            [label!(Label::Scalar, *scalar), Value::node(origin)],
-        ),
-        EliminatedOperation::IndexedPrivateWrite {
-            component_count,
-            index_type,
-            byte_offset,
-            scalar,
-            origin,
-        } => Row::new(
-            Shape::EliminatedIndexedWrite,
-            [
-                number!(*component_count),
-                label!(Label::Scalar, *index_type),
-                number!(*byte_offset),
-                label!(Label::Scalar, *scalar),
-                Value::node(origin),
-            ],
-        ),
-    }
-}
-
-#[cfg(feature = "compiler")]
 fn describe_origin_interval(value: &(Bits, Bits)) -> Row {
     Row::new(Shape::OriginInterval, [Value::hex(value.0), Value::hex(value.1)])
 }
@@ -1484,38 +1406,12 @@ fn describe_generated_origin(value: &GeneratedOrigin) -> Row {
 fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
     match value {
         GenerationAnchor::Syntax(site) => describe_source_site(site),
-        GenerationAnchor::CpuTextureSample { sample } => {
-            Row::new(Shape::AnchorCpuTextureSample, [Value::node(sample)])
-        }
         GenerationAnchor::Definition { origin, instance } => Row::new(
             Shape::AnchorDefinition,
             [
                 origin.as_deref().map_or(Value::NULL, Value::node),
                 Value::text(instance),
             ],
-        ),
-        GenerationAnchor::IntegerDivisionPair {
-            quotient,
-            remainder,
-        } => Row::new(
-            Shape::AnchorIntegerDivisionPair,
-            [Value::node(quotient), Value::node(remainder)],
-        ),
-        GenerationAnchor::ExpressionReuse { retained, reused } => Row::new(
-            Shape::AnchorExpressionReuse,
-            [Value::node(retained), Value::records(reused)],
-        ),
-        GenerationAnchor::LocalReadForward { retained, reads } => Row::new(
-            Shape::AnchorLocalReadForward,
-            [Value::node(retained), Value::records(reads)],
-        ),
-        GenerationAnchor::IndexedStoreReadForward { retained, reads } => Row::new(
-            Shape::AnchorIndexedStoreReadForward,
-            [Value::node(retained), Value::records(reads)],
-        ),
-        GenerationAnchor::IndexedReadReuse { retained, reused } => Row::new(
-            Shape::AnchorIndexedReadReuse,
-            [Value::node(retained), Value::records(reused)],
         ),
         GenerationAnchor::LocalInputForward { retained, inputs } => Row::new(
             Shape::AnchorLocalInputForward,
@@ -1548,35 +1444,15 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
                 Value::records(stages),
             ],
         ),
-        GenerationAnchor::StageFusion { stages } => {
-            Row::new(Shape::AnchorStageFusion, [Value::records(stages)])
-        }
-        GenerationAnchor::IntegerDivisionResultPrune {
-            retained,
-            input_results,
-            output_results,
-        } => Row::new(
-            Shape::AnchorIntegerDivisionResultPrune,
-            [
-                Value::node(retained),
-                Value::labels(Label::IntegerDivisionOp, input_results),
-                Value::labels(Label::IntegerDivisionOp, output_results),
-            ],
-        ),
-        GenerationAnchor::ReductionUniformExtract {
-            retained,
-            partition,
-            operation,
-            uniform_operand_count,
-        } => Row::new(
-            Shape::AnchorReductionUniformExtract,
-            [
-                Value::node(retained),
-                label!(Label::ReductionPartition, *partition),
-                label!(Label::ReductionUniformOperation, *operation),
-                number!(*uniform_operand_count),
-            ],
-        ),
+        GenerationAnchor::CpuTextureSample { .. }
+        | GenerationAnchor::IntegerDivisionPair { .. }
+        | GenerationAnchor::ExpressionReuse { .. }
+        | GenerationAnchor::LocalReadForward { .. }
+        | GenerationAnchor::IndexedStoreReadForward { .. }
+        | GenerationAnchor::IndexedReadReuse { .. }
+        | GenerationAnchor::StageFusion { .. }
+        | GenerationAnchor::IntegerDivisionResultPrune { .. }
+        | GenerationAnchor::ReductionUniformExtract { .. } => unreachable!(),
         GenerationAnchor::UnaryConstantFold {
             expression,
             operation,

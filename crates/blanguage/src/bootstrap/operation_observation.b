@@ -1,4 +1,6 @@
 module bootstrap.operation_observation;
+import codec.ir_origin_store;
+import codec.ir_origin_inspection;
 import bootstrap.source_observation;
 
 void ascii<const N:u32>(ArtifactSink sink,read array<u8,N> bytes) on cpu requires nonzero(sink.append) {
@@ -366,7 +368,7 @@ extern "C" OperationLayout operation_layout(OperationNode kind,u32 variant) on c
 
 void write_operation_record(address node,OperationNode kind,OperationHost host,ArtifactSink sink) on cpu
     requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw) requires nonzero(host.span) requires nonzero(sink.append) {
-    let projected=project_native_record(IrValue(node,0u64,0u64,ValueKind::Record,ir_record_kind(kind)),host.ir.project);
+    let projected=project_origin_record(IrValue(node,0u64,0u64,ValueKind::Record,ir_record_kind(kind)),host.ir.project);
     u32 variant=0;
     if(kind==OperationNode::Anchor){
         variant=anchor_variant(projected.shape);
@@ -445,6 +447,14 @@ extern "C" AnchorLocation anchor_location(address anchor,OperationHost host) on 
     requires nonzero(host.ir.project) {
     address current=anchor;
     while (current!=address()) {
+        u32 raw_tag=unsafe_position<u32>(current);
+        if (raw_tag==1) {
+            address sample=address_of(unsafe_position<NativeAnchorSample>(current).sample);
+            let origin=host.ir.project(IrValue(sample,0u64,0u64,ValueKind::Record,52));
+            let site=origin.values[0];
+            return AnchorLocation(site.kind==ValueKind::Null ? address() : site.data,address(),address(),address(),0u64,0);
+        }
+        if (raw_tag==3 || (raw_tag>=4 && raw_tag<=7) || (raw_tag>=12 && raw_tag<=14)) { break; }
         let fields=host.ir.project(IrValue(current,0u64,0u64,ValueKind::Record,63));
         let tag=anchor_variant(fields.shape);
         let first=anchor_layout(tag).fields[0];

@@ -3,6 +3,7 @@ import bootstrap.stage_fusion_state;
 import bootstrap.ir_dataflow;
 import bootstrap.ir_rewrite;
 import codec.ir_dataflow;
+import codec.ir_origin_store;
 import bootstrap.names;
 
 struct VfExpressionEntry {
@@ -228,8 +229,7 @@ u64 vf_origin_lower(VfOriginBook book,u64 result,u64 stride) on cpu {
     return start;
 }
 
-u32 vf_collect_origins(address state,u64 result,VfResultLocation location,u64 stride,VfOriginWriter writer) on cpu
-    requires nonzero(writer.collect) {
+u32 vf_collect_origins(address state,u64 result,VfResultLocation location,u64 stride,VfOriginWriter writer) on cpu {
     VfOriginBook book=unsafe_position<VfOriginBook>(state);
     u64 at=vf_origin_lower(book,result,stride);
     u32 kinds=0;
@@ -238,7 +238,7 @@ u32 vf_collect_origins(address state,u64 result,VfResultLocation location,u64 st
         VfOriginHead head=unsafe_position<VfOriginHead>(fact);
         if(head.result!=result || head.pending==0){break;}
         kinds|=u32(1)<<head.kind;
-        writer.collect(writer.sink,fact,location);
+        origin_collect_reuse(writer.sink,fact,location.index,location.count,u32(location.role));
         unsafe_position<VfOriginHead>(fact).pending=0;
         book.facts.count-=1u64;
         at+=1u64;
@@ -247,12 +247,25 @@ u32 vf_collect_origins(address state,u64 result,VfResultLocation location,u64 st
     return kinds;
 }
 
+struct VfOriginBlockFrame { RewriteSpan code; u64 index; };
+
 bool vf_retain_origin_block(RewriteSpan code,address state,Host read,RewriteHost write,u64 stride,VfOriginWriter writer) on cpu
     requires nonzero(read.inspect) requires nonzero(write.inspect)
-    requires nonzero(writer.collect) requires nonzero(writer.attach) {
-    u64 index=0u64;
-    while(index<code.count){
-        address inst=unsafe_address(address_bits(code.data)+index*code.stride);
+    requires nonzero(writer.attach) {
+    VfRows stack=vf_empty_rows();
+    vf_reserve(stack,1u64,size_of<VfOriginBlockFrame>());
+    unsafe_position<VfOriginBlockFrame>(unsafe_address(stack.data))=VfOriginBlockFrame(code,0u64);
+    stack.count=1u64;
+    bool more=true;
+    while(stack.count!=0u64){
+        address top=unsafe_address(stack.data+(stack.count-1u64)*size_of<VfOriginBlockFrame>());
+        VfOriginBlockFrame frame=unsafe_position<VfOriginBlockFrame>(top);
+        if(frame.index>=frame.code.count){
+            stack.count-=1u64;
+            continue;
+        }
+        address inst=unsafe_address(address_bits(frame.code.data)+frame.index*frame.code.stride);
+        unsafe_position<VfOriginBlockFrame>(top).index=frame.index+1u64;
         View value=read.inspect(Node(inst,N_INSTRUCTION));
         OriginResults results=origin_results(value,read);
         u64 at=0u64;
@@ -267,29 +280,39 @@ bool vf_retain_origin_block(RewriteSpan code,address state,Host read,RewriteHost
             if((kinds&2)!=0){writer.attach(writer.sink,inst,VfReuseKind::LocalRead);}
             if((kinds&4)!=0){writer.attach(writer.sink,inst,VfReuseKind::IndexedStoreRead);}
             if((kinds&8)!=0){writer.attach(writer.sink,inst,VfReuseKind::IndexedRead);}
-            if(unsafe_position<VfOriginBook>(state).facts.count==0u64){return false;}
+            if(unsafe_position<VfOriginBook>(state).facts.count==0u64){more=false;break;}
         }
         if(value.tag==OP_SCOPE || value.tag==OP_BRANCH || value.tag==OP_LOOP_VALUE){
             RewriteView children=write.inspect(RewriteNode(inst,N_INSTRUCTION));
-            if(!vf_retain_origin_block(children.first,state,read,write,stride,writer) ||
-               !vf_retain_origin_block(children.second,state,read,write,stride,writer)){return false;}
+            if(children.second.count!=0u64){
+                u64 next=stack.count;
+                vf_reserve(stack,next+1u64,size_of<VfOriginBlockFrame>());
+                unsafe_position<VfOriginBlockFrame>(unsafe_address(stack.data+next*size_of<VfOriginBlockFrame>()))=VfOriginBlockFrame(children.second,0u64);
+                stack.count=next+1u64;
+            }
+            if(children.first.count!=0u64){
+                u64 next=stack.count;
+                vf_reserve(stack,next+1u64,size_of<VfOriginBlockFrame>());
+                unsafe_position<VfOriginBlockFrame>(unsafe_address(stack.data+next*size_of<VfOriginBlockFrame>()))=VfOriginBlockFrame(children.first,0u64);
+                stack.count=next+1u64;
+            }
         }
-        index+=1u64;
     }
-    return true;
+    vf_release(stack);
+    return more;
 }
 
 void value_retain_origins(RewriteSpan code,address state,Host read,RewriteHost write,
     u64 stride,VfOriginWriter writer) on cpu requires nonzero(read.inspect) requires nonzero(write.inspect)
-    requires nonzero(writer.collect) requires nonzero(writer.attach) {
+    requires nonzero(writer.attach) {
     if(unsafe_position<VfOriginBook>(state).facts.count!=0u64){
         vf_order_origins(state,stride);
         vf_retain_origin_block(code,state,read,write,stride,writer);
     }
 }
 
-bool value_take_input_origins(address state,u64 result,address sink,u64 stride,
-    cfn<void,address> discard,cfn<void,address,address> accept) on cpu requires nonzero(discard) requires nonzero(accept) {
+bool value_take_input_origins(address state,u64 result,address reads,u64 stride,
+    cfn<void,address> discard) on cpu requires nonzero(discard) {
     VfOriginBook book=unsafe_position<VfOriginBook>(state);
     u64 at=vf_origin_lower(book,result,stride);
     bool accepted=false;
@@ -297,7 +320,7 @@ bool value_take_input_origins(address state,u64 result,address sink,u64 stride,
         address fact=vf_ordered_origin(book,at,stride);
         VfOriginHead head=unsafe_position<VfOriginHead>(fact);
         if(head.result!=result || head.pending==0){break;}
-        if(head.kind==u32(VfReuseKind::LocalRead)){accept(sink,fact);accepted=true;}
+        if(head.kind==u32(VfReuseKind::LocalRead)){origin_append_input_read(reads,fact);accepted=true;}
         else{discard(fact);}
         unsafe_position<VfOriginHead>(fact).pending=0;
         book.facts.count-=1u64;
@@ -337,14 +360,17 @@ VfExpression value_expression(View node,Span registers,Host host) on cpu
     return VfExpression(0,0,0u64,0u64,0u64,0u64);
 }
 
-void vf_read_input_origins(address book,RewriteSpan roots,u32 role,u64 stride,
-    cfn<void,address> discard,VfInputOrigins origins) on cpu
-    requires nonzero(discard) requires nonzero(origins.accept) requires nonzero(origins.finish_input) {
+void vf_read_input_origins(address book,RewriteSpan roots,bool reduction,u32 role,u64 stride,
+    cfn<void,address> discard,address inputs) on cpu
+    requires nonzero(discard) {
+    OriginRows reads=OriginRows(address(),0u64,0u64);
+    address reads_ptr=address_of(reads);
     u64 index=0u64;
     while(index<roots.count){
         u64 reg=unsafe_position<u64>(unsafe_address(address_bits(roots.data)+index*roots.stride));
-        if(value_take_input_origins(book,reg,origins.reads,stride,discard,origins.accept)){
-            origins.finish_input(origins.reads,origins.inputs,role,index);
+        if(value_take_input_origins(book,reg,reads_ptr,stride,discard)){
+            if(reduction){origin_finish_reduction_input(reads_ptr,inputs,role,index);}
+            else{origin_finish_value_input(reads_ptr,inputs,index);}
         }
         index+=1u64;
     }

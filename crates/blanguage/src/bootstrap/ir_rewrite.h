@@ -39,12 +39,3 @@ void rewrite_offsets(RewriteSpan code,RewriteHost host,RewriteOffsets offsets) o
 void write_division_result(address output,u32 retained,usize quotient,usize remainder) on cpu;
 extern "C" RewriteView inspect_c_mut(RewriteNode node) on cpu;
 
-extern "C" void trim_origin_inputs(address origin,usize prefix,
- cfn<address,address,address,address> inspect,
- cfn<address,address,usize> index,
- cfn<void,address,usize,usize> move_row,
- cfn<void,address,usize> truncate,
- cfn<void,address,address> replace) on cpu
- requires nonzero(inspect) requires nonzero(index) requires nonzero(move_row)
- requires nonzero(truncate) requires nonzero(replace);
-

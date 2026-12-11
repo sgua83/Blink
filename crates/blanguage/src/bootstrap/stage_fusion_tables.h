@@ -23,18 +23,15 @@ void vf_note_origin(address state, u64 result, address instruction, VfReuse reus
 void vf_order_origins(address state, u64 stride) on cpu;
 bool vf_retain_origin_block(RewriteSpan code, address state, Host read, RewriteHost write, u64 stride, VfOriginWriter writer) on cpu
     requires nonzero(read.inspect) requires nonzero(write.inspect)
-    requires nonzero(writer.collect) requires nonzero(writer.attach);
+    requires nonzero(writer.attach);
 void value_retain_origins(RewriteSpan code, address state, Host read, RewriteHost write,
     u64 stride, VfOriginWriter writer) on cpu
     requires nonzero(read.inspect) requires nonzero(write.inspect)
-    requires nonzero(writer.collect) requires nonzero(writer.attach);
-bool value_take_input_origins(address state, u64 result, address sink, u64 stride,
-    cfn<void,address> discard, cfn<void,address,address> accept) on cpu
-    requires nonzero(discard) requires nonzero(accept);
+    requires nonzero(writer.attach);
 void value_release_origins(address state, u64 stride, cfn<void,address> discard) on cpu
     requires nonzero(discard);
-void vf_read_input_origins(address book, RewriteSpan roots, u32 role, u64 stride,
-    cfn<void,address> discard, VfInputOrigins origins) on cpu
-    requires nonzero(discard) requires nonzero(origins.accept) requires nonzero(origins.finish_input);
+void vf_read_input_origins(address book, RewriteSpan roots, bool reduction, u32 role, u64 stride,
+    cfn<void,address> discard, address inputs) on cpu
+    requires nonzero(discard);
 VfExpression value_expression(View node, Span registers, Host host) on cpu
     requires nonzero(host.inspect);
