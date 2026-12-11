@@ -19,7 +19,7 @@ VfDivision vf_take_division(inout VfRows table, u64 at, u64 source, u64 kind, u6
 void vf_insert_division(inout VfRows table, u64 at, VfDivisionEntry entry) on cpu;
 
 void vf_note_origin(address state, u64 result, address instruction, VfReuse reuse, VfHost host) on cpu
-    requires nonzero(host.origin.capture);
+    requires nonzero(host.capture_origin);
 void vf_order_origins(address state, u64 stride) on cpu;
 bool vf_retain_origin_block(RewriteSpan code, address state, Host read, RewriteHost write, u64 stride, VfOriginWriter writer) on cpu
     requires nonzero(read.inspect) requires nonzero(write.inspect)
@@ -28,12 +28,13 @@ void value_retain_origins(RewriteSpan code, address state, Host read, RewriteHos
     u64 stride, VfOriginWriter writer) on cpu
     requires nonzero(read.inspect) requires nonzero(write.inspect)
     requires nonzero(writer.collect) requires nonzero(writer.attach);
-bool value_take_input_origins(address state, u64 result, address sink, VfOriginHost host,
-    cfn<void,address,address> accept) on cpu
-    requires nonzero(host.discard) requires nonzero(accept);
-void value_release_origins(address state, VfOriginHost host) on cpu
-    requires nonzero(host.discard);
-void vf_read_input_origins(address book, RewriteSpan roots, u32 role, VfOriginHost host, VfInputOrigins origins) on cpu
-    requires nonzero(host.discard) requires nonzero(origins.accept) requires nonzero(origins.finish_input);
+bool value_take_input_origins(address state, u64 result, address sink, u64 stride,
+    cfn<void,address> discard, cfn<void,address,address> accept) on cpu
+    requires nonzero(discard) requires nonzero(accept);
+void value_release_origins(address state, u64 stride, cfn<void,address> discard) on cpu
+    requires nonzero(discard);
+void vf_read_input_origins(address book, RewriteSpan roots, u32 role, u64 stride,
+    cfn<void,address> discard, VfInputOrigins origins) on cpu
+    requires nonzero(discard) requires nonzero(origins.accept) requires nonzero(origins.finish_input);
 VfExpression value_expression(View node, Span registers, Host host) on cpu
     requires nonzero(host.inspect);

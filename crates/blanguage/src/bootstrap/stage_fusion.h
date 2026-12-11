@@ -33,16 +33,13 @@ struct StageGuarantee {
 };
 enum GuaranteeKind:u32 { Prefix=0; Element=1; };
 struct GuaranteeCounts { u64 prefix; u64 element; };
-struct GuaranteeHost {
-    cfn<StageGuarantee,address,GuaranteeKind> field;
-    cfn<WriteEnd,address,u64,u64> seek;
-    cfn<WriteEnd,address> next;
-};
 
 // Seek to the original writes of one binding whose starts precede the field end.
 // Retain original guarantee order when compacting both lists.
-extern "C" GuaranteeCounts retain_stage_guarantees(address writes, Span prefix, Span element, GuaranteeHost host) on cpu
-    requires nonzero(host.field) requires nonzero(host.seek) requires nonzero(host.next);
+extern "C" GuaranteeCounts retain_stage_guarantees(address writes, Span prefix, Span element,
+    cfn<StageGuarantee,address,GuaranteeKind> field, cfn<WriteEnd,address,u64,u64> seek,
+    cfn<WriteEnd,address> next) on cpu
+    requires nonzero(field) requires nonzero(seek) requires nonzero(next);
 
 // All pointers borrow this invocation's actual nodes or native owning containers.
 extern "C" u64 value_root(address values, u64 reg) on cpu;
@@ -50,7 +47,7 @@ extern "C" void value_block(VfBlockInput input, VfHost host, VfOriginWriter writ
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.pair_origin)
-    requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
+    requires nonzero(host.capture_origin) requires nonzero(host.discard_origin)
     requires nonzero(host.instruction_span) requires nonzero(host.truncate)
     requires nonzero(writer.collect) requires nonzero(writer.attach)
     requires nonzero(origins.accept) requires nonzero(origins.finish_input);
@@ -58,13 +55,13 @@ extern "C" void value_block(VfBlockInput input, VfHost host, VfOriginWriter writ
 extern "C" ReductionEnds prepare_reduction(ReductionInput input, ReductionHost kernel, ReductionConsumer consumer,
     cfn<VfReductionRows,address> ensures memory(read) flow_rows, cfn<void,address,address> move_part,
     VfHost host, VfOriginWriter writer, VfInputOrigins origins) on cpu
-    requires nonzero(move_part) requires nonzero(kernel.ir.inspect) requires nonzero(kernel.clone)
-    requires nonzero(kernel.rewrite.inspect) requires nonzero(kernel.push_root) requires nonzero(kernel.open_part)
+    requires nonzero(move_part) requires nonzero(kernel.clone)
+    requires nonzero(kernel.push_root) requires nonzero(kernel.open_part)
     requires nonzero(kernel.hoist) requires nonzero(kernel.close_part) requires nonzero(flow_rows)
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.pair_origin)
-    requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
+    requires nonzero(host.capture_origin) requires nonzero(host.discard_origin)
     requires nonzero(host.instruction_span) requires nonzero(host.truncate)
     requires nonzero(writer.collect) requires nonzero(writer.attach)
     requires nonzero(origins.accept) requires nonzero(origins.finish_input);

@@ -16,11 +16,6 @@ struct VfDivision { u64 instruction; u64 quotient; u64 remainder; u32 mask; };
 struct VfMemory { u64 value; address producer; u32 present; };
 struct VfReuse { address producer; VfReuseKind kind; VfRole role; u32 paired; };
 struct VfResultLocation { u64 index; u64 count; ResultRole role; };
-struct VfOriginHost {
-    u64 stride;
-    cfn<void,address,u64,address,VfReuse> capture;
-    cfn<void,address> discard;
-};
 struct VfOriginWriter {
     address sink;
     cfn<void,address,address,VfResultLocation> collect;
@@ -45,7 +40,9 @@ struct VfHost {
     cfn<Span,address> instruction_span;
     cfn<void,address,u64> truncate;
     cfn<void,address,address,address> pair_origin;
-    VfOriginHost origin;
+    u64 origin_stride;
+    cfn<void,address,u64,address,VfReuse> capture_origin;
+    cfn<void,address> discard_origin;
 };
 struct VfPath { VfRows rows; u32 reached; };
 struct VfFlow { VfPath next; VfPath exits; };

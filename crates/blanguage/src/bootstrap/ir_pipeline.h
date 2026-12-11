@@ -35,16 +35,13 @@ struct PipelineAccess {
  u32 boundary;
 };
 struct FusionLayout { RewriteSpan code; RewriteOffsets offsets; };
-struct PipelineFusion {
+struct PipelineProgram {
  Host ir; address context;
  cfn<PipelineAccess,address> ensures memory(read) access;
  cfn<void,address,usize> truncate;
  RewriteHost rewrite;
  cfn<FusionLayout,address,address> layout;
  cfn<void,address,usize,usize,usize> commit;
-};
-struct PipelineProgram {
- PipelineFusion fusion;
  usize boundary_offset;
  cfn<u32,address,u32,Span> batch;
  cfn<void,address,usize> removed;
@@ -67,10 +64,10 @@ struct PipelineStageHost {
  cfn<void,address> compact;
 };
 extern "C" void optimize_program(Span stages,PipelineProgram host) on cpu
- requires nonzero(host.fusion.ir.inspect)
- requires nonzero(host.fusion.access) requires nonzero(host.fusion.truncate)
- requires nonzero(host.fusion.rewrite.inspect) requires nonzero(host.fusion.layout)
- requires nonzero(host.fusion.commit) requires nonzero(host.batch) requires nonzero(host.removed)
+ requires nonzero(host.ir.inspect)
+ requires nonzero(host.access) requires nonzero(host.truncate)
+ requires nonzero(host.rewrite.inspect) requires nonzero(host.layout)
+ requires nonzero(host.commit) requires nonzero(host.batch) requires nonzero(host.removed)
  requires nonzero(host.origin);
 extern "C" void optimize_stage(PipelineStageHost host,u32 has_tiles) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.custom)

@@ -47,23 +47,26 @@ extern "C" u64 merge_bindings(address output, u64 left_count, BindingSpan right)
     return start;
 }
 
-bool overwrites_stage_guarantee(address writes, StageGuarantee guarantee, GuaranteeHost host) on cpu
-    requires nonzero(host.seek) requires nonzero(host.next) {
-    WriteEnd write = host.seek(writes, guarantee.binding, guarantee.end);
+bool overwrites_stage_guarantee(address writes, StageGuarantee guarantee,
+    cfn<WriteEnd,address,u64,u64> seek, cfn<WriteEnd,address> next) on cpu
+    requires nonzero(seek) requires nonzero(next) {
+    WriteEnd write = seek(writes, guarantee.binding, guarantee.end);
     while (write.present != 0) {
         if (u64(write.end) > guarantee.start) { return true; }
-        write = host.next(writes);
+        write = next(writes);
     }
     return false;
 }
 
-u64 retain_guarantee_kind(address writes, GuaranteeKind kind, Span items, GuaranteeHost host) on cpu
-    requires nonzero(host.field) requires nonzero(host.seek) requires nonzero(host.next) {
+u64 retain_guarantee_kind(address writes, GuaranteeKind kind, Span items,
+    cfn<StageGuarantee,address,GuaranteeKind> field, cfn<WriteEnd,address,u64,u64> seek,
+    cfn<WriteEnd,address> next) on cpu
+    requires nonzero(field) requires nonzero(seek) requires nonzero(next) {
     u64 retained = 0u64;
     u64 index = 0u64;
     while (index < items.count) {
-        let guarantee = host.field(span_item_at(items, index), kind);
-        if (!overwrites_stage_guarantee(writes, guarantee, host)) {
+        let guarantee = field(span_item_at(items, index), kind);
+        if (!overwrites_stage_guarantee(writes, guarantee, seek, next)) {
             if (index != retained) { swap_ir_rows(items, index, retained); }
             retained += 1u64;
         }
@@ -72,10 +75,12 @@ u64 retain_guarantee_kind(address writes, GuaranteeKind kind, Span items, Guaran
     return retained;
 }
 
-extern "C" GuaranteeCounts retain_stage_guarantees(address writes, Span prefix, Span element, GuaranteeHost host) on cpu
-    requires nonzero(host.field) requires nonzero(host.seek) requires nonzero(host.next) {
-    let kept_prefix = retain_guarantee_kind(writes, GuaranteeKind::Prefix, prefix, host);
-    let kept_element = retain_guarantee_kind(writes, GuaranteeKind::Element, element, host);
+extern "C" GuaranteeCounts retain_stage_guarantees(address writes, Span prefix, Span element,
+    cfn<StageGuarantee,address,GuaranteeKind> field, cfn<WriteEnd,address,u64,u64> seek,
+    cfn<WriteEnd,address> next) on cpu
+    requires nonzero(field) requires nonzero(seek) requires nonzero(next) {
+    let kept_prefix = retain_guarantee_kind(writes, GuaranteeKind::Prefix, prefix, field, seek, next);
+    let kept_element = retain_guarantee_kind(writes, GuaranteeKind::Element, element, field, seek, next);
     return GuaranteeCounts(kept_prefix, kept_element);
 }
 
@@ -105,7 +110,7 @@ extern "C" void value_block(VfBlockInput input, VfHost host, VfOriginWriter writ
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.pair_origin)
-    requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
+    requires nonzero(host.capture_origin) requires nonzero(host.discard_origin)
     requires nonzero(host.instruction_span) requires nonzero(host.truncate)
     requires nonzero(writer.collect) requires nonzero(writer.attach)
     requires nonzero(origins.accept) requires nonzero(origins.finish_input) {
@@ -115,13 +120,13 @@ extern "C" void value_block(VfBlockInput input, VfHost host, VfOriginWriter writ
 extern "C" ReductionEnds prepare_reduction(ReductionInput input, ReductionHost kernel, ReductionConsumer consumer,
     cfn<VfReductionRows,address> ensures memory(read) flow_rows, cfn<void,address,address> move_part,
     VfHost host, VfOriginWriter writer, VfInputOrigins origins) on cpu
-    requires nonzero(move_part) requires nonzero(kernel.ir.inspect) requires nonzero(kernel.clone)
-    requires nonzero(kernel.rewrite.inspect) requires nonzero(kernel.push_root) requires nonzero(kernel.open_part)
+    requires nonzero(move_part) requires nonzero(kernel.clone)
+    requires nonzero(kernel.push_root) requires nonzero(kernel.open_part)
     requires nonzero(kernel.hoist) requires nonzero(kernel.close_part) requires nonzero(flow_rows)
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.pair_origin)
-    requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
+    requires nonzero(host.capture_origin) requires nonzero(host.discard_origin)
     requires nonzero(host.instruction_span) requires nonzero(host.truncate)
     requires nonzero(writer.collect) requires nonzero(writer.attach)
     requires nonzero(origins.accept) requires nonzero(origins.finish_input) {

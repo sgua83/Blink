@@ -188,13 +188,13 @@ address vf_ordered_origin(VfOriginBook book,u64 index,u64 stride) on cpu {
 }
 
 void vf_note_origin(address state,u64 result,address instruction,VfReuse reuse,VfHost host) on cpu
- requires nonzero(host.origin.capture) {
+ requires nonzero(host.capture_origin) {
     VfOriginBook book=unsafe_position<VfOriginBook>(state);
     u64 ordinal=book.order.count;
     u64 count=ordinal+1u64;
     vf_reserve(book.order,count,size_of<u64>());
-    vf_reserve(book.facts,count,host.origin.stride);
-    host.origin.capture(vf_origin_fact(book.facts,ordinal,host.origin.stride),result,instruction,reuse);
+    vf_reserve(book.facts,count,host.origin_stride);
+    host.capture_origin(vf_origin_fact(book.facts,ordinal,host.origin_stride),result,instruction,reuse);
     unsafe_position<u64>(vf_word(book.order.data,ordinal))=ordinal;
     book.order.count=count;
     book.facts.count=count;
@@ -288,17 +288,17 @@ void value_retain_origins(RewriteSpan code,address state,Host read,RewriteHost w
     }
 }
 
-bool value_take_input_origins(address state,u64 result,address sink,VfOriginHost host,
-    cfn<void,address,address> accept) on cpu requires nonzero(host.discard) requires nonzero(accept) {
+bool value_take_input_origins(address state,u64 result,address sink,u64 stride,
+    cfn<void,address> discard,cfn<void,address,address> accept) on cpu requires nonzero(discard) requires nonzero(accept) {
     VfOriginBook book=unsafe_position<VfOriginBook>(state);
-    u64 at=vf_origin_lower(book,result,host.stride);
+    u64 at=vf_origin_lower(book,result,stride);
     bool accepted=false;
     while(at<book.order.count){
-        address fact=vf_ordered_origin(book,at,host.stride);
+        address fact=vf_ordered_origin(book,at,stride);
         VfOriginHead head=unsafe_position<VfOriginHead>(fact);
         if(head.result!=result || head.pending==0){break;}
         if(head.kind==u32(VfReuseKind::LocalRead)){accept(sink,fact);accepted=true;}
-        else{host.discard(fact);}
+        else{discard(fact);}
         unsafe_position<VfOriginHead>(fact).pending=0;
         book.facts.count-=1u64;
         at+=1u64;
@@ -307,14 +307,14 @@ bool value_take_input_origins(address state,u64 result,address sink,VfOriginHost
     return accepted;
 }
 
-void value_release_origins(address state,VfOriginHost host) on cpu
- requires nonzero(host.discard) {
+void value_release_origins(address state,u64 stride,cfn<void,address> discard) on cpu
+ requires nonzero(discard) {
     VfOriginBook book=unsafe_position<VfOriginBook>(state);
     if(book.facts.count!=0u64){
         u64 ordinal=0u64;
         while(ordinal<book.order.count){
-            address fact=vf_origin_fact(book.facts,ordinal,host.stride);
-            if(unsafe_position<VfOriginHead>(fact).pending!=0){host.discard(fact);}
+            address fact=vf_origin_fact(book.facts,ordinal,stride);
+            if(unsafe_position<VfOriginHead>(fact).pending!=0){discard(fact);}
             ordinal+=1u64;
         }
     }
@@ -337,12 +337,13 @@ VfExpression value_expression(View node,Span registers,Host host) on cpu
     return VfExpression(0,0,0u64,0u64,0u64,0u64);
 }
 
-void vf_read_input_origins(address book,RewriteSpan roots,u32 role,VfOriginHost host,VfInputOrigins origins) on cpu
-    requires nonzero(host.discard) requires nonzero(origins.accept) requires nonzero(origins.finish_input) {
+void vf_read_input_origins(address book,RewriteSpan roots,u32 role,u64 stride,
+    cfn<void,address> discard,VfInputOrigins origins) on cpu
+    requires nonzero(discard) requires nonzero(origins.accept) requires nonzero(origins.finish_input) {
     u64 index=0u64;
     while(index<roots.count){
         u64 reg=unsafe_position<u64>(unsafe_address(address_bits(roots.data)+index*roots.stride));
-        if(value_take_input_origins(book,reg,origins.reads,host,origins.accept)){
+        if(value_take_input_origins(book,reg,origins.reads,stride,discard,origins.accept)){
             origins.finish_input(origins.reads,origins.inputs,role,index);
         }
         index+=1u64;

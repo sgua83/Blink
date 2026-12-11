@@ -9,11 +9,10 @@ import bootstrap.ir_rewrite;
 struct ReductionInput { Node source; u32 project; u32 identity; };
 struct ReductionClone { RewriteSpan code; usize registers; usize locals; };
 struct ReductionHost {
- Host ir; address context; address entry;
+ address context; address entry;
  array<address,3> parts;
  array<address,6> roots;
  cfn<ReductionClone,address,address,Node,usize> clone;
- RewriteHost rewrite;
  cfn<void,address,usize> push_root;
  cfn<Span,address> open_part;
  cfn<void,address,usize,address,u32,usize> hoist;
@@ -22,4 +21,4 @@ struct ReductionHost {
 
 extern "C" void reduction_prefix_definitions(Span code,Host ir,address definitions) on cpu
  requires nonzero(ir.inspect);
-extern "C" void reduction_kernel(ReductionInput input,ReductionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.clone) requires nonzero(host.rewrite.inspect) requires nonzero(host.push_root) requires nonzero(host.open_part) requires nonzero(host.hoist) requires nonzero(host.close_part);
+extern "C" void reduction_kernel(ReductionInput input,ReductionHost host,Host ir,RewriteHost rewrite) on cpu requires nonzero(ir.inspect) requires nonzero(host.clone) requires nonzero(rewrite.inspect) requires nonzero(host.push_root) requires nonzero(host.open_part) requires nonzero(host.hoist) requires nonzero(host.close_part);

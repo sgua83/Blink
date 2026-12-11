@@ -1,5 +1,6 @@
 //! 仅在读写与跨元素依赖允许时融合同域阶段；phase 保留全域阶段边界。
 use crate::ir::*;
+use crate::ir::dataflow::Span;
 use crate::ir::rewrite;
 use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, mem::{offset_of, size_of}, ptr};
 pub(crate) use value_flow::{ReductionInput, prepare as prepare_reduction,
@@ -139,17 +140,13 @@ enum GuaranteeKind { Prefix, Element }
 #[repr(C)]
 struct GuaranteeCounts { prefix: usize, element: usize }
 
-#[repr(C)]
-struct GuaranteeHost {
-    field: unsafe extern "C" fn(*const c_void, GuaranteeKind) -> StageGuarantee,
-    seek: unsafe extern "C" fn(*mut c_void, usize, u64) -> WriteEnd,
-    next: unsafe extern "C" fn(*mut c_void) -> WriteEnd,
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.stage_fusion::retain_stage_guarantees"]
     fn compact_stage_guarantees(
-        writes: *mut c_void, prefix: BlockSpan, element: BlockSpan, host: GuaranteeHost,
+        writes: *mut c_void, prefix: BlockSpan, element: BlockSpan,
+        field: unsafe extern "C" fn(*const c_void, GuaranteeKind) -> StageGuarantee,
+        seek: unsafe extern "C" fn(*mut c_void, usize, u64) -> WriteEnd,
+        next: unsafe extern "C" fn(*mut c_void) -> WriteEnd,
     ) -> GuaranteeCounts;
 }
 
@@ -182,20 +179,13 @@ fn retain_stage_guarantees(previous: &mut Stage, write_regions: &BTreeMap<usize,
         count: previous.element_guarantees.len(),
         stride: size_of::<ElementFact>(),
     };
-    let host = GuaranteeHost { field: guarantee_field, seek: seek_writes, next: next_write };
-    let retained = unsafe { compact_stage_guarantees(ptr::from_mut(&mut writes).cast(), prefix, element, host) };
+    let retained = unsafe {
+        compact_stage_guarantees(ptr::from_mut(&mut writes).cast(), prefix, element, guarantee_field, seek_writes, next_write)
+    };
     previous.prefix_guarantees.truncate(retained.prefix);
     previous.element_guarantees.truncate(retained.element);
 }
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Span { data: *const c_void, count: usize, stride: usize }
-impl Span {
-    fn of<T>(values: &[T]) -> Self {
-        Self { data: values.as_ptr().cast(), count: values.len(), stride: size_of::<T>() }
-    }
-}
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct Field { binding: usize, word: u32, present: u32 }
@@ -212,21 +202,12 @@ struct StageAccess {
 unsafe extern "C" fn stage_access(owner: *const c_void) -> StageAccess {
     let stage = unsafe { &*owner.cast::<Stage>() };
     StageAccess {
-        reads: Span::of(&stage.reads), writes: Span::of(&stage.writes),
-        cross: Span::of(&stage.cross_access), domain: stage.domain,
+        reads: Span::slice(&stage.reads), writes: Span::slice(&stage.writes),
+        cross: Span::slice(&stage.cross_access), domain: stage.domain,
         prefix: stage.prefix.map(|v| (v.binding, v.word)).into(),
         selection: stage.selection.map(|v| (v.binding, v.word)).into(),
         boundary: u32::from(stage.boundary_before),
     }
-}
-#[repr(C)]
-struct FusionHost {
-    ir: crate::ir::dataflow::Host, context: *mut c_void,
-    access: unsafe extern "C" fn(*const c_void) -> StageAccess,
-    truncate: unsafe extern "C" fn(*mut c_void, usize),
-    rewrite: rewrite::Host,
-    layout: unsafe extern "C" fn(*const c_void, *mut c_void) -> FusionLayout,
-    commit: unsafe extern "C" fn(*mut c_void, usize, usize, usize),
 }
 #[repr(C)]
 struct FusionOffsets { registers: usize, locals: usize }
@@ -234,7 +215,12 @@ struct FusionOffsets { registers: usize, locals: usize }
 struct FusionLayout { code: rewrite::Span, offsets: FusionOffsets }
 #[repr(C)]
 struct ProgramHost {
-    fusion: FusionHost,
+    ir: crate::ir::dataflow::Host, context: *mut c_void,
+    access: unsafe extern "C" fn(*const c_void) -> StageAccess,
+    truncate: unsafe extern "C" fn(*mut c_void, usize),
+    rewrite: rewrite::Host,
+    layout: unsafe extern "C" fn(*const c_void, *mut c_void) -> FusionLayout,
+    commit: unsafe extern "C" fn(*mut c_void, usize, usize, usize),
     boundary_offset: usize,
     batch: unsafe extern "C" fn(*mut c_void, u32, Span) -> u32,
     removed: unsafe extern "C" fn(*mut c_void, usize),
@@ -247,7 +233,7 @@ struct SelectionInput { registers: Span, local_count: usize, domain: usize }
 #[repr(C)]
 struct StageCode { code: *mut c_void, input: SelectionInput, tiles: Span }
 #[repr(C)]
-pub(crate) struct SelectionTail { code: Span, capacity: usize }
+pub(crate) struct SelectionTail { code: BlockSpan, capacity: usize }
 #[repr(C)]
 struct SelectionValue { slot: usize, destination: Reg, yes: Reg, no: Reg }
 #[repr(C)]
@@ -307,11 +293,9 @@ pub fn optimize(program: &mut Program, worker: &crate::compiler::Worker) -> std:
     };
     let mut state = ProgramState { program, worker, removed: Vec::new(), error: None };
     let host = ProgramHost {
-        fusion: FusionHost {
-            ir: crate::ir::dataflow::HOST, context: ptr::from_mut(&mut state).cast(),
-            access: stage_access, truncate: truncate_stages,
-            rewrite: rewrite::HOST, layout: fusion_layout, commit: fusion_commit,
-        },
+        ir: crate::ir::dataflow::HOST, context: ptr::from_mut(&mut state).cast(),
+        access: stage_access, truncate: truncate_stages,
+        rewrite: rewrite::HOST, layout: fusion_layout, commit: fusion_commit,
         boundary_offset: offset_of!(Stage, boundary_before),
         batch, removed: removed_stage, origin,
     };
@@ -378,7 +362,7 @@ unsafe extern "C" fn batch(context: *mut c_void, joined_only: u32, joined: Span)
         crate::parallel::try_map(state.worker, stages, |_| (), optimize)
     } else {
         let mut next = 0;
-        let indices = unsafe { std::slice::from_raw_parts(joined.data.cast::<usize>(), joined.count) };
+        let indices = unsafe { joined.as_slice::<usize>() };
         let selected = indices.iter().copied().map(move |index| {
             let stage = stages.nth(index - next).unwrap();
             next = index + 1;
@@ -517,7 +501,7 @@ unsafe extern "C" fn discard_prefix(code: *mut Vec<Inst>, count: usize) {
 fn eliminate(code: &mut Vec<Inst>, outputs: &[Reg], registers: &[Scalar]) -> Vec<EliminatedOperation> {
     let mut removed = Vec::new();
     let mut context = EliminateContext { registers, removed: &mut removed };
-    unsafe { eliminate_values(code, Span::of(outputs), &mut context, ELIMINATE_HOST); }
+    unsafe { eliminate_values(code, Span::slice(outputs), &mut context, ELIMINATE_HOST); }
     removed
 }
 
@@ -537,9 +521,9 @@ unsafe extern "C" fn selection_source(context: *mut c_void) -> StageCode {
     let stage = unsafe { &mut *context.cast::<Stage>() };
     StageCode {
         code: ptr::from_mut(&mut stage.code).cast(),
-        tiles: Span::of(&stage.tiles),
+        tiles: Span::slice(&stage.tiles),
         input: SelectionInput {
-            registers: Span::of(&stage.registers),
+            registers: Span::slice(&stage.registers),
             local_count: stage.locals.last_key_value().map_or(0, |(&end, _)| end),
             domain: stage.domain,
         },
@@ -549,7 +533,7 @@ unsafe extern "C" fn selection_source(context: *mut c_void) -> StageCode {
 pub(crate) unsafe extern "C" fn selection_start(owner: *mut c_void, prefix: usize) -> SelectionTail {
     let output = unsafe { &mut *owner.cast::<Vec<Inst>>() };
     let mut original = std::mem::ManuallyDrop::new(std::mem::take(output));
-    let code = Span { data: original.as_mut_ptr().cast(), count: original.len(), stride: size_of::<Inst>() };
+    let code = BlockSpan { data: original.as_mut_ptr().cast(), count: original.len(), stride: size_of::<Inst>() };
     output.reserve(prefix);
     unsafe {
         ptr::copy_nonoverlapping(code.data.cast::<Inst>(), output.as_mut_ptr(), prefix);
@@ -579,17 +563,17 @@ unsafe extern "C" fn discard_instructions(first: *mut Inst, count: usize) {
 }
 
 pub(crate) unsafe extern "C" fn selection_release(tail: SelectionTail) {
-    unsafe { drop(Vec::from_raw_parts(tail.code.data.cast_mut().cast::<Inst>(), 0, tail.capacity)); }
+    unsafe { drop(Vec::from_raw_parts(tail.code.data.cast::<Inst>(), 0, tail.capacity)); }
 }
 
 unsafe extern "C" fn commit_bindings(context: *mut c_void, reads: Span, writes: Span, cross: Span) {
     let stage = unsafe { &mut *context.cast::<Stage>() };
     stage.reads.clear();
-    stage.reads.extend_from_slice(unsafe { std::slice::from_raw_parts(reads.data.cast(), reads.count) });
+    stage.reads.extend_from_slice(unsafe { reads.as_slice() });
     stage.writes.clear();
-    stage.writes.extend_from_slice(unsafe { std::slice::from_raw_parts(writes.data.cast(), writes.count) });
+    stage.writes.extend_from_slice(unsafe { writes.as_slice() });
     stage.cross_access.clear();
-    stage.cross_access.extend_from_slice(unsafe { std::slice::from_raw_parts(cross.data.cast(), cross.count) });
+    stage.cross_access.extend_from_slice(unsafe { cross.as_slice() });
     stage.write_regions.retain(|binding, _| stage.writes.binary_search(binding).is_ok());
 }
 unsafe extern "C" fn stage_compact(context: *mut c_void) {
@@ -707,14 +691,6 @@ mod value_flow {
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct OriginHost {
-        stride: usize,
-        capture: unsafe extern "C" fn(*mut OriginRow, Reg, *const Inst, Reuse),
-        discard: unsafe extern "C" fn(*mut OriginRow),
-    }
-
-    #[repr(C)]
     struct Host {
         values: dataflow::Host,
         storage: unsafe extern "C" fn(*mut Inst) -> InstructionStorage,
@@ -722,7 +698,9 @@ mod value_flow {
         instruction_span: unsafe extern "C" fn(*mut Vec<Inst>) -> BlockSpan,
         truncate: unsafe extern "C" fn(*mut Vec<Inst>, usize),
         pair_origin: unsafe extern "C" fn(*mut Inst, *const Inst, *const Inst),
-        origin: OriginHost,
+        origin_stride: usize,
+        capture_origin: unsafe extern "C" fn(*mut OriginRow, Reg, *const Inst, Reuse),
+        discard_origin: unsafe extern "C" fn(*mut OriginRow),
     }
 
     unsafe extern "C" fn finish_reduction_input(
@@ -833,16 +811,10 @@ mod value_flow {
         }
     }
 
-    const ORIGIN_HOST: OriginHost = OriginHost {
-        stride: size_of::<OriginRow>(),
-        capture: capture_origin,
-        discard: discard_origin,
-    };
-
-
     const HOST: Host = Host {
         values: dataflow::HOST, storage: instruction_storage, rewrite: rewrite::HOST, instruction_span,
-        truncate: truncate_code, pair_origin, origin: ORIGIN_HOST,
+        truncate: truncate_code, pair_origin,
+        origin_stride: size_of::<OriginRow>(), capture_origin, discard_origin,
     };
 
     #[repr(C)]
@@ -858,13 +830,11 @@ mod value_flow {
     struct CloneResult { code: rewrite::Span, registers: usize, locals: usize }
     #[repr(C)]
     struct PrepareHost {
-        ir: dataflow::Host,
         context: *mut ReductionParts,
         entry: *mut Vec<Inst>,
         parts: [*mut Vec<Inst>; 3],
         roots: [*mut Vec<Reg>; 6],
         clone: unsafe extern "C" fn(*mut ReductionParts, *mut Vec<Inst>, PrepareNode, usize) -> CloneResult,
-        rewrite: rewrite::Host,
         push_root: unsafe extern "C" fn(*mut Vec<Reg>, Reg),
         open_part: unsafe extern "C" fn(*mut Vec<Inst>) -> BlockSpan,
         hoist: unsafe extern "C" fn(*mut ReductionParts, usize, *mut Inst, u32, usize),
@@ -913,11 +883,11 @@ mod value_flow {
         let mut kernel = ReductionParts::default();
         let context = &raw mut kernel;
         let native = PrepareHost {
-            ir: dataflow::HOST, context, entry: unsafe { &raw mut (*context).stage.code },
+            context, entry: unsafe { &raw mut (*context).stage.code },
             parts: unsafe { [&raw mut (*context).parts[0], &raw mut (*context).parts[1], &raw mut (*context).parts[2]] },
             roots: unsafe { [&raw mut (*context).source, &raw mut (*context).projected, &raw mut (*context).initial,
                 &raw mut (*context).left, &raw mut (*context).right, &raw mut (*context).result] },
-            clone: clone_partition, rewrite: rewrite::HOST, push_root, open_part, hoist, close_part: set_code_len,
+            clone: clone_partition, push_root, open_part, hoist, close_part: set_code_len,
         };
         let mut origins = Origins::default();
         let mut reads = Vec::new();

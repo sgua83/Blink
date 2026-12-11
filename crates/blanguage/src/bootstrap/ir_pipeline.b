@@ -237,7 +237,7 @@ bool pipeline_same_field(PipelineField left,PipelineField right) on cpu {
  return left.present==right.present&&left.binding==right.binding&&left.word==right.word;
 }
 bool pipeline_fusible(address previous,address current,inout StageOrder previous_order,
- inout StageOrder current_order,PipelineFusion host) on cpu
+ inout StageOrder current_order,PipelineProgram host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.access) {
  if(previous_order.ordered){return false;}
  View left_ir=host.ir.inspect(Node(previous,N_STAGE));
@@ -259,7 +259,7 @@ bool pipeline_fusible(address previous,address current,inout StageOrder previous
      &&!(previous_order.texture_write&&(current_order.texture_read||current_order.texture_write))
      &&!(previous_order.texture_read&&current_order.texture_write);
 }
-usize pipeline_fuse(Span stages,u32 record,inout ReadList joined,PipelineFusion host) on cpu
+usize pipeline_fuse(Span stages,u32 record,inout ReadList joined,PipelineProgram host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.access)
  requires nonzero(host.truncate) requires nonzero(host.rewrite.inspect)
  requires nonzero(host.layout) requires nonzero(host.commit) {
@@ -299,20 +299,19 @@ usize pipeline_fuse(Span stages,u32 record,inout ReadList joined,PipelineFusion 
  return kept;
 }
 usize pipeline_remove_empty(Span stages,PipelineProgram host) on cpu
- requires nonzero(host.fusion.ir.inspect) requires nonzero(host.fusion.access)
- requires nonzero(host.fusion.truncate) requires nonzero(host.removed) {
- PipelineFusion fusion=host.fusion;
+ requires nonzero(host.ir.inspect) requires nonzero(host.access)
+ requires nonzero(host.truncate) requires nonzero(host.removed) {
  usize index=0u64;
  usize kept=0u64;
  u32 carry=0;
  while(index<stages.count){
   address owner=node_at(stages,index,N_STAGE).data;
-  View stage=fusion.ir.inspect(Node(owner,N_STAGE));
-  if(stage.first.count==0u64&&fusion.ir.inspect(stage.left).tag==0){
-   carry=carry|fusion.access(owner).boundary;
-   host.removed(fusion.context,index);
+  View stage=host.ir.inspect(Node(owner,N_STAGE));
+  if(stage.first.count==0u64&&host.ir.inspect(stage.left).tag==0){
+   carry=carry|host.access(owner).boundary;
+   host.removed(host.context,index);
   }else{
-   if(carry!=0&&fusion.access(owner).boundary==0){
+   if(carry!=0&&host.access(owner).boundary==0){
     unsafe_position<u8>(unsafe_address(address_bits(owner)+u64(host.boundary_offset)))=u8(1);
    }
    carry=0;
@@ -321,26 +320,26 @@ usize pipeline_remove_empty(Span stages,PipelineProgram host) on cpu
   }
   index+=1u64;
  }
- fusion.truncate(fusion.context,kept);
+ host.truncate(host.context,kept);
  return kept;
 }
 extern "C" void optimize_program(Span stages,PipelineProgram host) on cpu
- requires nonzero(host.fusion.ir.inspect)
- requires nonzero(host.fusion.access) requires nonzero(host.fusion.truncate)
- requires nonzero(host.fusion.rewrite.inspect) requires nonzero(host.fusion.layout)
- requires nonzero(host.fusion.commit) requires nonzero(host.batch) requires nonzero(host.removed)
+ requires nonzero(host.ir.inspect)
+ requires nonzero(host.access) requires nonzero(host.truncate)
+ requires nonzero(host.rewrite.inspect) requires nonzero(host.layout)
+ requires nonzero(host.commit) requires nonzero(host.batch) requires nonzero(host.removed)
  requires nonzero(host.origin) {
  usize empty_word=0u64;
  Span empty=Span(address_of(empty_word),0u64,size_of<usize>());
  ReadList joined=ReadList(ReadStorage(address(),0u64),0u64);
- usize fused=pipeline_fuse(stages,0,joined,host.fusion);
- if(host.batch(host.fusion.context,0,empty)==0){release_reads(joined.storage);return;}
+ usize fused=pipeline_fuse(stages,0,joined,host);
+ if(host.batch(host.context,0,empty)==0){release_reads(joined.storage);return;}
  usize retained=pipeline_remove_empty(Span(stages.data,fused,stages.stride),host);
  if(retained!=fused){
-  host.origin(host.fusion.context);
-  pipeline_fuse(Span(stages.data,retained,stages.stride),1,joined,host.fusion);
+  host.origin(host.context);
+  pipeline_fuse(Span(stages.data,retained,stages.stride),1,joined,host);
   address joined_data=joined.count==0u64 ? address_of(empty_word) : joined.storage.data;
-  host.batch(host.fusion.context,1,Span(joined_data,joined.count,size_of<usize>()));
+  host.batch(host.context,1,Span(joined_data,joined.count,size_of<usize>()));
  }
  release_reads(joined.storage);
 }
