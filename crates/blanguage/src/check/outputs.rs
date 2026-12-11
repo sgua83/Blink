@@ -1281,7 +1281,7 @@ impl Builder<'_> {
      let Returned::OwnedValue(value)=model else{unsafe{std::hint::unreachable_unchecked()}};
      facts.present=u32::from(value.payloads[index].is_some());
     }
-      ResourceOp::MarkAbsent=>{let Returned::Dataset(data)=model else{unsafe{std::hint::unreachable_unchecked()}};data.residency=residency::Residency::Absent;}
+      ResourceOp::MarkAbsent=>{let Returned::Dataset(data)=model else{unsafe{std::hint::unreachable_unchecked()}};data.residency=residency::Residency::absent();}
      }
      Ok(())
    })?;

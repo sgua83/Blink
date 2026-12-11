@@ -103,28 +103,6 @@ extern "C" void project_public_contract(address roots,u64 parameters,u64 count,a
     requires nonzero(host.initialization.origin) requires nonzero(host.initialization.borrow)
     requires nonzero(host.residency) requires nonzero(host.accesses) requires nonzero(host.element_proof);
 
-struct ResidencyCallLayout { u64 stride; u64 arguments; u64 bindings; u64 path; };
-
-struct ResidencyNormalizationHost {
-    usize origin_arguments;
-    usize origin_bindings;
-    cfn<void,address,address> origins;
-    cfn<void,address,address> arguments;
-    cfn<void,address,address> bindings;
-};
-
-extern "C" void normalize_residency_value(address normal,address residency,ResidencyNormalizationHost host) on cpu
-    requires nonzero(host.origins);
-extern "C" void normalize_residency_arguments(address normal,address cursor,
-    cfn<address,address> next,ResidencyNormalizationHost host) on cpu
-    requires nonzero(next) requires nonzero(host.origins);
-extern "C" void normalize_residency_origins(address normal,address cursor,
-    cfn<address,address> next,cfn<void,address> publish,
-    ResidencyNormalizationHost host) on cpu
-    requires nonzero(next) requires nonzero(publish) requires nonzero(host.arguments) requires nonzero(host.bindings);
-extern "C" void normalize_residency_calls(address normal,address calls,u64 count,ResidencyCallLayout layout,
-    ResidencyNormalizationHost host) on cpu
-    requires nonzero(host.arguments) requires nonzero(host.bindings);
 
 enum CleanupInput:u32 {Dataset=0; Owned=1; Value=2;};
 extern "C" CleanupInput prepare_cleanup_input(address context,u32 dataset,u32 owns,

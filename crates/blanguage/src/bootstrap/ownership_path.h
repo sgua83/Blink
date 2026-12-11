@@ -6,11 +6,6 @@ import codec.type_layout;
 extern "C" u32 ownership(address value,u32 truth) on cpu;
 extern "C" u32 possible(u32 truth) on cpu;
 
-extern "C" void resolve_path_residency(address context,address value,address output,usize residency_size,
-    cfn<u32,address,address> truth,
-    cfn<void,address,address> copy,
-    cfn<void,address,address,address,address> finish_choice) on cpu
-    requires nonzero(truth) requires nonzero(copy) requires nonzero(finish_choice);
 
 extern "C" void resolve_path_model(address context,address value,
     cfn<usize,address,address> refine,

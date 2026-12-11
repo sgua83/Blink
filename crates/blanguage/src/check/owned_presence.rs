@@ -314,11 +314,11 @@ pub(super) mod path {
         fn b_ownership(value: Read, truth: u32) -> u32;
         #[link_name = "bootstrap.ownership_path::possible"]
         fn b_possible(truth: u32) -> u32;
-        #[link_name = "bootstrap.ownership_path::resolve_path_residency"]
-        fn b_residency(context: Read, value: Read, output: Write, residency_size: usize,
+        #[link_name = "bootstrap.residency_analysis::resolve_path_residency"]
+        fn b_residency(context: Read, value: Read,
+            ops: crate::codec::contracts::resources::residency::OutputOps,
             truth: unsafe extern "C" fn(Read, Read) -> u32,
-            copy: unsafe extern "C" fn(Read, Write),
-            finish_choice: unsafe extern "C" fn(Read, Write, Write, Write));
+            possible: unsafe extern "C" fn(Read) -> u32) -> Write;
         #[link_name = "bootstrap.ownership_path::resolve_path_model"]
         fn b_model(context: Read, value: Write,
             refine: unsafe extern "C" fn(Read, Write) -> usize,
@@ -364,12 +364,8 @@ pub(super) mod path {
     }
 
     unsafe fn residency_at(context: Read, value: Read) -> Residency {
-        let mut output = Residency::Absent;
-        unsafe {
-            b_residency(context, value, write(&mut output), size_of::<Residency>(),
-                condition, residency::clone_residency, residency::finish_residency_choice);
-        }
-        output
+        let node = unsafe { &*value.cast::<Residency>() }.raw();
+        unsafe { Residency::from_raw(b_residency(context, node, residency::output_ops(), condition, residency::compare_possible)) }
     }
 
     pub(in crate::check) fn residency_in(builder: &Builder<'_>, value: &Residency, assumption: Option<&bounds::Condition>) -> Residency {

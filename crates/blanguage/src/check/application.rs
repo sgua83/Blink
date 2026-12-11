@@ -5265,7 +5265,7 @@ impl Builder<'_> {
         let mut model=unsafe { self.world.call(self.template_returned(Value{ty:ty.clone(),regs:(0..ty.components.len()).collect(),proof,uniform:false,literal:false,constant:None},true)).await }?;
         let parent=location.0.scope_indices(1,0);
         let index=ValueIdentity::ElementIndex(0);let selection=BTreeMap::from([(index,bounds::Proof::default().with_identity(index))]);
-        let mut input=residency::Input{parameter:0,fields:std::iter::once(residency::Part::Selected(Some(bounds::Selector::Direct(bounds::Operand::Value(index))))).chain(location.1.iter().copied().map(residency::Part::Field)).collect()};
+        let mut input=residency::Input{parameter:0,fields:std::iter::once(residency::Part::selected(Some(bounds::Selector::Direct(bounds::Operand::Value(index))))).chain(location.1.iter().copied().map(residency::Part::Field)).collect()};
         residency::visit(&mut model,&mut input,&mut|data,input|data.residency=parent.project(&input.fields,&selection));
         Ok(Box::new(model))
     }
@@ -5755,7 +5755,7 @@ impl Builder<'_> {
                     Place::ApplicationElement { index_expression, .. } => index_expression.and_then(bounds::IntegerExpression::selector),
                     _ => None,
                 }.or_else(|| index.map(bounds::Selector::Direct));
-                let part = residency::Part::Selected(selected);
+                let part = residency::Part::selected(selected);
                 let path=std::iter::once(part).chain(fields.iter().copied().map(residency::Part::Field)).collect::<Vec<_>>();
                 // Data's stored parent indices exclude the element being loaded now.
                 child.residency=data.residency.element_indices(&parent_indices).project(&path,&bindings);

@@ -2066,7 +2066,7 @@ mod model {
     }
 
     unsafe extern "C" fn reset_selection_residency(target: Item) {
-        unsafe { &mut *target.node.cast::<Data>() }.residency = residency::Residency::Absent;
+        unsafe { &mut *target.node.cast::<Data>() }.residency = residency::Residency::absent();
     }
 
     unsafe extern "C" fn join_selection_residency(target: Item, builder: Address, source: SelectSource) {
@@ -2077,7 +2077,7 @@ mod model {
             None => data.residency.clone(),
         };
         let when = unsafe { &*source.when.cast::<owned_presence::Presence>() };
-        target.residency.join(&residency::Residency::selected(when.clone(), residency, residency::Residency::Absent));
+        target.residency.join(&residency::Residency::selected(when.clone(), residency, residency::Residency::absent()));
     }
 
     unsafe extern "C" fn selection_proof(proofs: Address, owner: Address, source: SelectSource) {

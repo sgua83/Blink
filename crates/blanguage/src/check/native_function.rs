@@ -2530,13 +2530,14 @@ impl Builder<'_> {
         }
         if let Some(model) = &model {
             fn input_elements(location:&residency::Residency,definition:outputs::Contract<'_>,env:&BTreeMap<String,Binding>)->application::ElementFacts {
-                match location {
-                    residency::Residency::Selected(when,a,b)=>input_elements(a,definition,env).selected(input_elements(b,definition,env),when),
-                    residency::Residency::Absent=>application::ElementFacts::Unknown,
-                    residency::Residency::Origins(origins)=>{
+                use crate::codec::contracts::resources::residency::{OriginView, ResidencyView};
+                match location.view() {
+                    ResidencyView::Selected(when,a,b)=>input_elements(a,definition,env).selected(input_elements(b,definition,env),when),
+                    ResidencyView::Absent=>application::ElementFacts::Unknown,
+                    ResidencyView::Origins(origins)=>{
                         let mut result:Option<application::ElementFacts>=None;
                         for origin in origins {
-                            let facts=if let residency::Origin::Input(input)=origin {
+                            let facts=if let OriginView::Input(input)=origin {
                                 let binding=&env[&definition.parameter_name(input.parameter)];
                                 let mut paths=input.fields.split(|part|!matches!(part,residency::Part::Field(_)))
                                     .map(|fields|fields.iter().filter_map(|part|match part{residency::Part::Field(field)=>Some(*field),_=>None}).collect::<Vec<_>>()).collect::<Vec<_>>();
@@ -3331,11 +3332,7 @@ fn resolve_residencies(
     imports: Option<&mut BTreeMap<String, Vec<u8>>>,
 ) -> Result<()> {
     // Definition inputs retain their requirements in the existing call contract.
-    fn unbound(value:&residency::Residency)->bool{match value{
-        residency::Residency::Absent=>true,
-        residency::Residency::Origins(origins)=>!origins.is_empty()&&origins.iter().all(|origin|matches!(origin,residency::Origin::Input(_))),
-        residency::Residency::Selected(_,a,b)=>unbound(a)&&unbound(b),
-    }}
+    fn unbound(value:&residency::Residency)->bool{value.is_unbound()}
     resolve_views(world,module,None)?;
     let (decoded, outputs) = residency_contracts(world, module, None, imports)?;
     let instances = module.units.values_mut()

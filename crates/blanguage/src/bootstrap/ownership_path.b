@@ -14,59 +14,6 @@ extern "C" u32 ownership(address value,u32 truth) on cpu {
 
 extern "C" u32 possible(u32 truth) on cpu {return truth!=0 ? 1 : 0;}
 
-struct ResidencySelectedLayout { u32 tag; u32 pad; address condition; address yes; address no; };
-struct PathResidencyFrame { u32 stage; address a; address b; address c; address d; };
-struct PathResidencyStack { address data; u64 len; u64 cap; };
-
-void push_path_residency(inout PathResidencyStack stack, PathResidencyFrame frame) on cpu {
-    if (stack.len + 1u64 > stack.cap) {
-        stack.cap = stack.cap * 2u64;
-        stack.data = realloc_bytes(stack.data, stack.cap * size_of<PathResidencyFrame>());
-    }
-    unsafe_position<PathResidencyFrame>(unsafe_address(address_bits(stack.data) + stack.len * size_of<PathResidencyFrame>())) = frame;
-    stack.len += 1u64;
-}
-
-extern "C" void resolve_path_residency(address context,address value,address output,usize residency_size,
-    cfn<u32,address,address> truth,
-    cfn<void,address,address> copy,
-    cfn<void,address,address,address,address> finish_choice) on cpu
-    requires nonzero(truth) requires nonzero(copy) requires nonzero(finish_choice) {
-    PathResidencyStack stack=PathResidencyStack(alloc_bytes(8u64*size_of<PathResidencyFrame>()),1u64,8u64);
-    unsafe_position<PathResidencyFrame>(stack.data)=PathResidencyFrame(0,value,output,address(),address());
-    while(stack.len!=0u64){
-        stack.len-=1u64;
-        PathResidencyFrame cur=unsafe_position<PathResidencyFrame>(unsafe_address(address_bits(stack.data)+stack.len*size_of<PathResidencyFrame>()));
-        if(cur.stage==1){
-            finish_choice(cur.a,cur.b,cur.c,cur.d);
-            free_bytes(cur.c);
-            free_bytes(cur.b);
-        }else{
-            address node=cur.a;
-            while(true){
-                let selected=unsafe_position<ResidencySelectedLayout>(node);
-                if(selected.tag!=2){
-                    copy(node,cur.b);
-                    break;
-                }
-                let result=truth(context,selected.condition);
-                if(result==2){
-                    let yes_buf=alloc_bytes(residency_size);
-                    let no_buf=alloc_bytes(residency_size);
-                    zero_bytes(yes_buf,residency_size);
-                    zero_bytes(no_buf,residency_size);
-                    push_path_residency(stack,PathResidencyFrame(1,selected.condition,yes_buf,no_buf,cur.b));
-                    push_path_residency(stack,PathResidencyFrame(0,selected.no,no_buf,address(),address()));
-                    push_path_residency(stack,PathResidencyFrame(0,selected.yes,yes_buf,address(),address()));
-                    break;
-                }
-                node=result==1 ? selected.yes : selected.no;
-            }
-        }
-    }
-    free_bytes(stack.data);
-}
-
 void push_path_address(inout Rows rows, address item) on cpu {
     if (!reserve_one(rows, size_of<address>())) { abort_memory(); }
     unsafe_position<address>(unsafe_address(address_bits(rows.data) + rows.count * size_of<address>())) = item;

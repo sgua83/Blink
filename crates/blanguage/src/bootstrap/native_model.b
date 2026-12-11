@@ -369,69 +369,6 @@ extern "C" void project_public_contract(address roots,u64 parameters,u64 count,a
     if(address_bits(fields.elements.owner)!=0u64){visit_prefix_values(fields.elements,normal,host.element_proof);}
 }
 
-extern "C" void normalize_residency_value(address normal,address residency,ResidencyNormalizationHost host) on cpu
-    requires nonzero(host.origins) {
-    let first_tag = unsafe_position<u32>(residency);
-    if (first_tag != 2) {
-        if (first_tag == 1) { host.origins(normal, unsafe_address(address_bits(residency) + 8u64)); }
-        return;
-    }
-    Rows work = empty_rows();
-    push_address(work, residency);
-    while (work.count != 0u64) {
-        work.count -= 1u64;
-        address cur = unsafe_position<address>(unsafe_address(address_bits(work.data) + work.count * size_of<address>()));
-        let tag = unsafe_position<u32>(cur);
-        let base = address_bits(cur);
-        if (tag == 1) {
-            host.origins(normal, unsafe_address(base + 8u64));
-        } else if (tag == 2) {
-            normalize_condition_slot(normal, unsafe_position<address>(unsafe_address(base + 8u64)));
-            push_address(work, unsafe_position<address>(unsafe_address(base + 24u64)));
-            push_address(work, unsafe_position<address>(unsafe_address(base + 16u64)));
-        }
-    }
-    if (work.data != address()) { free_bytes(work.data); }
-}
-
-extern "C" void normalize_residency_arguments(address normal,address cursor,
-    cfn<address,address> next,ResidencyNormalizationHost host) on cpu
-    requires nonzero(next) requires nonzero(host.origins) {
-    address value = next(cursor);
-    while (value != address()) {
-        normalize_residency_value(normal,value,host);
-        value = next(cursor);
-    }
-}
-
-extern "C" void normalize_residency_origins(address normal,address cursor,
-    cfn<address,address> next,cfn<void,address> publish,
-    ResidencyNormalizationHost host) on cpu
-    requires nonzero(next) requires nonzero(publish) requires nonzero(host.arguments) requires nonzero(host.bindings) {
-    address origin = next(cursor);
-    while (origin != address()) {
-        if (unsafe_position<u32>(origin) == 3) {
-            host.arguments(normal,unsafe_address(address_bits(origin)+host.origin_arguments));
-            host.bindings(normal,unsafe_address(address_bits(origin)+host.origin_bindings));
-        }
-        publish(cursor);
-        origin = next(cursor);
-    }
-}
-
-extern "C" void normalize_residency_calls(address normal,address calls,u64 count,ResidencyCallLayout layout,
-    ResidencyNormalizationHost host) on cpu
-    requires nonzero(host.arguments) requires nonzero(host.bindings) {
-    u64 index = 0u64;
-    while (index < count) {
-        let call = address_bits(calls)+index*layout.stride;
-        host.arguments(normal,unsafe_address(call+layout.arguments));
-        host.bindings(normal,unsafe_address(call+layout.bindings));
-        normalize_clause_slot(normal,unsafe_address(call+layout.path));
-        index += 1u64;
-    }
-}
-
 extern "C" CleanupInput prepare_cleanup_input(address context,u32 dataset,u32 owns,
     address components,usize stride,usize scalar_offset,usize count,address out_regs,
     cfn<usize,address,u8> emit_register) on cpu requires nonzero(emit_register)

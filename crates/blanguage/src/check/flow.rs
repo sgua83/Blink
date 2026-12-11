@@ -1278,7 +1278,7 @@ unsafe extern "C" fn natural_dataset_action(
             else { state.repeated = Some(next); }
         }
         NaturalDatasetAction::PublishTerminal => {
-            if !matches!(state.location, residency::Residency::Absent) {
+            if !state.location.is_absent() {
                 state.data.residency = residency::Residency::conditional(
                     state.terminal.unwrap().entered.clone(), std::mem::take(&mut state.location),
                     std::mem::take(&mut state.data.residency),
@@ -1396,7 +1396,7 @@ fn reconcile_natural<Scope>(
                 if slots.iter().any(|slot| context.writes.locals.contains(slot)));
             let mut state = NaturalDataset {
                 data, name, context, terminal, empty: &mut empty,
-                location: residency::Residency::Absent, repeated: None,
+                location: residency::Residency::absent(), repeated: None,
             };
             unsafe { natural_loop_dataset(ptr::from_mut(&mut state).cast(), edges, u32::from(written),
                 u32::from(terminal.is_some()), natural_dataset_action,

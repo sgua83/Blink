@@ -100,6 +100,9 @@ l	s	contract_value_codec	bootstrap/contract_value_codec.b	value_wire;contract_co
 l	s	contract_ordinary_codec	bootstrap/contract_ordinary_codec.b	builtin_type;value_wire;value_format;contract_codec;ordered_tree;proof_facts;proof_columns;proof_origins;proof_ranges;clause_storage;condition_evaluation;native_rows;condition_contract;condition_codec;condition_order	
 l	s	condition_codec	bootstrap/condition_codec.b	native_rows;value_wire;contract_codec;condition_index;clause_storage;proof_facts;ordered_tree	
 l	s	condition_order	bootstrap/condition_order.b	condition_index;condition_evaluation;contract_codec;clause_storage;fact_key;proof_facts;ordered_tree	
+l	s	residency_input_store	bootstrap/residency_input_store.b	native_rows;fact_key;contract_codec;builtin_type;value_wire	
+l	s	residency_requirements	bootstrap/residency_requirements.b	native_rows;ordered_tree;clause_storage;condition_order;condition_evaluation;condition_codec;condition_contract;residency_input_store;value_wire	
+l	s	residency_store	bootstrap/residency_store.b	native_rows;ordered_tree;clause_storage;condition_order;condition_evaluation;condition_codec;condition_contract;residency_input_store;value_wire	
 l	s	canonical_terms	bootstrap/canonical_terms.b	native_rows;condition_index;clause_storage;proof_facts;fact_key;numeric_bounds;ordered_tree	
 l	s	numeric_bounds	bootstrap/numeric_bounds.b	fact_key;proof_facts;output_bindings;ordered_tree;scalar_values;float_ranges	
 l	s	condition_evaluation	bootstrap/condition_evaluation.b	clause_storage;proof_facts;fact_key;ordered_tree	
@@ -277,7 +280,8 @@ c	s	output_diagnostics	bootstrap/output_diagnostics.b	native_rows;names
 c	s	ownership_position	bootstrap/ownership_position.b	native_rows;fact_key	
 c	s	ownership_output	bootstrap/ownership_output.b	native_rows;ownership_position	
 c	s	ownership_path	bootstrap/ownership_path.b	native_rows	
-c	s	residency_analysis	bootstrap/residency_analysis.b	native_rows;clause_storage;condition_order	
+c	s	residency_algebra	bootstrap/residency_algebra.b	native_rows;ordered_tree;clause_storage;condition_order;condition_evaluation;residency_store	
+c	s	residency_analysis	bootstrap/residency_analysis.b	native_rows;ordered_tree;clause_storage;condition_order;condition_evaluation;residency_input_store;residency_requirements;residency_store;residency_algebra	
 c	s	ownership_projection	bootstrap/ownership_projection.b	numeric_literal	
 c	s	ownership_storage	bootstrap/ownership_storage.b	native_rows	
 c	s	ownership_release	bootstrap/ownership_release.b		
