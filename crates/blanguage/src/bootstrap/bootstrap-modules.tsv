@@ -153,9 +153,9 @@ c	s	flow_view_diagnostics	bootstrap/flow_view_diagnostics.b	names;native_rows
 c	s	function_body_diagnostics	bootstrap/function_body_diagnostics.b	names;stage_diagnostics;check_surface_diagnostics;flow_view_diagnostics;ownership_diagnostics;native_rows	
 c	s	return_exit	bootstrap/return_exit.b	native_rows	
 c	s	written_output	bootstrap/written_output.b		
-c	s	object_emit	bootstrap/object_emit.b	bindings;unwind;x64_encoding;x64_tail	
+c	s	object_emit	bootstrap/object_emit.b	native_rows;bindings;unwind;x64_encoding;x64_tail	
 c	s	dll_output	bootstrap/dll_output.b	native_rows;coff;type_layout;object_emit;unwind;x64_tail;coff_write	
-c	s	resource_factory	bootstrap/resource_factory.b	coff;object_emit;unwind;x64_tail;coff_write	
+c	s	resource_factory	bootstrap/resource_factory.b	native_rows;coff;object_emit;unwind;x64_tail;coff_write	
 c	s	instance_domain	bootstrap/instance_domain.b		
 c	s	unwind	bootstrap/unwind.b		
 c	s	frame_layout	bootstrap/frame_layout.b	native_rows;private_slots;x64_encoding	

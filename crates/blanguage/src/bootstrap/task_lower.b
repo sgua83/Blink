@@ -93,32 +93,35 @@ struct BoundTask {
     TaskKey key; TaskText name; usize type_index; usize entry;
 };
 
-u32 bind_body(address context,usize index,TaskText symbol,address bindings,BindHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.body) requires nonzero(host.rewrite) {
-    let body=host.body(context,index);
-    let addresses=collect_addresses(body.code,body.registers,host.ir);
-    let status=addresses.found==0 ? 0 : host.rewrite(context,index,body.code,symbol,bindings,addresses);
+u32 bind_body(address context,usize index,TaskText symbol,address bindings,Host ir,
+    cfn<BindBody,address,usize> body_of,cfn<u32,address,usize,Span,TaskText,address,AddressBook> rewrite) on cpu
+    requires nonzero(ir.inspect) requires nonzero(body_of) requires nonzero(rewrite) {
+    let body=body_of(context,index);
+    let addresses=collect_addresses(body.code,body.registers,ir);
+    let status=addresses.found==0 ? 0 : rewrite(context,index,body.code,symbol,bindings,addresses);
     release_addresses(addresses);
     return status;
 }
 
-extern "C" u32 bind(address context,u32 root,usize functions,TaskText prefix,BindHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.body) requires nonzero(host.rewrite)
-    requires nonzero(host.publish) {
+extern "C" u32 bind(address context,u32 root,usize functions,TaskText prefix,Host ir,
+    cfn<BindBody,address,usize> body,cfn<u32,address,usize,Span,TaskText,address,AddressBook> rewrite,
+    cfn<void,address,TaskText,usize> publish) on cpu
+    requires nonzero(ir.inspect) requires nonzero(body) requires nonzero(rewrite)
+    requires nonzero(publish) {
     array<u8,11> suffix="_task_start";
     TaskText symbol=join(prefix,TaskText(address_of(suffix[0]),11u64));
     ReadList bindings=ReadList(ReadStorage(address(),0u64),0u64);
     let table=address_of(bindings);
-    u32 status=root==0 ? 0 : bind_body(context,NO_REGISTER,symbol,table,host);
+    u32 status=root==0 ? 0 : bind_body(context,NO_REGISTER,symbol,table,ir,body,rewrite);
     usize index=0u64;
     while(status==0 && index<functions) {
-        status=bind_body(context,index,symbol,table,host);
+        status=bind_body(context,index,symbol,table,ir,body,rewrite);
         index+=1u64;
     }
     index=0u64;
     while(index<bindings.count){
         let task=unsafe_position<BoundTask>(read_row(bindings.storage,index,size_of<BoundTask>()));
-        if(status==0){host.publish(context,task.name,task.entry);}
+        if(status==0){publish(context,task.name,task.entry);}
         else{release_entry(task.entry);}
         free_bytes(task.name.data);
         index+=1u64;
@@ -283,8 +286,8 @@ extern "C" u32 rewrite_block(address block,Span original,address context,Address
 }
 
 bool publish_position(address context,usize field,usize parameter,TaskText original,
-    TaskText prefix,usize position,CallAccess access,EntryHost host) on cpu
-    requires nonzero(host.publish_position) {
+    TaskText prefix,usize position,CallAccess access,cfn<void,address,usize,usize,TaskText> publish) on cpu
+    requires nonzero(publish) {
     if(original.count<prefix.count || !same_bytes(original.data,prefix.data,prefix.count)){return false;}
     usize split=prefix.count;
     while(split<original.count && unsafe_position<u8>(advance(original.data,split))!=u8(58)){split+=1u64;}
@@ -295,7 +298,7 @@ bool publish_position(address context,usize field,usize parameter,TaskText origi
         ? TaskText(address_of(inout_mode[0]),6u64)
         : TaskText(address_of(write_mode[0]),6u64);
     let name=numbered(prefix,mode,position,tail);
-    host.publish_position(context,field,parameter,name);
+    publish(context,field,parameter,name);
     free_bytes(name.data);
     return true;
 }
@@ -572,13 +575,15 @@ extern "C" View inspect_entry(Node node) on cpu {
 }
 
 
-EntryStatus build_entry(inout EntryBody body,address context,EntrySpec spec,EntryNames names,EntryHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.parameter) requires nonzero(host.field) requires nonzero(host.valid)
- requires nonzero(host.publish_position) {
+EntryStatus build_entry(inout EntryBody body,address context,EntrySpec spec,EntryNames names,Host ir,
+ cfn<EntryParameter,address,usize> read_parameter,cfn<EntrySlot,address,u32,usize> read_field,
+ cfn<u32,address,usize,address,u32> check_valid,cfn<void,address,usize,usize,TaskText> publish) on cpu
+ requires nonzero(ir.inspect) requires nonzero(read_parameter) requires nonzero(read_field) requires nonzero(check_valid)
+ requires nonzero(publish) {
  let input_buffer=EntryAddress(2u64,3u64);
  let output_buffer=EntryAddress(4u64,5u64);
  let u32_scalar=u8(u32(BuiltinScalar::U32));
- let pointer=entry_type(body,host.ir.inspect(spec.pointer),host.ir);
+ let pointer=entry_type(body,ir.inspect(spec.pointer),ir);
  body.parameter=pointer;
  usize inputs=0u64;
  while(inputs<6u64){
@@ -590,24 +595,24 @@ EntryStatus build_entry(inout EntryBody body,address context,EntrySpec spec,Entr
  Node result_type=empty_node();
  u32 result_bytes=0;
  if(spec.result.data!=address()){
-  let result=host.ir.inspect(spec.result);
+  let result=ir.inspect(spec.result);
   results=result.second;
-  result_type=entry_type(body,result,host.ir);
+  result_type=entry_type(body,result,ir);
   result_bytes=u32(result.a);
  }
  usize position=spec.first_type+TASK_TYPE_COUNT;
  usize index=0u64;
  usize argument=0u64;
  while(index<spec.parameters){
-  EntryParameter parameter=host.parameter(context,index);
-  let layout=host.ir.inspect(parameter.type);
+  EntryParameter parameter=read_parameter(context,index);
+  let layout=ir.inspect(parameter.type);
   let role=entry_role(TaskText(layout.first.data,layout.first.count),names);
   if(role==Role::ReturnSource){
    if(spec.result.data==address()){return EntryStatus::MissingResult;}
-   let abi=entry_type(body,layout,host.ir);   entry_reference(body,abi,CallAccess::Write,output_buffer,result_bytes);
+   let abi=entry_type(body,layout,ir);   entry_reference(body,abi,CallAccess::Write,output_buffer,result_bytes);
   }else if(role==Role::Frame){
    if(layout.a!=0){
-    let abi=entry_type(body,layout,host.ir);
+    let abi=entry_type(body,layout,ir);
     entry_value(body,abi,0u64,2u64);
    }
   }else{
@@ -616,34 +621,34 @@ EntryStatus build_entry(inout EntryBody body,address context,EntrySpec spec,Entr
    }
    let output=argument>=spec.inputs;
    let field_index=output ? argument-spec.inputs : argument;
-   let field=host.field(context,u32(output),field_index);
+   let field=read_field(context,u32(output),field_index);
    let buffer=output ? output_buffer : input_buffer;
    argument+=1u64;
    if(role==Role::Completion){
-    let abi=entry_type(body,layout,host.ir);    entry_reference(body,abi,CallAccess::InOut,buffer,field.offset);
+    let abi=entry_type(body,layout,ir);    entry_reference(body,abi,CallAccess::InOut,buffer,field.offset);
    }else if(parameter.reference!=0){
-    if(host.valid(context,index,field.ty,parameter.reference)==0){return EntryStatus::BadAddress;}
+    if(check_valid(context,index,field.ty,parameter.reference)==0){return EntryStatus::BadAddress;}
     let low=entry_load(body,u32_scalar,buffer,field.offset);
     let high=entry_load(body,u32_scalar,buffer,field.offset+u32(size_of<u32>()));
-    let abi=entry_type(body,layout,host.ir);    entry_reference(body,abi,parameter.access,EntryAddress(low,high),0);
-    if(!output && publish_position(context,field_index,index,field.name,names.owned_position,position,parameter.access,host)){
+    let abi=entry_type(body,layout,ir);    entry_reference(body,abi,parameter.access,EntryAddress(low,high),0);
+    if(!output && publish_position(context,field_index,index,field.name,names.owned_position,position,parameter.access,publish)){
      position+=1u64;
     }
    }else{
-    if(host.valid(context,index,field.ty,0)==0){return EntryStatus::BadType;}
+    if(check_valid(context,index,field.ty,0)==0){return EntryStatus::BadType;}
     usize first=0u64;
     if(layout.second.count!=0u64){
-     let component=host.ir.inspect(node_at(layout.second,0u64,N_COMPONENT));
+     let component=ir.inspect(node_at(layout.second,0u64,N_COMPONENT));
      first=entry_load(body,u8(component.c),buffer,field.offset+u32(component.a));
      usize part=1u64;
      while(part<layout.second.count){
-      let next=host.ir.inspect(node_at(layout.second,part,N_COMPONENT));
+      let next=ir.inspect(node_at(layout.second,part,N_COMPONENT));
       entry_load(body,u8(next.c),buffer,field.offset+u32(next.a));
       part+=1u64;
      }
     }
     if(layout.a!=0){
-     let abi=entry_type(body,layout,host.ir);
+     let abi=entry_type(body,layout,ir);
      entry_value(body,abi,first,layout.second.count);
     }
    }
@@ -654,7 +659,7 @@ EntryStatus build_entry(inout EntryBody body,address context,EntrySpec spec,Entr
  let first=body.registers.count;
  usize part=0u64;
  while(part<results.count){
-  let component=host.ir.inspect(node_at(results,part,N_COMPONENT));
+  let component=ir.inspect(node_at(results,part,N_COMPONENT));
   entry_register(body,u8(component.c));
   part+=1u64;
  }
@@ -666,7 +671,7 @@ EntryStatus build_entry(inout EntryBody body,address context,EntrySpec spec,Entr
  if(spec.fallible!=0){entry_failure(body,error);}
  part=0u64;
  while(part<results.count){
-  let component=host.ir.inspect(node_at(results,part,N_COMPONENT));
+  let component=ir.inspect(node_at(results,part,N_COMPONENT));
   entry_store(body,output_buffer,u32(component.a),first+part);
   part+=1u64;
  }
@@ -679,15 +684,17 @@ EntryStatus build_entry(inout EntryBody body,address context,EntrySpec spec,Entr
  return EntryStatus::Complete;
 }
 
-extern "C" EntryCreate emit_entry(address context,EntrySpec spec,EntryNames names,EntryHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.parameter) requires nonzero(host.field) requires nonzero(host.valid)
- requires nonzero(host.publish_position) {
+extern "C" EntryCreate emit_entry(address context,EntrySpec spec,EntryNames names,Host ir,
+ cfn<EntryParameter,address,usize> parameter,cfn<EntrySlot,address,u32,usize> field,
+ cfn<u32,address,usize,address,u32> valid,cfn<void,address,usize,usize,TaskText> publish_position) on cpu
+ requires nonzero(ir.inspect) requires nonzero(parameter) requires nonzero(field) requires nonzero(valid)
+ requires nonzero(publish_position) {
  let owner=alloc_bytes(size_of<EntryBody>());
  let storage=ReadList(ReadStorage(address(),0u64),0u64);
  let empty_call=EntryInvoke(EntryTarget(TaskText(address(),0u64)),empty_span(),empty_span(),empty_node(),0u64,0u64,0);
  unsafe_position<EntryBody>(owner)=EntryBody(storage,storage,storage,storage,address(),empty_call,empty_call,
      EntryInstruction(entry_view(0),empty_pointer()),empty_node(),0u64);
- let status=build_entry(unsafe_position<EntryBody>(owner),context,spec,names,host);
+ let status=build_entry(unsafe_position<EntryBody>(owner),context,spec,names,ir,parameter,field,valid,publish_position);
  if(status!=EntryStatus::Complete){
   release_entry(address_bits(owner));
   return EntryCreate(0u64,status);

@@ -3,11 +3,7 @@ import bootstrap.x64_encoding;
 import bootstrap.x64_tail;
 import bootstrap.unwind;
 import bootstrap.bindings;
-
-extern "C" address realloc(address storage,u64 bytes) on cpu from "ucrtbase.dll";
-extern "C" void free(address storage) on cpu from "ucrtbase.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
-extern "C" void RtlMoveMemory(address output,address input,usize bytes) on cpu from "KERNEL32.dll";
+import blink.windows.native_rows;
 
 extern "C" NativeFunctionPlan function_sections(usize text,u32 end,u32 unwind,address record) on cpu {
     if(unwind==0){
@@ -46,8 +42,7 @@ address arena_alloc(inout address head,usize bytes) on cpu {
         }
     }
     usize cap=aligned>4096u64 ? aligned : 4096u64;
-    address block=realloc(address(),size_of<ArenaChunk>()+cap);
-    if(block==address()){abort();}
+    address block=alloc_bytes(size_of<ArenaChunk>()+cap);
     unsafe_position<ArenaChunk>(block)=ArenaChunk(head,aligned,cap);
     head=block;
     return advance_bytes(block,size_of<ArenaChunk>());
@@ -56,7 +51,7 @@ address arena_alloc(inout address head,usize bytes) on cpu {
 BindingBytes arena_copy(inout address arena,address source,usize length) on cpu {
     if(length==0u64){return empty_bytes();}
     address dest=arena_alloc(arena,length);
-    RtlMoveMemory(dest,source,length);
+    copy_bytes(dest,source,length);
     return BindingBytes(dest,length);
 }
 
@@ -64,7 +59,7 @@ void arena_free(address head) on cpu {
     address cursor=head;
     while(cursor!=address()){
         address next_chunk=unsafe_position<ArenaChunk>(cursor).next;
-        free(cursor);
+        free_bytes(cursor);
         cursor=next_chunk;
     }
 }
@@ -72,8 +67,7 @@ void arena_free(address head) on cpu {
 void reserve_buffer(inout DynamicBuffer buffer,usize stride) on cpu {
     if(buffer.count<buffer.capacity){return;}
     usize next_cap=buffer.capacity==0u64 ? 8u64 : buffer.capacity*2u64;
-    buffer.data=realloc(buffer.data,next_cap*stride);
-    if(buffer.data==address()){abort();}
+    buffer.data=realloc_bytes(buffer.data,next_cap*stride);
     buffer.capacity=next_cap;
 }
 
@@ -246,9 +240,9 @@ usize emit_thunk_helper(inout EmittedOwner owner,BindingKey symbol,BindingBytes 
             let suffix_length=name.length-6u64;
             let length=prefix.length+1u64+suffix_length;
             address renamed=arena_alloc(owner.arena,length);
-            RtlMoveMemory(renamed,prefix.bytes,prefix.length);
+            copy_bytes(renamed,prefix.bytes,prefix.length);
             unsafe_position<u8>(advance_bytes(renamed,prefix.length))=u8(95);
-            RtlMoveMemory(advance_bytes(renamed,prefix.length+1u64),suffix,suffix_length);
+            copy_bytes(advance_bytes(renamed,prefix.length+1u64),suffix,suffix_length);
             name=BindingBytes(renamed,length);
         }
     }
@@ -269,8 +263,7 @@ void clear_bound_address(address code,usize offset) on cpu {
 void ensure_forest_capacity(inout BindingForest forest,inout usize capacity) on cpu {
     if(forest.count<capacity){return;}
     capacity=capacity==0u64 ? 8u64 : capacity*2u64;
-    forest.nodes=realloc(forest.nodes,capacity*size_of<BindingNode>());
-    if(forest.nodes==address()){abort();}
+    forest.nodes=realloc_bytes(forest.nodes,capacity*size_of<BindingNode>());
 }
 
 bool has_import(address imports,usize count,BindingBytes target) on cpu {
@@ -298,8 +291,7 @@ EmittedInputCall next_direct_call(inout EmittedOwner owner,address calls,usize c
 
 EmittedObject finish_object(EmittedOwner owner,EmitObjectStatus status,u32 stack_bytes,
     usize first_factory_frame,usize main_section,u32 has_main,BindingBytes missing) on cpu {
-    address box=realloc(address(),size_of<EmittedOwner>());
-    if(box==address()){abort();}
+    address box=alloc_bytes(size_of<EmittedOwner>());
     unsafe_position<EmittedOwner>(box)=owner;
     return EmittedObject(status,stack_bytes,first_factory_frame,main_section,has_main,0,missing,
         owner.sections.data,owner.sections.count,
@@ -314,12 +306,12 @@ extern "C" void release_emitted_object(address owner) on cpu {
     if(owner==address()){return;}
     EmittedOwner state=unsafe_position<EmittedOwner>(owner);
     arena_free(state.arena);
-    free(state.sections.data);
-    free(state.relocations.data);
-    free(state.frames.data);
-    free(state.calls.data);
-    free(state.factories.data);
-    free(owner);
+    free_bytes(state.sections.data);
+    free_bytes(state.relocations.data);
+    free_bytes(state.frames.data);
+    free_bytes(state.calls.data);
+    free_bytes(state.factories.data);
+    free_bytes(owner);
 }
 
 extern "C" EmittedObject emit_native_object(EmitObjectInput input) on cpu {
@@ -332,8 +324,7 @@ extern "C" EmittedObject emit_native_object(EmitObjectInput input) on cpu {
     usize def_cap=0u64;
     address bodies=address();
     if(input.function_count!=0u64){
-        bodies=realloc(address(),input.function_count*size_of<BodyBinding>());
-        if(bodies==address()){abort();}
+        bodies=alloc_bytes(input.function_count*size_of<BodyBinding>());
     }
     u32 stack_bytes=0;
     usize first_factory_frame=0u64;
@@ -347,8 +338,8 @@ extern "C" EmittedObject emit_native_object(EmitObjectInput input) on cpu {
         EmittedFunctionInput func=unsafe_position<EmittedFunctionInput>(
             advance_bytes(input.functions,index*size_of<EmittedFunctionInput>()));
         if(func.function_end>4294967295u64){
-            free(defs.nodes);
-            free(bodies);
+            free_bytes(defs.nodes);
+            free_bytes(bodies);
             return finish_object(owner,EmitObjectStatus::FunctionEndOverflow,0,0u64,0u64,0,empty_bytes());
         }
         usize text=owner.sections.count;
@@ -473,9 +464,9 @@ extern "C" EmittedObject emit_native_object(EmitObjectInput input) on cpu {
         index+=1u64;
     }
 
-    free(helpers.nodes);
-    free(defs.nodes);
-    free(bodies);
+    free_bytes(helpers.nodes);
+    free_bytes(defs.nodes);
+    free_bytes(bodies);
     EmitObjectStatus status=missing.bytes==address() ? EmitObjectStatus::Ready : EmitObjectStatus::MissingFunction;
     return finish_object(owner,status,stack_bytes,first_factory_frame,main_section,has_main,missing);
 }

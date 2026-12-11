@@ -30,16 +30,10 @@ struct WrapperInput { BindingBytes prefix;BindingBytes factory;u32 types;u32 roo
 enum WrapperStatus:u32 { Complete=0; NumberRange=1; ProgramStack=2; CompletionStack=3; };
 struct WrapperResult {EntryObject entry;WrapperStatus status;u32 coff;};
 
-struct WrapperHost {
-    Host ir;
-    cfn<ProgramCallInput,address,usize> program_at;
-    cfn<codec.ir_dataflow::Span,address,usize> fields;
-    cfn<CompletionField,address,u32> field;
-    address exports;
-    cfn<void,address,BindingBytes> export_name;
-};
-extern "C" WrapperResult encode_wrappers(WrapperInput input,address resources,WrapperHost host) on cpu
-    requires nonzero(host.ir.inspect)
-    requires nonzero(host.field)
-    requires nonzero(host.program_at) requires nonzero(host.fields)
-    requires nonzero(host.export_name);
+extern "C" WrapperResult encode_wrappers(WrapperInput input,address resources,Host ir,
+    cfn<ProgramCallInput,address,usize> program_at,cfn<codec.ir_dataflow::Span,address,usize> fields,
+    cfn<CompletionField,address,u32> field,address exports,cfn<void,address,BindingBytes> export_name) on cpu
+    requires nonzero(ir.inspect)
+    requires nonzero(field)
+    requires nonzero(program_at) requires nonzero(fields)
+    requires nonzero(export_name);

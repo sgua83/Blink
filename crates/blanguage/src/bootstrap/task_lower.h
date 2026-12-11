@@ -10,12 +10,6 @@ struct TaskText { address data; usize count; };
 struct AddressBook { address rows; u32 found; };
 enum Role:u32 { Ordinary=0; Frame=1; ReturnSource=2; Completion=3; };
 struct BindBody { Span code; usize registers; };
-struct BindHost {
-    Host ir;
-    cfn<BindBody,address,usize> body;
-    cfn<u32,address,usize,Span,TaskText,address,AddressBook> rewrite;
-    cfn<void,address,TaskText,usize> publish;
-};
 struct TaskKey { TaskText worker; address input; address result; TaskText selector; };
 enum StartError:u32 { Input=0; Worker=1; Address=2; Result=3; };
 struct CreatedTask { usize entry; usize type_index; u32 status; };
@@ -40,9 +34,11 @@ struct RewriteHost {
     cfn<void,address,address,StartRewrite> start;
 };
 
-extern "C" u32 bind(address context,u32 root,usize functions,TaskText prefix,BindHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.body) requires nonzero(host.rewrite)
-    requires nonzero(host.publish);
+extern "C" u32 bind(address context,u32 root,usize functions,TaskText prefix,Host ir,
+    cfn<BindBody,address,usize> body,cfn<u32,address,usize,Span,TaskText,address,AddressBook> rewrite,
+    cfn<void,address,TaskText,usize> publish) on cpu
+    requires nonzero(ir.inspect) requires nonzero(body) requires nonzero(rewrite)
+    requires nonzero(publish);
 extern "C" u32 rewrite_block(address block,Span original,address context,AddressBook book,TaskText symbol,address bindings,RewriteHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.block) requires nonzero(host.storage)
     requires nonzero(host.detach) requires nonzero(host.keep) requires nonzero(host.release)
@@ -63,18 +59,13 @@ struct EntryParameter { Node type; CallAccess access; u32 reference; };
 struct EntrySlot { address ty; TaskText name; u32 offset; };
 struct EntryAddress { usize low; usize high; };
 enum EntryStatus:u32 { Complete=0; MissingResult=1; MissingCompletion=2; MissingArgument=3; BadAddress=4; BadType=5; Unused=6; };
-struct EntryHost {
- Host ir;
- cfn<EntryParameter,address,usize> parameter;
- cfn<EntrySlot,address,u32,usize> field;
- cfn<u32,address,usize,address,u32> valid;
- cfn<void,address,usize,usize,TaskText> publish_position;
-};
 struct EntryCreate { usize owner; EntryStatus status; };
 struct EntryProduct { Span code; Span registers; Span inputs; Node parameter; };
-extern "C" EntryCreate emit_entry(address context,EntrySpec spec,EntryNames names,EntryHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.parameter) requires nonzero(host.field) requires nonzero(host.valid)
- requires nonzero(host.publish_position);
+extern "C" EntryCreate emit_entry(address context,EntrySpec spec,EntryNames names,Host ir,
+ cfn<EntryParameter,address,usize> parameter,cfn<EntrySlot,address,u32,usize> field,
+ cfn<u32,address,usize,address,u32> valid,cfn<void,address,usize,usize,TaskText> publish_position) on cpu
+ requires nonzero(ir.inspect) requires nonzero(parameter) requires nonzero(field) requires nonzero(valid)
+ requires nonzero(publish_position);
 extern "C" EntryProduct view_entry(usize owner) on cpu;
 extern "C" View inspect_entry(Node node) on cpu;
 extern "C" void release_entry(usize owner) on cpu;
