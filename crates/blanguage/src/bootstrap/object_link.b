@@ -4,6 +4,7 @@ import bootstrap.bindings;
 import bootstrap.coff;
 import bootstrap.object_store;
 import bootstrap.combine;
+import bootstrap.host_file;
 import bootstrap.stack_report;
 
 extern "C" StackFrame stack_obj_frame(address ptr) on cpu {
@@ -66,11 +67,21 @@ extern "C" StackReportOutput object_store_stack_report(
 }
 
 extern "C" StackReportOutput object_store_selected_stack_report(
-    CombineSource source, StackReport report_input
+    address product, StackReport report_input
 ) on cpu {
+    u32 failed = 0;
+    LinkProjection projection = project_selection_handle(product, failed);
+    if (failed != 0) {
+        return StackReportOutput(
+            HostBytes(address(), 0u64, HostReadError(0, 0)),
+            CombineIssue(7u64, CombineName(address(), 0u64))
+        );
+    }
     StackHost host = StackHost(
         c_function(stack_obj_frame), c_function(stack_obj_call), c_function(stack_obj_symbol),
         c_function(stack_obj_section), c_function(stack_obj_relocation)
     );
-    return selected_report(source, report_input, host);
+    StackReportOutput out = selected_report(projection.source, report_input, host);
+    release(projection.storage);
+    return out;
 }

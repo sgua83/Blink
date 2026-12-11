@@ -7,7 +7,7 @@ struct CombinedModuleCode {
 };
 
 extern "C" CombinedModuleCode module_code_combine(
-    CombineSource source,
+    address product,
     address local,
     u64 local_count
 ) on cpu;

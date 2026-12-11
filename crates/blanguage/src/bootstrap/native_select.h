@@ -19,6 +19,17 @@ struct SelectHost {
     cfn<SelectExtracted,address,u64,BindingBytes> extract;
     cfn<u64,address,u64> archive;
 };
-extern "C" void release_selection(read SelectProduct product) on cpu;
-extern "C" SelectProduct choose(SelectInput input,SelectParams params,address context,SelectHost host) on cpu
+struct SelectionHandle {
+    address product;
+    u64 error;
+    BindingBytes name;
+    BindingBytes owner;
+    BindingBytes entry_name;
+    EntryPlan plan;
+    u64 resource_error;
+    address resource_object;
+    u64 resource_index;
+};
+extern "C" void release_selection(address product) on cpu;
+extern "C" SelectionHandle choose(SelectInput input,SelectParams params,address context,SelectHost host) on cpu
     requires nonzero(host.extract) requires nonzero(host.archive);

@@ -1169,7 +1169,8 @@ LinkResult link_pe(LinkRequest request,read SelectProduct product) on cpu {
     return result;
 }
 
-extern "C" LinkResult deliver_link_output(LinkRequest request,read SelectProduct product) on cpu {
+extern "C" LinkResult deliver_link_output(LinkRequest request,address product_handle) on cpu {
+    SelectProduct product=unsafe_position<SelectProduct>(product_handle);
     BSdkInput owned_sdk=BSdkInput(empty_span(),unsafe_handle(0u64));
     bool has_owned_sdk=false;
     LinkResult expanded=expand_runtime_libraries(product.view,request.handles,owned_sdk,has_owned_sdk);

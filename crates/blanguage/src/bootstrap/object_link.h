@@ -8,5 +8,5 @@ extern "C" StackReportOutput object_store_stack_report(
 ) on cpu;
 
 extern "C" StackReportOutput object_store_selected_stack_report(
-    CombineSource source, StackReport report_input
+    address product, StackReport report_input
 ) on cpu;

@@ -303,7 +303,8 @@ SelectSection selected_section(SelectView view,u64 index) on cpu {
 }
 
 // Preserve selection order, including the entry already placed first by choose.
-extern "C" void retain_selection(inout SelectView view) on cpu {
+extern "C" u64 retain_selection(address product) on cpu {
+    SelectView view=unsafe_position<SelectProduct>(product).view;
     u64 input=0u64;u64 output=0u64;
     while(input<view.object_count){
         let object=selected_object(view,input);
@@ -326,6 +327,8 @@ extern "C" void retain_selection(inout SelectView view) on cpu {
         output+=1u64;
     }
     view.object_count=output;
+    unsafe_position<SelectProduct>(product).view=view;
+    return output;
 }
 
 struct ProjectionCounts {u64 sections;u64 symbols;u64 relocations;u64 frames;u64 associations;};
@@ -444,6 +447,13 @@ extern "C" LinkProjection project_selection(read SelectProduct product) on cpu {
 extern "C" BindingRelocation selected_coff_relocation(address rows,u64 index) on cpu {
     let row=unsafe_position<SelectRelocation>(selected_row<SelectRelocation>(rows,index));
     return BindingRelocation(row.offset,u16(row.coff_kind),u16(row.kind),u32(row.value),row.section,row.name,row.dll);
+}
+
+extern "C" LinkProjection project_selection_handle(address product,inout u32 failed) on cpu {
+    SelectProduct stored=unsafe_position<SelectProduct>(product);
+    LinkProjection projection=project_selection(stored);
+    failed=u32(projection.storage==address() && stored.view.object_count!=0u64);
+    return projection;
 }
 
 extern "C" CoffEncoded encode_selected_coff(read SelectView view,u64 index,address imports) on cpu {

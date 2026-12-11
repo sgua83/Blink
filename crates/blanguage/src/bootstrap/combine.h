@@ -64,6 +64,7 @@ extern "C" void release_module_image(address storage,address pool) on cpu;
 
 struct LinkProjection {address storage;CombineSource source;};
 
-extern "C" void retain_selection(inout SelectView view) on cpu;
+extern "C" u64 retain_selection(address product) on cpu;
 extern "C" LinkProjection project_selection(read SelectProduct product) on cpu;
+extern "C" LinkProjection project_selection_handle(address product,inout u32 failed) on cpu;
 extern "C" CoffEncoded encode_selected_coff(read SelectView view,u64 index,address imports) on cpu;

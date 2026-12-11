@@ -344,13 +344,9 @@ impl<'a> ReuseInputs<'a> {
 
     pub(crate) fn restore(self) -> Result<Option<Object>> {
         drop(self.imports);
-        let source = RestoreSource {
-            input: ReadBytes::default(), headers: ReadBytes::default(), table: ReadSymbols::default(),
-            native_name: ReadBytes::default(), reused_prefix: &raw const self.metadata.prefix,
-            reused_cursor: MetadataReadCursor::new(&[]), format: u64::from(FORMAT),
-            mode: RestoreMode::LibrariesOnly, has_archive: u32::from(self.has_archive),
-        };
-        let owned = OwnedRestoredObject(unsafe { restore_object(source) });
+        let owned = OwnedMetadata(unsafe {
+            read_object_libraries(&raw const self.metadata.prefix, u64::from(FORMAT), u32::from(self.has_archive))
+        });
         owned.check()?;
         let libraries: Vec<String> = owned.libraries().iter().map(|name| unsafe { validated_text(*name) }.to_owned()).collect();
         for library in &libraries {
@@ -411,13 +407,9 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
     }
     /// 从库成员借用公开接口与合同。完整对象负责代码、重定位和诊断材料。
     pub(crate) fn interface(&self) -> Result<(String, Kind, BTreeMap<String, Vec<u8>>)> {
-        let source = RestoreSource {
-            input: ReadBytes::new(self.bytes.as_ref()), headers: ReadBytes::new(self.headers),
-            table: ReadSymbols::default(), native_name: ReadBytes::default(),
-            reused_prefix: std::ptr::null(), reused_cursor: MetadataReadCursor::new(&[]),
-            format: u64::from(FORMAT), mode: RestoreMode::InterfaceOnly, has_archive: 0,
-        };
-        let owned = OwnedRestoredObject(unsafe { restore_object(source) });
+        let owned = OwnedMetadata(unsafe {
+            read_object_interface(ReadBytes::new(self.bytes.as_ref()), ReadBytes::new(self.headers), u64::from(FORMAT))
+        });
         owned.check()?;
         let (name, kind) = owned.identity();
         let mut bindings = BTreeMap::new();
@@ -469,7 +461,7 @@ unsafe fn validated_text<'a>(bytes: ReadBytes) -> &'a str {
 }
 
 #[repr(u32)]
-enum RestoreMode { Full = 0, LinkNoStack = 1, LinkWithStack = 2, InterfaceOnly = 3, LibrariesOnly = 4 }
+enum RestoreMode { Full = 0, LinkNoStack = 1, LinkWithStack = 2 }
 
 #[repr(C)]
 struct RestoreSource {
@@ -485,6 +477,7 @@ struct RestoreSource {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct RestoreObjectStatus { format: ReadError, object: ObjectReadError, metadata: MetadataReadError }
 
 #[repr(C)]
@@ -494,64 +487,38 @@ struct RestoredRequirement { name: ReadBytes, kind: ReadRequirementKind }
 struct RestoredBinding { name: ReadBytes, value: ReadBytes, consumed: u32, reserved: u32 }
 
 #[repr(C)]
-struct RestoredResource {
-    prefix: ReadBytes,
-    types: u64,
-    programs: u64,
-    abi: ReadBytes,
-    present: u32,
-    reserved: u32,
-}
-
-#[repr(C)]
-struct RestoredObject {
+struct RestoredMetadata {
     status: RestoreObjectStatus,
     has_invalid_utf8: u32,
     invalid_utf8: ReadBytes,
     header: MetadataReadHeader,
-    archive: ReadBytes,
-    resource: RestoredResource,
     requirements: *const RestoredRequirement,
     requirement_count: usize,
     libraries: *const ReadBytes,
     library_count: usize,
-    exports: *const ReadBytes,
-    export_count: usize,
-    resource_codes: *const ReadBytes,
-    resource_code_count: usize,
     bindings: *const RestoredBinding,
     binding_count: usize,
-    sections: *const c_void,
-    section_count: usize,
-    associations: *const c_void,
-    association_count: usize,
-    relocations: *const c_void,
-    relocation_count: usize,
-    definitions: *const c_void,
-    definition_count: usize,
-    frames: *const c_void,
-    frame_count: usize,
-    calls: *const c_void,
-    call_count: usize,
     owner: *mut c_void,
 }
 
-struct OwnedRestoredObject(RestoredObject);
-impl Drop for OwnedRestoredObject {
-    fn drop(&mut self) {
-        unsafe { release_restored_object(self.0.owner); }
+fn check_restore_status(status: RestoreObjectStatus, has_invalid_utf8: u32, invalid_utf8: ReadBytes) -> Result<()> {
+    status.format.check()?;
+    status.object.check()?;
+    status.metadata.check()?;
+    if has_invalid_utf8 != 0 {
+        return Err(std::str::from_utf8(unsafe { invalid_utf8.borrowed() }).unwrap_err().into());
     }
+    Ok(())
 }
 
-impl OwnedRestoredObject {
+struct OwnedMetadata(RestoredMetadata);
+impl Drop for OwnedMetadata {
+    fn drop(&mut self) { unsafe { release_restored_object(self.0.owner); } }
+}
+
+impl OwnedMetadata {
     fn check(&self) -> Result<()> {
-        self.0.status.format.check()?;
-        self.0.status.object.check()?;
-        self.0.status.metadata.check()?;
-        if self.0.has_invalid_utf8 != 0 {
-            return Err(std::str::from_utf8(unsafe { self.0.invalid_utf8.borrowed() }).unwrap_err().into());
-        }
-        Ok(())
+        check_restore_status(self.0.status, self.0.has_invalid_utf8, self.0.invalid_utf8)
     }
 
     fn slice<'a, T>(ptr: *const T, count: usize) -> &'a [T] {
@@ -610,8 +577,10 @@ struct RestoredObjectHandle {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.object_read::restore_object"]
-    fn restore_object(source: RestoreSource) -> RestoredObject;
+    #[link_name = "bootstrap.object_read::read_object_interface"]
+    fn read_object_interface(input: ReadBytes, headers: ReadBytes, format: u64) -> RestoredMetadata;
+    #[link_name = "bootstrap.object_read::read_object_libraries"]
+    fn read_object_libraries(reused_prefix: *const MetadataReadPrefix, format: u64, has_archive: u32) -> RestoredMetadata;
     #[link_name = "bootstrap.object_read::release_restored_object"]
     fn release_restored_object(owner: *mut c_void);
     #[link_name = "bootstrap.object_restore::object_store_restore"]
@@ -693,12 +662,7 @@ impl Reader<'_, super::ObjectBytes> {
                 Some(decode_contract_cb), Some(release_contract_cb),
             )
         };
-        out.status.format.check()?;
-        out.status.object.check()?;
-        out.status.metadata.check()?;
-        if out.has_invalid_utf8 != 0 {
-            return Err(std::str::from_utf8(unsafe { out.invalid_utf8.borrowed() }).unwrap_err().into());
-        }
+        check_restore_status(out.status, out.has_invalid_utf8, out.invalid_utf8)?;
         if out.invalid_contract != 0 {
             return Err(contract_error.unwrap());
         }
@@ -893,7 +857,7 @@ pub(super) mod facts {
 
 pub(super) mod stack_report {
     use super::{BindingBytes, Object};
-    use crate::{file_bytes::FileBytes, linker::{CombineIssue, CombineSource}};
+    use crate::{file_bytes::FileBytes, linker::CombineIssue};
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -911,7 +875,7 @@ pub(super) mod stack_report {
             obj: *mut c_void, budget: u64, has_budget: u32, runtime_library: BindingBytes,
         ) -> StackReportOutput;
         #[link_name = "bootstrap.object_link::object_store_selected_stack_report"]
-        fn object_store_selected_stack_report(source: CombineSource, report: Report) -> StackReportOutput;
+        fn object_store_selected_stack_report(product: *mut c_void, report: Report) -> StackReportOutput;
     }
 
     pub(crate) fn report(object: &Object, budget: Option<u64>, runtime_library: &str) -> String {
@@ -925,7 +889,7 @@ pub(super) mod stack_report {
     }
 
     pub(crate) fn report_selected(
-        source: CombineSource, name: &str, budget: Option<u64>, reserve: Option<u64>, runtime: bool,
+        product: *mut c_void, name: &str, budget: Option<u64>, reserve: Option<u64>, runtime: bool,
     ) -> crate::linker::Result<String> {
         let req = Report {
             name: BindingBytes::from_str(name),
@@ -936,7 +900,7 @@ pub(super) mod stack_report {
             runtime: runtime.into(),
             runtime_library: BindingBytes::EMPTY,
         };
-        let output = unsafe { object_store_selected_stack_report(source, req) };
+        let output = unsafe { object_store_selected_stack_report(product, req) };
         output.issue.result()?;
         Ok(unsafe { std::str::from_utf8_unchecked(&output.bytes) }.to_owned())
     }

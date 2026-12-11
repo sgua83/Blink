@@ -103,7 +103,7 @@ void release_slots(SelectSlots slots) on cpu {
     release(slots.rows);
 }
 
-extern "C" void release_selection(read SelectProduct product) on cpu {
+void release_product_contents(read SelectProduct product) on cpu {
     let view = product.view;
     release(view.objects);
     release(view.sections);
@@ -115,6 +115,13 @@ extern "C" void release_selection(read SelectProduct product) on cpu {
     release(view.frames);
     release(view.runtime);
     release_slots(product.result.slots);
+}
+
+extern "C" void release_selection(address product) on cpu {
+    if (address_bits(product) == 0u64) { return; }
+    SelectProduct stored = unsafe_position<SelectProduct>(product);
+    release_product_contents(stored);
+    release(product);
 }
 
 extern "C" RootBinding bind_root_contracts(address names, u64 count, address context,
@@ -706,7 +713,7 @@ SelectResult run_selection(address st, SelectParams params, address context, Sel
     return success(unsafe_position<SelectState>(st).entry);
 }
 
-extern "C" SelectProduct choose(SelectInput input, SelectParams params, address context, SelectHost host) on cpu
+extern "C" SelectionHandle choose(SelectInput input, SelectParams params, address context, SelectHost host) on cpu
     requires nonzero(host.extract) requires nonzero(host.archive) {
     SelectBuffer available = SelectBuffer(address(), 0u64);
     SelectCapacity capacity = SelectCapacity(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
@@ -714,7 +721,7 @@ extern "C" SelectProduct choose(SelectInput input, SelectParams params, address 
         address(), address(), address(), address(), address(), 0u64, input.libraries);
     address st = HeapAlloc(GetProcessHeap(), 0, size_of<SelectState>());
     if (address_bits(st) == 0u64) {
-        return SelectProduct(result(9u64, empty(), empty(), 0u64), view, address(), 0u64);
+        return SelectionHandle(address(), 9u64, empty(), empty(), empty(), EntryPlan(EntryProduct::None, 0, 0u64), 0u64, address(), 0u64);
     }
     unsafe_position<SelectState>(st) = SelectState(view, capacity, BindingForest(address(), 0u64, 0u64, 0u64),
         available, available, available, available, 0u64, 0u64, 0u64, 0u64, 0u64,
@@ -752,5 +759,16 @@ extern "C" SelectProduct choose(SelectInput input, SelectParams params, address 
         }
     }
     release(st);
-    return SelectProduct(output, final_view, res_obj, res_idx);
+    SelectProduct stored = SelectProduct(output, final_view, res_obj, res_idx);
+    address prod = HeapAlloc(GetProcessHeap(), 0, size_of<SelectProduct>());
+    if (address_bits(prod) == 0u64) {
+        release_product_contents(stored);
+        if (address_bits(res_obj) != 0u64) { object_select_destroy_resource(res_obj); }
+        return SelectionHandle(address(), 9u64, empty(), empty(), empty(), EntryPlan(EntryProduct::None, 0, 0u64), 0u64, address(), 0u64);
+    }
+    unsafe_position<SelectProduct>(prod) = stored;
+    BindingBytes entry_name = (output.error == 0u64 && final_view.object_count != 0u64)
+        ? object_at(final_view.objects, 0u64).name : empty();
+    return SelectionHandle(prod, output.error, output.name, output.owner, entry_name, output.plan,
+        output.resource_error, res_obj, res_idx);
 }

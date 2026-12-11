@@ -150,8 +150,23 @@ struct RestoredObject {
     u64 call_count;
     address owner;
 };
+struct RestoredMetadata {
+    RestoreObjectStatus status;
+    u32 has_invalid_utf8;
+    ReadBytes invalid_utf8;
+    MetaHeader header;
+    address requirements;
+    u64 requirement_count;
+    address libraries;
+    u64 library_count;
+    address bindings;
+    u64 binding_count;
+    address owner;
+};
 extern "C" MetaPrefix read_metadata_prefix(inout MetaCursor cursor, u64 format) on cpu;
 extern "C" RestoredObject restore_object(RestoreSource source) on cpu;
+extern "C" RestoredMetadata read_object_interface(ReadBytes input, ReadBytes headers, u64 format) on cpu;
+extern "C" RestoredMetadata read_object_libraries(address reused_prefix, u64 format, u32 has_archive) on cpu;
 extern "C" void release_restored_object(address owner) on cpu;
 
 // Write the 69 ASCII bytes of the cache filename into the caller's buffer.

@@ -1946,6 +1946,24 @@ extern "C" RestoredObject restore_object(RestoreSource source) on cpu {
     return finish_restored_object(ctx, status);
 }
 
+RestoredMetadata project_metadata(RestoredObject ro) on cpu {
+    return RestoredMetadata(ro.status, ro.has_invalid_utf8, ro.invalid_utf8, ro.header,
+        ro.requirements, ro.requirement_count, ro.libraries, ro.library_count,
+        ro.bindings, ro.binding_count, ro.owner);
+}
+
+extern "C" RestoredMetadata read_object_interface(ReadBytes input, ReadBytes headers, u64 format) on cpu {
+    RestoreSource source = RestoreSource(input, headers, ReadSymbols(empty_bytes(), 0u64, 0u64, 0),
+        empty_bytes(), address(), MetaCursor(empty_bytes(), 0u64), format, RestoreMode::InterfaceOnly, 0);
+    return project_metadata(restore_object(source));
+}
+
+extern "C" RestoredMetadata read_object_libraries(address reused_prefix, u64 format, u32 has_archive) on cpu {
+    RestoreSource source = RestoreSource(empty_bytes(), empty_bytes(), ReadSymbols(empty_bytes(), 0u64, 0u64, 0),
+        empty_bytes(), reused_prefix, MetaCursor(empty_bytes(), 0u64), format, RestoreMode::LibrariesOnly, has_archive);
+    return project_metadata(restore_object(source));
+}
+
 HostArchiveStatus host_status(ArchiveExportScan scan,u32 error) on cpu {
     return HostArchiveStatus(scan,error,HostBuildError::None,0);
 }

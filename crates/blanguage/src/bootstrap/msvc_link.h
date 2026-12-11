@@ -49,4 +49,4 @@ struct LinkResult {
     ResourceIssue resources;
     LinkArchiveStatus archive;
 };
-extern "C" LinkResult deliver_link_output(LinkRequest request,read SelectProduct product) on cpu;
+extern "C" LinkResult deliver_link_output(LinkRequest request,address product_handle) on cpu;

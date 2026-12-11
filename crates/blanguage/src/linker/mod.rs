@@ -63,8 +63,7 @@ pub(crate) fn link_module<'a, 'object>(
         if selected.len() == 0 {
             None
         } else {
-            Some(selected.project().and_then(|physical| combine_module(physical.source, &image.local))
-                .map_err(|error| error.to_string())?)
+            Some(combine_module(selected.handle(), &image.local).map_err(|error| error.to_string())?)
         }
     };
     if *image.output == linked {
@@ -146,27 +145,19 @@ struct EntryPlan {
 
 
 struct Selection<'a> {
-    product: SelectionProduct,
+    product: OwnedSelection,
+    object_count: usize,
     sources: Vec<Source<'a>>,
 }
 
 impl<'a> Selection<'a> {
-    fn len(&self) -> usize { self.product.view.object_count as usize }
+    fn len(&self) -> usize { self.object_count }
 
-    fn plan(&self) -> EntryPlan { self.product.result.plan }
+    fn handle(&self) -> *mut c_void { self.product.0.product }
 
-    fn row(&self, index: usize) -> &ObjectView {
-        // B compacted these rows in product order. Original inputs keep their index.
-        unsafe { &*self.product.view.objects.add(index) }
-    }
+    fn plan(&self) -> EntryPlan { self.product.0.plan }
 
-    fn project(&self) -> Result<LinkProjection> {
-        let projection = unsafe { project_selection(&self.product) };
-        if projection.storage.is_null() && self.len() != 0 {
-            return Err("无法分配COFF节组合工作区".into());
-        }
-        Ok(projection)
-    }
+    fn entry_name(&self) -> &str { text(&self.product.0.entry_name) }
 }
 
 enum Roots<'a> {
@@ -255,8 +246,7 @@ fn stack_report(inputs: Inputs<'_>, budget: Option<u64>) -> Result<String> {
         EntryProduct::Pe | EntryProduct::HostApplication => Some(plan.stack_reserve),
         _ => None,
     };
-    let physical = selected.project()?;
-    stack::report_selected(physical.source, text(&selected.row(0).name), budget, reserve, plan.uses_runtime != 0)
+    stack::report_selected(selected.handle(), selected.entry_name(), budget, reserve, plan.uses_runtime != 0)
 }
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 fn link_objects(inputs: Inputs<'_>, _: &Path) -> Result<()> {
@@ -421,7 +411,7 @@ mod windows_output {
 
     unsafe extern "C" {
         #[link_name = "bootstrap.msvc_link::deliver_link_output"]
-        fn deliver_link_output(request: LinkRequest, product: &SelectionProduct) -> LinkResult;
+        fn deliver_link_output(request: LinkRequest, product: *mut c_void) -> LinkResult;
         #[link_name = "bootstrap.host_sdk::release_host_wide"]
         fn release_host_wide(data: *const u16) -> i32;
     }
@@ -438,40 +428,10 @@ mod windows_output {
             handles: handles.as_ptr(),
             runtime_library: ImportBytes::new(crate::resource::RUNTIME_LIBRARY),
         };
-        unsafe { deliver_link_output(request, &selected.product) }.into_result(&output)
+        unsafe { deliver_link_output(request, selected.handle()) }.into_result(&output)
     }
 }
 
-
-#[repr(C)]
-struct CombineObject {
-    section_start: u64, section_count: u64, symbol_start: u64, symbol_count: u64,
-    frame_start: u64, frame_count: u64,
-}
-#[repr(C)]
-struct CombineSection {
-    name: *const u8, name_length: u64, bytes: *const u8, byte_length: u64, flags: u64, object: u64,
-    group: u64, begin: u64, padding: u64, relocation_start: u64, relocation_base: u64,
-}
-#[repr(C)]
-struct CombineSymbol { name: *const u8, name_length: u64, section: u64, value: u64 }
-#[repr(C)]
-struct CombineRelocation {
-    source: u64, slot: u64, offset: u64, target_kind: u64, section: u64, value: u64,
-    name: *const u8, name_length: u64, kind: u64, library: *const u8, library_length: u64,
-}
-#[repr(C)]
-struct CombineFrame { section: u64, start: u64, present: u64, relocation_start: u64, original: *const c_void }
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(crate) struct CombineSource {
-    objects: *const CombineObject, object_count: u64,
-    sections: *const CombineSection, section_count: u64,
-    symbols: *const CombineSymbol, symbol_count: u64,
-    relocations: *const CombineRelocation, relocation_count: u64,
-    frames: *const CombineFrame, frame_count: u64,
-}
 
 #[repr(C)]
 struct CombineName { data: *const u8, length: usize }
@@ -510,23 +470,11 @@ struct CombinedModuleCode {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.module_code_link::module_code_combine"]
-    fn module_code_combine(source: CombineSource, local: *const ModuleName<'_>, count: usize) -> CombinedModuleCode;
-    #[link_name = "bootstrap.combine::release"]
-    fn release_projection(storage: *mut c_void);
+    fn module_code_combine(product: *mut c_void, local: *const ModuleName<'_>, count: usize) -> CombinedModuleCode;
 }
 
-#[repr(C)]
-struct LinkProjection {
-    storage: *mut c_void,
-    source: CombineSource,
-}
-
-impl Drop for LinkProjection {
-    fn drop(&mut self) { unsafe { release_projection(self.storage) }; }
-}
-
-fn combine_module(source: CombineSource, local: &[ModuleName<'_>]) -> Result<ModuleCode> {
-    let owned = unsafe { module_code_combine(source, local.as_ptr(), local.len()) };
+fn combine_module(product: *mut c_void, local: &[ModuleName<'_>]) -> Result<ModuleCode> {
+    let owned = unsafe { module_code_combine(product, local.as_ptr(), local.len()) };
     owned.issue.result()?;
     let handle = std::ptr::NonNull::new(owned.module_code).expect("B module_code_combine returned null");
     Ok(unsafe { ModuleCode::from_handle(handle) })
@@ -570,13 +518,6 @@ impl ResourceIssue {
     }
 }
 
-#[derive(Clone,Copy)]#[repr(C)]
-struct ObjectView {
-    kind:u64,name:ImportBytes,section_start:u64,section_count:u64,symbol_start:u64,symbol_count:u64,
-    import_start:u64,import_count:u64,export_start:u64,export_count:u64,code_start:u64,code_count:u64,
-    frame_start:u64,frame_count:u64,prefix:ImportBytes,archive:u64,has_resources:u64,selected:u64,active_archive:u64,keep_archive:u64,borrowed:u64,stack_bytes:u64,
-    relocation_start:u64,relocation_count:u64,source:u64,
-}
 #[repr(C)]
 pub(crate) struct RootBindings<'a> {
     rows: *const c_void,
@@ -659,13 +600,6 @@ fn bind_wire_root_contracts<'a>(names: &[ModuleName<'a>], contracts: &'a [u8]) -
     }
 }
 
-#[repr(C)]
-struct View {
-    objects:*mut ObjectView,object_count:u64,sections:*mut c_void,section_count:u64,
-    relocations:*mut c_void,symbols:*mut c_void,symbol_count:u64,imports:*mut c_void,
-    exports:*mut c_void,code:*mut ImportBytes,frames:*mut c_void,
-    runtime:*mut c_void,runtime_count:u64,library_count:u64,
-}
 #[derive(Clone,Copy)]#[repr(C)]
 struct Params {native_mode:u64,roots:*const c_void,root_count:u64,types:u64,programs:u64,runtime_library:ImportBytes}
 #[repr(u32)]
@@ -675,17 +609,21 @@ struct SelectSourceEntry { handle: *mut c_void, borrowed: u32, reserved: u32, ru
 #[repr(C)]
 struct SelectExtracted { handle: *mut c_void, status: AppendStatus, reserved: u32 }
 #[repr(C)]
-#[derive(Clone,Copy)]
-struct LocalSlots {rows:*const c_void,count:u64}
-#[repr(C)]
-struct SelectionResult {
-    error:u64,name:ImportBytes,owner:ImportBytes,entry:u64,plan:EntryPlan,slots:LocalSlots,resource_error:u64,
+struct SelectionHandle {
+    product: *mut c_void,
+    error: u64,
+    name: ImportBytes,
+    owner: ImportBytes,
+    entry_name: ImportBytes,
+    plan: EntryPlan,
+    resource_error: u64,
+    resource_object: *mut c_void,
+    resource_index: u64,
 }
-#[repr(C)]
-struct SelectionProduct { result: SelectionResult, view: View, resource_object: *mut c_void, resource_index: u64 }
-impl Drop for SelectionProduct {
+struct OwnedSelection(SelectionHandle);
+impl Drop for OwnedSelection {
     fn drop(&mut self) {
-        unsafe { release_selection(self); }
+        unsafe { release_selection(self.0.product); }
     }
 }
 
@@ -709,13 +647,11 @@ struct SelectionHost {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.native_select::choose"]
-    fn choose(input: SelectionInput, params: Params, context: *mut c_void, host: SelectionHost) -> SelectionProduct;
+    fn choose(input: SelectionInput, params: Params, context: *mut c_void, host: SelectionHost) -> SelectionHandle;
     #[link_name = "bootstrap.native_select::release_selection"]
-    fn release_selection(product: &SelectionProduct);
+    fn release_selection(product: *mut c_void);
     #[link_name = "bootstrap.combine::retain_selection"]
-    fn retain_selection(view: &mut View);
-    #[link_name = "bootstrap.combine::project_selection"]
-    fn project_selection(product: &SelectionProduct) -> LinkProjection;
+    fn retain_selection(product: *mut c_void) -> u64;
 }
 fn borrowed(bytes:&[u8])->ImportBytes {ImportBytes{bytes:bytes.as_ptr(),length:bytes.len() as u64}}
 fn text(bytes: &ImportBytes) -> &str { unsafe { bytes.text() } }
@@ -787,8 +723,8 @@ fn select<'a>(inputs: Inputs<'a>, roots: Roots<'_>, discard_body: bool) -> Resul
     };
     let params = Params { native_mode, types, programs, roots, root_count, runtime_library: ImportBytes::new(crate::resource::RUNTIME_LIBRARY) };
     let host = SelectionHost { extract, archive: native_archive };
-    let mut product = unsafe { choose(input, params, std::ptr::from_mut(&mut context).cast(), host) };
-    let result = &product.result;
+    let product = OwnedSelection(unsafe { choose(input, params, std::ptr::from_mut(&mut context).cast(), host) });
+    let result = &product.0;
     match result.error{
         0=>{},
         1=>return Err("原生链接需要且只能有一个实际应用或算法库入口对象".into()),
@@ -803,11 +739,11 @@ fn select<'a>(inputs: Inputs<'a>, roots: Roots<'_>, discard_body: bool) -> Resul
         10=>return Err(ResourceIssue { error: result.resource_error, prefix: result.name }.result().unwrap_err()),
         code=>return Err(format!("原生链接选择失败 {code}").into()),
     }
-    if let Some(handle) = NonNull::new(product.resource_object) {
-        context.sources.insert(product.resource_index as usize, Source::Owned(unsafe { Object::from_handle(handle, None) }));
+    if let Some(handle) = NonNull::new(result.resource_object) {
+        context.sources.insert(result.resource_index as usize, Source::Owned(unsafe { Object::from_handle(handle, None) }));
     }
-    unsafe { retain_selection(&mut product.view) };
-    Ok(Selection { product, sources: context.sources })
+    let object_count = unsafe { retain_selection(result.product) } as usize;
+    Ok(Selection { product, object_count, sources: context.sources })
 }
 
 #[doc(hidden)]
