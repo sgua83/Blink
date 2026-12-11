@@ -15,9 +15,6 @@ pub(crate) struct ObservationRange {
 struct EncodedSource { data: *const u8, length: usize }
 
 impl EncodedSource {
-    fn bytes(value: &[u8]) -> Self {
-        Self { data: value.as_ptr(), length: value.len() }
-    }
     unsafe fn borrowed<'a>(self) -> &'a [u8] {
         if self.length == 0 { return &[]; }
         unsafe { std::slice::from_raw_parts(self.data, self.length) }
@@ -304,70 +301,14 @@ pub(crate) mod cpu_ranges {
     }
 }
 
-// The SDK lends original source fields to the B codec. Saved facts hold their
-// already checked canonical record, independent of the original source text.
+// Blink owns source observation encoding via the shared IR projection.
 pub(super) mod source {
-    use crate::{ast::{Source, Span}, codec::{Encode, Writer}, ir};
-    use std::{ffi::c_void, ptr, slice};
-
-    const RANGE: u32 = 0;
-    const DEFINITION: u32 = 1;
-    const DECLARATION: u32 = 2;
-    const SITE: u32 = 3;
+    use crate::{ast::Span, codec::ArtifactSink as Sink};
+    use std::slice;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct Bytes {
-        data: *const u8,
-        length: usize,
-    }
-
-    impl Bytes {
-        fn from_slice<T>(values: &[T]) -> Self {
-            Self { data: values.as_ptr().cast(), length: values.len() }
-        }
-        fn text(value: &str) -> Self { Self::from_slice(value.as_bytes()) }
-    }
-
-    impl Default for Bytes {
-        fn default() -> Self { Self::text("") }
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct DefinitionView {
-        module_name: Bytes,
-        name: Bytes,
-        path: Bytes,
-        path_units: Bytes,
-        source: Bytes,
-        start: usize,
-        end: usize,
-        has_path: u32,
-        path_kind: u32,
-    }
-
-    #[repr(C)]
-    struct Node {
-        definition: DefinitionView,
-        instance: Bytes,
-        target: Bytes,
-        start: usize,
-        end: usize,
-        has_source: u32,
-        has_instance: u32,
-        tag: u32,
-    }
-
-    #[repr(C)]
-    struct CaptureInput {
-        context: *mut c_void,
-        node: unsafe extern "C" fn(*mut c_void, u32, usize) -> Node,
-        inlines: usize,
-        domains: usize,
-    }
-
-    use super::writer_sink; use crate::codec::ArtifactSink as Sink;
+    struct Bytes { data: *const u8, length: usize }
 
     #[repr(u32)]
     #[allow(dead_code)]
@@ -394,141 +335,14 @@ pub(super) mod source {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.source_observation::capture_source_fact"]
-        fn capture_source_fact(kind: u32, input: CaptureInput, sink: Sink);
+        #[link_name = "bootstrap.source_observation::write_source_range"]
+        fn write_source_range(source: Bytes, start: usize, end: usize, sink: Sink);
     }
 
-    pub(super) fn write_range(source: &str, span: Span, writer: &mut Writer) {
-        Capture::write(RANGE, Subject::Range(source, span), writer);
-    }
-
-    struct Original<'a> {
-        source: &'a Source,
-        module_name: &'a str,
-        name: &'a str,
-        span: Span,
-    }
-    impl<'a> From<&'a ir::SourceOrigin> for Original<'a> {
-        fn from(origin: &'a ir::SourceOrigin) -> Self {
-            Self { source: origin.source(), module_name: origin.module(),
-                name: origin.definition(), span: origin.span() }
+    pub(super) fn write_range(source: &str, span: Span, sink: Sink) {
+        unsafe {
+            write_source_range(Bytes { data: source.as_ptr(), length: source.len() }, span.start, span.end, sink);
         }
-    }
-
-    #[derive(Clone, Copy)]
-    enum Subject<'a> {
-        Range(&'a str, Span),
-        Definition(&'a ir::SourceOrigin),
-        Declaration(&'a ir::SourceDeclaration),
-        Site(&'a ir::SourceSite),
-    }
-
-    struct Capture<'a> {
-        subject: Subject<'a>,
-        #[cfg(windows)]
-        path: Vec<u16>,
-    }
-
-    impl Capture<'_> {
-        fn write(kind: u32, subject: Subject<'_>, writer: &mut Writer) {
-            let (inlines, domains) = match subject {
-                Subject::Site(site) => (site.inlined_at().len(), site.domain_path().len()),
-                _ => (0, 0),
-            };
-            let mut capture = Capture {
-                subject,
-                #[cfg(windows)]
-                path: Vec::new(),
-            };
-            unsafe {
-                capture_source_fact(kind, CaptureInput {
-                    context: ptr::from_mut(&mut capture).cast(), node: Self::node, inlines, domains,
-                }, writer_sink(writer));
-            }
-        }
-
-        fn project(&mut self, origin: Original<'_>) -> DefinitionView {
-            let path = origin.source.path.as_os_str();
-            #[cfg(windows)]
-            let (path_units, path_kind) = {
-                use std::os::windows::ffi::OsStrExt;
-                self.path.clear();
-                self.path.extend(path.encode_wide());
-                (Bytes::from_slice(&self.path), 0)
-            };
-            #[cfg(unix)]
-            let (path_units, path_kind) = {
-                use std::os::unix::ffi::OsStrExt;
-                (Bytes::from_slice(path.as_bytes()), 1)
-            };
-            let display = path.to_str();
-            DefinitionView {
-                module_name: Bytes::text(origin.module_name), name: Bytes::text(origin.name),
-                path: Bytes::text(display.unwrap_or("")), path_units, source: Bytes::text(&origin.source.text),
-                start: origin.span.start, end: origin.span.end, has_path: u32::from(display.is_some()), path_kind,
-            }
-        }
-
-        fn range(&mut self, origin: Option<Original<'_>>, span: Span, instance: Option<&str>, target: &str, tag: u32) -> Node {
-            let has_source = u32::from(origin.is_some());
-            let definition = origin.map_or_else(DefinitionView::default, |origin| self.project(origin));
-            Node { definition, instance: Bytes::text(instance.unwrap_or("")), target: Bytes::text(target),
-                start: span.start, end: span.end, has_source, has_instance: u32::from(instance.is_some()), tag }
-        }
-
-        unsafe extern "C" fn node(context: *mut c_void, group: u32, index: usize) -> Node {
-            let capture = unsafe { &mut *context.cast::<Self>() };
-            match capture.subject {
-                Subject::Range(source, span) => Node {
-                    definition: DefinitionView { source: Bytes::text(source), ..DefinitionView::default() },
-                    instance: Bytes::default(), target: Bytes::default(), start: span.start, end: span.end,
-                    has_source: 1, has_instance: 0, tag: 0,
-                },
-                Subject::Definition(origin) =>
-                    capture.range(Some(origin.into()), origin.span(), None, "", 0),
-                Subject::Declaration(origin) => {
-                    let tag = match origin.representation() {
-                        ir::DeclarationRepresentation::Source => 0,
-                        ir::DeclarationRepresentation::CompiledInterface => 1,
-                    };
-                    capture.range(Some(Original { source: origin.source(), module_name: origin.module(),
-                        name: origin.declaration(), span: origin.span() }), origin.span(), None, "", tag)
-                }
-                Subject::Site(site) => match group {
-                    1 => {
-                        let link = &site.inlined_at()[index];
-                        capture.range(link.origin().map(Original::from), link.span(), link.instance(), "", 0)
-                    }
-                    2 => {
-                        let link = &site.domain_path()[index];
-                        let tag = match link.transition() {
-                            ir::DomainTransition::Expanded => 0,
-                            ir::DomainTransition::Compiled => 1,
-                        };
-                        capture.range(link.origin().map(Original::from), link.span(), link.instance(), link.target(), tag)
-                    }
-                    _ => {
-                        let tag = match site.syntax() {
-                            ir::SourceSyntax::Statement => 0,
-                            ir::SourceSyntax::Expression => 1,
-                            ir::SourceSyntax::Place => 2,
-                            ir::SourceSyntax::Parameter => 3,
-                        };
-                        capture.range(Some(site.origin().into()), site.span(), site.instance(), "", tag)
-                    }
-                }
-            }
-        }
-    }
-
-    impl Encode for ir::SourceOrigin {
-        fn encode(&self, writer: &mut Writer) { Capture::write(DEFINITION, Subject::Definition(self), writer); }
-    }
-    impl Encode for ir::SourceSite {
-        fn encode(&self, writer: &mut Writer) { Capture::write(SITE, Subject::Site(self), writer); }
-    }
-    impl Encode for ir::SourceDeclaration {
-        fn encode(&self, writer: &mut Writer) { Capture::write(DECLARATION, Subject::Declaration(self), writer); }
     }
 }
 
@@ -589,10 +403,6 @@ pub(super) mod abi {
         collective: u32,
     }
 
-    #[repr(u32)]
-    #[allow(dead_code)]
-    enum Leaf { Definition, Site, Operation }
-
     #[repr(C)]
     struct Input {
         context: *const EmittedAbi,
@@ -601,7 +411,8 @@ pub(super) mod abi {
         count: usize,
         has_instance: u32,
         event: unsafe extern "C" fn(*const EmittedAbi, usize) -> Event,
-        leaf: unsafe extern "C" fn(*const c_void, Leaf, u32, Sink),
+        ir: ir::query::Host,
+        span: unsafe extern "C" fn(*const c_void, Sink),
     }
 
     #[repr(u32)]
@@ -644,27 +455,8 @@ pub(super) mod abi {
         Input {
             context: ptr::from_ref(abi), definition: abi.definition.as_ref().map_or(ptr::null(), ptr::from_ref),
             instance: Bytes::from_slice(abi.instance.as_deref().unwrap_or("").as_bytes()),
-            has_instance: u32::from(abi.instance.is_some()), count: abi.ranges.len(), event, leaf,
-        }
-    }
-
-    unsafe extern "C" fn leaf(value: *const c_void, leaf: Leaf, report: u32, sink: Sink) {
-        match leaf {
-            Leaf::Definition => {
-                let value = unsafe { &*value.cast::<ir::SourceOrigin>() };
-                if report == 0 { value.encode(unsafe { &mut *sink.context().cast::<Writer>() }); }
-                else { value.write_ir_json(sink); }
-            }
-            Leaf::Site => {
-                let value = unsafe { &*value.cast::<ir::SourceSite>() };
-                if report == 0 { value.encode(unsafe { &mut *sink.context().cast::<Writer>() }); }
-                else { value.write_ir_json(sink); }
-            }
-            Leaf::Operation => {
-                let value = unsafe { &*value.cast::<ir::OperationOrigin>() };
-                if report == 0 { value.encode(unsafe { &mut *sink.context().cast::<Writer>() }); }
-                else { value.write_ir_json(sink); }
-            }
+            has_instance: u32::from(abi.instance.is_some()), count: abi.ranges.len(), event,
+            ir: ir::query::host(), span: operations::contract_span,
         }
     }
 
@@ -705,16 +497,6 @@ pub(super) mod operations {
 
     #[repr(u32)]
     #[allow(dead_code)]
-    enum Source {
-        Definition = 18,
-        Declaration = 19,
-        Site = 20,
-        Span = 21,
-        AnchorSite = 30,
-    }
-
-    #[repr(u32)]
-    #[allow(dead_code)]
     pub(super) enum Status { Ready, Truncated, Overflow, Boolean, Utf8, Source, Anchor, Eliminated, Scalar, Unary, Reuse, Role, Division, Partition, Uniform, Basis }
 
     impl Status {
@@ -742,9 +524,8 @@ pub(super) mod operations {
 
     #[repr(C)]
     struct Host {
-        project: unsafe extern "C" fn(ir::query::Value) -> ir::query::Row,
-        source: unsafe extern "C" fn(*const c_void, Source, Sink),
-        json: unsafe extern "C" fn(*const c_void, Sink),
+        ir: ir::query::Host,
+        span: unsafe extern "C" fn(*const c_void, Sink),
     }
 
     #[repr(C)]
@@ -768,8 +549,6 @@ pub(super) mod operations {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.operation_observation::write_operation_origin"]
-        fn write_operation_origin(origin: *const c_void, host: Host, sink: Sink);
         #[link_name = "bootstrap.operation_observation::write_operation_range"]
         fn write_operation_range(range: OriginalRange, host: Host, sink: Sink);
         #[link_name = "bootstrap.operation_observation::report_original_operations"]
@@ -792,29 +571,14 @@ pub(super) mod operations {
         (None, unsafe { location.definition.as_ref() }, instance)
     }
 
-    fn host() -> Host { Host { project: ir::query::project, source, json } }
+    fn host() -> Host { Host { ir: ir::query::host(), span: contract_span } }
 
-    unsafe extern "C" fn source(data: *const c_void, kind: Source, sink: Sink) {
-        let writer = unsafe { &mut *sink.context().cast::<Writer>() };
-        match kind {
-            Source::Definition => unsafe { &*data.cast::<ir::SourceOrigin>() }.encode(writer),
-            Source::Declaration => unsafe { &*data.cast::<ir::SourceDeclaration>() }.encode(writer),
-            Source::Site => unsafe { &*data.cast::<ir::SourceSite>() }.encode(writer),
-            Source::Span => match unsafe { &*data.cast::<ir::GenerationAnchor>() } {
-                ir::GenerationAnchor::ContractCondition { declaration, span, .. } =>
-                    source::write_range(&declaration.source().text, *span, writer),
-                _ => unsafe { std::hint::unreachable_unchecked() },
-            },
-            Source::AnchorSite => match unsafe { &*data.cast::<ir::GenerationAnchor>() } {
-                ir::GenerationAnchor::Syntax(site) => site.encode(writer),
-                _ => unsafe { std::hint::unreachable_unchecked() },
-            },
+    pub(super) unsafe extern "C" fn contract_span(data: *const c_void, sink: Sink) {
+        match unsafe { &*data.cast::<ir::GenerationAnchor>() } {
+            ir::GenerationAnchor::ContractCondition { declaration, span, .. } =>
+                source::write_range(&declaration.source().text, *span, sink),
+            _ => unsafe { std::hint::unreachable_unchecked() },
         }
-    }
-
-    unsafe extern "C" fn json(data: *const c_void, sink: Sink) {
-        let origin = unsafe { &*data.cast::<ir::OperationOrigin>() };
-        origin.write_ir_json(sink);
     }
 
     unsafe extern "C" fn range(data: *const c_void, index: usize) -> OriginalRange {
@@ -823,12 +587,6 @@ pub(super) mod operations {
             start: row.start, end: row.end,
             origin: ptr::from_ref(&row.origin).cast(),
             nested: u32::from(row.includes_nested_operations),
-        }
-    }
-
-    impl Encode for ir::OperationOrigin {
-        fn encode(&self, writer: &mut Writer) {
-            unsafe { write_operation_origin(ptr::from_ref(self).cast(), host(), writer_sink(writer)); }
         }
     }
 

@@ -2,11 +2,19 @@ module bootstrap.cpu_observation;
 import bootstrap.build_digest;
 import bootstrap.source_observation_read;
 import bootstrap.operation_observation_read;
+import blink.windows.memory;
 
 const u64 CPU_OBSERVATION_FORMAT = 0x0000000752434c42u64;
 
-extern "C" address calloc(u64 count,u64 bytes) on cpu from "ucrtbase.dll";
-extern "C" void free(address allocation) on cpu from "ucrtbase.dll";
+address alloc_table(u64 count,u64 bytes) on cpu {
+    if(count==0u64){return address();}
+    if(bytes!=0u64&&count>0xffffffffffffffffu64/bytes){return address();}
+    return HeapAlloc(GetProcessHeap(),8,count*bytes);
+}
+
+void release_table(address allocation) on cpu {
+    if(allocation!=address()){HeapFree(GetProcessHeap(),0,allocation);}
+}
 
 address at(address bytes,u64 offset) on cpu {
     return unsafe_address(address_bits(bytes)+offset);
@@ -100,11 +108,11 @@ void free_saved_rows(address rows,u64 count) on cpu {
     u64 i=0u64;
     while(i<count){
         let row=unsafe_position<CpuSavedRow>(at(rows,i*size_of<CpuSavedRow>()));
-        free(row.tails.data);
+        release_table(row.tails.data);
         free_saved_references(row.references);
         i+=1u64;
     }
-    free(rows);
+    release_table(rows);
 }
 
 RestoreResult read_row(inout RangeCursor cursor,address slot) on cpu {
@@ -119,14 +127,14 @@ RestoreResult read_row(inout RangeCursor cursor,address slot) on cpu {
     cursor.used=tails.end;
     let refs=read_saved_references(cursor.bytes,cursor.used);
     if(refs.status!=SavedSourceStatus::Ready){
-        free(tails.tails.data);
+        release_table(tails.tails.data);
         if(refs.status==SavedSourceStatus::Memory){return status_result(RangeStatus::Memory);}
         return source_result(empty_source_error(refs.status));
     }
     cursor.used=refs.end;
     let sources=read_saved_sources(cursor.bytes,cursor.used);
     if(sources.error.status!=SavedSourceStatus::Ready){
-        free(tails.tails.data);
+        release_table(tails.tails.data);
         free_saved_references(refs.references);
         return source_result(sources.error);
     }
@@ -155,7 +163,7 @@ extern "C" RestoreResult restore_cpu_ranges(EncodedBytes bytes,u64 images,RangeR
     let count=word<8>(width);
     let max_rows=(bytes.length-cursor.used)/43u64;
     let cap=count<max_rows ? count : max_rows;
-    address rows=cap==0u64 ? address() : calloc(cap,size_of<CpuSavedRow>());
+    address rows=cap==0u64 ? address() : alloc_table(cap,size_of<CpuSavedRow>());
     if(cap!=0u64&&rows==address()){return status_result(RangeStatus::Memory);}
     u64 index=0u64;
     while(index<count){
@@ -170,7 +178,7 @@ extern "C" RestoreResult restore_cpu_ranges(EncodedBytes bytes,u64 images,RangeR
             return step;
         }
         if(!in_table){
-            free(scratch.tails.data);
+            release_table(scratch.tails.data);
             free_saved_references(scratch.references);
             free_saved_rows(rows,index);
             return status_result(RangeStatus::Truncated);

@@ -731,7 +731,7 @@ impl From<&str> for Text {
 }
 
 #[repr(C)]
-struct Host {
+pub(crate) struct Host {
     project: unsafe extern "C" fn(Value) -> Row,
     ir: dataflow::Host,
     instruction: unsafe extern "C" fn(*const Inst) -> InstructionDetails,
@@ -2717,7 +2717,7 @@ pub(super) fn report_record(value: &impl ReportRecord) -> String {
     report(Value::node(value))
 }
 
-fn host() -> Host {
+pub(crate) fn host() -> Host {
     Host {
         project,
         ir: dataflow::HOST,
@@ -2731,11 +2731,6 @@ fn report(value: Value) -> String {
     let mut text = ArtifactBuffer::default();
     unsafe { write_report(value, text.sink(), host()); }
     text.into_text()
-}
-
-#[cfg(feature = "compiler")]
-pub(super) fn write_record(value: &impl ReportRecord, sink: ArtifactSink) {
-    unsafe { write_report(Value::node(value), sink, host()); }
 }
 
 #[cfg(feature = "compiler")]

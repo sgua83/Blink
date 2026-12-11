@@ -1,4 +1,5 @@
 module bootstrap.operation_observation;
+import bootstrap.source_observation;
 
 void ascii<const N:u32>(ArtifactSink sink,read array<u8,N> bytes) on cpu requires nonzero(sink.append) {
     sink.append(sink.context,address_of(bytes[0]),u64(N));
@@ -63,7 +64,7 @@ u32 ir_slot(OperationNode kind,u32 variant,u32 column) on cpu {
 }
 
 void write_scalar_field(IrValue value,OperationNode kind,OperationHost host,ArtifactSink sink) on cpu
-    requires nonzero(host.source) requires nonzero(sink.append) {
+    requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw) requires nonzero(sink.append) {
     if(kind==OperationNode::Wide||kind==OperationNode::Bits){wide(sink,value.word);return;}
     if(kind==OperationNode::Flag){flag(sink,value.word!=0u64);return;}
     if(kind==OperationNode::Text){
@@ -72,7 +73,9 @@ void write_scalar_field(IrValue value,OperationNode kind,OperationHost host,Arti
         return;
     }
     if(kind==OperationNode::Word||u32(kind)>=u32(OperationNode::Scalar)){word(sink,value.word);return;}
-    host.source(value.data,kind,sink);
+    if(kind==OperationNode::Definition){write_source_fact(SourceFactKind::Definition,value.data,host.ir,sink);return;}
+    if(kind==OperationNode::Declaration){write_source_fact(SourceFactKind::Declaration,value.data,host.ir,sink);return;}
+    write_source_fact(SourceFactKind::Site,value.data,host.ir,sink);
 }
 
 bool is_nested_record(OperationNode kind) on cpu {
@@ -99,7 +102,10 @@ extern "C" void operation_range_prefix(u64 start,u64 end,bool nested,ArtifactSin
     ascii(sink,",\"origin\":");
 }
 extern "C" void report_original_operations(OperationRanges ranges,OperationSelection selection,OperationHost host,ArtifactSink sink) on cpu
-    requires nonzero(ranges.range) requires nonzero(host.json) requires nonzero(sink.append) {
+    requires nonzero(ranges.range)
+    requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw)
+    requires nonzero(host.ir.ir.inspect) requires nonzero(host.ir.instruction)
+    requires nonzero(sink.append) {
     ascii(sink,"[");
     u64 at=0u64;
     bool separated=false;
@@ -109,7 +115,7 @@ extern "C" void report_original_operations(OperationRanges ranges,OperationSelec
             if(separated){ascii(sink,",");}
             separated=true;
             operation_range_prefix(range.start,range.end,range.nested!=0,sink);
-            host.json(range.origin,sink);
+            write_report(IrValue(range.origin,0u64,0u64,ValueKind::Record,52),IrSink(sink.context,sink.append),host.ir);
             ascii(sink,"}");
         }
         at+=1u64;
@@ -400,8 +406,8 @@ extern "C" OperationLayout operation_layout(OperationNode kind,u32 variant) on c
 }
 
 void write_operation_record(address node,OperationNode kind,OperationHost host,ArtifactSink sink) on cpu
-    requires nonzero(host.project) requires nonzero(host.source) requires nonzero(sink.append) {
-    let projected=host.project(IrValue(node,0u64,0u64,ValueKind::Record,ir_record_kind(kind)));
+    requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw) requires nonzero(host.span) requires nonzero(sink.append) {
+    let projected=host.ir.project(IrValue(node,0u64,0u64,ValueKind::Record,ir_record_kind(kind)));
     u32 variant=0;
     if(kind==OperationNode::Anchor){
         variant=anchor_variant(projected.shape);
@@ -430,11 +436,11 @@ void write_operation_record(address node,OperationNode kind,OperationHost host,A
             continue;
         }
         if(kind==OperationNode::Anchor&&variant==0){
-            host.source(node,OperationNode::AnchorSite,sink);
+            write_source_site_row(projected,host.ir,sink);
             continue;
         }
         if(kind==OperationNode::Anchor&&variant==28&&col==1){
-            host.source(node,OperationNode::Span,sink);
+            host.span(node,sink);
             continue;
         }
         if(next.count==Cardinality::Maybe||next.count==Cardinality::MaybeMany){
@@ -464,12 +470,12 @@ void write_operation_record(address node,OperationNode kind,OperationHost host,A
 }
 
 extern "C" void write_operation_origin(address origin,OperationHost host,ArtifactSink sink) on cpu
-    requires nonzero(host.project) requires nonzero(host.source) requires nonzero(sink.append) {
+    requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw) requires nonzero(host.span) requires nonzero(sink.append) {
     write_operation_record(origin,OperationNode::Origin,host,sink);
 }
 
 extern "C" void write_operation_range(OriginalOperationRange range,OperationHost host,ArtifactSink sink) on cpu
-    requires nonzero(host.project) requires nonzero(host.source) requires nonzero(sink.append) {
+    requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw) requires nonzero(host.span) requires nonzero(sink.append) {
     wide(sink,range.start);
     wide(sink,range.end);
     flag(sink,range.nested!=0);
@@ -477,10 +483,10 @@ extern "C" void write_operation_range(OriginalOperationRange range,OperationHost
 }
 
 extern "C" AnchorLocation anchor_location(address anchor,OperationHost host) on cpu
-    requires nonzero(host.project) {
+    requires nonzero(host.ir.project) {
     address current=anchor;
     while (current!=address()) {
-        let fields=host.project(IrValue(current,0u64,0u64,ValueKind::Record,63));
+        let fields=host.ir.project(IrValue(current,0u64,0u64,ValueKind::Record,63));
         let tag=anchor_variant(fields.shape);
         let first=anchor_layout(tag).fields[0];
         if (first.member==OperationMember::Context) {
@@ -497,7 +503,7 @@ extern "C" AnchorLocation anchor_location(address anchor,OperationHost host) on 
         }
         if (first.member==OperationMember::Sample) {
             let sample=fields.values[0].data;
-            let origin=host.project(IrValue(sample,0u64,0u64,ValueKind::Record,52));
+            let origin=host.ir.project(IrValue(sample,0u64,0u64,ValueKind::Record,52));
             let site=origin.values[0];
             return AnchorLocation(site.kind==ValueKind::Null ? address() : site.data,address(),address(),address(),0u64,0);
         }

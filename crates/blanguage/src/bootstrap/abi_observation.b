@@ -1,4 +1,6 @@
 module bootstrap.abi_observation;
+import bootstrap.source_observation;
+import bootstrap.operation_observation;
 
 void ascii<const N:u32>(ArtifactSink sink,read array<u8,N> bytes) on cpu requires nonzero(sink.append) {
     sink.append(sink.context,address_of(bytes[0]),u64(N));
@@ -36,7 +38,7 @@ void wire_fields(ArtifactSink sink,read array<AbiField,9> format,read array<u64,
 }
 
 void capture_parameter(AbiParameter parameter,AbiInput input,ArtifactSink sink) on cpu
-    requires nonzero(input.leaf) requires nonzero(sink.append) {
+    requires nonzero(input.ir.project) requires nonzero(input.ir.visit) requires nonzero(input.ir.raw) requires nonzero(sink.append) {
     wire_flag(sink,parameter.kind!=0);
     if(parameter.kind==0){return;}
     wire_tag(sink,parameter.kind-1);
@@ -46,16 +48,18 @@ void capture_parameter(AbiParameter parameter,AbiInput input,ArtifactSink sink) 
     wire_text(sink,parameter.instance);
     wire_flag(sink,parameter.generated!=0);
     wire_flag(sink,parameter.site!=address());
-    if(parameter.site!=address()){input.leaf(parameter.site,1,0,sink);}
+    if(parameter.site!=address()){write_source_fact(SourceFactKind::Site,parameter.site,input.ir,sink);}
 }
 
 extern "C" void capture_function_abi(AbiInput input,ArtifactSink sink) on cpu
-    requires nonzero(input.event) requires nonzero(input.leaf) requires nonzero(sink.append) {
+    requires nonzero(input.event) requires nonzero(input.ir.project) requires nonzero(input.ir.visit)
+    requires nonzero(input.ir.raw) requires nonzero(input.span) requires nonzero(sink.append) {
     wire_flag(sink,input.definition!=address());
-    if(input.definition!=address()){input.leaf(input.definition,0,0,sink);}
+    if(input.definition!=address()){write_source_fact(SourceFactKind::Definition,input.definition,input.ir,sink);}
     wire_flag(sink,input.has_instance!=0);
     if(input.has_instance!=0){wire_text(sink,input.instance);}
     wire_word(sink,input.count);
+    let op_host=OperationHost(input.ir,input.span);
     u64 index=0u64;
     while(index<input.count){
         let row=input.event(input.context,index);
@@ -68,7 +72,7 @@ extern "C" void capture_function_abi(AbiInput input,ArtifactSink sink) on cpu
             wire_tag(sink,row.part);
             wire_fields(sink,abi_parallel_layout(row.part),row.values,0);
             if(row.part==22){wire_tag(sink,row.collective);wire_fields(sink,abi_collective_layout(row.collective),row.values,5);}
-            input.leaf(row.origin,2,0,sink);
+            write_operation_origin(row.origin,op_host,sink);
         }
         index+=1u64;
     }
@@ -93,20 +97,25 @@ extern "C" void abi_parameter_start(AbiParameter parameter,ArtifactSink sink) on
 }
 
 void report_parameter(AbiParameter parameter,AbiInput input,ArtifactSink sink) on cpu
-    requires nonzero(input.leaf) requires nonzero(sink.append) {
+    requires nonzero(input.ir.project) requires nonzero(input.ir.visit) requires nonzero(input.ir.raw)
+    requires nonzero(input.ir.ir.inspect) requires nonzero(input.ir.instruction)
+    requires nonzero(sink.append) {
     if(parameter.kind==0){ascii(sink,"null");return;}
     if(parameter.kind==1){ascii(sink,"{\"kind\":\"implicit_frame\"}");return;}
     abi_parameter_start(parameter,sink);
     if(parameter.site==address()){ascii(sink,"null");}
-    else{input.leaf(parameter.site,1,1,sink);}
+    else{write_report(IrValue(parameter.site,0u64,0u64,ValueKind::Record,49),IrSink(sink.context,sink.append),input.ir);}
     ascii(sink,"}");
 }
 
 extern "C" void report_function_abi(AbiInput input,AbiSelection selection,ArtifactSink sink) on cpu
-    requires nonzero(input.event) requires nonzero(input.leaf) requires nonzero(sink.append) {
+    requires nonzero(input.event)
+    requires nonzero(input.ir.project) requires nonzero(input.ir.visit) requires nonzero(input.ir.raw)
+    requires nonzero(input.ir.ir.inspect) requires nonzero(input.ir.instruction)
+    requires nonzero(sink.append) {
     ascii(sink,"{\"kind\":\"function_abi\",\"definition\":");
     if(input.definition==address()){ascii(sink,"null");}
-    else{input.leaf(input.definition,0,1,sink);}
+    else{write_report(IrValue(input.definition,0u64,0u64,ValueKind::Record,45),IrSink(sink.context,sink.append),input.ir);}
     ascii(sink,",\"instance\":");
     if(input.has_instance==0){ascii(sink,"null");}
     else{json_string(sink,input.instance);}
@@ -122,7 +131,7 @@ extern "C" void report_function_abi(AbiInput input,AbiSelection selection,Artifa
             if(row.kind==1||row.kind==2){report_parameter(row.parameter,input,sink);}
             if(row.kind==15){
                 abi_part_start(row,sink);
-                input.leaf(row.origin,2,1,sink);
+                write_report(IrValue(row.origin,0u64,0u64,ValueKind::Record,52),IrSink(sink.context,sink.append),input.ir);
                 abi_part_fields(row,sink);
             }
             ascii(sink,"}");

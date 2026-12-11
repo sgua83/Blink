@@ -9,22 +9,23 @@ enum OperationNode:u32 {
     Interval=15; Anchor=16; Eliminated=17; Definition=18; Declaration=19;
     Site=20; Span=21; Scalar=22; Unary=23; Reuse=24;
     Role=25; Division=26; Partition=27; Uniform=28; Basis=29;
-    AnchorSite=30;
 };
 struct OperationHost {
-    cfn<IrFields,IrValue> project;
-    cfn<void,address,OperationNode,ArtifactSink> source;
-    cfn<void,address,ArtifactSink> json;
+    IrHost ir;
+    cfn<void,address,ArtifactSink> span;
 };
 struct OriginalOperationRange { u64 start; u64 end; address origin; u32 nested; };
 struct OperationRanges { address context; u64 count; cfn<OriginalOperationRange,address,u64> range; };
 struct OperationSelection { u64 start; u64 end; u32 enabled; };
 extern "C" void write_operation_origin(address origin,OperationHost host,ArtifactSink sink) on cpu
-    requires nonzero(host.project) requires nonzero(host.source) requires nonzero(sink.append);
+    requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw) requires nonzero(host.span) requires nonzero(sink.append);
 extern "C" void write_operation_range(OriginalOperationRange range,OperationHost host,ArtifactSink sink) on cpu
-    requires nonzero(host.project) requires nonzero(host.source) requires nonzero(sink.append);
+    requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw) requires nonzero(host.span) requires nonzero(sink.append);
 extern "C" void report_original_operations(OperationRanges ranges,OperationSelection selection,OperationHost host,ArtifactSink sink) on cpu
-    requires nonzero(ranges.range) requires nonzero(host.json) requires nonzero(sink.append);
+    requires nonzero(ranges.range)
+    requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw)
+    requires nonzero(host.ir.ir.inspect) requires nonzero(host.ir.instruction)
+    requires nonzero(sink.append);
 extern "C" bool selects_operation(u64 start,u64 end,OperationSelection selection) on cpu;
 extern "C" void operation_range_prefix(u64 start,u64 end,bool nested,ArtifactSink sink) on cpu requires nonzero(sink.append);
 
@@ -61,5 +62,5 @@ struct AnchorLocation {
     u32 has_instance;
 };
 extern "C" AnchorLocation anchor_location(address anchor,OperationHost host) on cpu
-    requires nonzero(host.project);
+    requires nonzero(host.ir.project);
 

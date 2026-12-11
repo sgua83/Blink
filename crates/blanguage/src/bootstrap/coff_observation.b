@@ -7,6 +7,8 @@ import bootstrap.source_observation_read;
 import bootstrap.operation_observation_read;
 import bootstrap.host_file;
 import blink.windows.coff;
+import blink.windows.memory;
+import blink.windows.native_rows;
 
 const u64 COFF_OBSERVATION_FORMAT=0x0000000a46434c42u64;
 
@@ -38,14 +40,15 @@ struct CoffSavedSection {
 struct CoffSavedTable { address rows; u64 count; };
 struct CoffQueryInput { CoffObservationInput physical; CoffQuerySource source; EncodedBytes records; CoffSavedTable saved; };
 
-extern "C" address calloc(u64 count,u64 bytes) on cpu from "ucrtbase.dll";
-extern "C" void free(address allocation) on cpu from "ucrtbase.dll";
-extern "C" void qsort(address data,u64 count,u64 width,cfn<i32,address,address> compare) on cpu from "ucrtbase.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
+address alloc_table(u64 count,u64 bytes) on cpu {
+    if(count==0u64){return address();}
+    if(bytes!=0u64&&count>0xffffffffffffffffu64/bytes){return address();}
+    return HeapAlloc(GetProcessHeap(),8,count*bytes);
+}
+
+void release_table(address allocation) on cpu {
+    if(allocation!=address()){HeapFree(GetProcessHeap(),0,allocation);}
+}
 
 struct CoffByteBuffer { address data; u64 length; u64 capacity; };
 
@@ -53,17 +56,17 @@ extern "C" void append_coff_bytes(address state,address data,u64 length) on cpu 
     if(length==0u64){return;}
     CoffByteBuffer buf=unsafe_position<CoffByteBuffer>(state);
     u64 needed=buf.length+length;
-    if(needed<buf.length){abort();}
+    if(needed<buf.length){abort_memory();}
     if(needed>buf.capacity){
         u64 next=buf.capacity==0u64 ? 4096u64 : buf.capacity;
         while(next<needed){
-            if(next>0x7fffffffffffffffu64){abort();}
+            if(next>0x7fffffffffffffffu64){abort_memory();}
             next*=2u64;
         }
         address grown=buf.data==address()
             ? HeapAlloc(GetProcessHeap(),4,next)
             : HeapReAlloc(GetProcessHeap(),4,buf.data,next);
-        if(grown==address()){abort();}
+        if(grown==address()){abort_memory();}
         buf.data=grown;
         buf.capacity=next;
     }
@@ -83,7 +86,7 @@ HostBytes finalize_coff_bytes(CoffByteBuffer buf,bool keep) on cpu {
     }
     if(buf.data==address()){
         address empty_alloc=HeapAlloc(GetProcessHeap(),4,1u64);
-        if(empty_alloc==address()){abort();}
+        if(empty_alloc==address()){abort_memory();}
         return HostBytes(empty_alloc,0u64,HostReadError(0,0));
     }
     return HostBytes(buf.data,buf.length,HostReadError(0,0));
@@ -223,10 +226,10 @@ CoffReportResult validate_file(inout CoffObservationInput input) on cpu {
     input.symbols=blink.windows.coff::symbols(input.artifact);
     if(input.symbols.error!=0){return format_error(input.symbols.error);}
     let words=(input.symbols.count+7u64)/8u64;
-    let primary=calloc(words,1u64);
+    let primary=alloc_table(words,1u64);
     if(words!=0u64&&primary==address()){return outcome(CoffReportStatus::Memory);}
     let result=validate_tables(input,primary);
-    free(primary);
+    release_table(primary);
     return result;
 }
 
@@ -284,9 +287,9 @@ bool prepare_plan(inout CoffObservationInput input) on cpu {
         if(row.generated!=0u64){longest=max(longest,row.name_length);}
         index+=1u64;
     }
-    input.indices=calloc(plan.layout.symbol_count,4u64);
-    input.names=calloc(longest,1u64);
-    input.zeros=calloc(zeros,1u64);
+    input.indices=alloc_table(plan.layout.symbol_count,4u64);
+    input.names=alloc_table(longest,1u64);
+    input.zeros=alloc_table(zeros,1u64);
     if((plan.layout.symbol_count!=0u64&&input.indices==address())||
         (longest!=0u64&&input.names==address())||(zeros!=0u64&&input.zeros==address())){return false;}
     index=0u64;
@@ -300,26 +303,55 @@ bool prepare_plan(inout CoffObservationInput input) on cpu {
     return true;
 }
 
-extern "C" i32 compare_span_origin(address left,address right) on cpu {
-    let a=unsafe_position<CoffObservationSpan>(left);
-    let b=unsafe_position<CoffObservationSpan>(right);
-    if(a.section!=b.section){return a.section<b.section ? i32(-1) : i32(1);}
-    if(a.pdata_section!=b.pdata_section){return a.pdata_section<b.pdata_section ? i32(-1) : i32(1);}
-    if(a.record_offset!=b.record_offset){return a.record_offset<b.record_offset ? i32(-1) : i32(1);}
-    return i32(0);
+bool span_before(CoffObservationSpan a,CoffObservationSpan b,bool by_origin) on cpu {
+    if(a.section!=b.section){return a.section<b.section;}
+    if(!by_origin){
+        if(a.start!=b.start){return a.start<b.start;}
+        if(a.end!=b.end){return a.end<b.end;}
+    }
+    if(a.pdata_section!=b.pdata_section){return a.pdata_section<b.pdata_section;}
+    return a.record_offset<b.record_offset;
 }
-extern "C" i32 compare_span_range(address left,address right) on cpu {
-    let a=unsafe_position<CoffObservationSpan>(left);
-    let b=unsafe_position<CoffObservationSpan>(right);
-    if(a.section!=b.section){return a.section<b.section ? i32(-1) : i32(1);}
-    if(a.start!=b.start){return a.start<b.start ? i32(-1) : i32(1);}
-    if(a.end!=b.end){return a.end<b.end ? i32(-1) : i32(1);}
-    return compare_span_origin(left,right);
+
+void sift_down_span(address data,u64 start,u64 end,bool by_origin) on cpu {
+    let stride=size_of<CoffObservationSpan>();
+    u64 root=start;
+    while(root*2u64+1u64<end){
+        u64 child=root*2u64+1u64;
+        u64 swap=root;
+        if(span_before(unsafe_position<CoffObservationSpan>(at(data,swap*stride)),
+            unsafe_position<CoffObservationSpan>(at(data,child*stride)),by_origin)){swap=child;}
+        if(child+1u64<end&&span_before(unsafe_position<CoffObservationSpan>(at(data,swap*stride)),
+            unsafe_position<CoffObservationSpan>(at(data,(child+1u64)*stride)),by_origin)){swap=child+1u64;}
+        if(swap==root){return;}
+        let tmp=unsafe_position<CoffObservationSpan>(at(data,root*stride));
+        unsafe_position<CoffObservationSpan>(at(data,root*stride))=unsafe_position<CoffObservationSpan>(at(data,swap*stride));
+        unsafe_position<CoffObservationSpan>(at(data,swap*stride))=tmp;
+        root=swap;
+    }
+}
+
+void sort_observation_spans(address data,u64 count,bool by_origin) on cpu {
+    if(count<=1u64){return;}
+    let stride=size_of<CoffObservationSpan>();
+    u64 start=count/2u64;
+    while(start>0u64){
+        start-=1u64;
+        sift_down_span(data,start,count,by_origin);
+    }
+    u64 end=count;
+    while(end>1u64){
+        end-=1u64;
+        let tmp=unsafe_position<CoffObservationSpan>(at(data,end*stride));
+        unsafe_position<CoffObservationSpan>(at(data,end*stride))=unsafe_position<CoffObservationSpan>(at(data,0u64));
+        unsafe_position<CoffObservationSpan>(at(data,0u64))=tmp;
+        sift_down_span(data,0u64,end,by_origin);
+    }
 }
 
 CoffPdataRows reserve_pdata(u64 count,bool report) on cpu {
-    let records=report ? calloc(count,size_of<CoffPdataRecord>()) : address();
-    return CoffPdataRows(EncodedBytes(records,0u64),EncodedBytes(calloc(count,size_of<CoffObservationSpan>()),0u64));
+    let records=report ? alloc_table(count,size_of<CoffPdataRecord>()) : address();
+    return CoffPdataRows(EncodedBytes(records,0u64),EncodedBytes(alloc_table(count,size_of<CoffObservationSpan>()),0u64));
 }
 
 void record_pdata(inout CoffPdataRows rows,u64 section,u64 offset,CoffPdataAddress first,CoffPdataAddress last,
@@ -523,11 +555,11 @@ void free_saved_table(CoffSavedTable table) on cpu {
     u64 i=0u64;
     while(i<table.count){
         let row=unsafe_position<CoffSavedSection>(at(table.rows,i*size_of<CoffSavedSection>()));
-        free(row.tails.data);
+        release_table(row.tails.data);
         free_saved_references(row.references);
         i+=1u64;
     }
-    free(table.rows);
+    release_table(table.rows);
 }
 
 CoffReportResult decode_saved_section(inout MaterialCursor cursor,u64 section,address identity,address slot) on cpu {
@@ -544,13 +576,13 @@ CoffReportResult decode_saved_section(inout MaterialCursor cursor,u64 section,ad
         cursor.used=tails.end;
         let refs=read_saved_references(cursor.bytes,cursor.used);
         if(refs.status!=SavedSourceStatus::Ready){
-            free(tails.tails.data);
+            release_table(tails.tails.data);
             return source_layout_error(empty_source_error(refs.status));
         }
         cursor.used=refs.end;
         let sources=read_saved_sources(cursor.bytes,cursor.used);
         if(sources.error.status!=SavedSourceStatus::Ready){
-            free(tails.tails.data);
+            release_table(tails.tails.data);
             free_saved_references(refs.references);
             return source_layout_error(sources.error);
         }
@@ -590,7 +622,7 @@ CoffReportResult read_material(EncodedBytes bytes,read CoffObservationInput inpu
     let count=word(count_address);
     let max_rows=(bytes.length-cursor.used)/44u64;
     let cap=count<max_rows ? count : max_rows;
-    address rows=cap==0u64 ? address() : calloc(cap,size_of<CoffSavedSection>());
+    address rows=cap==0u64 ? address() : alloc_table(cap,size_of<CoffSavedSection>());
     if(cap!=0u64&&rows==address()){return outcome(CoffReportStatus::Memory);}
     table=CoffSavedTable(rows,0u64);
     u64 index=0u64;
@@ -604,7 +636,7 @@ CoffReportResult read_material(EncodedBytes bytes,read CoffObservationInput inpu
         let step=decode_saved_section(cursor,word(section),identity,slot);
         if(step.status!=CoffReportStatus::Ready){return step;}
         if(!in_table){
-            free(scratch.tails.data);
+            release_table(scratch.tails.data);
             free_saved_references(scratch.references);
             return layout_error(CoffMaterialStatus::Truncated);
         }
@@ -1176,12 +1208,12 @@ CoffReportResult write_plan_material(inout CoffObservationInput input,CoffObserv
     let pdata=collect_pdata(input,false,rows);
     CoffReportResult result=pdata_error(pdata.status,pdata.bad_text);
     if(pdata.status==CoffPdataStatus::Ready){
-        if(rows.spans.length>1u64){qsort(rows.spans.data,rows.spans.length,size_of<CoffObservationSpan>(),c_function(compare_span_origin));}
+        sort_observation_spans(rows.spans.data,rows.spans.length,true);
         input.spans=rows.spans;
         let status=write_material(input,writer,reference,output);
         result=status==CoffMaterialStatus::Ready ? outcome(CoffReportStatus::Ready) : layout_error(status);
     }
-    free(rows.spans.data);
+    release_table(rows.spans.data);
     return result;
 }
 
@@ -1196,9 +1228,9 @@ CoffReportResult capture_observations(address plan,CoffObservationWriter writer,
     input.plan=plan;
     CoffReportResult result=outcome(CoffReportStatus::Memory);
     if(prepare_plan(input)){result=write_plan_material(input,writer,reference,output);}
-    free(input.zeros);
-    free(input.names);
-    free(input.indices);
+    release_table(input.zeros);
+    release_table(input.names);
+    release_table(input.indices);
     return result;
 }
 
@@ -1211,10 +1243,7 @@ CoffReportResult report_with_rows(inout CoffObservationInput physical,CoffQueryS
     let pdata=collect_pdata(physical,true,rows);
     if(pdata.status!=CoffPdataStatus::Ready){return pdata_error(pdata.status,pdata.bad_text);}
     let matched=source.material.data!=address();
-    if(rows.spans.length>1u64){
-        if(matched){qsort(rows.spans.data,rows.spans.length,size_of<CoffObservationSpan>(),c_function(compare_span_origin));}
-        else{qsort(rows.spans.data,rows.spans.length,size_of<CoffObservationSpan>(),c_function(compare_span_range));}
-    }
+    sort_observation_spans(rows.spans.data,rows.spans.length,matched);
     physical.spans=rows.spans;
     CoffSavedTable saved=CoffSavedTable(address(),0u64);
     CoffReportResult result=outcome(CoffReportStatus::Ready);
@@ -1238,8 +1267,8 @@ CoffReportResult query_report(CoffQuerySource source,CoffQueryRange range,CoffQu
     if(selected.status!=CoffReportStatus::Ready){return outcome(selected.status);}
     CoffPdataRows rows=reserve_pdata(physical.pdata_count,range.source==0);
     let result=report_with_rows(physical,source,range,target,selected,rows,sink);
-    free(rows.records.data);
-    free(rows.spans.data);
+    release_table(rows.records.data);
+    release_table(rows.spans.data);
     return result;
 }
 

@@ -1,9 +1,17 @@
 module bootstrap.abi_observation_read;
 import bootstrap.source_observation;
 import bootstrap.operation_observation;
+import blink.windows.memory;
 
-extern "C" address calloc(u64 count,u64 bytes) on cpu from "ucrtbase.dll";
-extern "C" void free(address allocation) on cpu from "ucrtbase.dll";
+address alloc_table(u64 count,u64 bytes) on cpu {
+    if(count==0u64){return address();}
+    if(bytes!=0u64&&count>0xffffffffffffffffu64/bytes){return address();}
+    return HeapAlloc(GetProcessHeap(),8,count*bytes);
+}
+
+void release_table(address allocation) on cpu {
+    if(allocation!=address()){HeapFree(GetProcessHeap(),0,allocation);}
+}
 
 address at(address data,u64 offset) on cpu {
     return unsafe_address(address_bits(data)+offset);
@@ -284,14 +292,14 @@ extern "C" SavedTailsDecode read_saved_tails(EncodedBytes input,u64 start) on cp
     u64 pos=start+8u64;
     let max_rows=(input.length-pos)/12u64;
     let cap=count<max_rows ? count : max_rows;
-    address rows=cap==0u64 ? address() : calloc(cap,size_of<NativeTailRegion>());
+    address rows=cap==0u64 ? address() : alloc_table(cap,size_of<NativeTailRegion>());
     if(cap!=0u64&&rows==address()){
         return SavedTailsDecode(pos,empty,SavedSourceStatus::Memory);
     }
     u64 i=0u64;
     while(i<count){
         if(input.length-pos<12u64){
-            free(rows);
+            release_table(rows);
             return SavedTailsDecode(pos,empty,SavedSourceStatus::Truncated);
         }
         let end=le_word(input.data,pos,8u64);
@@ -302,7 +310,7 @@ extern "C" SavedTailsDecode read_saved_tails(EncodedBytes input,u64 start) on cp
         else if(selected==1u64){kind=NativeTailKind::Alignment;}
         else if(selected==2u64){kind=NativeTailKind::Literal;}
         else{
-            free(rows);
+            release_table(rows);
             return SavedTailsDecode(pos,empty,SavedSourceStatus::TailKind);
         }
         unsafe_position<NativeTailRegion>(at(rows,i*size_of<NativeTailRegion>()))=NativeTailRegion(end,kind);
@@ -315,10 +323,10 @@ extern "C" void free_saved_references(SavedTailReferences references) on cpu {
     u64 i=0u64;
     while(i<references.items.length){
         let row=unsafe_position<NativeTailReference>(at(references.items.data,i*size_of<NativeTailReference>()));
-        free(row.fields.data);
+        release_table(row.fields.data);
         i+=1u64;
     }
-    free(references.items.data);
+    release_table(references.items.data);
 }
 
 extern "C" SavedReferencesDecode read_saved_references(EncodedBytes input,u64 start) on cpu {
@@ -341,7 +349,7 @@ extern "C" SavedReferencesDecode read_saved_references(EncodedBytes input,u64 st
     pos+=8u64;
     let max_rows=(input.length-pos)/16u64;
     let cap=count<max_rows ? count : max_rows;
-    address items=cap==0u64 ? address() : calloc(cap,size_of<NativeTailReference>());
+    address items=cap==0u64 ? address() : alloc_table(cap,size_of<NativeTailReference>());
     if(cap!=0u64&&items==address()){
         return SavedReferencesDecode(pos,empty,SavedSourceStatus::Memory);
     }
@@ -358,7 +366,7 @@ extern "C" SavedReferencesDecode read_saved_references(EncodedBytes input,u64 st
             free_saved_references(SavedTailReferences(EncodedBytes(items,i),1));
             return SavedReferencesDecode(pos,empty,SavedSourceStatus::Truncated);
         }
-        address fields=field_count==0u64 ? address() : calloc(field_count,8u64);
+        address fields=field_count==0u64 ? address() : alloc_table(field_count,8u64);
         if(field_count!=0u64&&fields==address()){
             free_saved_references(SavedTailReferences(EncodedBytes(items,i),1));
             return SavedReferencesDecode(pos,empty,SavedSourceStatus::Memory);
