@@ -51,24 +51,24 @@ unsafe extern "C" fn emit_prefix_row(output: *mut c_void, row: PrefixRow) {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::push_scope"]
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_push_scope"]
     fn push_scope(
         parent: *mut c_void, outputs: u64, rows: *const c_void, count: u64,
         read: unsafe extern "C" fn(*const c_void, u64) -> PrefixRow,
     ) -> *mut c_void;
-    #[link_name = "bootstrap.prefix_facts::pop_scope"]
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_pop_scope"]
     fn pop_scope(scope: *mut c_void) -> *mut c_void;
-    #[link_name = "bootstrap.prefix_facts::release_scopes"]
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_release_scopes"]
     fn release_scopes(scope: *mut c_void);
-    #[link_name = "bootstrap.prefix_facts::grant"]
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_grant"]
     fn grant_relation(scope: *mut c_void, relation: PrefixRow);
-    #[link_name = "bootstrap.prefix_facts::invalidate"]
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_invalidate"]
     fn invalidate_relations(scope: *mut c_void, binding: u64, start: u32, end: u32);
-    #[link_name = "bootstrap.prefix_facts::outputs_start"]
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_outputs_start"]
     fn outputs_start(scope: *const c_void) -> u64;
-    #[link_name = "bootstrap.prefix_facts::holds"]
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_holds"]
     fn holds_relation(scope: *const c_void, required: PrefixRow, domain_bytes: u32) -> u32;
-    #[link_name = "bootstrap.prefix_facts::collect_relations"]
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_collect_relations"]
     fn collect_relations(
         scope: *const c_void, output: *mut c_void,
         emit: unsafe extern "C" fn(*mut c_void, PrefixRow),
@@ -99,37 +99,37 @@ struct ElementComponentSpan { word: u32, bytes: u32 }
 #[repr(C)]
 struct ElementWriteSpan { first: u32, last: u32 }
 
-unsafe extern "C" fn element_component(layout: *const Ty, index: usize) -> ElementComponentSpan {
-    let (scalar, word) = unsafe { &*layout }.components[index];
+unsafe extern "C" fn element_component(layout: *const c_void, index: usize) -> ElementComponentSpan {
+    let (scalar, word) = unsafe { &*layout.cast::<Ty>() }.components[index];
     ElementComponentSpan { word, bytes: scalar.size() }
 }
 
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::assign_proof_fields"]
+    #[link_name = "bootstrap.prefix_facts_fields::impl_assign_proof_fields"]
     pub(super) fn assign_proof_fields(proof: &mut bounds::Proof, fresh: &bounds::Proof, components: *const usize,
         count: usize, width: usize);
-    #[link_name = "bootstrap.prefix_facts::forget_proof_fields"]
+    #[link_name = "bootstrap.prefix_facts_fields::impl_forget_proof_fields"]
     pub(super) fn forget_proof_fields(proof: &mut bounds::Proof, components: *const usize, count: usize,
         width: usize, host: ProofFieldHost);
-    #[link_name = "bootstrap.prefix_facts::select_proof_fields"]
+    #[link_name = "bootstrap.prefix_facts_fields::impl_select_proof_fields"]
     pub(super) fn select_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof, components: *const usize,
         count: usize, width: usize, host: ProofFieldHost);
-    #[link_name = "bootstrap.prefix_facts::move_proof_fields"]
+    #[link_name = "bootstrap.prefix_facts_fields::impl_move_proof_fields"]
     pub(super) fn move_proof_fields(proof: &mut bounds::Proof, fresh: &mut bounds::Proof, components: *const usize,
         count: usize, width: usize, same_indices: u32, host: ProofFieldHost);
-    #[link_name = "bootstrap.prefix_facts::copy_selected_proof_fields"]
+    #[link_name = "bootstrap.prefix_facts_fields::impl_copy_selected_proof_fields"]
     pub(super) fn copy_selected_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof,
         components: *const usize, count: usize, width: usize, host: ProofFieldHost);
     #[link_name = "bootstrap.element_proofs::copy_numeric_proof_fields"]
     pub(super) fn copy_numeric_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof);
-    #[link_name = "bootstrap.prefix_facts::conjoin_proof_fields"]
+    #[link_name = "bootstrap.prefix_facts_fields::impl_conjoin_proof_fields"]
     pub(super) fn conjoin_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof, width: usize);
-    #[link_name = "bootstrap.prefix_facts::share_proof_length"]
+    #[link_name = "bootstrap.prefix_facts_fields::impl_share_proof_length"]
     pub(super) fn share_proof_length(output: &mut bounds::Proof, source: &bounds::Proof);
-    #[link_name = "bootstrap.prefix_facts::write_element_proof"]
-    fn write_element_proof(proofs: ElementProofTree, binding: usize, write: ElementWriteSpan, layout: *const Ty, width: usize,
-        fresh: *const bounds::Proof, field: unsafe extern "C" fn(*const Ty, usize) -> ElementComponentSpan,
+    #[link_name = "bootstrap.prefix_facts_fields::impl_write_element_proof"]
+    fn write_element_proof(proofs: ElementProofTree, binding: usize, write: ElementWriteSpan, layout: *const c_void, width: usize,
+        fresh: *const c_void, field: unsafe extern "C" fn(*const c_void, usize) -> ElementComponentSpan,
         host: ProofFieldHost);
 }
 
@@ -153,9 +153,9 @@ impl Facts {
     pub fn written(&mut self, program: &Program, binding: usize, start: u32, end: u32, output: Option<&bounds::Proof>) {
         let tree = ElementProofTree::borrowed_mut(&mut self.elements);
         let ty = &program.buffers[binding].ty;
-        let fresh = output.map_or(std::ptr::null(), std::ptr::from_ref);
+        let fresh = output.map_or(std::ptr::null(), |p| std::ptr::from_ref(p).cast());
         unsafe {
-            write_element_proof(tree, binding, ElementWriteSpan { first: start, last: end }, ty,
+            write_element_proof(tree, binding, ElementWriteSpan { first: start, last: end }, std::ptr::from_ref(ty).cast(),
                 ty.components.len(), fresh, element_component, bounds::PROOF_FIELD_HOST);
             invalidate_relations(self.scopes.0, binding as u64, start, end);
         }
@@ -284,20 +284,7 @@ pub(super) fn required_relation(
         Some((index, program.buffers[index].access))
     })
 }
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct ContractText { bytes: *const u8, length: usize }
-
-impl ContractText {
-    // The B selection borrows full source text or slices it on ASCII dots.
-    pub(super) unsafe fn as_str(&self) -> &str {
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.bytes, self.length)) }
-    }
-}
-
-impl From<&str> for ContractText {
-    fn from(text: &str) -> Self { Self { bytes: text.as_ptr(), length: text.len() } }
-}
+pub(super) use crate::ir::layout::Text as ContractText;
 
 #[repr(C)]
 struct ContractBuffer { ty: *const Ty, binding: u64, single: u32, readable: u32 }
@@ -439,7 +426,7 @@ unsafe extern "C" {
         emit: unsafe extern "C" fn(*mut c_void, PrefixRow),
         emit_bound: unsafe extern "C" fn(*mut c_void, *const c_void, PrefixRow, u64),
     ) -> PrefixDeclarationProblem;
-    #[link_name = "bootstrap.prefix_facts::prove_bound_prefixes"]
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_prove_bound_prefixes"]
     fn prove_bound_prefixes(
         rows: *const c_void, count: u64, program: *const c_void, scope: *const c_void, output: *mut c_void,
         read: unsafe extern "C" fn(*const c_void, u64) -> PrefixRow,
@@ -586,7 +573,7 @@ unsafe extern "C" fn element_component_u32(context: *const c_void, index: u64) -
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::order_element_requirements"]
+    #[link_name = "bootstrap.prefix_facts_elements::impl_order_element_requirements"]
     fn order_element_requirements(
         facts: *mut c_void, count: u64,
         before: unsafe extern "C" fn(*const u64, *const u64, *const c_void) -> u32,
@@ -668,7 +655,7 @@ struct ElementContractField {
 
 #[repr(C)]
 struct ElementContractBuffer {
-    layout: *const Ty,
+    layout: *const c_void,
     width: usize,
     empty: u32,
     count: u32,
@@ -676,7 +663,7 @@ struct ElementContractBuffer {
 
 impl ElementContractBuffer {
     fn new(layout: &Ty, count: Option<u32>) -> Self {
-        Self { layout, width: layout.components.len(), empty: u32::from(count == Some(0)), count: count.unwrap_or(0) }
+        Self { layout: std::ptr::from_ref(layout).cast(), width: layout.components.len(), empty: u32::from(count == Some(0)), count: count.unwrap_or(0) }
     }
 }
 
@@ -708,35 +695,35 @@ pub(super) struct ElementProjectionHost {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.prefix_facts_elements::impl_assume_element_contracts"]
-    fn assume_element_contracts(proofs: ElementProofTree, required: *const ElementFact, count: usize,
-        environment: *const Program,
-        requirement: unsafe extern "C" fn(*const ElementFact, usize) -> ElementContractFact,
-        buffer: unsafe extern "C" fn(*const Program, usize) -> ElementContractBuffer,
-        field: unsafe extern "C" fn(*const Ty, usize) -> ElementContractField,
+    fn assume_element_contracts(proofs: ElementProofTree, required: *const c_void, count: usize,
+        environment: *const c_void,
+        requirement: unsafe extern "C" fn(*const c_void, usize) -> ElementContractFact,
+        buffer: unsafe extern "C" fn(*const c_void, usize) -> ElementContractBuffer,
+        field: unsafe extern "C" fn(*const c_void, usize) -> ElementContractField,
         range: unsafe extern "C" fn(*const c_void, usize) -> crate::ir::scalar_ranges::BitRange);
     #[link_name = "bootstrap.prefix_facts_elements::impl_prove_element_contracts"]
-    fn prove_element_contracts(proofs: ElementProofTree, required: *const ElementFact, count: usize,
-        environment: *const Program,
-        requirement: unsafe extern "C" fn(*const ElementFact, usize) -> ElementContractFact,
-        buffer: unsafe extern "C" fn(*const Program, usize) -> ElementContractBuffer,
-        field: unsafe extern "C" fn(*const Ty, usize) -> ElementContractField,
+    fn prove_element_contracts(proofs: ElementProofTree, required: *const c_void, count: usize,
+        environment: *const c_void,
+        requirement: unsafe extern "C" fn(*const c_void, usize) -> ElementContractFact,
+        buffer: unsafe extern "C" fn(*const c_void, usize) -> ElementContractBuffer,
+        field: unsafe extern "C" fn(*const c_void, usize) -> ElementContractField,
         range: unsafe extern "C" fn(*const c_void, usize) -> crate::ir::scalar_ranges::BitRange,
-        same_length: unsafe extern "C" fn(*const Program, usize, usize) -> u32) -> u32;
-    #[link_name = "bootstrap.prefix_facts::emit_element_contracts"]
-    fn emit_element_contracts(proof: *const bounds::Proof, binding: usize, layout: ElementContractBuffer,
-        indices: u32, field: unsafe extern "C" fn(*const Ty, usize) -> ElementContractField,
+        same_length: unsafe extern "C" fn(*const c_void, usize, usize) -> u32) -> u32;
+    #[link_name = "bootstrap.prefix_facts_elements::impl_emit_element_contracts"]
+    fn emit_element_contracts(proof: *const c_void, binding: usize, layout: ElementContractBuffer,
+        indices: u32, field: unsafe extern "C" fn(*const c_void, usize) -> ElementContractField,
         filtered: u32, writes: *const ElementWriteSpan, write_count: usize,
         output: *mut c_void, emit: unsafe extern "C" fn(*mut c_void, ElementContractFact));
-    #[link_name = "bootstrap.prefix_facts::proof_record_element"]
+    #[link_name = "bootstrap.prefix_facts_elements::impl_proof_record_element"]
     pub(super) fn proof_record_element(proof: &bounds::Proof, component: usize, full: &crate::ir::scalar_ranges::BitRange) -> ElementProofView;
-    #[link_name = "bootstrap.prefix_facts::proof_record_mark_nonzero"]
+    #[link_name = "bootstrap.prefix_facts_elements::impl_proof_record_mark_nonzero"]
     pub(super) fn proof_record_mark_nonzero(proof: &mut bounds::Proof, component: usize);
-    #[link_name = "bootstrap.prefix_facts::proof_element_covers"]
-    fn proof_element_covers(proof: &bounds::Proof, component: usize, scalar: &Scalar, known: crate::ir::scalar_ranges::BitPattern,
+    #[link_name = "bootstrap.prefix_facts_elements::impl_proof_element_covers"]
+    fn proof_element_covers(proof: *const c_void, component: usize, scalar: &Scalar, known: crate::ir::scalar_ranges::BitPattern,
         required: crate::ir::scalar_ranges::RangeInput) -> u32;
-    #[link_name = "bootstrap.prefix_facts::restrict_element_proof"]
-    fn restrict_element_proof(proof: &mut bounds::Proof, component: usize, required: crate::ir::scalar_ranges::RangeInput);
-    #[link_name = "bootstrap.prefix_facts::project_element_facts"]
+    #[link_name = "bootstrap.prefix_facts_elements::impl_restrict_element_proof"]
+    fn restrict_element_proof(proof: *mut c_void, component: usize, required: crate::ir::scalar_ranges::RangeInput);
+    #[link_name = "bootstrap.prefix_facts_fields::impl_project_element_facts"]
     pub(super) fn project_element_facts(proof: *mut bounds::Proof, original: &bounds::Proof,
         components: *const usize, count: usize, width: usize, host: ElementProjectionHost);
 }
@@ -757,17 +744,17 @@ pub(super) struct ApplicationElementStep {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::next_application_element_requirement"]
+    #[link_name = "bootstrap.prefix_facts_elements::impl_next_application_element_requirement"]
     fn next_application_element_requirement(
-        requirements: *const ElementFact, count: usize, start: usize, data: *const c_void,
+        requirements: *const c_void, count: usize, start: usize, data: *const c_void,
         source: unsafe extern "C" fn(*const c_void, usize) -> ApplicationElementSource,
-        field: unsafe extern "C" fn(*const Ty, usize) -> ElementContractField,
-        requirement: unsafe extern "C" fn(*const ElementFact, usize) -> ElementContractFact,
+        field: unsafe extern "C" fn(*const c_void, usize) -> ElementContractField,
+        requirement: unsafe extern "C" fn(*const c_void, usize) -> ElementContractFact,
     ) -> ApplicationElementStep;
-    #[link_name = "bootstrap.prefix_facts::prove_application_element"]
+    #[link_name = "bootstrap.prefix_facts_elements::impl_prove_application_element"]
     fn prove_application_element(
-        requirements: *const ElementFact, at: usize, proof: &bounds::Proof,
-        requirement: unsafe extern "C" fn(*const ElementFact, usize) -> ElementContractFact,
+        requirements: *const c_void, at: usize, proof: *const c_void,
+        requirement: unsafe extern "C" fn(*const c_void, usize) -> ElementContractFact,
         range: unsafe extern "C" fn(*const c_void, usize) -> crate::ir::scalar_ranges::BitRange,
         context: *mut c_void, index: unsafe extern "C" fn(*mut c_void, usize) -> u32,
     ) -> u32;
@@ -778,7 +765,7 @@ pub(super) fn application_element_step(
     source: unsafe extern "C" fn(*const c_void, usize) -> ApplicationElementSource,
 ) -> ApplicationElementStep {
     unsafe {
-        next_application_element_requirement(requirements.as_ptr(), requirements.len(), start,
+        next_application_element_requirement(requirements.as_ptr().cast(), requirements.len(), start,
             std::ptr::from_ref(&data).cast(), source, element_contract_field, element_contract_fact)
     }
 }
@@ -792,20 +779,20 @@ pub(super) fn application_element_proven<F: Fn(usize) -> bool>(
     }
 
     let proven = unsafe {
-        prove_application_element(requirements.as_ptr(), at, proof,
+        prove_application_element(requirements.as_ptr().cast(), at, std::ptr::from_ref(proof).cast(),
             element_contract_fact, read_element_requirement_range,
             std::ptr::from_mut(&mut test_index).cast(), index::<F>)
     };
     proven != 0
 }
 
-unsafe extern "C" fn element_contract_field(ty: *const Ty, component: usize) -> ElementContractField {
-    let (scalar, word) = &unsafe { &*ty }.components[component];
+unsafe extern "C" fn element_contract_field(ty: *const c_void, component: usize) -> ElementContractField {
+    let (scalar, word) = &unsafe { &*ty.cast::<Ty>() }.components[component];
     ElementContractField { span: ElementComponentSpan { word: *word, bytes: scalar.size() }, scalar }
 }
 
-unsafe extern "C" fn element_contract_fact(rows: *const ElementFact, index: usize) -> ElementContractFact {
-    match unsafe { &*rows.add(index) } {
+unsafe extern "C" fn element_contract_fact(rows: *const c_void, index: usize) -> ElementContractFact {
+    match unsafe { &*rows.cast::<ElementFact>().add(index) } {
         ElementFact::Range(range) => ElementContractFact {
             binding: range.binding, word: range.offset, index: 0, target: 0, scalar: &range.scalar,
             known: [range.known_bits.0, range.known_bits.1],
@@ -823,13 +810,13 @@ unsafe extern "C" fn read_element_requirement_range(intervals: *const c_void, in
     ranges[index].into()
 }
 
-unsafe extern "C" fn element_contract_buffer(program: *const Program, binding: usize) -> ElementContractBuffer {
-    let Buffer { ty, count, .. } = &unsafe { &*program }.buffers[binding];
+unsafe extern "C" fn element_contract_buffer(program: *const c_void, binding: usize) -> ElementContractBuffer {
+    let Buffer { ty, count, .. } = &unsafe { &*program.cast::<Program>() }.buffers[binding];
     ElementContractBuffer::new(ty, *count)
 }
 
-unsafe extern "C" fn element_same_length(program: *const Program, binding: usize, target: usize) -> u32 {
-    u32::from(unsafe { &*program }.same_length(binding, target))
+unsafe extern "C" fn element_same_length(program: *const c_void, binding: usize, target: usize) -> u32 {
+    u32::from(unsafe { &*program.cast::<Program>() }.same_length(binding, target))
 }
 
 fn decode_element_range(fact: ElementContractFact) -> ElementRange {
@@ -860,7 +847,7 @@ pub(super) fn element_ranges(proof: &bounds::Proof, binding: usize, ty: &Ty) -> 
 
     let mut ranges = Vec::new();
     unsafe {
-        emit_element_contracts(proof, binding, ElementContractBuffer::new(ty, None), 0,
+        emit_element_contracts(std::ptr::from_ref(proof).cast(), binding, ElementContractBuffer::new(ty, None), 0,
             element_contract_field, 0, std::ptr::null(), 0,
             std::ptr::from_mut(&mut ranges).cast(), append);
     }
@@ -874,7 +861,7 @@ pub(super) fn append_element_contracts(
     let spans: Vec<_> = writes.into_iter().flat_map(|set| set.iter())
         .map(|&(first, last)| ElementWriteSpan { first, last }).collect();
     unsafe {
-        emit_element_contracts(proof, binding, ElementContractBuffer::new(ty, None), u32::from(indices),
+        emit_element_contracts(std::ptr::from_ref(proof).cast(), binding, ElementContractBuffer::new(ty, None), u32::from(indices),
             element_contract_field, u32::from(writes.is_some()), spans.as_ptr(), spans.len(),
             std::ptr::from_mut(facts).cast(), collect_element_output);
     }
@@ -883,17 +870,17 @@ pub(super) fn append_element_contracts(
 pub(super) fn element_range_covers(
     proof: &bounds::Proof, component: usize, scalar: Scalar, intervals: &[(Bits, Bits)], bits: (Bits, Bits),
 ) -> bool {
-    unsafe { proof_element_covers(proof, component, &scalar, bits.into(), crate::ir::scalar_ranges::RangeInput::borrowed(&intervals)) != 0 }
+    unsafe { proof_element_covers(std::ptr::from_ref(proof).cast(), component, &scalar, bits.into(), crate::ir::scalar_ranges::RangeInput::borrowed(&intervals)) != 0 }
 }
 
 pub(super) fn constrain_element_range(proof: &mut bounds::Proof, component: usize, intervals: &[(Bits, Bits)]) {
-    unsafe { restrict_element_proof(proof, component, crate::ir::scalar_ranges::RangeInput::borrowed(&intervals)) };
+    unsafe { restrict_element_proof(std::ptr::from_mut(proof).cast(), component, crate::ir::scalar_ranges::RangeInput::borrowed(&intervals)) };
 }
 
 #[repr(C)]
 struct CapturedElementLayout {
-    root: *const Ty,
-    projected: *const Ty,
+    root: *const c_void,
+    projected: *const c_void,
     width: usize,
     binding: usize,
     targets: usize,
@@ -901,11 +888,11 @@ struct CapturedElementLayout {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::collect_captured_elements"]
+    #[link_name = "bootstrap.prefix_facts_capture::impl_collect_captured_elements"]
     fn collect_captured_elements(
-        layout: CapturedElementLayout, model: *const Value, context: *const c_void, output: *mut c_void,
-        field: unsafe extern "C" fn(*const Ty, usize) -> ElementContractField,
-        observe: unsafe extern "C" fn(*const Value, usize, *mut bounds::ScalarRanges) -> *const c_void,
+        layout: CapturedElementLayout, model: *const c_void, context: *const c_void, output: *mut c_void,
+        field: unsafe extern "C" fn(*const c_void, usize) -> ElementContractField,
+        observe: unsafe extern "C" fn(*const c_void, usize, *mut bounds::ScalarRanges) -> *const c_void,
         index_known: unsafe extern "C" fn(*const c_void, usize, usize, Bits, u32) -> u32,
         emit: unsafe extern "C" fn(*mut c_void, ElementContractFact),
     );
@@ -916,9 +903,9 @@ pub(super) fn captured_elements<F: Fn(usize, usize, Option<Bits>) -> bool>(
     index: F, output: &mut Vec<ElementFact>,
 ) {
     unsafe extern "C" fn observe(
-        model: *const Value, component: usize, range: *mut bounds::ScalarRanges,
+        model: *const c_void, component: usize, range: *mut bounds::ScalarRanges,
     ) -> *const c_void {
-        let model = unsafe { &*model };
+        let model = unsafe { &*model.cast::<Value>() };
         // Transfer the canonical range to B's slot; B releases it after publication.
         unsafe { range.write(model.component_ranges(component)); }
         model.proof.element_view(component).domains
@@ -931,8 +918,8 @@ pub(super) fn captured_elements<F: Fn(usize, usize, Option<Bits>) -> bool>(
         u32::from(test(component, target, (present != 0).then_some(upper)))
     }
 
-    let layout = CapturedElementLayout { root, projected, width: projected.components.len(), binding, targets, base };
-    unsafe { collect_captured_elements(layout, model, std::ptr::from_ref(&index).cast(),
+    let layout = CapturedElementLayout { root: std::ptr::from_ref(root).cast(), projected: std::ptr::from_ref(projected).cast(), width: projected.components.len(), binding, targets, base };
+    unsafe { collect_captured_elements(layout, std::ptr::from_ref(model).cast(), std::ptr::from_ref(&index).cast(),
         std::ptr::from_mut(output).cast(), element_contract_field, observe, index_known::<F>, collect_element_output); }
 }
 
@@ -955,7 +942,7 @@ impl Facts {
         let tree = ElementProofTree::borrowed_mut(&mut self.elements);
         let required = &program.element_requirements;
         unsafe {
-            assume_element_contracts(tree, required.as_ptr(), required.len(), program,
+            assume_element_contracts(tree, required.as_ptr().cast(), required.len(), std::ptr::from_ref(program).cast(),
                 element_contract_fact, element_contract_buffer, element_contract_field, read_element_requirement_range);
         }
     }
@@ -969,7 +956,7 @@ impl Facts {
     pub fn prove_elements(&self, program: &Program, required: &[ElementFact], source: &Source, span: Span) -> Result<()> {
         let tree = ElementProofTree::borrowed(&self.elements);
         let accepted = unsafe {
-            prove_element_contracts(tree, required.as_ptr(), required.len(), program,
+            prove_element_contracts(tree, required.as_ptr().cast(), required.len(), std::ptr::from_ref(program).cast(),
                 element_contract_fact, element_contract_buffer, element_contract_field, read_element_requirement_range,
                 element_same_length)
         };
@@ -1277,7 +1264,7 @@ unsafe extern "C" {
         call_order: extern "C" fn(&view_contracts::CallResult, &view_contracts::CallResult) -> i32,
         implied: extern "C" fn(CoverageClause, CoverageClause, &bounds::Clause) -> u32) -> u32;
 
-    #[link_name = "bootstrap.prefix_facts::proves_domain"]
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_proves_domain"]
     fn proves_domain(
         scope: *const c_void, rows: *const c_void, count: u64,
         read: unsafe extern "C" fn(*const c_void, u64) -> PrefixRow,
@@ -1303,53 +1290,48 @@ pub(super) fn holds_domain(builder: &Builder<'_>, required: PrefixRelation) -> b
 
 pub(super) use super::view::PrefixFields as Fields;
 
-#[derive(Default)]
-struct JoinedPrefixFields {
-    output: Fields,
-    missing: view::Borrow,
-}
-
 unsafe extern "C" fn collect_prefix_field(
-    result: &mut JoinedPrefixFields, word: u32, left: *const view::Borrow, right: *const view::Borrow,
+    output: *mut c_void, word: u32, left: *const view::Borrow, right: *const view::Borrow,
     choice: Option<&bounds::Condition>,
 ) {
     let joined = match choice {
         Some(choice) => {
-            let left = unsafe { left.as_ref() }.unwrap_or(&result.missing);
-            let right = unsafe { right.as_ref() }.unwrap_or(&result.missing);
+            let empty = view::Borrow::default();
+            let left = unsafe { left.as_ref() }.unwrap_or(&empty);
+            let right = unsafe { right.as_ref() }.unwrap_or(&empty);
             left.clone().selected(choice, right)
         }
         None => view::common_prefix_borrow(unsafe { &*left }, unsafe { &*right }),
     };
-    if !joined.empty() { *result.output.field(word) = joined; }
+    if !joined.empty() { *unsafe { &mut *output.cast::<Fields>() }.field(word) = joined; }
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::join_prefix_fields"]
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_join_prefix_fields"]
     fn join_prefix_fields(
-        left: view::PrefixFieldTree, right: view::PrefixFieldTree, output: &mut JoinedPrefixFields,
+        left: view::PrefixFieldTree, right: view::PrefixFieldTree, output: *mut c_void,
         choice: Option<&bounds::Condition>,
-        emit: unsafe extern "C" fn(&mut JoinedPrefixFields, u32, *const view::Borrow, *const view::Borrow, Option<&bounds::Condition>),
+        emit: unsafe extern "C" fn(*mut c_void, u32, *const view::Borrow, *const view::Borrow, Option<&bounds::Condition>),
     );
 }
 
 pub(super) fn join_fields(left: &Fields, right: &Fields, choice: Option<&bounds::Condition>) -> Fields {
-    let mut result = JoinedPrefixFields::default();
-    unsafe { join_prefix_fields(left.tree(), right.tree(), &mut result, choice, collect_prefix_field) };
-    result.output
+    let mut output = Fields::default();
+    unsafe { join_prefix_fields(left.tree(), right.tree(), std::ptr::from_mut(&mut output).cast(), choice, collect_prefix_field) };
+    output
 }
 
 #[repr(C)]
-struct CapturedLayout { ty: *const Ty, facts: view::PrefixFieldTree, base: u32, readable_single: u32 }
+struct CapturedLayout { ty: *const c_void, facts: view::PrefixFieldTree, base: u32, readable_single: u32 }
 
 #[repr(C)]
 struct CapturedType { fields: usize, bytes: u32 }
 
 #[repr(C)]
-struct CapturedField { ty: *const Ty, offset: u32 }
+struct CapturedField { ty: *const c_void, offset: u32 }
 
 #[repr(C)]
-struct CapturedRegion { domain: usize, ty: *const Ty, start: u32, projected: u32 }
+struct CapturedRegion { domain: usize, ty: *const c_void, start: u32, projected: u32 }
 
 #[repr(C)]
 struct CapturedVisit { region: CapturedRegion, counters: *mut c_void, count: usize, rows: *mut c_void }
@@ -1364,16 +1346,17 @@ impl CapturedPrefixes<'_> {
         let context = unsafe { &*context.cast::<Self>() };
         let (access, data) = context.parameters[binding];
         let (base, ty) = data.element_layout();
-        CapturedLayout { ty, facts: data.prefixes.tree(), base, readable_single: u32::from(data.count == Some(1) && access.reads()) }
+        CapturedLayout { ty: std::ptr::from_ref(ty).cast(), facts: data.prefixes.tree(), base, readable_single: u32::from(data.count == Some(1) && access.reads()) }
     }
 
-    extern "C" fn type_layout(ty: &Ty) -> CapturedType {
+    extern "C" fn type_layout(ty: *const c_void) -> CapturedType {
+        let ty = unsafe { &*ty.cast::<Ty>() };
         CapturedType { fields: ty.fields.len(), bytes: ty.size }
     }
 
-    extern "C" fn field(ty: &Ty, index: usize) -> CapturedField {
-        let (_, offset, ty) = &ty.fields[index];
-        CapturedField { ty: ty.as_ref(), offset: *offset }
+    extern "C" fn field(ty: *const c_void, index: usize) -> CapturedField {
+        let (_, offset, ty) = &unsafe { &*ty.cast::<Ty>() }.fields[index];
+        CapturedField { ty: std::ptr::from_ref(ty.as_ref()).cast(), offset: *offset }
     }
 
     unsafe extern "C" fn project(context: *const c_void, parent: *const view::Borrow, field: usize, visit: CapturedVisit) {
@@ -1398,8 +1381,8 @@ unsafe extern "C" {
         context: *const c_void, count: usize, output: *mut c_void,
         emit: unsafe extern "C" fn(*mut c_void, PrefixRow),
         capture: unsafe extern "C" fn(*const c_void, usize) -> CapturedLayout,
-        type_layout: extern "C" fn(&Ty) -> CapturedType,
-        field: extern "C" fn(&Ty, usize) -> CapturedField,
+        type_layout: extern "C" fn(*const c_void) -> CapturedType,
+        field: extern "C" fn(*const c_void, usize) -> CapturedField,
         counter_type: unsafe extern "C" fn(*const Ty) -> u32,
         project: unsafe extern "C" fn(*const c_void, *const view::Borrow, usize, CapturedVisit),
     );
@@ -1407,8 +1390,8 @@ unsafe extern "C" {
     #[link_name = "bootstrap.prefix_facts_scopes::impl_collect_captured_region"]
     fn collect_captured_region(
         context: *const c_void, resource: &view::Borrow, path: &bounds::Clause, visit: CapturedVisit,
-        type_layout: extern "C" fn(&Ty) -> CapturedType,
-        field: extern "C" fn(&Ty, usize) -> CapturedField,
+        type_layout: extern "C" fn(*const c_void) -> CapturedType,
+        field: extern "C" fn(*const c_void, usize) -> CapturedField,
         project: unsafe extern "C" fn(*const c_void, *const view::Borrow, usize, CapturedVisit),
         borrow_edges: extern "C" fn(&view::Borrow) -> CoverageBorrow,
         source: extern "C" fn(&view::Source) -> CoverageSource,
@@ -1461,7 +1444,7 @@ impl PublicationInput<'_> {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::group_prefix_publications"]
+    #[link_name = "bootstrap.prefix_facts_scopes::impl_group_prefix_publications"]
     fn group_prefix_publications(
         rows: *const c_void, count: usize, bindings: usize,
         read: unsafe extern "C" fn(*const c_void, u64) -> PrefixRow, context: *const c_void,

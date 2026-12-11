@@ -94,7 +94,7 @@ extern "C" ElementDeclaration impl_bind_element_declaration(address rows, u64 co
     }
     return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::End);
 }
-u64 impl_order_element_requirements(address facts,u64 count,
+extern "C" u64 impl_order_element_requirements(address facts,u64 count,
     cfn<bool,address,address,address> before,cfn<void,address,u64,u64> swap) on cpu
     requires nonzero(before) requires nonzero(swap) {
     if (count < 2u64) { return count; }
@@ -152,10 +152,10 @@ address element_domain_slot(address column,usize component) on cpu {
     let rows=proof_column_resize(column,ProofColumnKind::Domains,width);
     return proof_field_address(rows,component,size_of<OrderedTree>());
 }
-void impl_proof_record_mark_nonzero(address proof,usize component) on cpu {
+extern "C" void impl_proof_record_mark_nonzero(address proof,usize component) on cpu {
     set_element_nonzero(proof_record_columns(proof).nonzero,component);
 }
-ElementProofView impl_proof_record_element(address proof,usize component,address full) on cpu {
+extern "C" ElementProofView impl_proof_record_element(address proof,usize component,address full) on cpu {
     return borrowed_element_proof(proof_record_columns(proof),component,full);
 }
 void restrict_element_range_slot(address slot,RangeInput requirement) on cpu requires nonzero(requirement.get) {
@@ -171,7 +171,7 @@ void restrict_element_range_slot(address slot,RangeInput requirement) on cpu req
         unsafe_position<ProofRangeStorage>(wanted).count,c_function(proof_range_record)));
     proof_range_drop(wanted);
 }
-void impl_restrict_element_proof(address proof,usize component,RangeInput requirement) on cpu
+extern "C" void impl_restrict_element_proof(address proof,usize component,RangeInput requirement) on cpu
     requires nonzero(requirement.get) {
     restrict_element_range_slot(element_range_slot(proof_record_columns(proof).ranges,component),requirement);
 }
@@ -228,7 +228,7 @@ u32 element_view_covers(ElementProofView proof,address scalar,BitPattern known,R
     return u32(range_set_covers_projected(address_of(records),proof.count,c_function(proof_range_side),
         element_numeric_projection(encoding,proof.nonzero),facts));
 }
-u32 impl_proof_element_covers(address proof,usize component,address scalar,BitPattern known,RangeInput required) on cpu
+extern "C" u32 impl_proof_element_covers(address proof,usize component,address scalar,BitPattern known,RangeInput required) on cpu
     requires nonzero(required.get) {
     let full=BitRange(0u64,18446744073709551615u64);
     let value=impl_proof_record_element(proof,component,address_of(full));
@@ -277,7 +277,7 @@ extern "C" u32 impl_prove_element_contracts(PrefixFieldTree proofs,address requi
     }
     return 1;
 }
-ApplicationElementStep impl_next_application_element_requirement(address requirements,usize count,usize start,
+extern "C" ApplicationElementStep impl_next_application_element_requirement(address requirements,usize count,usize start,
     address data,cfn<ApplicationElementSource,address,usize> source,
     cfn<ElementContractField,address,usize> field,cfn<ElementContractFact,address,usize> requirement) on cpu
     requires nonzero(source) requires nonzero(field) requires nonzero(requirement) {
@@ -293,7 +293,7 @@ ApplicationElementStep impl_next_application_element_requirement(address require
     }
     return ApplicationElementStep(at,0u64,0u64,0);
 }
-u32 impl_prove_application_element(address requirements,usize at,address proof,
+extern "C" u32 impl_prove_application_element(address requirements,usize at,address proof,
     cfn<ElementContractFact,address,usize> requirement,cfn<BitRange,address,usize> range,
     address context,cfn<u32,address,usize> index) on cpu
     requires nonzero(requirement) requires nonzero(range) requires nonzero(index) {
@@ -321,7 +321,7 @@ void emit_element_range(usize binding,ElementContractField field,ElementProofVie
     }
     proof_range_drop(storage);
 }
-void impl_emit_element_contracts(address proof,usize binding,ElementContractBuffer layout,u32 indices,
+extern "C" void impl_emit_element_contracts(address proof,usize binding,ElementContractBuffer layout,u32 indices,
     cfn<ElementContractField,address,usize> field,u32 filtered,address writes,usize write_count,
     address output,cfn<void,address,ElementContractFact> emit) on cpu
     requires nonzero(field) requires nonzero(emit) {

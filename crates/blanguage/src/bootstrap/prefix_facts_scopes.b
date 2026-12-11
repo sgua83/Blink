@@ -132,7 +132,7 @@ void insert_relation(address tree, PrefixRow row) on cpu {
 address relations(address scope) on cpu {
     return address_of(unsafe_position<PrefixScope>(scope).relations);
 }
-address impl_push_scope(address parent, u64 outputs, address rows, u64 count,
+extern "C" address impl_push_scope(address parent, u64 outputs, address rows, u64 count,
     cfn<PrefixRow,address,u64> read_row) on cpu requires nonzero(read_row) {
     let scope = alloc_bytes(size_of<PrefixScope>());
     if (scope == address()) { abort_memory(); }
@@ -145,19 +145,19 @@ address impl_push_scope(address parent, u64 outputs, address rows, u64 count,
     }
     return scope;
 }
-address impl_pop_scope(address scope) on cpu {
+extern "C" address impl_pop_scope(address scope) on cpu {
     let parent = unsafe_position<PrefixScope>(scope).parent;
     fact_tree_clear(relations(scope));
     free_bytes(scope);
     return parent;
 }
-void impl_release_scopes(address scope) on cpu {
+extern "C" void impl_release_scopes(address scope) on cpu {
     address current = scope;
     while (current != address()) {
         current = impl_pop_scope(current);
     }
 }
-void impl_grant(address scope, PrefixRow row) on cpu {
+extern "C" void impl_grant(address scope, PrefixRow row) on cpu {
     insert_relation(relations(scope), row);
 }
 bool counter_disjoint(PrefixRow row, CountWrite write) on cpu {
@@ -166,7 +166,7 @@ bool counter_disjoint(PrefixRow row, CountWrite write) on cpu {
 extern "C" u32 keep_relation(address context, address input) on cpu {
     return u32(counter_disjoint(unsafe_position<PrefixRow>(input), unsafe_position<CountWrite>(context)));
 }
-void impl_invalidate(address scope, u64 binding, u32 start, u32 end) on cpu {
+extern "C" void impl_invalidate(address scope, u64 binding, u32 start, u32 end) on cpu {
     let write = CountWrite(binding, start, end);
     address current = scope;
     while (current != address()) {
@@ -174,7 +174,7 @@ void impl_invalidate(address scope, u64 binding, u32 start, u32 end) on cpu {
         current = unsafe_position<PrefixScope>(current).parent;
     }
 }
-u64 impl_outputs_start(address scope) on cpu {
+extern "C" u64 impl_outputs_start(address scope) on cpu {
     return unsafe_position<PrefixScope>(scope).outputs;
 }
 bool covers(PrefixRow known, PrefixRow required, u32 domain_bytes) on cpu {
@@ -184,7 +184,7 @@ bool covers(PrefixRow known, PrefixRow required, u32 domain_bytes) on cpu {
         && known.start <= required.start
         && u64(required.start) + u64(required_bytes) <= u64(known.start) + u64(known_bytes);
 }
-u32 impl_holds(address scope, PrefixRow required, u32 domain_bytes) on cpu {
+extern "C" u32 impl_holds(address scope, PrefixRow required, u32 domain_bytes) on cpu {
     let tree = relations(scope);
     let stride = size_of<PrefixCell>();
     FactCursor cursor = ordered_tree_cursor(tree, stride);
@@ -216,7 +216,7 @@ void emit_relation_rows(address target, address output, cfn<void,address,PrefixR
         entry = ordered_tree_step(target, stride, address_of(sorted), 0);
     }
 }
-void impl_collect_relations(address scope, address output, cfn<void,address,PrefixRow> emit) on cpu
+extern "C" void impl_collect_relations(address scope, address output, cfn<void,address,PrefixRow> emit) on cpu
     requires nonzero(emit) {
     OrderedTree combined = OrderedTree(address(),0u64,0u64,0u64);
     let target = address_of(combined);
@@ -351,7 +351,7 @@ extern "C" u32 impl_covers_application(address known, address required, address 
     return u32(cover_borrow(known, 0, required, path,
         CoverageCallbacks(borrow_edges, source, same_source, input_order, call_order, implied)));
 }
-u32 impl_proves_domain(address scope, address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
+extern "C" u32 impl_proves_domain(address scope, address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
     PrefixRow required, u32 domain_bytes, address writes, usize write_count) on cpu
     requires nonzero(read_row) {
     let available = scope == address() ? covers_input(rows, count, read_row, required, domain_bytes)
@@ -382,7 +382,7 @@ bool prefix_field_range(PrefixFieldTree fields, u32 low, u32 high) on cpu {
     }
     return false;
 }
-void impl_join_prefix_fields(PrefixFieldTree left, PrefixFieldTree right, address output, address choice,
+extern "C" void impl_join_prefix_fields(PrefixFieldTree left, PrefixFieldTree right, address output, address choice,
     cfn<void,address,u32,address,address,address> emit) on cpu requires nonzero(emit) {
     FactCursor lc = ordered_tree_cursor(left.owner, left.stride);
     FactCursor rc = ordered_tree_cursor(right.owner, right.stride);
@@ -564,7 +564,7 @@ address publication_head(address heads, u64 binding) on cpu {
 address publication_next(address links, usize row) on cpu {
     return unsafe_address(address_bits(links) + (row - 1u64) * size_of<usize>());
 }
-void impl_group_prefix_publications(address rows, usize count, usize bindings,
+extern "C" void impl_group_prefix_publications(address rows, usize count, usize bindings,
     cfn<PrefixRow,address,u64> read_row, address context,
     cfn<PrefixPublicationBatch,address,u64> begin, cfn<void,address,u64,u32> emit) on cpu
     requires nonzero(read_row) requires nonzero(begin) requires nonzero(emit) {
@@ -660,7 +660,7 @@ extern "C" PrefixDeclarationProblem impl_select_prefix_declarations(address rows
     fact_tree_clear(address_of(canonical));
     return failure;
 }
-PrefixDeclarationProblem impl_prove_bound_prefixes(address rows, u64 count, address layouts, address scope,
+extern "C" PrefixDeclarationProblem impl_prove_bound_prefixes(address rows, u64 count, address layouts, address scope,
     address output, cfn<PrefixRow,address,u64> read_row, cfn<u32,address,u64> bytes,
     cfn<void,address,PrefixRow> emit) on cpu
     requires nonzero(read_row) requires nonzero(bytes) requires nonzero(emit) {

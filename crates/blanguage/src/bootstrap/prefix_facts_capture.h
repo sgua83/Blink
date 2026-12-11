@@ -24,7 +24,7 @@ struct CapturedElementLayout {
     usize targets;
     u32 base;
 };
-void impl_collect_captured_elements(CapturedElementLayout layout, address model, address context,
+extern "C" void impl_collect_captured_elements(CapturedElementLayout layout, address model, address context,
     address output, cfn<ElementContractField,address,usize> field,
     cfn<address,address,usize,address> observe, cfn<u32,address,usize,usize,u64,u32> index_known,
     cfn<void,address,ElementContractFact> emit) on cpu

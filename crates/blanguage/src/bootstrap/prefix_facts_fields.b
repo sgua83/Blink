@@ -73,7 +73,7 @@ bool complete_proof_selection(address components,usize count,usize width) on cpu
     }
     return true;
 }
-void impl_project_element_facts(address output,address source_proof,address components,
+extern "C" void impl_project_element_facts(address output,address source_proof,address components,
     usize count,usize width,ElementProjectionHost host) on cpu requires nonzero(host.target) {
     let original=proof_field_input(proof_record_columns(source_proof));
     let full=components==address() || complete_proof_selection(components,count,width);
@@ -167,7 +167,7 @@ void move_proof_storage_row(ProofRecordColumns output,usize at,ProofRecordColumn
             proof_field_address(addresses.rows,at,host.addresses.stride),host.addresses);
     }
 }
-void impl_assign_proof_fields(address proof,address fresh,address components,usize count,usize width) on cpu {
+extern "C" void impl_assign_proof_fields(address proof,address fresh,address components,usize count,usize width) on cpu {
     let output=prepare_proof_write(proof_record_columns(proof),width);
     let original=proof_field_input(proof_record_columns(fresh));
     usize source=0u64;
@@ -176,7 +176,7 @@ void impl_assign_proof_fields(address proof,address fresh,address components,usi
         source+=1u64;
     }
 }
-void impl_forget_proof_fields(address proof,address components,usize count,usize width,
+extern "C" void impl_forget_proof_fields(address proof,address components,usize count,usize width,
     ProofStorageRows host) on cpu
     requires nonzero(host.views.stride) requires nonzero(host.views.empty) requires nonzero(host.views.drop)
     requires nonzero(host.addresses.stride) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop) {
@@ -196,7 +196,7 @@ void impl_forget_proof_fields(address proof,address components,usize count,usize
         at+=1u64;
     }
 }
-void impl_select_proof_fields(address output,address source,address components,usize count,usize width,
+extern "C" void impl_select_proof_fields(address output,address source,address components,usize count,usize width,
     ProofStorageRows host) on cpu
     requires nonzero(host.views.stride) requires nonzero(host.views.drop) requires nonzero(host.views.empty) requires nonzero(host.views.copy)
     requires nonzero(host.addresses.stride) requires nonzero(host.addresses.drop) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.copy) {
@@ -217,7 +217,7 @@ void impl_select_proof_fields(address output,address source,address components,u
         at+=1u64;
     }
 }
-void impl_write_element_proof(PrefixFieldTree proofs,usize binding,ElementWriteSpan write,
+extern "C" void impl_write_element_proof(PrefixFieldTree proofs,usize binding,ElementWriteSpan write,
     address layout,usize width,address fresh,cfn<ElementComponentSpan,address,usize> field,
     ProofStorageRows host) on cpu requires nonzero(proofs.stride) requires nonzero(field)
     requires nonzero(host.views.stride) requires nonzero(host.views.empty) requires nonzero(host.views.drop)
@@ -248,7 +248,7 @@ void impl_write_element_proof(PrefixFieldTree proofs,usize binding,ElementWriteS
         component+=1u64;
     }
 }
-void impl_copy_selected_proof_fields(address proof,address source,address components,usize count,usize width,
+extern "C" void impl_copy_selected_proof_fields(address proof,address source,address components,usize count,usize width,
     ProofStorageRows host) on cpu
     requires nonzero(host.views.stride) requires nonzero(host.views.drop) requires nonzero(host.views.empty) requires nonzero(host.views.copy)
     requires nonzero(host.addresses.stride) requires nonzero(host.addresses.drop) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.copy) {
@@ -271,7 +271,7 @@ void impl_copy_selected_proof_fields(address proof,address source,address compon
         at+=1u64;
     }
 }
-void impl_move_proof_fields(address proof,address fresh,address components,usize count,usize width,
+extern "C" void impl_move_proof_fields(address proof,address fresh,address components,usize count,usize width,
     u32 same_indices,ProofStorageRows host) on cpu
     requires nonzero(host.views.stride) requires nonzero(host.views.empty) requires nonzero(host.views.drop)
     requires nonzero(host.addresses.stride) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop) {
@@ -363,7 +363,7 @@ void conjoin_proof_numeric(ProofFieldOutput output,ProofFieldInput original,usiz
     }
     conjoin_proof_range(proof_field_address(output.ranges,component,size_of<ProofRangeStorage>()),original,component,limit);
 }
-void impl_conjoin_proof_fields(address proof,address source,usize width) on cpu {
+extern "C" void impl_conjoin_proof_fields(address proof,address source,usize width) on cpu {
     let output=resize_proof_numeric(proof_record_columns(proof),width,width,width,true);
     let original=proof_field_input(proof_record_columns(source));
     condition_slots_resize(output.conditions,width);
@@ -374,7 +374,7 @@ void impl_conjoin_proof_fields(address proof,address source,usize width) on cpu 
         component+=1u64;
     }
 }
-void impl_share_proof_length(address proof,address source) on cpu {
+extern "C" void impl_share_proof_length(address proof,address source) on cpu {
     let fields=proof_record_columns(proof);
     let ranges=max(unsafe_position<ProofColumn>(fields.ranges).count,1u64);
     let domains=max(unsafe_position<ProofColumn>(fields.domains).count,1u64);

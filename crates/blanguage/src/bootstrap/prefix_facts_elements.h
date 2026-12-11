@@ -25,7 +25,7 @@ extern "C" ElementDeclaration impl_bind_element_declaration(address rows, u64 co
     cfn<ElementType,address> selected, cfn<u32,address,u64> component_u32) on cpu
     requires nonzero(read) requires nonzero(dataset_of) requires nonzero(member)
     requires nonzero(selected) requires nonzero(component_u32);
-u64 impl_order_element_requirements(address facts,u64 count,
+extern "C" u64 impl_order_element_requirements(address facts,u64 count,
     cfn<bool,address,address,address> before,cfn<void,address,u64,u64> swap) on cpu
     requires nonzero(before) requires nonzero(swap);
 struct ElementContractBuffer { address layout; usize width; u32 empty; u32 count; };
@@ -41,23 +41,23 @@ extern "C" u32 impl_prove_element_contracts(PrefixFieldTree proofs,address requi
     cfn<BitRange,address,usize> range_of,cfn<u32,address,usize,usize> same_length) on cpu
     requires nonzero(proofs.stride) requires nonzero(requirement) requires nonzero(buffer_of)
     requires nonzero(field) requires nonzero(range_of) requires nonzero(same_length);
-void impl_emit_element_contracts(address proof,usize binding,ElementContractBuffer layout,u32 indices,
+extern "C" void impl_emit_element_contracts(address proof,usize binding,ElementContractBuffer layout,u32 indices,
     cfn<ElementContractField,address,usize> field,u32 filtered,address writes,usize write_count,
     address output,cfn<void,address,ElementContractFact> emit) on cpu
     requires nonzero(field) requires nonzero(emit);
-u32 impl_proof_element_covers(address proof,usize component,address scalar,BitPattern known,RangeInput required) on cpu
+extern "C" u32 impl_proof_element_covers(address proof,usize component,address scalar,BitPattern known,RangeInput required) on cpu
     requires nonzero(required.get);
-ElementProofView impl_proof_record_element(address proof,usize component,address full) on cpu;
-void impl_proof_record_mark_nonzero(address proof,usize component) on cpu;
-void impl_restrict_element_proof(address proof,usize component,RangeInput requirement) on cpu
+extern "C" ElementProofView impl_proof_record_element(address proof,usize component,address full) on cpu;
+extern "C" void impl_proof_record_mark_nonzero(address proof,usize component) on cpu;
+extern "C" void impl_restrict_element_proof(address proof,usize component,RangeInput requirement) on cpu
     requires nonzero(requirement.get);
 struct ApplicationElementSource { address layout; u32 root_offset; u32 empty; };
 struct ApplicationElementStep { usize next; usize binding; usize component; u32 present; };
-ApplicationElementStep impl_next_application_element_requirement(address requirements,usize count,usize start,
+extern "C" ApplicationElementStep impl_next_application_element_requirement(address requirements,usize count,usize start,
     address data,cfn<ApplicationElementSource,address,usize> source,
     cfn<ElementContractField,address,usize> field,cfn<ElementContractFact,address,usize> requirement) on cpu
     requires nonzero(source) requires nonzero(field) requires nonzero(requirement);
-u32 impl_prove_application_element(address requirements,usize at,address proof,
+extern "C" u32 impl_prove_application_element(address requirements,usize at,address proof,
     cfn<ElementContractFact,address,usize> requirement,cfn<BitRange,address,usize> range,
     address context,cfn<u32,address,usize> index) on cpu
     requires nonzero(requirement) requires nonzero(range) requires nonzero(index);

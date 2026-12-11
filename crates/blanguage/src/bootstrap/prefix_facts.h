@@ -1,105 +1,20 @@
 module bootstrap.prefix_facts;
 import codec.scalar_ranges;
-import codec.builtin_type;
-import codec.type_layout;
-import bootstrap.type_layout;
 import bootstrap.call_arguments_types;
 import bootstrap.borrow_storage;
 import bootstrap.sparse_proof_columns;
-import bootstrap.common_facts;
-import bootstrap.proof_origins;
-import bootstrap.proof_columns;
-import bootstrap.element_proofs;
-import bootstrap.prefix_facts_types;
 import bootstrap.prefix_facts_scopes;
 import bootstrap.prefix_facts_elements;
-import bootstrap.prefix_facts_fields;
 import bootstrap.prefix_facts_capture;
 
-extern "C" address push_scope(address parent, u64 outputs, address rows, u64 count,
-    cfn<PrefixRow,address,u64> read_row) on cpu requires nonzero(read_row);
-extern "C" address pop_scope(address scope) on cpu;
-extern "C" void release_scopes(address scope) on cpu;
-extern "C" void grant(address scope, PrefixRow row) on cpu;
-extern "C" void invalidate(address scope, u64 binding, u32 start, u32 end) on cpu;
-extern "C" u64 outputs_start(address scope) on cpu;
-extern "C" u32 holds(address scope, PrefixRow required, u32 domain_bytes) on cpu;
-extern "C" void collect_relations(address scope, address output, cfn<void,address,PrefixRow> emit) on cpu
-    requires nonzero(emit);
-extern "C" u32 proves_domain(address scope, address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
-    PrefixRow required, u32 domain_bytes, address writes, usize write_count) on cpu
-    requires nonzero(read_row);
-extern "C" void join_prefix_fields(PrefixFieldTree left, PrefixFieldTree right, address output, address choice,
-    cfn<void,address,u32,address,address,address> emit) on cpu requires nonzero(emit);
 extern "C" void common_prefix_borrow(BorrowOutputShape output, BorrowOutputShape left, BorrowOutputShape right,
     BorrowOutputKey sources, BorrowOutputKey inputs, BorrowOutputKey calls, cfn<u32,address> possible) on cpu
     requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride) requires nonzero(output.calls.stride)
     requires nonzero(sources.compare) requires nonzero(inputs.compare) requires nonzero(calls.compare)
     requires nonzero(sources.key) requires nonzero(inputs.key) requires nonzero(calls.key)
     requires nonzero(possible);
-extern "C" void group_prefix_publications(address rows, usize count, usize bindings,
-    cfn<PrefixRow,address,u64> read_row, address context,
-    cfn<PrefixPublicationBatch,address,u64> begin, cfn<void,address,u64,u32> emit) on cpu
-    requires nonzero(read_row) requires nonzero(begin) requires nonzero(emit);
-extern "C" PrefixDeclarationProblem prove_bound_prefixes(address rows, u64 count, address layouts, address scope,
-    address output, cfn<PrefixRow,address,u64> read_row, cfn<u32,address,u64> bytes,
-    cfn<void,address,PrefixRow> emit) on cpu
-    requires nonzero(read_row) requires nonzero(bytes) requires nonzero(emit);
-extern "C" u64 order_element_requirements(address facts,u64 count,
-    cfn<bool,address,address,address> before,cfn<void,address,u64,u64> swap) on cpu
-    requires nonzero(before) requires nonzero(swap);
-extern "C" void emit_element_contracts(address proof,usize binding,ElementContractBuffer layout,u32 indices,
-    cfn<ElementContractField,address,usize> field,u32 filtered,address writes,usize write_count,
-    address output,cfn<void,address,ElementContractFact> emit) on cpu
-    requires nonzero(field) requires nonzero(emit);
-extern "C" u32 proof_element_covers(address proof,usize component,address scalar,BitPattern known,RangeInput required) on cpu
-    requires nonzero(required.get);
-extern "C" ElementProofView proof_record_element(address proof,usize component,address full) on cpu;
-extern "C" void proof_record_mark_nonzero(address proof,usize component) on cpu;
-extern "C" void restrict_element_proof(address proof,usize component,RangeInput requirement) on cpu
-    requires nonzero(requirement.get);
-extern "C" ApplicationElementStep next_application_element_requirement(address requirements,usize count,usize start,
-    address data,cfn<ApplicationElementSource,address,usize> source,
-    cfn<ElementContractField,address,usize> field,cfn<ElementContractFact,address,usize> requirement) on cpu
-    requires nonzero(source) requires nonzero(field) requires nonzero(requirement);
-extern "C" u32 prove_application_element(address requirements,usize at,address proof,
-    cfn<ElementContractFact,address,usize> requirement,cfn<BitRange,address,usize> range,
-    address context,cfn<u32,address,usize> index) on cpu
-    requires nonzero(requirement) requires nonzero(range) requires nonzero(index);
 extern "C" BitRange proof_element_hull(address proof,usize component,address scalar) on cpu;
-extern "C" void project_element_facts(address output,address source_proof,address components,
-    usize count,usize width,ElementProjectionHost host) on cpu requires nonzero(host.target);
-extern "C" void assign_proof_fields(address proof,address fresh,address components,usize count,usize width) on cpu;
-extern "C" void forget_proof_fields(address proof,address components,usize count,usize width,
-    ProofStorageRows host) on cpu
-    requires nonzero(host.views.stride) requires nonzero(host.views.empty) requires nonzero(host.views.drop)
-    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop);
-extern "C" void select_proof_fields(address output,address source,address components,usize count,usize width,
-    ProofStorageRows host) on cpu
-    requires nonzero(host.views.stride) requires nonzero(host.views.drop) requires nonzero(host.views.empty) requires nonzero(host.views.copy)
-    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.drop) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.copy);
-extern "C" void write_element_proof(PrefixFieldTree proofs,usize binding,ElementWriteSpan write,
-    address layout,usize width,address fresh,cfn<ElementComponentSpan,address,usize> field,
-    ProofStorageRows host) on cpu requires nonzero(proofs.stride) requires nonzero(field)
-    requires nonzero(host.views.stride) requires nonzero(host.views.empty) requires nonzero(host.views.drop)
-    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop);
-extern "C" void copy_selected_proof_fields(address proof,address source,address components,usize count,usize width,
-    ProofStorageRows host) on cpu
-    requires nonzero(host.views.stride) requires nonzero(host.views.drop) requires nonzero(host.views.empty) requires nonzero(host.views.copy)
-    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.drop) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.copy);
-extern "C" void move_proof_fields(address proof,address fresh,address components,usize count,usize width,
-    u32 same_indices,ProofStorageRows host) on cpu
-    requires nonzero(host.views.stride) requires nonzero(host.views.empty) requires nonzero(host.views.drop)
-    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop);
-extern "C" void conjoin_proof_fields(address proof,address source,usize width) on cpu;
-extern "C" void share_proof_length(address proof,address source) on cpu;
 extern "C" u32 capture_elements_from(CallAccess access) on cpu;
-extern "C" void collect_captured_elements(CapturedElementLayout layout, address model, address context,
-    address output, cfn<ElementContractField,address,usize> field,
-    cfn<address,address,usize,address> observe, cfn<u32,address,usize,usize,u64,u32> index_known,
-    cfn<void,address,ElementContractFact> emit) on cpu
-    requires nonzero(field) requires nonzero(observe)
-    requires nonzero(index_known) requires nonzero(emit);
 extern "C" void capture_uniform_range(CapturedUniformRangeInput input, RangeInput observed, address output,
     cfn<void,address,BitRange> append) on cpu requires nonzero(observed.get) requires nonzero(append);
 extern "C" void apply_scope_proof(ProofScalarRows scalars,usize width,address facts,address proof) on cpu;

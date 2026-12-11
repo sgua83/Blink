@@ -52,15 +52,15 @@ extern "C" CallPrefix bind_call_prefix(Text domain, Text count, Text field, addr
     requires nonzero(layout) requires nonzero(component_offset)
     requires nonzero(materialize) requires nonzero(counter_type)
     requires nonzero(members.inspect) requires nonzero(members.entry);
-address impl_push_scope(address parent, u64 outputs, address rows, u64 count,
+extern "C" address impl_push_scope(address parent, u64 outputs, address rows, u64 count,
     cfn<PrefixRow,address,u64> read_row) on cpu requires nonzero(read_row);
-address impl_pop_scope(address scope) on cpu;
-void impl_release_scopes(address scope) on cpu;
-void impl_grant(address scope, PrefixRow row) on cpu;
-void impl_invalidate(address scope, u64 binding, u32 start, u32 end) on cpu;
-u64 impl_outputs_start(address scope) on cpu;
-u32 impl_holds(address scope, PrefixRow required, u32 domain_bytes) on cpu;
-void impl_collect_relations(address scope, address output, cfn<void,address,PrefixRow> emit) on cpu
+extern "C" address impl_pop_scope(address scope) on cpu;
+extern "C" void impl_release_scopes(address scope) on cpu;
+extern "C" void impl_grant(address scope, PrefixRow row) on cpu;
+extern "C" void impl_invalidate(address scope, u64 binding, u32 start, u32 end) on cpu;
+extern "C" u64 impl_outputs_start(address scope) on cpu;
+extern "C" u32 impl_holds(address scope, PrefixRow required, u32 domain_bytes) on cpu;
+extern "C" void impl_collect_relations(address scope, address output, cfn<void,address,PrefixRow> emit) on cpu
     requires nonzero(emit);
 struct CoverageBorrow {
     BorrowEdgeGroup sources;
@@ -77,10 +77,10 @@ extern "C" u32 impl_covers_application(address known, address required, address 
     requires nonzero(borrow_edges) requires nonzero(source) requires nonzero(same_source)
     requires nonzero(input_order) requires nonzero(call_order)
     requires nonzero(implied);
-u32 impl_proves_domain(address scope, address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
+extern "C" u32 impl_proves_domain(address scope, address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
     PrefixRow required, u32 domain_bytes, address writes, usize write_count) on cpu
     requires nonzero(read_row);
-void impl_join_prefix_fields(PrefixFieldTree left, PrefixFieldTree right, address output, address choice,
+extern "C" void impl_join_prefix_fields(PrefixFieldTree left, PrefixFieldTree right, address output, address choice,
     cfn<void,address,u32,address,address,address> emit) on cpu requires nonzero(emit);
 void impl_common_prefix_borrow(BorrowOutputShape output, BorrowOutputShape left, BorrowOutputShape right,
     BorrowOutputKey sources, BorrowOutputKey inputs, BorrowOutputKey calls, cfn<u32,address> possible) on cpu
@@ -110,7 +110,7 @@ extern "C" void impl_collect_captured_region(address context, address resource, 
     requires nonzero(input_order) requires nonzero(call_order)
     requires nonzero(implied);
 struct PrefixPublicationBatch { address output; u32 base; };
-void impl_group_prefix_publications(address rows, usize count, usize bindings,
+extern "C" void impl_group_prefix_publications(address rows, usize count, usize bindings,
     cfn<PrefixRow,address,u64> read_row, address context,
     cfn<PrefixPublicationBatch,address,u64> begin, cfn<void,address,u64,u32> emit) on cpu
     requires nonzero(read_row) requires nonzero(begin) requires nonzero(emit);
@@ -126,7 +126,7 @@ extern "C" PrefixDeclarationProblem impl_select_prefix_declarations(address rows
     requires nonzero(paths.fields.types.inspect) requires nonzero(paths.fields.part)
     requires nonzero(paths.entry)
     requires nonzero(read) requires nonzero(bytes) requires nonzero(emit) requires nonzero(emit_bound);
-PrefixDeclarationProblem impl_prove_bound_prefixes(address rows, u64 count, address layouts, address scope,
+extern "C" PrefixDeclarationProblem impl_prove_bound_prefixes(address rows, u64 count, address layouts, address scope,
     address output, cfn<PrefixRow,address,u64> read_row, cfn<u32,address,u64> bytes,
     cfn<void,address,PrefixRow> emit) on cpu
     requires nonzero(read_row) requires nonzero(bytes) requires nonzero(emit);
