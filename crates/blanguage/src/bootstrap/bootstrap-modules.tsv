@@ -297,6 +297,8 @@ c	s	task_parameters	bootstrap/task_parameters.b	native_rows;compiled_task_inputs
 c	s	ownership_payload	bootstrap/ownership_payload.b	native_rows;ownership_position;ownership_presence;contract_codec;shared_type_layout	
 c	s	ownership_place	bootstrap/ownership_place.b	ownership_position;fact_key	
 c	s	ownership_diagnostics	bootstrap/ownership_diagnostics.b	native_rows;names	
+c	s	residency_transform	bootstrap/residency_transform.b	native_rows;ordered_tree;clause_storage;condition_evaluation;condition_slots;output_bindings;fact_key;residency_input_store;residency_store;residency_algebra;residency_analysis	
+c	s	residency_query	bootstrap/residency_query.b	native_rows;ordered_tree;clause_storage;condition_evaluation;condition_codec;names;ownership_diagnostics;residency_input_store;residency_requirements;residency_store;residency_algebra;residency_analysis;value_wire	
 c	s	active_types	bootstrap/active_types.b	native_rows;names;ordered_tree	
 c	s	sparse_proof_columns	bootstrap/sparse_proof_columns.b	clause_storage;condition_slot_fields;fact_key;ordered_tree;proof_facts;proof_ranges;scalar_values;proof_range_storage;scalar_fold;proof_columns	
 c	s	prefix_facts_types	bootstrap/prefix_facts_types.b	shared_type_layout;scalar_ranges	

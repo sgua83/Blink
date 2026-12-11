@@ -3719,7 +3719,7 @@ impl Native for TaskProjection {
 /// Resource paths encoded in compiled objects, shared by the producer and its linker consumer.
 pub(crate) mod resources {
     use super::{self as contracts, Address, Bytes, Native, Slot};
-    use crate::{ast::Target, codec::ReadStatus, compiled_facts::{Selector, conditions::Condition}};
+    use crate::{codec::ReadStatus, compiled_facts::Selector};
     use std::{cmp::Ordering, fmt, marker::PhantomData, mem::{MaybeUninit, align_of, size_of}, ops::{Deref, DerefMut}, ptr};
 
     #[repr(C)]
@@ -3745,16 +3745,6 @@ pub(crate) mod resources {
 
     impl fmt::Debug for OptionalSelector {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.get().fmt(f) }
-    }
-    impl PartialEq for OptionalSelector {
-        fn eq(&self, other: &Self) -> bool { self.get() == other.get() }
-    }
-    impl Eq for OptionalSelector {}
-    impl PartialOrd for OptionalSelector {
-        fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
-    }
-    impl Ord for OptionalSelector {
-        fn cmp(&self, other: &Self) -> Ordering { self.get().cmp(&other.get()) }
     }
 
     #[derive(Clone, Debug)]
@@ -3829,14 +3819,6 @@ pub(crate) mod resources {
         }
     }
     impl fmt::Debug for PartRows { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { (**self).fmt(f) } }
-    impl PartialEq for PartRows { fn eq(&self, other: &Self) -> bool { self.cmp(other).is_eq() } }
-    impl Eq for PartRows {}
-    impl PartialOrd for PartRows { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
-    impl Ord for PartRows {
-        fn cmp(&self, other: &Self) -> Ordering {
-            unsafe { residency_parts_compare(self.data.cast(), self.count, other.data.cast(), other.count) }.cmp(&0)
-        }
-    }
     impl FromIterator<Part> for PartRows {
         fn from_iter<T: IntoIterator<Item = Part>>(iter: T) -> Self {
             let mut out = Self::empty();
@@ -3891,7 +3873,10 @@ pub(crate) mod resources {
     #[repr(C)]
     #[derive(Copy, Clone)]
     pub(crate) struct OrderedTree { records: Slot, root: u64, count: u64, capacity: u64 }
-    impl OrderedTree { const fn empty() -> Self { Self { records: ptr::null_mut(), root: 0, count: 0, capacity: 0 } } }
+    impl OrderedTree {
+        pub(crate) const fn empty() -> Self { Self { records: ptr::null_mut(), root: 0, count: 0, capacity: 0 } }
+        pub(crate) fn is_empty(&self) -> bool { self.count == 0 }
+    }
     const ORDERED_NODE_SIZE: u64 = 32;
 
     #[repr(C)]
@@ -3915,36 +3900,12 @@ pub(crate) mod resources {
     }
 
     #[repr(transparent)]
-    pub(crate) struct GuardTree(OrderedTree);
-    impl GuardTree {
-        pub(crate) fn is_empty(&self) -> bool { self.0.count == 0 }
-        pub(crate) fn as_ptr(&self) -> Address { ptr::from_ref(&self.0).cast() }
-        pub(crate) fn iter(&self) -> impl Iterator<Item = &Condition> { OrderedIter::<Condition>::new(&self.0) }
-    }
-
-    #[repr(C)]
-    struct RequirementRow { input: Input, target: Target, _pad: u32, guards: GuardTree }
-    const _: () = assert!(size_of::<RequirementRow>() == 72);
-
-    #[repr(transparent)]
     pub(crate) struct Requirements(OrderedTree);
     unsafe impl Send for Requirements {}
     unsafe impl Sync for Requirements {}
 
     impl Requirements {
         pub(crate) const fn new() -> Self { Self(OrderedTree::empty()) }
-        pub(crate) fn insert_guard(&mut self, input: &Input, target: Target, condition: &Condition) {
-            unsafe { residency_requirements_insert_guard(contracts::slot(&mut self.0), contracts::address(input), target, contracts::address(condition)) };
-        }
-        pub(crate) fn admit(
-            &mut self, input: &Input, target: Target, path: Address,
-            possible: unsafe extern "C" fn(Address) -> u32, overlaps: unsafe extern "C" fn(Address) -> u32,
-        ) -> bool {
-            unsafe { residency_requirements_admit(contracts::slot(&mut self.0), contracts::address(input), target, path, possible, overlaps) != 0 }
-        }
-        pub(crate) fn iter(&self) -> impl Iterator<Item = (&Input, Target, &GuardTree)> {
-            OrderedIter::<RequirementRow>::new(&self.0).map(|row| (&row.input, row.target, &row.guards))
-        }
     }
     impl Default for Requirements { fn default() -> Self { Self::new() } }
     impl Drop for Requirements { fn drop(&mut self) { unsafe { residency_requirements_drop(contracts::slot(&mut self.0)) }; } }
@@ -4027,12 +3988,7 @@ pub(crate) mod resources {
 
         pub(crate) struct OriginsIter<'a, R> {
             inner: OrderedIter<'a, OriginPayload>,
-            count: usize,
             _marker: PhantomData<&'a R>,
-        }
-        impl<'a, R> OriginsIter<'a, R> {
-            pub(crate) fn len(&self) -> usize { self.count }
-            pub(crate) fn is_empty(&self) -> bool { self.count == 0 }
         }
         impl<'a, R> Iterator for OriginsIter<'a, R> {
             type Item = OriginView<'a, R>;
@@ -4077,7 +4033,7 @@ pub(crate) mod resources {
                 match unsafe { *self.node.cast::<u32>() } {
                     1 => {
                         let node = unsafe { &*self.node.cast::<OriginsNode>() };
-                        ResidencyView::Origins(OriginsIter { inner: OrderedIter::new(&node.origins), count: node.origins.count as usize, _marker: PhantomData })
+                        ResidencyView::Origins(OriginsIter { inner: OrderedIter::new(&node.origins), _marker: PhantomData })
                     }
                     _ => {
                         let node = unsafe { &*self.node.cast::<SelectedNode<R>>() };
@@ -4085,17 +4041,7 @@ pub(crate) mod resources {
                     }
                 }
             }
-            pub(crate) fn insert_concrete(&mut self, tag: u32) where R: Ord {
-                let tree = unsafe { &mut (*self.node.cast::<OriginsNode>()).origins };
-                unsafe { residency_insert_concrete_origin(contracts::slot(tree), tag, OutputOps::for_compare::<R>()) };
-            }
-            pub(crate) fn insert_input(&mut self, input: &Input) where R: Ord {
-                let tree = unsafe { &mut (*self.node.cast::<OriginsNode>()).origins };
-                unsafe { residency_insert_input_origin(contracts::slot(tree), contracts::address(input), OutputOps::for_compare::<R>()) };
-            }
-            pub(crate) fn extend_from(&mut self, other: &Self) where R: Clone + Ord {
-                unsafe { residency_extend_origins(self.node, other.raw(), size_of::<R>() as u64, clone_output::<R>, compare_output::<R>) };
-            }
+
         }
         impl<R> Default for Residency<R> { fn default() -> Self { unsafe { Self::from_raw(residency_unknown()) } } }
         impl<R> Drop for Residency<R> { fn drop(&mut self) { unsafe { residency_drop(self.node, release_value::<R>) }; } }
@@ -4132,11 +4078,7 @@ pub(crate) mod resources {
             pub(crate) fn insert(&mut self, input: Input, value: Residency<Output<P>>) {
                 unsafe { residency_arguments_insert(contracts::slot(&mut self.tree), contracts::address(&input), value.into_raw(), OutputOps::for_drop::<Output<P>>()) };
             }
-            pub(crate) fn get(&self, input: &Input) -> Option<&Residency<Output<P>>> {
-                let slot = unsafe { residency_arguments_get(contracts::address(&self.tree), contracts::address(input)) };
-                (!slot.is_null()).then(|| unsafe { &*slot.cast::<Residency<Output<P>>>() })
-            }
-            pub(crate) fn contains_key(&self, input: &Input) -> bool { self.get(input).is_some() }
+
             pub(crate) fn find_prefix(&self, input: &Input) -> Option<(&Residency<Output<P>>, usize)> {
                 let found = unsafe { residency_arguments_find_prefix(contracts::address(&self.tree), contracts::address(input)) };
                 (!found.residency.is_null()).then(|| (unsafe { &*found.residency.cast::<Residency<Output<P>>>() }, found.fields as usize))
@@ -4144,9 +4086,8 @@ pub(crate) mod resources {
             pub(crate) fn iter(&self) -> impl Iterator<Item = (&Input, &Residency<Output<P>>)> {
                 OrderedIter::<ArgumentRow<P>>::new(&self.tree).map(|row| (&row.key, &row.value))
             }
-            pub(crate) fn values(&self) -> impl Iterator<Item = &Residency<Output<P>>> {
-                self.iter().map(|(_, value)| value)
-            }
+            pub(crate) fn values(&self) -> impl Iterator<Item = &Residency<Output<P>>> { self.iter().map(|(_, value)| value) }
+
         }
         impl<P> Default for Arguments<P> { fn default() -> Self { Self::new() } }
         impl<P> Drop for Arguments<P> {
@@ -4339,13 +4280,7 @@ pub(crate) mod resources {
                 cmp_output: unsafe extern "C" fn(Address, Address) -> i32) -> Slot;
             #[link_name = "bootstrap.residency_store::residency_compare"]
             fn residency_compare(left: Address, right: Address, cmp_output: unsafe extern "C" fn(Address, Address) -> i32) -> i32;
-            #[link_name = "bootstrap.residency_store::residency_extend_origins"]
-            fn residency_extend_origins(dst: Slot, src: Address, out_size: u64,
-                clone_output: unsafe extern "C" fn(Address, Slot), cmp_output: unsafe extern "C" fn(Address, Address) -> i32);
-            #[link_name = "bootstrap.residency_store::residency_insert_concrete_origin"]
-            fn residency_insert_concrete_origin(origins_tree: Slot, tag: u32, ops: OutputOps);
-            #[link_name = "bootstrap.residency_store::residency_insert_input_origin"]
-            fn residency_insert_input_origin(origins_tree: Slot, input: Address, ops: OutputOps);
+
             #[link_name = "bootstrap.residency_store::residency_is_unbound"]
             fn residency_is_unbound(root: Address) -> u32;
             #[link_name = "bootstrap.residency_store::residency_write"]
@@ -4362,8 +4297,7 @@ pub(crate) mod resources {
             fn residency_arguments_compare(left: Address, right: Address, ops: OutputOps) -> i32;
             #[link_name = "bootstrap.residency_store::residency_arguments_insert"]
             fn residency_arguments_insert(tree: Slot, input: Address, residency_owned: Slot, ops: OutputOps);
-            #[link_name = "bootstrap.residency_store::residency_arguments_get"]
-            fn residency_arguments_get(tree: Address, input: Address) -> Address;
+
             #[link_name = "bootstrap.residency_store::residency_arguments_find_prefix"]
             fn residency_arguments_find_prefix(tree: Address, input: Address) -> ArgumentPrefix;
             #[link_name = "bootstrap.residency_store::residency_arguments_write"]
@@ -4455,8 +4389,7 @@ pub(crate) mod resources {
         fn residency_parts_extend(rows: Slot, parts: Address, count: u64);
         #[link_name = "bootstrap.residency_input_store::residency_parts_truncate"]
         fn residency_parts_truncate(rows: Slot, count: u64);
-        #[link_name = "bootstrap.residency_input_store::residency_parts_compare"]
-        fn residency_parts_compare(left_data: Address, left_count: u64, right_data: Address, right_count: u64) -> i32;
+
         #[link_name = "bootstrap.residency_input_store::residency_parts_project"]
         fn residency_parts_project(parts: Address, count: u64, mode: u32, base: u64, output_rows: Slot) -> u64;
         #[link_name = "bootstrap.residency_input_store::residency_input_clone"]
@@ -4473,11 +4406,7 @@ pub(crate) mod resources {
         fn residency_requirements_drop(tree: Slot);
         #[link_name = "bootstrap.residency_requirements::residency_requirements_clone"]
         fn residency_requirements_clone(source: Address, output: Slot);
-        #[link_name = "bootstrap.residency_requirements::residency_requirements_insert_guard"]
-        fn residency_requirements_insert_guard(tree: Slot, input: Address, target: Target, condition: Address);
-        #[link_name = "bootstrap.residency_requirements::residency_requirements_admit"]
-        fn residency_requirements_admit(tree: Slot, input: Address, target: Target, path: Address,
-            possible: unsafe extern "C" fn(Address) -> u32, overlaps: unsafe extern "C" fn(Address) -> u32) -> u32;
+
         #[link_name = "bootstrap.residency_requirements::residency_requirements_normalize"]
         fn residency_requirements_normalize(normal: Slot, tree: Slot);
         #[link_name = "bootstrap.residency_requirements::residency_requirements_write"]
