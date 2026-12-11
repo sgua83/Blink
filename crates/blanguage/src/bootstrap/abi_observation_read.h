@@ -68,3 +68,5 @@ extern "C" void free_saved_references(SavedTailReferences references) on cpu;
 extern "C" SavedSourceStatus verify_saved_function_facts(EncodedBytes code,u64 main_end,
     SavedTailReferences references,u64 abi_largest_end,u32 abi_reversed,
     u64 op_largest_end,u32 op_reversed) on cpu;
+extern "C" u32 write_saved_source_error(SavedSourceError error,EncodedBytes memory_message,ArtifactSink sink) on cpu
+    requires nonzero(sink.append);

@@ -402,3 +402,87 @@ extern "C" SavedSourceStatus verify_saved_function_facts(EncodedBytes code,u64 m
     }
     return SavedSourceStatus::Ready;
 }
+
+void emit_err_lit<const N:u32>(ArtifactSink sink,read array<u8,N> bytes) on cpu requires nonzero(sink.append) {
+    sink.append(sink.context,address_of(bytes[0]),u64(N));
+}
+
+u32 write_source_fact_error(SourceFactStatus status,ArtifactSink sink) on cpu requires nonzero(sink.append) {
+    if (status == SourceFactStatus::Ready) { return 0; }
+    if (status == SourceFactStatus::Utf8) { return 2; }
+    if (status == SourceFactStatus::Truncated) { emit_err_lit(sink,"模块接口被截断"); return 1; }
+    if (status == SourceFactStatus::Overflow) { emit_err_lit(sink,"模块接口长度溢出"); return 1; }
+    if (status == SourceFactStatus::Boolean) { emit_err_lit(sink,"模块布尔值编码错误"); return 1; }
+    if (status == SourceFactStatus::Path) { emit_err_lit(sink,"模块枚举编码错误：PathEncoding"); return 1; }
+    if (status == SourceFactStatus::Syntax) { emit_err_lit(sink,"模块枚举编码错误：ir::SourceSyntax"); return 1; }
+    if (status == SourceFactStatus::Transition) { emit_err_lit(sink,"模块枚举编码错误：ir::DomainTransition"); return 1; }
+    emit_err_lit(sink,"模块枚举编码错误：ir::DeclarationRepresentation");
+    return 1;
+}
+
+u32 write_operation_read_error(OperationReadStatus status,SourceFactStatus source_status,ArtifactSink sink) on cpu
+    requires nonzero(sink.append) {
+    if (status == OperationReadStatus::Ready) { return 0; }
+    if (status == OperationReadStatus::Utf8) { return 2; }
+    if (status == OperationReadStatus::Source) { return write_source_fact_error(source_status,sink); }
+    if (status == OperationReadStatus::Truncated) { emit_err_lit(sink,"模块接口被截断"); return 1; }
+    if (status == OperationReadStatus::Overflow) { emit_err_lit(sink,"模块接口长度溢出"); return 1; }
+    if (status == OperationReadStatus::Boolean) { emit_err_lit(sink,"模块布尔值编码错误"); return 1; }
+    if (status == OperationReadStatus::Anchor) { emit_err_lit(sink,"模块枚举编码错误：GenerationAnchor"); return 1; }
+    if (status == OperationReadStatus::Eliminated) { emit_err_lit(sink,"模块枚举编码错误：EliminatedOperation"); return 1; }
+    if (status == OperationReadStatus::Scalar) { emit_err_lit(sink,"模块枚举编码错误：ir::Scalar"); return 1; }
+    if (status == OperationReadStatus::Unary) { emit_err_lit(sink,"模块枚举编码错误：ir::UnaryOp"); return 1; }
+    if (status == OperationReadStatus::Reuse) { emit_err_lit(sink,"模块枚举编码错误：ir::ReuseResult"); return 1; }
+    if (status == OperationReadStatus::Role) { emit_err_lit(sink,"模块枚举编码错误：ir::ReductionInputRole"); return 1; }
+    if (status == OperationReadStatus::Division) { emit_err_lit(sink,"模块枚举编码错误：ir::IntegerDivisionOp"); return 1; }
+    if (status == OperationReadStatus::Partition) { emit_err_lit(sink,"模块枚举编码错误：ir::ReductionPartition"); return 1; }
+    if (status == OperationReadStatus::Uniform) { emit_err_lit(sink,"模块枚举编码错误：ir::ReductionUniformOperation"); return 1; }
+    emit_err_lit(sink,"模块枚举编码错误：ir::IntegerKnownValueBasis");
+    return 1;
+}
+
+u32 write_abi_read_error(AbiReadStatus status,SourceFactStatus source_status,OperationReadStatus origin_status,ArtifactSink sink) on cpu
+    requires nonzero(sink.append) {
+    if (status == AbiReadStatus::Ready) { return 0; }
+    if (status == AbiReadStatus::Utf8) { return 2; }
+    if (status == AbiReadStatus::Source) { return write_source_fact_error(source_status,sink); }
+    if (status == AbiReadStatus::Origin) { return write_operation_read_error(origin_status,source_status,sink); }
+    if (status == AbiReadStatus::Truncated) { emit_err_lit(sink,"模块接口被截断"); return 1; }
+    if (status == AbiReadStatus::Overflow) { emit_err_lit(sink,"模块接口长度溢出"); return 1; }
+    if (status == AbiReadStatus::Boolean) { emit_err_lit(sink,"模块布尔值编码错误"); return 1; }
+    if (status == AbiReadStatus::Kind) { emit_err_lit(sink,"模块枚举编码错误：AbiRangeKind<O,P>"); return 1; }
+    if (status == AbiReadStatus::Parameter) { emit_err_lit(sink,"模块枚举编码错误：Parameter"); return 1; }
+    if (status == AbiReadStatus::Part) { emit_err_lit(sink,"模块枚举编码错误：crate::native::ParallelRangePart"); return 1; }
+    if (status == AbiReadStatus::Collective) { emit_err_lit(sink,"模块枚举编码错误：crate::native::TileCollectivePart"); return 1; }
+    if (status == AbiReadStatus::TileOperation) { emit_err_lit(sink,"模块枚举编码错误：ir::TileOp"); return 1; }
+    emit_err_lit(sink,"模块枚举编码错误：ir::Scalar");
+    return 1;
+}
+
+extern "C" u32 write_saved_source_error(SavedSourceError error,EncodedBytes memory_message,ArtifactSink sink) on cpu
+    requires nonzero(sink.append) {
+    SavedSourceStatus status = error.status;
+    if (status == SavedSourceStatus::Ready) { return 0; }
+    if (status == SavedSourceStatus::Abi) {
+        return write_abi_read_error(error.abi_status,error.source_status,error.origin_status,sink);
+    }
+    if (status == SavedSourceStatus::Operations) {
+        return write_operation_read_error(error.origin_status,error.source_status,sink);
+    }
+    if (status == SavedSourceStatus::Memory) {
+        sink.append(sink.context,memory_message.data,memory_message.length);
+        return 1;
+    }
+    if (status == SavedSourceStatus::Truncated) { emit_err_lit(sink,"模块接口被截断"); return 1; }
+    if (status == SavedSourceStatus::Overflow) { emit_err_lit(sink,"模块接口长度溢出"); return 1; }
+    if (status == SavedSourceStatus::Boolean) { emit_err_lit(sink,"模块布尔值编码错误"); return 1; }
+    if (status == SavedSourceStatus::TailKind) { emit_err_lit(sink,"模块枚举编码错误：RegionKind"); return 1; }
+    if (status == SavedSourceStatus::LayoutKind) { emit_err_lit(sink,"模块枚举编码错误：Layout<S>"); return 1; }
+    if (status == SavedSourceStatus::Scalar) { emit_err_lit(sink,"模块枚举编码错误：ir::Scalar"); return 1; }
+    if (status == SavedSourceStatus::AbiBounds) { emit_err_lit(sink,"CPU ABI range is outside its original main function"); return 1; }
+    if (status == SavedSourceStatus::OperationBounds) { emit_err_lit(sink,"CPU operation range is outside its original main function"); return 1; }
+    if (status == SavedSourceStatus::ReferenceTarget) { emit_err_lit(sink,"CPU tail reference target is outside its code image"); return 1; }
+    if (status == SavedSourceStatus::ReferenceField) { emit_err_lit(sink,"CPU tail reference field is outside its code image"); return 1; }
+    emit_err_lit(sink,"CPU tail reference does not match its original rel32 field");
+    return 1;
+}

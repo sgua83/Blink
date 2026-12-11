@@ -16,3 +16,5 @@ extern "C" RangeStatus capture_cpu_ranges(address handles, u64 count, ArtifactSi
     requires nonzero(sink.append);
 
 extern "C" RestoreResult restore_cpu_ranges(EncodedBytes bytes, address handles, u64 images) on cpu;
+extern "C" u32 write_cpu_range_error(RangeStatus status, SavedSourceError source, ArtifactSink sink) on cpu
+    requires nonzero(sink.append);

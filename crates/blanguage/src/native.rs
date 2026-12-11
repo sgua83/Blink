@@ -70,9 +70,6 @@ mod image {
         fn native_code_clone(handle: *mut c_void) -> *mut c_void;
         #[link_name = "codec.native_code_store::native_code_drop"]
         fn native_code_drop(handle: *mut c_void);
-        #[cfg(feature = "compiler")]
-        #[link_name = "codec.native_code_store::native_code_set_saved_sources"]
-        fn native_code_set_saved_sources(handle: *mut c_void, abi: NcBytes, ops: NcBytes);
         #[link_name = "codec.native_code_store::native_code_summary"]
         fn native_code_summary(handle: *mut c_void) -> NcSummary;
         #[link_name = "codec.native_code_store::native_code_reloc"]
@@ -120,15 +117,6 @@ mod image {
             })
         }
         #[cfg(feature = "compiler")]
-        pub(super) fn set_emitted(&mut self, operation_ranges: Vec<OperationRange>, function_abi: Option<FunctionAbi>) {
-            use crate::codec::Encode;
-            let mut abi = crate::codec::Writer::default();
-            if let Some(value) = &function_abi { value.encode(&mut abi); }
-            let mut ops = crate::codec::Writer::default();
-            operation_ranges.encode(&mut ops);
-            unsafe { native_code_set_saved_sources(self.0.as_ptr(), NcBytes::of(&abi.0), NcBytes::of(&ops.0)); }
-        }
-        #[cfg(feature = "compiler")]
         pub(super) fn write_origin(&self, selection: super::material::ObservationRange, kind: u32, output: super::ArtifactSink) {
             let s = self.summary();
             if s.has_saved_sources != 0 {
@@ -164,14 +152,6 @@ mod image {
         }
     }
     #[cfg(feature = "compiler")]
-    #[derive(Clone, Debug)]
-    pub struct OperationRange {
-        pub start: usize,
-        pub end: usize,
-        pub includes_nested_operations: bool,
-        pub origin: crate::ir::OperationOrigin,
-    }
-    #[cfg(feature = "compiler")]
     #[derive(Clone, Copy, Debug, Default)]
     #[repr(C)]
     pub(crate) struct AbiRecord {
@@ -181,20 +161,6 @@ mod image {
         pub(crate) kind: u32,
         pub(crate) part: u32,
         pub(crate) collective: u32,
-    }
-    #[cfg(feature = "compiler")]
-    #[derive(Clone, Debug)]
-    pub(crate) struct FunctionAbi {
-        pub(crate) definition: Option<crate::ir::SourceOrigin>,
-        pub(crate) instance: Option<String>,
-        pub(crate) ranges: Vec<AbiRange>,
-    }
-    #[cfg(feature = "compiler")]
-    #[derive(Clone, Debug)]
-    pub(crate) struct AbiRange {
-        pub(crate) record: AbiRecord,
-        pub(crate) parameter: Option<std::sync::Arc<crate::ir::ParameterOrigin>>,
-        pub(crate) origin: Option<crate::ir::OperationOrigin>,
     }
     #[derive(Clone, Copy, Debug)]
     #[repr(C, u32)]
@@ -673,7 +639,7 @@ mod image {
 pub use image::*;
 pub(crate) use image::CpuStageLayout;
 #[cfg(feature = "compiler")]
-pub(crate) use image::{AbiRange, AbiRecord, FunctionAbi};
+pub(crate) use image::AbiRecord;
 
 #[allow(dead_code, reason = "The B COFF implementation returns these ABI statuses.")]
 #[repr(u32)]
@@ -1251,7 +1217,7 @@ mod x64 {
     }
     pub use program::{compile_program, emit};
     use crate::ir::dataflow::{self, Node, Span};
-    use crate::native::{AbiRange, AbiRecord, FunctionAbi};
+    use crate::native::{AbiRecord, material::SavedSources};
     use std::ffi::c_void;
     use super::x64 as structure;
     pub use program::{
@@ -1690,18 +1656,19 @@ mod x64 {
     struct Emitter<'a> {
         tile_reads: Span,
         native: NativeCode,
-        operation_ranges: Vec<super::OperationRange>,
-        function_abi: Option<super::FunctionAbi>,
+        saved: SavedSources,
         range_origin: OperationOrigin,
         buffer_count: usize,
         textures: &'a [TextureBinding],
     }
     impl<'a> Emitter<'a> {
-        fn entry(function_abi: Option<super::FunctionAbi>,
-            textures: &'a [TextureBinding], buffer_count: usize) -> Self {
+        fn entry(
+            has_abi: bool, definition: Option<&SourceOrigin>, instance: Option<&str>,
+            textures: &'a [TextureBinding], buffer_count: usize,
+        ) -> Self {
             Self {
                 native: NativeCode::for_emission(),
-                operation_ranges: Vec::new(), function_abi,
+                saved: SavedSources::begin(has_abi, definition, instance),
                 tile_reads: Span::EMPTY, range_origin: OperationOrigin::default(), buffer_count, textures,
             }
         }
@@ -1724,14 +1691,9 @@ mod x64 {
             }
         }
 
-        fn finish(mut self) -> NativeCode {
-            self.native.set_emitted(self.operation_ranges, self.function_abi);
+        fn finish(self) -> NativeCode {
+            self.saved.commit(self.native.handle());
             self.native
-        }
-        fn record_abi_range(&mut self, range: AbiRange) {
-            if let Some(abi) = &mut self.function_abi {
-                abi.ranges.push(range);
-            }
         }
     }
     /// 所有范围共用RangeEntry：buffers、uniforms、end、begin、output，返回执行状态。
@@ -1784,8 +1746,7 @@ mod x64 {
         let phases = if tile_scope { TilePhases::from_code(&code) } else { TilePhases::empty() };
         let mut live = PrivateSlots::default();
         let facts = TileFacts { registers: &registers, locals: &stage.locals, phases: &phases };
-        let abi = FunctionAbi { definition: None, instance: None, ranges: Vec::new() };
-        let mut e = Emitter::entry(Some(abi), &program.textures, program.buffers.len());
+        let mut e = Emitter::entry(true, None, None, &program.textures, program.buffers.len());
         e.tile_reads = Span::slice(reads);
         e.range_origin = OperationOrigin {
             source_site: stage.operation_source.clone(),
@@ -1842,8 +1803,7 @@ mod x64 {
 
     unsafe extern "C" fn observe_parallel(slot: Slot, record: *const AbiRecord) {
         let e = unsafe { emitter(slot) };
-        let origin = Some(e.range_origin.clone());
-        e.record_abi_range(AbiRange { record: unsafe { *record }, parameter: None, origin });
+        e.saved.record_abi(unsafe { *record }, None, Some(&e.range_origin));
     }
 
     #[repr(C)]
@@ -1862,9 +1822,7 @@ mod x64 {
     }
 
     fn publish_operation(slot: Slot, range: NativeOperationRange, origin: OperationOrigin) {
-        unsafe { emitter(slot) }.operation_ranges.push(crate::native::OperationRange {
-            start: range.start, end: range.end, includes_nested_operations: range.nested != 0, origin,
-        });
+        unsafe { emitter(slot) }.saved.record_op(range.start, range.end, &origin, range.nested);
     }
 
     unsafe extern "C" fn publish_scalar(slot: Slot, inst: *const Inst, range: NativeOperationRange) {
@@ -1907,8 +1865,8 @@ mod x64 {
         let state = unsafe { &mut *context.cast::<FunctionEmission<'_, '_>>() };
         let record = unsafe { *record };
         let parameter = (has_parameter != 0).then_some(state.parameters).flatten()
-            .and_then(|parameters| parameters[record.values[1] as usize].origin.clone());
-        unsafe { &mut *state.emitter }.record_abi_range(AbiRange { record, parameter, origin: None });
+            .and_then(|parameters| parameters[record.values[1] as usize].origin.as_deref());
+        unsafe { &mut *state.emitter }.saved.record_abi(record, parameter, None);
     }
 
     fn emit_value(
@@ -1985,8 +1943,7 @@ mod x64 {
         source: ValueSource<'_>, param_nodes: &[Node], parameters: Option<&[CallParameter]>, result: Option<&Ty>,
         fallible: bool, definition: Option<&SourceOrigin>, instance: Option<&str>,
     ) -> Result<NativeCode, &'static str> {
-        let abi = FunctionAbi { definition: definition.cloned(), instance: instance.map(str::to_owned), ranges: Vec::new() };
-        let mut e = Emitter::entry(Some(abi), &[], 0);
+        let mut e = Emitter::entry(true, definition, instance, &[], 0);
         let input = FunctionEntryInput {
             result: result.map_or(Node::EMPTY, Node::ty),
             fallible: u32::from(fallible),
@@ -2193,7 +2150,7 @@ mod x64 {
             prepare_collective_body(collective.0.state, input, std::ptr::from_mut(&mut writer).cast(),
                 host, &mut live, place_collective_reads);
         }
-        let mut e = Emitter::entry(None, &program.textures, collective.0.buffer_count);
+        let mut e = Emitter::entry(false, None, None, &program.textures, collective.0.buffer_count);
         let host = e.host(dataflow::HOST, publish_scalar, TUPLE_OFFSETS);
         let emitted = with_scalar_frame(Span::slice(&lowered.code), Span::slice(&lowered.registers),
             &lowered.locals, &mut live, |frame| unsafe {

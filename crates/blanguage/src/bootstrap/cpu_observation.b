@@ -244,3 +244,30 @@ extern "C" RestoreResult restore_cpu_ranges(EncodedBytes bytes, address handles,
     free_saved_rows(rows,count);
     return status_result(RangeStatus::Ready);
 }
+
+void cpu_err_lit<const N:u32>(ArtifactSink sink, read array<u8,N> bytes) on cpu requires nonzero(sink.append) {
+    sink.append(sink.context, address_of(bytes[0]), u64(N));
+}
+
+extern "C" u32 write_cpu_range_error(RangeStatus status, SavedSourceError source, ArtifactSink sink) on cpu
+    requires nonzero(sink.append) {
+    if (status == RangeStatus::Ready) { return 0; }
+    if (status == RangeStatus::SourceError) {
+        array<u8,48> mem = "CPU observation working memory allocation failed";
+        u32 kind = write_saved_source_error(source, EncodedBytes(address_of(mem[0]), 48u64), sink);
+        return kind == 2 ? 3 : 2;
+    }
+    if (status == RangeStatus::Truncated) { cpu_err_lit(sink, "模块接口被截断"); return 2; }
+    if (status == RangeStatus::Extra) { cpu_err_lit(sink, "模块接口有未消费内容"); return 2; }
+    if (status == RangeStatus::BadTailKind) { cpu_err_lit(sink, "模块枚举编码错误：RegionKind"); return 2; }
+    if (status == RangeStatus::Unrecognized) { cpu_err_lit(sink, "unsupported CPU range observation material"); return 1; }
+    if (status == RangeStatus::NoImages) { cpu_err_lit(sink, "no CPU code images for CPU range observation material"); return 1; }
+    if (status == RangeStatus::CountMismatch) { cpu_err_lit(sink, "CPU observation code count does not match"); return 1; }
+    if (status == RangeStatus::MissingTail) { cpu_err_lit(sink, "CPU observation ranges were not retained"); return 1; }
+    if (status == RangeStatus::Identity) { cpu_err_lit(sink, "CPU observation material does not match execution code"); return 1; }
+    if (status == RangeStatus::Function) { cpu_err_lit(sink, "CPU main function is outside its code image"); return 1; }
+    if (status == RangeStatus::Region) { cpu_err_lit(sink, "CPU observation range is outside or out of order in its code image"); return 1; }
+    if (status == RangeStatus::Coverage) { cpu_err_lit(sink, "CPU observation ranges do not cover the complete code image"); return 1; }
+    cpu_err_lit(sink, "CPU observation working memory allocation failed");
+    return 1;
+}

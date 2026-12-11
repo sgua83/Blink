@@ -23,6 +23,8 @@ struct ArtifactSink {
     cfn<void,address,address,u64> append;
 };
 
+ArtifactSink artifact_buffer_sink(address buffer) on cpu;
+
 extern "C" void json_string(ArtifactSink sink,EncodedBytes value) on cpu requires nonzero(sink.append);
 
 extern "C" void json_hex(ArtifactSink sink,EncodedBytes bytes) on cpu requires nonzero(sink.append);

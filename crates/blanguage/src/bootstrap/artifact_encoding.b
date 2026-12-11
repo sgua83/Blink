@@ -72,9 +72,13 @@ void print_scalar(ArtifactSink sink,u32 scalar) on cpu requires nonzero(sink.app
     else { ascii(sink,"I16"); }
 }
 
+ArtifactSink artifact_buffer_sink(address buffer) on cpu {
+    return ArtifactSink(buffer,c_function(append_encoded));
+}
+
 extern "C" RelocationText encode_relocations(EncodedBytes rows) on cpu {
     ArtifactBuffer output = ArtifactBuffer(address(),0u64,0u64,false);
-    ArtifactSink sink = ArtifactSink(address_of(output),c_function(append_encoded));
+    ArtifactSink sink = artifact_buffer_sink(address_of(output));
     u64 index = 0u64;
     while (index < rows.length && !output.failed) {
         RelocationRow value = unsafe_position<RelocationRow>(
@@ -529,7 +533,7 @@ extern "C" X64Encoding write_x64_instructions(address context,cfn<X64Step,addres
     u64 ip,u64 bytes,ArtifactSink sink) on cpu requires nonzero(next) requires nonzero(sink.append) {
     // Count is published before the array. Encode the array once, then transfer its bytes.
     ArtifactBuffer body = ArtifactBuffer(address(),0u64,0u64,false);
-    ArtifactSink rows = ArtifactSink(address_of(body),c_function(append_encoded));
+    ArtifactSink rows = artifact_buffer_sink(address_of(body));
     u64 count = 0u64;
     while (!body.failed) {
         X64Step step = next(context,rows,count);

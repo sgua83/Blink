@@ -195,7 +195,7 @@ c	s	coff_observation	bootstrap/coff_observation.b	artifact_encoding;build_digest
 c	s	source_observation	bootstrap/source_observation.b	artifact_encoding;ir_inspection;text_core;native_rows	
 c	s	source_observation_read	bootstrap/source_observation_read.b	source_observation;artifact_encoding	
 c	s	operation_observation	bootstrap/operation_observation.b	artifact_encoding;ir_inspection;source_observation	
-c	s	abi_observation	bootstrap/abi_observation.b	artifact_encoding;ir_inspection;source_observation;operation_observation	
+c	s	abi_observation	bootstrap/abi_observation.b	artifact_encoding;ir_inspection;source_observation;operation_observation;native_rows;artifact_buffer;native_code_store	
 c	s	operation_observation_read	bootstrap/operation_observation_read.b	operation_observation;source_observation_read;source_observation;artifact_encoding	
 c	s	abi_observation_read	bootstrap/abi_observation_read.b	abi_observation;operation_observation_read;operation_observation;source_observation_read;source_observation;artifact_encoding	
 c	s	spirv_file	bootstrap/spirv_file.b	spirv_reports;host_file	

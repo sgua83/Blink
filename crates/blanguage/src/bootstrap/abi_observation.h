@@ -22,19 +22,19 @@ struct AbiEvent {
     u32 part;
     u32 collective;
 };
-struct AbiInput {
-    address context;
-    address definition;
-    EncodedBytes instance;
-    u64 count;
-    u32 has_instance;
-    cfn<AbiEvent,address,u64> event;
+struct SavedSourcesHost {
     IrHost ir;
     cfn<void,address,ArtifactSink> span;
 };
-extern "C" void capture_function_abi(AbiInput input,ArtifactSink sink) on cpu
-    requires nonzero(input.event) requires nonzero(input.ir.project) requires nonzero(input.ir.visit)
-    requires nonzero(input.ir.raw) requires nonzero(input.span) requires nonzero(sink.append);
+extern "C" address saved_sources_begin(u32 has_abi,address definition,EncodedBytes instance,
+    u32 has_instance,SavedSourcesHost host) on cpu
+    requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw);
+extern "C" void saved_sources_record_abi(address handle,AbiEvent row,SavedSourcesHost host) on cpu
+    requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw) requires nonzero(host.span);
+extern "C" void saved_sources_record_op(address handle,u64 start,u64 end,address origin,u32 nested,SavedSourcesHost host) on cpu
+    requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw) requires nonzero(host.span);
+extern "C" void saved_sources_commit(address handle,address native_code) on cpu;
+extern "C" void saved_sources_drop(address handle) on cpu;
 
 extern "C" array<AbiField,9> abi_range_layout(u32 kind) on cpu;
 extern "C" array<AbiField,9> abi_parallel_layout(u32 part) on cpu;

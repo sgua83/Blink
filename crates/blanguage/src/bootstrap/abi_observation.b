@@ -1,6 +1,9 @@
 module bootstrap.abi_observation;
+import blink.windows.native_rows;
+import bootstrap.artifact_buffer;
 import bootstrap.source_observation;
 import bootstrap.operation_observation;
+import codec.native_code_store;
 
 void ascii<const N:u32>(ArtifactSink sink,read array<u8,N> bytes) on cpu requires nonzero(sink.append) {
     sink.append(sink.context,address_of(bytes[0]),u64(N));
@@ -37,8 +40,21 @@ void wire_fields(ArtifactSink sink,read array<AbiField,9> format,read array<u64,
     }
 }
 
-void capture_parameter(AbiParameter parameter,AbiInput input,ArtifactSink sink) on cpu
-    requires nonzero(input.ir.project) requires nonzero(input.ir.visit) requires nonzero(input.ir.raw) requires nonzero(sink.append) {
+struct SavedSources {
+    ArtifactBuffer abi;
+    ArtifactBuffer ops;
+    u64 abi_count_offset;
+    u64 abi_count;
+    u64 ops_count;
+    u32 has_abi;
+};
+
+address saved_ops_buffer(address handle) on cpu {
+    return unsafe_address(address_bits(handle) + size_of<ArtifactBuffer>());
+}
+
+void capture_parameter(AbiParameter parameter,IrHost ir,ArtifactSink sink) on cpu
+    requires nonzero(ir.project) requires nonzero(ir.visit) requires nonzero(ir.raw) requires nonzero(sink.append) {
     wire_flag(sink,parameter.kind!=0);
     if(parameter.kind==0){return;}
     wire_tag(sink,parameter.kind-1);
@@ -48,34 +64,78 @@ void capture_parameter(AbiParameter parameter,AbiInput input,ArtifactSink sink) 
     wire_text(sink,parameter.instance);
     wire_flag(sink,parameter.generated!=0);
     wire_flag(sink,parameter.site!=address());
-    if(parameter.site!=address()){write_source_fact(SourceFactKind::Site,parameter.site,input.ir,sink);}
+    if(parameter.site!=address()){write_source_fact(SourceFactKind::Site,parameter.site,ir,sink);}
 }
 
-extern "C" void capture_function_abi(AbiInput input,ArtifactSink sink) on cpu
-    requires nonzero(input.event) requires nonzero(input.ir.project) requires nonzero(input.ir.visit)
-    requires nonzero(input.ir.raw) requires nonzero(input.span) requires nonzero(sink.append) {
-    wire_flag(sink,input.definition!=address());
-    if(input.definition!=address()){write_source_fact(SourceFactKind::Definition,input.definition,input.ir,sink);}
-    wire_flag(sink,input.has_instance!=0);
-    if(input.has_instance!=0){wire_text(sink,input.instance);}
-    wire_word(sink,input.count);
-    let op_host=OperationHost(input.ir,input.span);
-    u64 index=0u64;
-    while(index<input.count){
-        let row=input.event(input.context,index);
-        wire_word(sink,row.start);
-        wire_word(sink,row.end);
-        wire_tag(sink,row.kind);
-        wire_fields(sink,abi_range_layout(row.kind),row.values,0);
-        if(row.kind==1||row.kind==2){capture_parameter(row.parameter,input,sink);}
-        if(row.kind==15){
-            wire_tag(sink,row.part);
-            wire_fields(sink,abi_parallel_layout(row.part),row.values,0);
-            if(row.part==22){wire_tag(sink,row.collective);wire_fields(sink,abi_collective_layout(row.collective),row.values,5);}
-            write_operation_origin(row.origin,op_host,sink);
-        }
-        index+=1u64;
+extern "C" address saved_sources_begin(u32 has_abi,address definition,EncodedBytes instance,
+    u32 has_instance,SavedSourcesHost host) on cpu
+    requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw) {
+    address handle = alloc_zeroed(size_of<SavedSources>());
+    if (address_bits(handle) == 0u64) { abort_memory(); }
+    unsafe_position<SavedSources>(handle).has_abi = has_abi;
+    ArtifactSink ops_sink = artifact_buffer_sink(saved_ops_buffer(handle));
+    wire_word(ops_sink,0u64);
+    if (has_abi != 0) {
+        ArtifactSink abi_sink = artifact_buffer_sink(handle);
+        wire_flag(abi_sink,definition!=address());
+        if(definition!=address()){write_source_fact(SourceFactKind::Definition,definition,host.ir,abi_sink);}
+        wire_flag(abi_sink,has_instance!=0);
+        if(has_instance!=0){wire_text(abi_sink,instance);}
+        unsafe_position<SavedSources>(handle).abi_count_offset = unsafe_position<ArtifactBuffer>(handle).length;
+        wire_word(abi_sink,0u64);
     }
+    return handle;
+}
+
+extern "C" void saved_sources_record_abi(address handle,AbiEvent row,SavedSourcesHost host) on cpu
+    requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw) requires nonzero(host.span) {
+    if (address_bits(handle) == 0u64 || unsafe_position<SavedSources>(handle).has_abi == 0) { return; }
+    ArtifactSink sink = artifact_buffer_sink(handle);
+    wire_word(sink,row.start);
+    wire_word(sink,row.end);
+    wire_tag(sink,row.kind);
+    wire_fields(sink,abi_range_layout(row.kind),row.values,0);
+    if(row.kind==1||row.kind==2){capture_parameter(row.parameter,host.ir,sink);}
+    if(row.kind==15){
+        wire_tag(sink,row.part);
+        wire_fields(sink,abi_parallel_layout(row.part),row.values,0);
+        if(row.part==22){wire_tag(sink,row.collective);wire_fields(sink,abi_collective_layout(row.collective),row.values,5);}
+        write_operation_origin(row.origin,OperationHost(host.ir,host.span),sink);
+    }
+    unsafe_position<SavedSources>(handle).abi_count += 1u64;
+}
+
+extern "C" void saved_sources_record_op(address handle,u64 start,u64 end,address origin,u32 nested,SavedSourcesHost host) on cpu
+    requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw) requires nonzero(host.span) {
+    if (address_bits(handle) == 0u64) { return; }
+    ArtifactSink sink = artifact_buffer_sink(saved_ops_buffer(handle));
+    write_operation_range(OriginalOperationRange(start,end,origin,nested),OperationHost(host.ir,host.span),sink);
+    unsafe_position<SavedSources>(handle).ops_count += 1u64;
+}
+
+extern "C" void saved_sources_drop(address handle) on cpu {
+    if (address_bits(handle) == 0u64) { return; }
+    SavedSources state = unsafe_position<SavedSources>(handle);
+    release_artifact_bytes(state.abi.data);
+    release_artifact_bytes(state.ops.data);
+    free_bytes(handle);
+}
+
+extern "C" void saved_sources_commit(address handle,address native_code) on cpu {
+    if (address_bits(handle) == 0u64) { return; }
+    u64 abi_len = completed_artifact_length(handle);
+    u64 ops_len = completed_artifact_length(saved_ops_buffer(handle));
+    SavedSources state = unsafe_position<SavedSources>(handle);
+    if (state.has_abi != 0 && abi_len >= state.abi_count_offset + 8u64) {
+        unsafe_position<u64>(unsafe_address(address_bits(state.abi.data) + state.abi_count_offset)) = state.abi_count;
+    }
+    if (ops_len >= 8u64) {
+        unsafe_position<u64>(state.ops.data) = state.ops_count;
+    }
+    native_code_set_saved_sources(native_code, NcBytes(state.abi.data, abi_len), NcBytes(state.ops.data, ops_len));
+    release_artifact_bytes(state.abi.data);
+    release_artifact_bytes(state.ops.data);
+    free_bytes(handle);
 }
 
 extern "C" bool abi_selected(u64 start,u64 end,AbiSelection selection) on cpu {
