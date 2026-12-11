@@ -637,7 +637,7 @@ extern "C" void release_plan(address plan) on cpu {
 
 extern "C" PreparationStatus register_destinations(address paths,u64 count,address replace_out) on cpu {
     if (count<=1u64) {
-        if (count==1u64) { unsafe_position<bool>(replace_out)=true; }
+        if (count==1u64) { unsafe_position<u8>(replace_out)=u8(1); }
         return PreparationStatus(0u64,0u64,0u64);
     }
     OrderedTree destinations=OrderedTree(address(),0u64,0u64,0u64);
@@ -656,7 +656,7 @@ extern "C" PreparationStatus register_destinations(address paths,u64 count,addre
             }
             break;
         }
-        unsafe_position<bool>(offset(replace_out,unit))=result.exists!=0;
+        unsafe_position<u8>(offset(replace_out,unit))=u8(result.exists!=0);
         unit+=1u64;
     }
     release_destinations(address_of(destinations));
