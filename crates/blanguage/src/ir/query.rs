@@ -1,7 +1,9 @@
 //! Borrowed Rust SDK IR for the shared Blink report writer.
 use super::*;
 use crate::codec::{ArtifactBuffer, ArtifactSink};
-use std::{ffi::c_void, ptr, slice};
+use std::{ffi::c_void, ptr};
+#[cfg(feature = "compiler")]
+use std::slice;
 
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -1888,7 +1890,6 @@ mod program_summary {
             layout_interface: LayoutInterface,
             layout_node: unsafe extern "C" fn(*const c_void) -> LayoutNode,
             layout_field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
-            subgroup_flags: u32,
             context: *const c_void,
             acceleration: unsafe extern "C" fn(*const c_void, usize) -> Text,
             texture: unsafe extern "C" fn(*const c_void, usize) -> Texture,
@@ -1900,14 +1901,6 @@ mod program_summary {
     }
 
     pub(in crate::ir) fn describe(program: &Program) -> String {
-        let capabilities = program.subgroup_capabilities();
-        let subgroup = u32::from(capabilities.basic)
-            | (u32::from(capabilities.vote) << 1)
-            | (u32::from(capabilities.arithmetic) << 2)
-            | (u32::from(capabilities.ballot) << 3)
-            | (u32::from(capabilities.shuffle) << 4)
-            | (u32::from(capabilities.shuffle_relative) << 5)
-            | (u32::from(capabilities.extended_types) << 6);
         let mut output = ArtifactBuffer::default();
         unsafe {
             describe_program(
@@ -1916,7 +1909,6 @@ mod program_summary {
                 LayoutInterface::for_program::<Program>(),
                 layout::node,
                 layout::field,
-                subgroup,
                 ptr::from_ref(program).cast(),
                 acceleration,
                 texture,

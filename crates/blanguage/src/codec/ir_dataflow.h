@@ -54,7 +54,7 @@ enum AtomicOperation:u32 {
     Min=6; Max=7; And=8; Or=9; Xor=10;
 };
 
-extern "C" View inspect_atomic_operation(address operation) on cpu;
+extern "C" View inspect_c_instruction(address kind,u8 float_preserve) on cpu;
 extern "C" u32 atomic_effect(address operation) on cpu;
 extern "C" u32 atomic_order_from_name(address bytes,usize length) on cpu;
 

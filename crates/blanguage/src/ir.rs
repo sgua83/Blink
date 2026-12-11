@@ -461,36 +461,37 @@ mod origin {
             unsafe extern "C" {
                 #[link_name = "bootstrap.ir_rewrite::trim_origin_inputs"]
                 fn trim(
-                    origin: &mut Slot, prefix: usize,
-                    inspect: unsafe extern "C" fn(&mut Slot, *mut *mut Slot, *mut usize) -> *mut Inputs,
-                    index: unsafe extern "C" fn(&mut Inputs, usize) -> *mut usize,
-                    move_row: unsafe extern "C" fn(&mut Inputs, usize, usize),
-                    truncate: unsafe extern "C" fn(&mut Inputs, usize),
-                    replace: unsafe extern "C" fn(&mut Slot, *mut Slot),
+                    origin: *mut std::ffi::c_void, prefix: usize,
+                    inspect: unsafe extern "C" fn(*mut std::ffi::c_void, *mut *mut std::ffi::c_void, *mut usize) -> *mut std::ffi::c_void,
+                    index: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> *mut usize,
+                    move_row: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize),
+                    truncate: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
+                    replace: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void),
                 );
             }
 
-            unsafe extern "C" fn inspect(slot: &mut Slot, out_retained: *mut *mut Slot, out_count: *mut usize) -> *mut Inputs {
+            unsafe extern "C" fn inspect(slot: *mut std::ffi::c_void, out_retained: *mut *mut std::ffi::c_void, out_count: *mut usize) -> *mut std::ffi::c_void {
+                let slot = unsafe { &mut *slot.cast::<Slot>() };
                 match slot.as_mut().and_then(|value| std::sync::Arc::make_mut(value).trigger.as_mut()) {
                     Some(GenerationAnchor::LocalInputForward { retained, inputs }) => {
-                        unsafe { *out_retained = retained; *out_count = inputs.len(); }
-                        inputs
+                        unsafe { *out_retained = std::ptr::from_mut(retained).cast(); *out_count = inputs.len(); }
+                        std::ptr::from_mut(inputs).cast()
                     }
                     Some(GenerationAnchor::EliminatedOperations { retained, .. }) => {
-                        unsafe { *out_retained = retained; }
+                        unsafe { *out_retained = std::ptr::from_mut(retained).cast(); }
                         std::ptr::null_mut()
                     }
                     _ => std::ptr::null_mut(),
                 }
             }
-            unsafe extern "C" fn index(rows: &mut Inputs, row: usize) -> *mut usize { &mut rows[row].input_index }
-            unsafe extern "C" fn move_row(rows: &mut Inputs, read: usize, kept: usize) { rows.swap(read, kept); }
-            unsafe extern "C" fn truncate(rows: &mut Inputs, kept: usize) { rows.truncate(kept); }
-            unsafe extern "C" fn replace(slot: &mut Slot, retained: *mut Slot) {
-                *slot = unsafe { (&mut *retained).take() };
+            unsafe extern "C" fn index(rows: *mut std::ffi::c_void, row: usize) -> *mut usize { unsafe { &mut (&mut *rows.cast::<Inputs>())[row].input_index } }
+            unsafe extern "C" fn move_row(rows: *mut std::ffi::c_void, read: usize, kept: usize) { unsafe { &mut *rows.cast::<Inputs>() }.swap(read, kept); }
+            unsafe extern "C" fn truncate(rows: *mut std::ffi::c_void, kept: usize) { unsafe { &mut *rows.cast::<Inputs>() }.truncate(kept); }
+            unsafe extern "C" fn replace(slot: *mut std::ffi::c_void, retained: *mut std::ffi::c_void) {
+                *unsafe { &mut *slot.cast::<Slot>() } = unsafe { &mut *retained.cast::<Slot>() }.take();
             }
 
-            unsafe { trim(origin, count, inspect, index, move_row, truncate, replace); }
+            unsafe { trim(std::ptr::from_mut(origin).cast(), count, inspect, index, move_row, truncate, replace); }
         }
 
         pub fn reason(&self) -> GenerationReason { self.reason }
@@ -3376,12 +3377,6 @@ struct VariantLayout {
     alignment: u32,
 }
 
-#[repr(C)]
-pub(crate) struct ArrayLayout {
-    pub(crate) size: u64,
-    pub(crate) stride: u64,
-}
-
 #[cfg(feature = "compiler")]
 #[repr(C)]
 struct FieldPlacement {
@@ -3402,8 +3397,6 @@ unsafe extern "C" {
     #[cfg(feature = "compiler")]
     #[link_name = "codec.type_layout::task_completion"]
     fn task_completion_layout(size: u32, alignment: u32, header_size: u32, header_alignment: u32) -> FieldPlacement;
-    #[link_name = "codec.type_layout::fixed_array"]
-    pub(crate) fn fixed_array_layout(element_size: u32, alignment: u32, count: u32) -> ArrayLayout;
     #[cfg(feature = "compiler")]
     #[link_name = "codec.type_layout::tagged_variant"]
     fn tagged_variant_layout(payload_size: u32, payload_alignment: u32) -> VariantLayout;
@@ -3668,9 +3661,6 @@ impl Ty {
         layout::same_layout(self, other)
     }
     pub fn has_variants(&self) -> bool { !self.variants.is_empty() }
-    pub(crate) fn variant_tag(&self, bits: u32) -> u32 {
-        if self.components[0].0 == Scalar::Bool { u32::from(bits != 0) } else { bits }
-    }
     pub(crate) fn variant_payload_offset(&self) -> u32 {
         // The four-byte tag occupies the first aligned block.
         self.align
@@ -4006,7 +3996,7 @@ impl Inst {
     pub fn generated_origin(&self) -> Option<&GeneratedOrigin> { self.generated_origin.as_deref() }
 }
 #[derive(Clone, Debug)]
-#[repr(u32)]
+#[repr(C, u32)]
 pub enum InstKind {
     /// 普通CPU调用借用原纹理绑定项或固定数组首项，不交接所有权。
     TextureBindingAddress { dst: Reg, texture: TextureSource },
@@ -4932,7 +4922,7 @@ pub enum TaskPayloadError { OwnedStorage, CpuStorage, CrossBorrow }
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TaskResultPosition {
-    layout: *const Ty,
+    layout: *const std::ffi::c_void,
     data: *mut u8,
 }
 
@@ -4940,7 +4930,7 @@ impl TaskResultPosition {
     /// # Safety
     /// The immutable Definitions that supplied the layout must still be alive.
     pub unsafe fn parts(&self) -> (&Ty, *mut u8) {
-        (unsafe { &*self.layout }, self.data)
+        (unsafe { &*self.layout.cast::<Ty>() }, self.data)
     }
 }
 
@@ -5362,16 +5352,7 @@ pub(crate) mod rewrite {
                 let t=unsafe { &mut *node.data.cast::<TextureSource>() }; let mut v=View::tag(0);
                 v.a=optional(&mut t.element); v.b=optional(&mut t.parameter); v
             }
-            Kind::AtomicOp => {
-                let mut v=View::tag(0);
-                match unsafe { &mut *node.data.cast::<AtomicOp>() } {
-                    AtomicOp::Load => {}
-                    AtomicOp::Store(a)|AtomicOp::Add(a)|AtomicOp::Sub(a)|AtomicOp::Exchange(a)
-                    |AtomicOp::Min(a)|AtomicOp::Max(a)|AtomicOp::And(a)|AtomicOp::Or(a)|AtomicOp::Xor(a) => { v.tag=1; v.a=a; }
-                    AtomicOp::CompareExchange { expected, desired, .. } => { v.tag=2; v.a=expected; v.b=desired; }
-                } v
-            }
-            Kind::Alias | Kind::Effect | Kind::Division | Kind::Divisor | Kind::Ray => {
+            Kind::AtomicOp | Kind::Alias | Kind::Effect | Kind::Division | Kind::Divisor | Kind::Ray => {
                 unsafe extern "C" { #[link_name = "bootstrap.ir_rewrite::inspect_c_mut"] fn c_mut(node: Node) -> View; }
                 unsafe { c_mut(node) }
             }
@@ -5383,14 +5364,10 @@ pub(crate) mod rewrite {
         // InstKind's native discriminant is the original instruction tag.
         let mut v = View::tag(unsafe { ptr::from_mut(kind).cast::<u32>().read() });
         match kind {
-            InstKind::TextureBindingAddress { dst, texture } => { v.a=dst; v.left=Node::of(texture,Kind::Texture); }
             InstKind::TextureSample { result, texture, coordinate, lod } => {
                 v.first=Span::slice(result); v.second=Span::slice(coordinate); v.a=lod; v.left=Node::of(texture,Kind::Texture);
             }
             InstKind::TextureSize { result, texture, level } => { v.first=Span::slice(result); v.a=level; v.left=Node::of(texture,Kind::Texture); }
-            InstKind::TextureLevels { dst, texture } => { v.a=dst; v.left=Node::of(texture,Kind::Texture); }
-            InstKind::TextureAddress { dst, texture } => { v.a=dst; v.left=Node::of(texture,Kind::Texture); }
-            InstKind::TextureFormat { dst, texture } => { v.a=dst; v.left=Node::of(texture,Kind::Texture); }
             InstKind::TextureRead { dst, texture, coordinate, level, .. } => { v.a=dst; v.b=level; v.first=Span::slice(coordinate); v.left=Node::of(texture,Kind::Texture); }
             InstKind::TextureFetch { result, texture, coordinate, level } => { v.first=Span::slice(result); v.second=Span::slice(coordinate); v.a=level; v.left=Node::of(texture,Kind::Texture); }
             InstKind::TextureStore { texture, coordinate, value } => {
@@ -5413,21 +5390,22 @@ pub(crate) mod rewrite {
             InstKind::RayQuery { origin, direction, minimum, maximum, cull_back_faces, result, .. } => {
                 v.first=Span::slice(origin); v.second=Span::slice(direction); v.a=minimum; v.b=maximum; v.c=optional(cull_back_faces); v.left=Node::of(result,Kind::Ray);
             }
-            InstKind::FunctionAddress(dst, target) => { v.a=dst; v.left=Node::of(target,Kind::Target); }
-            InstKind::PositionAddress { dst, address } => { v.a=dst; v.left=Node::of(address,Kind::Reference); }
-            InstKind::IntegerDivide { result, src, divisor } => { v.a=src; v.left=Node::of(divisor,Kind::Divisor); v.right=Node::of(result,Kind::Division); }
             InstKind::Math { dst, args, .. } => { v.a=dst; v.first=Span::slice(args); }
             InstKind::If { condition, yes, no } => { v.a=condition; v.first=Span::slice(yes); v.second=Span::slice(no); }
             InstKind::Loop { condition, test, body } => { v.a=test; v.first=Span::slice(condition); v.second=Span::slice(body); }
             InstKind::Scope(body) => { v.first=Span::slice(body); }
             fixed @ (
+                InstKind::TextureBindingAddress { .. } | InstKind::TextureLevels { .. } |
+                InstKind::TextureAddress { .. } | InstKind::TextureFormat { .. } |
                 InstKind::TileLength(_) | InstKind::TileLane(_) | InstKind::TileLoad { .. } |
-                InstKind::Print { .. } | InstKind::Constant(..) | InstKind::BufferStride(..) |
+                InstKind::Print { .. } | InstKind::Constant(..) | InstKind::FunctionAddress(..) |
+                InstKind::PositionAddress { .. } | InstKind::BufferStride(..) |
                 InstKind::Index(_) | InstKind::Uniform(..) | InstKind::LoadLocal(..) |
                 InstKind::StoreLocal(..) | InstKind::LoadLocalIndexed { .. } |
                 InstKind::StoreLocalIndexed { .. } | InstKind::Load { .. } |
                 InstKind::Store { .. } | InstKind::Unary { .. } | InstKind::Binary { .. } |
-                InstKind::Cast { .. } | InstKind::Select { .. } | InstKind::Raise(_)
+                InstKind::IntegerDivide { .. } | InstKind::Cast { .. } |
+                InstKind::Select { .. } | InstKind::Raise(_)
             ) => v.left = Node::of(fixed, Kind::Instruction),
             InstKind::TileBarrier | InstKind::Break | InstKind::Continue |
             InstKind::Exit | InstKind::Cleanup { .. } => {}
@@ -5444,46 +5422,46 @@ pub(crate) mod rewrite {
         #[link_name = "bootstrap.ir_rewrite::compact_slots"]
         fn write_compact_slots(
             code: dataflow::Span, registers: dataflow::Span, inputs: dataflow::Span, outputs: dataflow::Span,
-            local_count: usize, ir: dataflow::Host, context: *mut CompactLocals, declaration: *mut Ty,
-            next: unsafe extern "C" fn(*mut CompactLocals, *mut Ty, *mut usize, *mut usize) -> u32,
-            whole: unsafe extern "C" fn(*mut CompactLocals, *mut Ty, usize),
-            scalar: unsafe extern "C" fn(*mut CompactLocals, *const Ty, usize, usize),
-            release: unsafe extern "C" fn(*mut Ty),
+            local_count: usize, ir: dataflow::Host, context: *mut c_void, declaration: *mut c_void,
+            next: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut usize, *mut usize) -> u32,
+            whole: unsafe extern "C" fn(*mut c_void, *mut c_void, usize),
+            scalar: unsafe extern "C" fn(*mut c_void, *const c_void, usize, usize),
+            release: unsafe extern "C" fn(*mut c_void),
             rewrite: Host,
         ) -> usize;
     }
 
     unsafe extern "C" fn take_declaration(
-        context: *mut CompactLocals, declaration: *mut Ty, out_end: *mut usize, out_count: *mut usize,
+        context: *mut c_void, declaration: *mut c_void, out_end: *mut usize, out_count: *mut usize,
     ) -> u32 {
-        let locals = unsafe { &mut *context };
+        let locals = unsafe { &mut *context.cast::<CompactLocals>() };
         match locals.original.next() {
             Some((end, ty)) => {
-                unsafe { *out_end = end; *out_count = ty.components.len(); declaration.write(ty); }
+                unsafe { *out_end = end; *out_count = ty.components.len(); declaration.cast::<Ty>().write(ty); }
                 1
             }
             None => 0,
         }
     }
 
-    unsafe extern "C" fn keep_declaration(context: *mut CompactLocals, declaration: *mut Ty, end: usize) {
-        unsafe { (&mut *(*context).output).insert(end, declaration.read()); }
+    unsafe extern "C" fn keep_declaration(context: *mut c_void, declaration: *mut c_void, end: usize) {
+        unsafe { (&mut *(*context.cast::<CompactLocals>()).output).insert(end, declaration.cast::<Ty>().read()); }
     }
 
-    unsafe extern "C" fn keep_component(context: *mut CompactLocals, declaration: *const Ty, index: usize, end: usize) {
-        let scalar = unsafe { &*declaration }.components[index].0;
-        unsafe { (&mut *(*context).output).insert(end, Ty::scalar(scalar)); }
+    unsafe extern "C" fn keep_component(context: *mut c_void, declaration: *const c_void, index: usize, end: usize) {
+        let scalar = unsafe { &*declaration.cast::<Ty>() }.components[index].0;
+        unsafe { (&mut *(*context.cast::<CompactLocals>()).output).insert(end, Ty::scalar(scalar)); }
     }
 
-    unsafe extern "C" fn release_declaration(declaration: *mut Ty) {
-        unsafe { ptr::drop_in_place(declaration); }
+    unsafe extern "C" fn release_declaration(declaration: *mut c_void) {
+        unsafe { ptr::drop_in_place(declaration.cast::<Ty>()); }
     }
 
     pub(crate) fn compact_slots(
         code: &mut [Inst], registers: &mut Vec<Scalar>, locals: &mut BTreeMap<usize, Ty>,
         inputs: &mut [Reg], outputs: &mut [Reg],
     ) {
-        let mut declaration = MaybeUninit::uninit();
+        let mut declaration = MaybeUninit::<Ty>::uninit();
         let local_count = locals.last_key_value().map_or(0, |(&end, _)| end);
         let mut context = CompactLocals { original: std::mem::take(locals).into_iter(), output: locals };
         // The original Rust vector contains the initialized prefix written by B.
@@ -5491,7 +5469,7 @@ pub(crate) mod rewrite {
             write_compact_slots(
                 dataflow::Span::mutable(code), dataflow::Span::mutable(registers),
                 dataflow::Span::mutable(inputs), dataflow::Span::mutable(outputs), local_count,
-                dataflow::HOST, &mut context, declaration.as_mut_ptr(),
+                dataflow::HOST, ptr::from_mut(&mut context).cast(), declaration.as_mut_ptr().cast(),
                 take_declaration, keep_declaration, keep_component, release_declaration, HOST,
             )
         };

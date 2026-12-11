@@ -25,7 +25,6 @@ extern "C" void describe_program(
     LayoutInterface layout_interface,
     cfn<LayoutNode,address> layout_node,
     cfn<LayoutField,address,u64> layout_field,
-    u32 subgroup_flags,
     address context,
     cfn<ReportText,address,u64> acceleration,
     cfn<ReportTexture,address,u64> texture,

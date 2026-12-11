@@ -121,19 +121,19 @@ void write_relations(IrValue list,u32 guarantee,address layout_program,LayoutInt
     }
 }
 
-void subgroup(ReportSink sink,u32 flags) on cpu requires nonzero(sink.append) {
+void subgroup(ReportSink sink,SubgroupFlags sg) on cpu requires nonzero(sink.append) {
     literal(sink,"  subgroup=SubgroupCapabilities { basic: true, vote: ");
-    flag(sink,flags & 2);
+    flag(sink,sg.vote);
     literal(sink,", arithmetic: ");
-    flag(sink,flags & 4);
+    flag(sink,sg.arithmetic);
     literal(sink,", ballot: ");
-    flag(sink,flags & 8);
+    flag(sink,sg.ballot);
     literal(sink,", shuffle: ");
-    flag(sink,flags & 16);
+    flag(sink,sg.shuffle);
     literal(sink,", shuffle_relative: ");
-    flag(sink,flags & 32);
+    flag(sink,sg.shuffle_relative);
     literal(sink,", extended_types: ");
-    flag(sink,flags & 64);
+    flag(sink,sg.extended_types);
     literal(sink," }\n");
 }
 
@@ -224,7 +224,6 @@ extern "C" void describe_program(
     LayoutInterface layout_interface,
     cfn<LayoutNode,address> layout_node,
     cfn<LayoutField,address,u64> layout_field,
-    u32 subgroup_flags,
     address context,
     cfn<ReportText,address,u64> acceleration,
     cfn<ReportTexture,address,u64> texture,
@@ -337,7 +336,8 @@ extern "C" void describe_program(
 
     write_relations(requirements,0,layout_program,layout_interface,layout_node,sink,host);
     write_relations(guarantees,1,layout_program,layout_interface,layout_node,sink,host);
-    if ((subgroup_flags & 1) != 0) { subgroup(sink,subgroup_flags); }
+    let sg = subgroup_flags(program_subgroup_uses(Span(stages.data,stages.word,stages.detail),0,host.ir));
+    if (sg.basic != 0) { subgroup(sink,sg); }
 
     index = 0u64;
     while (index < stages.word) {

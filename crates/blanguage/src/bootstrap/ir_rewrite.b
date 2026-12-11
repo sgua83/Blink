@@ -259,7 +259,7 @@ address native_field(address instruction,usize offset) on cpu {
  return unsafe_address(address_bits(instruction)+offset);
 }
 
-// A fixed instruction lends its whole repr(u32) payload. Container-bearing
+// A fixed instruction lends its whole repr(C, u32) payload. Container-bearing
 // variants lend their typed fields through the existing host.
 RewriteView instruction_fields(RewriteView source) on cpu {
  if(source.left.kind!=N_INSTRUCTION||source.left.data==address()){return source;}
@@ -271,8 +271,20 @@ RewriteView instruction_fields(RewriteView source) on cpu {
   value.d=native_field(instruction,32u64);
   return value;
  }
+ if(tag==OP_INTEGER_DIVIDE){
+  value.a=native_field(instruction,32u64);
+  value.left=RewriteNode(native_field(instruction,40u64),N_DIVISOR);
+  value.right=RewriteNode(native_field(instruction,8u64),N_DIVISION);
+  return value;
+ }
  value.a=native_field(instruction,8u64);
- if(tag==OP_PRINT||tag==OP_CAST||tag==OP_LOAD_LOCAL||tag==OP_STORE_LOCAL){
+ if(tag==OP_TEXTURE_BINDING_ADDRESS||tag==OP_TEXTURE_LEVELS
+    ||tag==OP_TEXTURE_ADDRESS||tag==OP_TEXTURE_FORMAT){
+  value.left=RewriteNode(native_field(instruction,16u64),N_TEXTURE);
+ }else if(tag==OP_FUNCTION_ADDRESS||tag==OP_POSITION_ADDRESS){
+  value.left=RewriteNode(native_field(instruction,16u64),
+   tag==OP_FUNCTION_ADDRESS ? N_TARGET : N_REFERENCE);
+ }else if(tag==OP_PRINT||tag==OP_CAST||tag==OP_LOAD_LOCAL||tag==OP_STORE_LOCAL){
   value.b=native_field(instruction,16u64);
  }else if(tag==OP_LOAD_LOCAL_INDEXED){
   value.b=native_field(instruction,16u64);
@@ -432,6 +444,7 @@ extern "C" void bind_reduction_arguments(RewriteSpan code,RewriteSpan result,Spa
 extern "C" void rewrite_operands(RewriteNode source,RewriteHost host,RewriteInputMap mapping) on cpu
  requires nonzero(host.inspect) requires nonzero(mapping.reg) {rewrite_inputs(instruction_fields(host.inspect(source)),host,mapping);}
 
+struct MutAtomicOp { u32 tag; usize first; usize second; };
 struct MutMemoryAlias { u32 tag; usize first; usize second; };
 struct MutDivision { u32 tag; usize first; usize second; };
 struct MutDivisor { u32 tag; u64 value; };
@@ -444,6 +457,19 @@ RewriteView empty_rewrite_view(u32 tag) on cpu {
 }
 
 extern "C" RewriteView inspect_c_mut(RewriteNode node) on cpu {
+    if (node.kind == N_ATOMIC_OP) {
+        let op = unsafe_position<MutAtomicOp>(node.data);
+        if (op.tag == u32(AtomicOperation::Load)) { return empty_rewrite_view(0); }
+        if (op.tag == u32(AtomicOperation::CompareExchange)) {
+            RewriteView v = empty_rewrite_view(2);
+            v.a = address_of(unsafe_position<MutAtomicOp>(node.data).first);
+            v.b = address_of(unsafe_position<MutAtomicOp>(node.data).second);
+            return v;
+        }
+        RewriteView v = empty_rewrite_view(1);
+        v.a = address_of(unsafe_position<MutAtomicOp>(node.data).first);
+        return v;
+    }
     if (node.kind == N_MEMORY_ALIAS) {
         let alias = unsafe_position<MutMemoryAlias>(node.data);
         if (alias.tag == 0) {

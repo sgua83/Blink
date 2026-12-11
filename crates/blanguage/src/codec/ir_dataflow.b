@@ -3,7 +3,7 @@ module codec.ir_dataflow;
 struct AtomicRegisterOperand { AtomicOperation kind; usize source; };
 struct AtomicCompareOperands { AtomicOperation kind; usize expected; usize desired; u32 failure; };
 
-extern "C" View inspect_atomic_operation(address operation) on cpu {
+View inspect_atomic_operation(address operation) on cpu {
     AtomicOperation kind=unsafe_position<AtomicOperation>(operation);
     Span empty_span=Span(address(),0u64,0u64);
     Node empty_node=Node(address(),0);
@@ -420,7 +420,11 @@ View empty_view(u32 tag) on cpu {
     return View(tag, 0u64, 0u64, 0u64, 0u64, empty_span, empty_span, empty_node, empty_node);
 }
 
+struct NativeLocalIndexedLoad { u32 tag; usize dst; usize base; usize len; usize index; u32 word; };
+struct NativeIntegerDivide { u32 tag; NativeDivision result; usize src; NativeDivisor divisor; };
+
 extern "C" View inspect_c_node(Node node) on cpu {
+    if (node.kind == N_ATOMIC_OP) { return inspect_atomic_operation(node.data); }
     if (node.kind == N_MEMORY_ALIAS) {
         let alias = unsafe_position<NativeMemoryAlias>(node.data);
         View view = empty_view(alias.tag);
@@ -489,6 +493,91 @@ extern "C" View inspect_c_node(Node node) on cpu {
         return view;
     }
     return empty_view(0);
+}
+
+extern "C" View inspect_c_instruction(address kind, u8 float_preserve) on cpu {
+    u32 tag = unsafe_position<u32>(kind);
+    View view = empty_view(tag);
+    if (tag == OP_TEXTURE_BINDING_ADDRESS || tag == OP_TEXTURE_LEVELS
+        || tag == OP_TEXTURE_ADDRESS || tag == OP_TEXTURE_FORMAT) {
+        view.a = unsafe_position<NativeRegister>(kind).register;
+        view.left = Node(unsafe_address(address_bits(kind) + size_of<NativeRegister>()), N_TEXTURE);
+    } else if (tag == OP_TILE_LENGTH || tag == OP_TILE_LANE || tag == OP_INDEX_VALUE || tag == OP_RAISE) {
+        view.a = unsafe_position<NativeRegister>(kind).register;
+    } else if (tag == OP_TILE_LOAD || tag == OP_LOAD) {
+        let value = unsafe_position<NativeBoundLoad>(kind);
+        view.a = value.dst;
+        view.b = value.binding;
+        view.c = value.index;
+        view.d = usize(value.word);
+    } else if (tag == OP_PRINT || tag == OP_BUFFER_STRIDE || tag == OP_LOAD_LOCAL
+        || tag == OP_STORE_LOCAL || tag == OP_CAST) {
+        let value = unsafe_position<NativeLocal>(kind);
+        view.a = value.first;
+        view.b = value.second;
+    } else if (tag == OP_CONSTANT) {
+        let value = unsafe_position<NativeConstant>(kind);
+        view.a = value.dst;
+        view.b = usize(value.bits);
+        view.c = usize(value.scalar);
+    } else if (tag == OP_FUNCTION_ADDRESS || tag == OP_POSITION_ADDRESS) {
+        view.a = unsafe_position<NativeRegister>(kind).register;
+        view.left = Node(
+            unsafe_address(address_bits(kind) + size_of<NativeRegister>()),
+            tag == OP_FUNCTION_ADDRESS ? N_TARGET : N_REFERENCE
+        );
+    } else if (tag == OP_UNIFORM) {
+        let value = unsafe_position<NativeUniform>(kind);
+        view.a = value.dst;
+        view.b = usize(value.slot);
+    } else if (tag == OP_LOAD_LOCAL_INDEXED) {
+        let value = unsafe_position<NativeLocalIndexedLoad>(kind);
+        view.a = value.dst;
+        view.b = value.base;
+        view.c = value.len;
+        view.d = value.index;
+        view.first = Span(address_of(unsafe_position<NativeLocalIndexedLoad>(kind).word), 1u64, size_of<u32>());
+    } else if (tag == OP_STORE_LOCAL_INDEXED) {
+        let value = unsafe_position<NativeLocalIndexedStore>(kind);
+        view.a = value.base;
+        view.b = value.length;
+        view.c = value.index;
+        view.d = value.value;
+        view.first = Span(address_of(unsafe_position<NativeLocalIndexedStore>(kind).word), 1u64, size_of<u32>());
+    } else if (tag == OP_STORE) {
+        let value = unsafe_position<NativeBoundStore>(kind);
+        view.a = value.binding;
+        view.b = value.index;
+        view.c = usize(value.word);
+        view.d = value.value;
+    } else if (tag == OP_UNARY) {
+        let value = unsafe_position<NativeUnary>(kind);
+        view.a = value.dst;
+        view.b = value.source;
+        view.c = usize(value.operation);
+    } else if (tag == OP_BINARY) {
+        let value = unsafe_position<NativeBinary>(kind);
+        view.a = value.dst;
+        view.b = value.left;
+        view.c = value.right;
+        view.d = usize(float_preserve);
+        view.right = Node(address_of(unsafe_position<NativeBinary>(kind).operation), 33);
+        if (value.operation == NATIVE_COMPARE) {
+            view.left = Node(address_of(unsafe_position<NativeBinary>(kind).comparison), N_COMPARISON);
+        }
+    } else if (tag == OP_INTEGER_DIVIDE) {
+        let value = unsafe_position<NativeIntegerDivide>(kind);
+        view.a = value.src;
+        view.left = Node(address_of(unsafe_position<NativeIntegerDivide>(kind).divisor), N_DIVISOR);
+        view.right = Node(address_of(unsafe_position<NativeIntegerDivide>(kind).result), N_DIVISION);
+    } else if (tag == OP_SELECT_VALUE) {
+        let value = unsafe_position<NativeSelect>(kind);
+        view.a = value.dst;
+        view.b = value.condition;
+        view.c = value.yes;
+        view.d = value.no;
+    }
+    return view;
 }
 extern "C" CallInputSpan call_input_span(inout usize offset, usize components, u32 reference) on cpu {
     usize count = reference != 0 ? 2u64 : components;

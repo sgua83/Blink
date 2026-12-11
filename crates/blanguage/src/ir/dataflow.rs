@@ -3,7 +3,9 @@
 //! results nor own, copy, retain, or rewrite the IR containers.
 use super::*;
 use crate::ir::layout::ScalarCode;
-use std::{ffi::c_void, mem::{MaybeUninit, size_of}, ops::Deref, ptr, slice};
+use std::{ffi::c_void, mem::size_of, ptr, slice};
+#[cfg(feature = "compiler")]
+use std::{mem::MaybeUninit, ops::Deref};
 
 #[derive(Clone, Copy)]
 #[repr(u32)]
@@ -156,8 +158,8 @@ pub(crate) fn result_origins<F: FnMut(Reg, ResultRole)>(value: &Inst, mut visit:
 }
 
 unsafe extern "C" {
-    #[link_name = "codec.ir_dataflow::inspect_atomic_operation"]
-    fn inspect_atomic_operation(operation: *const c_void) -> View;
+    #[link_name = "codec.ir_dataflow::inspect_c_instruction"]
+    fn inspect_c_instruction(kind: *const c_void, float_preserve: u8) -> View;
     #[link_name = "codec.ir_dataflow::inspect_c_node"]
     fn inspect_c_node(node: Node) -> View;
 }
@@ -251,10 +253,9 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             let mut view = View::tag(0); view.a = value.binding; view.first = Span::slice(value.parameter.as_slice());
             view.second = Span::slice(value.element.as_slice()); view
         }
-        Kind::AtomicOp => unsafe { inspect_atomic_operation(node.data) },
-        Kind::Alias | Kind::Effect | Kind::Division | Kind::Divisor | Kind::Words3 | Kind::Register
-        | Kind::Comparison | Kind::BinaryOperation | Kind::CollectiveOperator | Kind::Scalar
-        | Kind::ScalarAt | Kind::Compaction => unsafe { inspect_c_node(node) },
+        Kind::AtomicOp | Kind::Alias | Kind::Effect | Kind::Division | Kind::Divisor | Kind::Words3
+        | Kind::Register | Kind::Comparison | Kind::BinaryOperation | Kind::CollectiveOperator
+        | Kind::Scalar | Kind::ScalarAt | Kind::Compaction => unsafe { inspect_c_node(node) },
         Kind::Component => {
             let (scalar, byte) = unsafe { &*node.data.cast::<(Scalar, u32)>() };
             let mut view = View::tag(0); view.a = *byte as usize; view.b = scalar.size() as usize;
@@ -486,9 +487,6 @@ fn instruction(value: &Inst) -> View {
     // arm below only projects the named original fields into that handoff.
     let mut view = View::tag(0);
     match &value.kind {
-        InstKind::TextureBindingAddress { dst, texture } => {
-            view.tag = 0; view.a = *dst; view.left = Node::of(texture, Kind::Texture);
-        }
         InstKind::TextureSample { result, texture, coordinate, lod } => {
             view.tag = 1; view.first = Span::slice(result); view.second = Span::slice(coordinate);
             view.a = *lod; view.left = Node::of(texture, Kind::Texture);
@@ -496,9 +494,6 @@ fn instruction(value: &Inst) -> View {
         InstKind::TextureSize { result, texture, level } => {
             view.tag = 2; view.first = Span::slice(result); view.a = *level; view.left = Node::of(texture, Kind::Texture);
         }
-        InstKind::TextureLevels { dst, texture } => { view.tag = 3; view.a = *dst; view.left = Node::of(texture, Kind::Texture); }
-        InstKind::TextureAddress { dst, texture } => { view.tag = 4; view.a = *dst; view.left = Node::of(texture, Kind::Texture); }
-        InstKind::TextureFormat { dst, texture } => { view.tag = 5; view.a = *dst; view.left = Node::of(texture, Kind::Texture); }
         InstKind::TextureRead { dst, texture, coordinate, level, width } => {
             view.tag = 6; view.a = *dst; view.b = *level; view.c = *width as usize; view.first = Span::slice(coordinate); view.left = Node::of(texture, Kind::Texture);
         }
@@ -533,16 +528,11 @@ fn instruction(value: &Inst) -> View {
                 count: value.values.len(), stride: size_of::<(u32, Reg)>(),
             };
         }
-        InstKind::TileBarrier => view.tag = 12,
         InstKind::TilePublish(value) => return tile_publication(value),
         InstKind::TileCollective(value) => return tile_collective(value),
-        InstKind::TileLength(dst) => { view.tag = 15; view.a = *dst; }
-        InstKind::TileLane(dst) => { view.tag = 16; view.a = *dst; }
-        InstKind::TileLoad { dst, tile, index, word } => { view.tag = 17; view.a = *dst; view.b = *tile; view.c = *index; view.d = *word as usize; }
         InstKind::Subgroup { dst, value, argument, op } => {
             view.tag = 18; view.a = *dst; view.c = *op as usize; view.first = Span::slice(value.as_slice()); view.second = Span::slice(argument.as_slice());
         }
-        InstKind::Print { dst, value } => { view.tag = 19; view.a = *dst; view.b = *value; }
         InstKind::Call(call) => {
             view.tag = 20; view.first = Span::slice(&call.values); view.second = Span::slice(call.error.as_slice()); view.left = Node::of(call, Kind::Call);
             #[cfg(feature="compiler")]
@@ -557,46 +547,17 @@ fn instruction(value: &Inst) -> View {
             view.c = *scene;
             view.right = cull_back_faces.as_ref().map_or(Node::EMPTY, |register| Node::of(register, Kind::Register));
         }
-        InstKind::Constant(dst, scalar, bits) => { view.tag = 23; view.a = *dst; view.b = *bits as usize; view.c = *scalar as usize; }
-        InstKind::FunctionAddress(dst, target) => { view.tag = 24; view.a = *dst; view.left = Node::of(target, Kind::Target); }
-        InstKind::PositionAddress { dst, address } => { view.tag = 25; view.a = *dst; view.left = Node::of(address, Kind::Reference); }
-        InstKind::BufferStride(dst, binding) => { view.tag = 26; view.a = *dst; view.b = *binding; }
-        InstKind::Index(dst) => { view.tag = 27; view.a = *dst; }
-        InstKind::Uniform(dst, word) => { view.tag = 28; view.a = *dst; view.b = *word as usize; }
-        InstKind::LoadLocal(dst, slot) => { view.tag = 29; view.a = *dst; view.b = *slot; }
-        InstKind::StoreLocal(slot, value) => { view.tag = 30; view.a = *slot; view.b = *value; }
-        InstKind::LoadLocalIndexed { dst, base, len, index, word } => { view.tag = 31; view.a = *dst; view.b = *base; view.c = *len; view.d = *index; view.first = Span::slice(std::slice::from_ref(word)); }
-        InstKind::StoreLocalIndexed { base, len, index, value, word } => { view.tag = 32; view.a = *base; view.b = *len; view.c = *index; view.d = *value; view.first = Span::slice(std::slice::from_ref(word)); }
-        InstKind::Load { dst, binding, index, word } => { view.tag = 33; view.a = *dst; view.b = *binding; view.c = *index; view.d = *word as usize; }
-        InstKind::Store { binding, index, word, value } => { view.tag = 34; view.a = *binding; view.b = *index; view.c = *word as usize; view.d = *value; }
-        InstKind::Unary { dst, op, a } => { view.tag = 35; view.a = *dst; view.b = *a; view.c = *op as usize; }
-        InstKind::Binary { dst, op, a, b } => {
-            view.tag = 36; view.a = *dst; view.b = *a; view.c = *b;
-            view.d = usize::from(value.float_preserve);
-            view.right = Node::of(op, Kind::BinaryOperation);
-            if let BinaryOp::Compare(comparison) = op {
-                view.left = Node::of(comparison, Kind::Comparison);
-            }
-        }
-        InstKind::IntegerDivide { result, src, divisor } => {
-            view.tag = 37; view.a = *src; view.left = Node::of(divisor, Kind::Divisor); view.right = Node::of(result, Kind::Division);
-        }
-        InstKind::Cast { dst, src } => { view.tag = 38; view.a = *dst; view.b = *src; }
         InstKind::Math { dst, args, op } => {
             view.tag = 39; view.a = *dst; view.b = *op as usize;
             view.d = usize::from(value.float_preserve);
             view.first = Span::slice(args);
         }
-        InstKind::Select { dst, condition, a, b } => { view.tag = 40; view.a = *dst; view.b = *condition; view.c = *a; view.d = *b; }
         InstKind::If { condition, yes, no } => { view.tag = 41; view.a = *condition; view.first = Span::slice(yes); view.second = Span::slice(no); }
         InstKind::Loop { test, condition, body } => { view.tag = 42; view.a = *test; view.first = Span::slice(condition); view.second = Span::slice(body); }
-        InstKind::Break => view.tag = 43,
-        InstKind::Continue => view.tag = 44,
         InstKind::Scope(body) => { view.tag = 45; view.first = Span::slice(body); }
-        InstKind::Exit => view.tag = 46,
-        InstKind::Raise(error) => { view.tag = 47; view.a = *error; }
         #[cfg(feature = "compiler")]
         InstKind::Cleanup { body, failure, .. } => { view.tag = 48; view.first = Span::slice(body); view.a = usize::from(failure.is_some()); }
+        _ => return unsafe { inspect_c_instruction(ptr::from_ref(&value.kind).cast(), u8::from(value.float_preserve)) },
     }
     view
 }
@@ -865,7 +826,7 @@ pub(crate) unsafe extern "C" fn take_block(source: *mut c_void, output: *mut c_v
 #[cfg(feature = "compiler")]
 unsafe extern "C" {
     #[link_name = "codec.ir_dataflow::write_branch"]
-    fn write_branch(output: *mut InstKind, condition: Reg, blocks: NativeBlocks);
+    fn write_branch(output: *mut c_void, condition: Reg, blocks: NativeBlocks);
 }
 
 #[cfg(feature = "compiler")]
@@ -874,9 +835,9 @@ pub(crate) fn native_branch(condition: Reg, mut yes: Vec<Inst>, mut no: Vec<Inst
         first: (&raw mut yes).cast(), second: (&raw mut no).cast(),
         bytes: size_of::<Vec<Inst>>(), take: take_block,
     };
-    let mut instruction = MaybeUninit::uninit();
+    let mut instruction = MaybeUninit::<InstKind>::uninit();
     unsafe {
-        write_branch(instruction.as_mut_ptr(), condition, blocks);
+        write_branch(instruction.as_mut_ptr().cast(), condition, blocks);
         instruction.assume_init()
     }
 }
