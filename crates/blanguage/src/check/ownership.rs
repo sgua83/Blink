@@ -5,7 +5,7 @@ pub(super) mod position {
     use super::*;
     use owned_presence::{
         Presence, PresenceHost, PresenceSelection, PresenceView, SharedNodeKind,
-        PRESENCE_HOST, PRESENCE_VIEW, drop_payload, input_mentions,
+        PRESENCE_HOST, PRESENCE_VIEW, drop_payload,
         source_clone_presence, source_combine, source_negate, source_relation,
         source_same_presence, source_uses_index_direct,
     };
@@ -243,8 +243,7 @@ pub(super) mod position {
         presence_layout: &'static PresenceView,
         equal:unsafe extern "C" fn(Address,Address)->u32,
         presence_equal:unsafe extern "C" fn(Address,Address,&'static PresenceView)->u32,
-        input_mentions:unsafe extern "C" fn(Address,Address)->u32,
-        presence_uses_index:unsafe extern "C" fn(Address,PositionIndex,&'static PresenceView,unsafe extern "C" fn(Address,Address)->u32)->u32,
+        presence_uses_index:unsafe extern "C" fn(Address,PositionIndex,&'static PresenceView)->u32,
         contains:unsafe extern "C" fn(Address,Address)->u32,
         field_coverage: unsafe extern "C" fn(LoopFieldState, Node) -> u32,
         iterate:unsafe extern "C" fn(Address,Address)->Address,
@@ -255,7 +254,7 @@ pub(super) mod position {
         fresh_set:unsafe extern "C" fn()->Address,
         insert_set:unsafe extern "C" fn(Address,Address),
     }
-    const HOST:Host=Host{positions:POSITION_VIEW,presence_layout:&PRESENCE_VIEW,equal,presence_equal:source_same_presence,input_mentions,presence_uses_index:source_uses_index_direct,contains,field_coverage,iterate,next,drop_iterator,transfer:transfer_position,clone_position,fresh_set,insert_set};
+    const HOST:Host=Host{positions:POSITION_VIEW,presence_layout:&PRESENCE_VIEW,equal,presence_equal:source_same_presence,presence_uses_index:source_uses_index_direct,contains,field_coverage,iterate,next,drop_iterator,transfer:transfer_position,clone_position,fresh_set,insert_set};
 
     unsafe extern "C" fn drop_position(value: Address) { drop(unsafe { Box::from_raw(value.cast::<Position>()) }); }
 

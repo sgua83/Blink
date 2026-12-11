@@ -248,7 +248,7 @@ extern "C" void join_returned(Item left,Item right,JoinStorage stored,address ch
     requires nonzero(host.data.initialization) requires nonzero(host.data.residency)
     requires nonzero(host.save) requires nonzero(host.restore) requires nonzero(host.maximum)
     requires nonzero(host.elements) requires nonzero(host.prefixes)
-    requires nonzero(presence_host.drop_payload) requires nonzero(presence_host.clone_input);
+    requires nonzero(presence_host.drop_payload);
 
 extern "C" void retain_presence(PayloadPair pair,address presence,u32 take_right,
     cfn<PayloadPair,PayloadPair> dataset,PayloadHost values,DataPresenceHost data,
@@ -258,7 +258,7 @@ extern "C" void retain_presence(PayloadPair pair,address presence,u32 take_right
     requires nonzero(values.child)
     requires nonzero(data.ownership_either)
     requires nonzero(data.initialization) requires nonzero(data.residency)
-    requires nonzero(presence_host.drop_payload) requires nonzero(presence_host.clone_input);
+    requires nonzero(presence_host.drop_payload);
 
 struct PlaceChoiceHost {
     cfn<u32,address,u64> condition;

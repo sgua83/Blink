@@ -33,7 +33,7 @@ extern "C" void forget_output_initialization(address previous, SharedPositionSpa
     requires nonzero(host.compare) requires nonzero(host.release_position)
     requires nonzero(host.parts) requires nonzero(host.part) requires nonzero(host.publish_part)
     requires nonzero(host.release_part) requires nonzero(host.publish_position)
-    requires nonzero(presence.drop_payload) requires nonzero(presence.clone_input);
+    requires nonzero(presence.drop_payload);
 
 struct ResolutionHost {
     bootstrap.ownership_position::Host positions;

@@ -23,12 +23,8 @@ OwnershipNode read_ownership(address value,address layout) on cpu;
 // Presence scratch slots and shared child extraction via PresenceView.
 struct Host {
     address layout;
-    cfn<u32,address,address> input_mentions;
-    cfn<void,address,address> clone_input;
     cfn<void,address,SharedNodeKind> drop_payload;
     cfn<u32,address,address> position_equal;
-    cfn<void,address,address> condition_input;
-    cfn<void,address,u32,PositionIndex,PositionIndex> condition_index;
     cfn<void,address,address,address,PositionIndex,PositionIndex> condition_substitute;
     cfn<u32,address,PositionIndex> input_offset;
     cfn<u32,address> condition_query;
@@ -39,8 +35,7 @@ extern "C" void relation(address output,Selection value,Host host) on cpu
 
 extern "C" i32 compare(address a,address b,Host host) on cpu;
 
-extern "C" u32 uses_index(address value,PositionIndex wanted,Host host) on cpu
-    requires nonzero(host.input_mentions);
+extern "C" u32 uses_index(address value,PositionIndex wanted,Host host) on cpu;
 
 extern "C" void from_value(address output, address value, u32 constant, address layout,
     cfn<void,address,address> capture, cfn<void,address,SharedNodeKind> drop_payload) on cpu
@@ -48,34 +43,26 @@ extern "C" void from_value(address output, address value, u32 constant, address 
     requires nonzero(drop_payload);
 
 extern "C" void combine(address left,address right,u32 any,Host host) on cpu
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input);
+    requires nonzero(host.drop_payload);
 
 extern "C" void negate(address value,Host host) on cpu
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input);
+    requires nonzero(host.drop_payload);
 
 extern "C" void selected(address output,address position,address wanted,Host host) on cpu
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
     requires nonzero(host.position_equal);
 
 extern "C" void condition(address output,address value,Host host) on cpu
     requires nonzero(host.drop_payload)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
     requires nonzero(host.input_offset);
 
 extern "C" void loop_condition(address output,address value,address inputs,Host host) on cpu
     requires nonzero(host.drop_payload)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
     requires nonzero(host.input_offset);
 
 extern "C" void clone_presence(address output,address source,Host host) on cpu
-    requires nonzero(host.clone_input)
     requires nonzero(host.drop_payload);
 
 extern "C" u32 ownership_may_own(address value,Host host) on cpu;
@@ -83,24 +70,19 @@ extern "C" u32 ownership_may_own(address value,Host host) on cpu;
 extern "C" u32 ownership_available(address value,Host host) on cpu;
 
 extern "C" void ownership_presence(address output,address value,Host host) on cpu
-    requires nonzero(host.clone_input)
     requires nonzero(host.drop_payload);
 
 extern "C" void ownership_from_presence(address output,address value,Host host) on cpu
     requires nonzero(host.drop_payload);
 
 extern "C" void ownership_either(address output,address a,address b,address choice,u32 has_choice,Host host) on cpu
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input);
+    requires nonzero(host.drop_payload);
 
 extern "C" void ownership_restricted(address output,address value,address when,Host host) on cpu
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input);
+    requires nonzero(host.drop_payload);
 
 extern "C" u32 ownership_compatible(address a,address b,address inputs,address path,Host host) on cpu
     requires nonzero(host.drop_payload)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
     requires nonzero(host.input_offset)
     requires nonzero(host.condition_query);
@@ -151,8 +133,7 @@ extern "C" TaskSplit task_source_split(u64 count,address control,TaskSourceBranc
     requires nonzero(host.next_control)
     requires nonzero(host.partition)
     requires nonzero(host.capture)
-    requires nonzero(presence.drop_payload)
-    requires nonzero(presence.clone_input);
+    requires nonzero(presence.drop_payload);
 
 struct TaskControlValue { u64 register; address value; };
 struct TaskControlHost {
@@ -167,12 +148,10 @@ extern "C" void task_source_controls(u64 sources,address env_values,u64 env_coun
 
 extern "C" void merge_output_guards(address values,address declared,address components,usize count,
     address when,Host host) on cpu
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input);
+    requires nonzero(host.drop_payload);
 extern "C" void finish_output_guards(address values,address declared,usize count,Host host) on cpu
     requires nonzero(host.drop_payload);
 
 extern "C" u32 same_presence(address a,address b,address layout) on cpu;
-extern "C" u32 uses_index_direct(address value,PositionIndex wanted,address layout,
-    cfn<u32,address,address> input_mentions) on cpu requires nonzero(input_mentions);
+extern "C" u32 uses_index_direct(address value,PositionIndex wanted,address layout) on cpu;
 extern "C" u32 same_ownership(address a,address b,address layout) on cpu;

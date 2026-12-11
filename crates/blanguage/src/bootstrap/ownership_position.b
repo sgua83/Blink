@@ -360,12 +360,11 @@ bool scope(address value,u64 owner,Host host) on cpu
     return false;
 }
 bool uses_index(address value,PositionIndex index,Host host) on cpu
-    requires nonzero(host.input_mentions)
     requires nonzero(host.presence_uses_index) { 
     if(index.kind==1){return false;}PositionNode shape=inspect_position(value,host.positions);
     if(shape.kind==8||shape.kind==9){return compare_position_index(shape.index, index) == 0;}
     if(shape.kind==10&&compare_position_index(shape.index, index) == 0){return true;}
-    if(shape.kind==11&&host.presence_uses_index(shape.condition,index,host.presence_layout,host.input_mentions)!=0){return true;}
+    if(shape.kind==11&&host.presence_uses_index(shape.condition,index,host.presence_layout)!=0){return true;}
     if(shape.kind==10||shape.kind==11||shape.kind==12){u64 i=0u64;while(i<shape.count){if(uses_index(position_child(value,i,host.positions),index,host)){return true;}i+=1u64;}}
     return false;
 }
@@ -1065,7 +1064,6 @@ extern "C" void array_initialization(address candidates, usize candidate_count, 
     cfn<ArrayState,address,usize,address> state_fn) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
-    requires nonzero(host.input_mentions)
     requires nonzero(host.presence_uses_index)
     requires nonzero(host.contains)
     requires nonzero(host.field_coverage)

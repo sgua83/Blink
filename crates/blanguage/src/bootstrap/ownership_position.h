@@ -38,8 +38,7 @@ struct Host {
     address presence_layout;
     cfn<u32,address,address> equal;
     cfn<u32,address,address,address> presence_equal;
-    cfn<u32,address,address> input_mentions;
-    cfn<u32,address,PositionIndex,address,cfn<u32,address,address>> presence_uses_index;
+    cfn<u32,address,PositionIndex,address> presence_uses_index;
     cfn<u32,address,address> contains;
     cfn<u32,LoopFieldState,PositionNode> field_coverage;
     cfn<address,address,address> iterate;
@@ -218,7 +217,6 @@ extern "C" void array_initialization(address candidates, usize candidate_count, 
     cfn<ArrayState,address,usize,address> state_fn) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
-    requires nonzero(host.input_mentions)
     requires nonzero(host.presence_uses_index)
     requires nonzero(host.contains)
     requires nonzero(host.field_coverage)

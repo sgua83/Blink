@@ -1026,19 +1026,6 @@ impl Proof {
         unsafe { b_refine_sparse_proof_fact(self, component, ty.components[component].0 as u32, crate::compiled_facts::fact_projections::Fields::from(&fact)) };
     }
 }
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct ValueConditionBases {
-    no: *mut std::ffi::c_void,
-    yes: *mut std::ffi::c_void,
-}
-
-impl ValueConditionBases {
-    fn borrow(cases: &[Clause]) -> Self {
-        Self { no: cases[0].raw(), yes: cases[1].raw() }
-    }
-}
-
 #[repr(u32)]
 enum CaptureKind { Full, Selected, Append, Returned, Projected, Cast, Bitcast }
 
@@ -1113,68 +1100,40 @@ impl OwnedValueCases {
 }
 
 #[repr(C)]
-struct ValueConditionInput {
-    identity: *const ValueIdentity,
-    scalar: *const Scalar,
-    records: *const BitRange,
-    count: usize,
-    bits: Bits,
-    constant: u32,
-    domains: *const Domains,
-    base: ValueConditionBases,
-    nonzero: u32,
-}
-
-#[repr(C)]
 struct OwnedValueCases {
     no: std::ptr::NonNull<std::ffi::c_void>,
     yes: std::ptr::NonNull<std::ffi::c_void>,
 }
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.value_conditions::value_condition"]
-    fn b_value_condition(input: ValueConditionInput) -> OwnedValueCases;
-}
-
-fn project_value_condition(identity: &ValueIdentity, scalar: &Scalar, constant: Option<Bits>,
-    base: ValueConditionBases, domains: Option<&Domains>, intervals: &[BitRange], nonzero: bool,
-) -> Condition {
-    let input = ValueConditionInput {
-        identity, scalar, records: intervals.as_ptr(), count: intervals.len(),
-        bits: constant.unwrap_or_default(), constant: u32::from(constant.is_some()),
-        domains: domains.map_or(std::ptr::null(), std::ptr::from_ref), base, nonzero: u32::from(nonzero),
-    };
-    unsafe { b_value_condition(input) }.into_condition()
-}
-
 #[derive(Clone)]
+#[repr(C)]
 pub(in crate::check) struct CapturedConditionInput {
     scalar: Scalar,
-    constant: Option<Bits>,
+    has_constant: u32,
+    constant: Bits,
     base: Option<SharedCondition>,
     domains: Domains,
-    ranges: Option<ScalarRanges>,
-    nonzero: bool,
+    ranges: ScalarRanges,
+    nonzero: u32,
 }
 
 impl CapturedConditionInput {
     pub(in crate::check) fn capture(value: &Value, component: usize) -> Self {
         let scalar = value.ty.components[component].0;
+        let constant = value.constant.as_ref().map(|bits| bits[component]);
         Self {
             scalar,
-            constant: value.constant.as_ref().map(|bits| bits[component]),
+            has_constant: u32::from(constant.is_some()),
+            constant: constant.unwrap_or_default(),
             base: value.proof.conditions.get(component).cloned().flatten(),
             domains: value.proof.domains.get(component).cloned().unwrap_or_default(),
-            ranges: if scalar.is_integer() { value.proof.ranges.get(component).cloned() } else { None },
-            nonzero: value.proof.nonzero.get(component) == Some(&true),
+            ranges: if scalar.is_integer() {
+                value.proof.ranges.get(component).cloned().unwrap_or_default()
+            } else {
+                ScalarRanges::default()
+            },
+            nonzero: u32::from(value.proof.nonzero.get(component) == Some(&true)),
         }
-    }
-
-    pub(in crate::check) fn project(&self, identity: ValueIdentity) -> Condition {
-        let base = self.base.as_deref().map_or_else(ValueConditionBases::default,
-            |condition| ValueConditionBases::borrow(&condition.cases));
-        project_value_condition(&identity, &self.scalar, self.constant, base, Some(&self.domains),
-            self.ranges.as_ref().map_or(FULL_INTERVALS, |ranges| ranges.0.as_slice()), self.nonzero)
     }
 }
 unsafe extern "C" fn capture_path_environment(environment: *const std::ffi::c_void) -> *mut std::ffi::c_void {
