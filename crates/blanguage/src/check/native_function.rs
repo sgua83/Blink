@@ -1815,7 +1815,7 @@ impl Builder<'_> {
                     }
                     let (field,element)=self.dataset_layout(&view);let element=element.clone();
                     self.require_same(&ty,&element,span)?;
-                    unsafe { self.world.call(self.native_dataset_shape(p,d,self.program.buffers[binding].count,span)).await }?;
+                    unsafe { self.world.call(self.native_dataset_shape(p,d,self.program.buffers[binding].count.as_option(),span)).await }?;
                     let origin = Arc::new(GeneratedOrigin {
                         reason: GenerationReason::DatasetCallArgument,
                         trigger: self.source_site.clone().map(GenerationAnchor::Syntax),

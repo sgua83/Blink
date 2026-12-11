@@ -197,6 +197,7 @@ struct DataflowLayout {
     usize stage_selection_present;
     usize stage_operation;
     usize stage_locals;
+    usize buffer_count;
 };
 extern "C" View inspect_c_node(Node node) on cpu;
 extern "C" View inspect_c_layout_node(Node node, address layout_ptr) on cpu;

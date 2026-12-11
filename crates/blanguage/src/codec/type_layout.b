@@ -1396,13 +1396,11 @@ u64 runtime_uniform_bias(ExecutionArgumentScalar value) on cpu {
     return 0u64;
 }
 
-bool runtime_uniform_contains(ExecutionArgumentRange requirement, u64 bits) on cpu {
+bool runtime_uniform_contains(NativeList intervals, u64 bits) on cpu {
     usize i = 0u64;
-    while (i < requirement.intervals.count) {
-        u64 item = address_bits(span_item(requirement.intervals, i));
-        u64 lower = unsafe_position<u64>(unsafe_address(item + requirement.lower_offset));
-        u64 upper = unsafe_position<u64>(unsafe_address(item + requirement.upper_offset));
-        if (lower <= bits && bits <= upper) { return true; }
+    while (i < intervals.count) {
+        let range = read_range_buffer(intervals.data, i);
+        if (range.lower <= bits && bits <= range.upper) { return true; }
         i += 1u64;
     }
     return false;
@@ -1412,8 +1410,7 @@ extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgument
     address context, ExecutionArgumentHost host) on cpu
     requires nonzero(host.source.inspect) requires nonzero(host.fields.fields.types.inspect)
     requires nonzero(host.fields.entry) requires nonzero(host.equal)
-    requires nonzero(host.shape) requires nonzero(host.stage) requires nonzero(host.input)
-    requires nonzero(host.range) {
+    requires nonzero(host.shape) requires nonzero(host.stage) requires nonzero(host.input) {
     if (shapes != layout.buffers.count) { return ExecutionArgumentResult(ExecutionArgumentStatus::DatasetCount, 0u64); }
     let words = layout.words;
     usize index = 0u64;
@@ -1472,19 +1469,19 @@ extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgument
     while (index < layout.uniforms.count) {
         let uniform = host.source.inspect(Node(span_item(layout.uniforms, index), N_UNIFORM));
         usize requested = 0u64;
-        ExecutionArgumentRange requirement = ExecutionArgumentRange(0u64, Span(address(), 0u64, 0u64), 0u64, 0u64);
-        if (uniform.second.count != 0u64) { requirement = host.range(span_item(uniform.second, requested)); }
         usize component = 0u64;
         while (component < uniform.first.count) {
             let field = host.source.inspect(Node(span_item(uniform.first, component), N_COMPONENT));
             let actual = read_execution_value(span_item(values, value));
             if (u64(actual.scalar) != field.c) { return ExecutionArgumentResult(ExecutionArgumentStatus::UniformType, index); }
-            while (requested < uniform.second.count && requirement.component == component) {
-                if (!runtime_uniform_contains(requirement, actual.bits ^ runtime_uniform_bias(actual))) {
+            while (requested < uniform.second.count) {
+                let row = address_bits(span_item(uniform.second, requested));
+                if (unsafe_position<usize>(unsafe_address(row + layout.uniform_range_component)) != component) { break; }
+                let intervals = unsafe_position<NativeList>(unsafe_address(row + layout.uniform_range_intervals));
+                if (!runtime_uniform_contains(intervals, actual.bits ^ runtime_uniform_bias(actual))) {
                     return ExecutionArgumentResult(ExecutionArgumentStatus::UniformRange, index);
                 }
                 requested += 1u64;
-                if (requested < uniform.second.count) { requirement = host.range(span_item(uniform.second, requested)); }
             }
             write_execution_scalar(words, uniform.a + field.a, actual);
             value += 1u64;
@@ -1930,29 +1927,24 @@ bool domain_same_storage(usize known, DomainSlot required, DomainAdmissionHost h
     return prior.present != 0 && prior.key == value.key;
 }
 
-extern "C" BitRange domain_index_interval(address range, u64 index) on cpu {
-    return unsafe_position<BitRange>(range);
-}
-
 bool domain_element_covers(DomainRangeFact known, DomainElementRequirement required, DomainAdmissionHost host) on cpu
-    requires nonzero(host.elements) requires nonzero(host.slot) requires nonzero(host.interval) {
-    let actual = RangeInput(known.intervals, known.count, host.interval);
+    requires nonzero(host.elements) requires nonzero(host.slot) {
     let bits = BitPattern(known.mask, known.value);
     if (required.index != 0) {
         let count = host.elements(host.context, host.slot(host.context, required.target).slot);
         let limit = count == 0 ? 0u64 : u64(count) - 1u64;
         let interval = BitRange(0u64, limit);
-        let allowed = RangeInput(address_of(interval), u64(count != 0), c_function(domain_index_interval));
-        return element_ranges_within(actual, allowed, 0u64, bits, BitPattern(0u64,0u64));
+        return element_bit_ranges_within(known.intervals, known.count, address_of(interval), u64(count != 0),
+            0u64, bits, BitPattern(0u64,0u64));
     }
-    let allowed = RangeInput(required.fact.intervals, required.fact.count, host.interval);
-    return element_ranges_within(actual, allowed, known.order_bias, bits, BitPattern(required.fact.mask,required.fact.value));
+    return element_bit_ranges_within(known.intervals, known.count, required.fact.intervals, required.fact.count,
+        known.order_bias, bits, BitPattern(required.fact.mask,required.fact.value));
 }
 
 extern "C" DomainAdmission require_domain_facts(usize prefixes, usize elements, usize known, DomainAdmissionHost host) on cpu
     requires nonzero(host.slot) requires nonzero(host.identity) requires nonzero(host.elements)
     requires nonzero(host.prefix) requires nonzero(host.known_prefix) requires nonzero(host.element)
-    requires nonzero(host.known_element) requires nonzero(host.interval) {
+    requires nonzero(host.known_element) {
     usize index = 0u64;
     while (index < prefixes) {
         let required = host.prefix(host.context, index);
@@ -2032,8 +2024,7 @@ extern "C" void publish_domain_facts(usize prefixes, usize elements, DomainPubli
     }
 }
 
-extern "C" void bound_domain_completion(DomainCompletionRanges input, address output,
-    cfn<void,address,BitRange> push) on cpu requires nonzero(push) {
+extern "C" void bound_domain_completion(DomainCompletionRanges input, address output) on cpu {
     u64 last = ~0u64;
     if (input.limit_count != 0u64) {
         u32 limit = ~0;
@@ -2048,11 +2039,10 @@ extern "C" void bound_domain_completion(DomainCompletionRanges input, address ou
     }
     usize index = 0u64;
     while (index < input.count) {
-        let source = unsafe_address(address_bits(input.intervals) + index * size_of<BitRange>());
-        let interval = unsafe_position<BitRange>(source);
+        let interval = read_range_buffer(input.intervals, index);
         let upper = min(interval.upper, last);
         if (input.limit_count == 0u64 || interval.lower <= upper) {
-            push(output, BitRange(interval.lower, upper));
+            push_range_rows(output, BitRange(interval.lower, upper));
         }
         index += 1u64;
     }
@@ -2221,25 +2211,25 @@ u64 frame_fact_hash(u64 hash, u64 value) on cpu {
     return (hash ^ value) * 0x100000001b3u64;
 }
 
-u64 frame_range_hash(u64 hash, DomainRangeFact range, FrameInputHost host) on cpu requires nonzero(host.interval) {
+u64 frame_range_hash(u64 hash, DomainRangeFact range) on cpu {
     u64 result = frame_fact_hash(frame_fact_hash(hash, u64(range.offset)), u64(range.scalar));
     result = frame_fact_hash(frame_fact_hash(result, range.mask), range.value);
     usize index = 0u64;
     while (index < range.count) {
-        let interval = host.interval(range.intervals, index);
+        let interval = read_range_buffer(range.intervals, index);
         result = frame_fact_hash(frame_fact_hash(result, interval.lower), interval.upper);
         index += 1u64;
     }
     return result;
 }
 
-bool same_frame_range(DomainRangeFact left, DomainRangeFact right, FrameInputHost host) on cpu requires nonzero(host.interval) {
+bool same_frame_range(DomainRangeFact left, DomainRangeFact right) on cpu {
     if (left.offset != right.offset || left.scalar != right.scalar || left.mask != right.mask
         || left.value != right.value || left.count != right.count) { return false; }
     usize index = 0u64;
     while (index < left.count) {
-        let a = host.interval(left.intervals, index);
-        let b = host.interval(right.intervals, index);
+        let a = read_range_buffer(left.intervals, index);
+        let b = read_range_buffer(right.intervals, index);
         if (a.lower != b.lower || a.upper != b.upper) { return false; }
         index += 1u64;
     }
@@ -2247,7 +2237,7 @@ bool same_frame_range(DomainRangeFact left, DomainRangeFact right, FrameInputHos
 }
 
 bool remember_frame_fact(address table, usize slots, ProjectedFactKey key, FrameInputHost host) on cpu
-    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval) {
+    requires nonzero(host.prefix) requires nonzero(host.range) {
     let mask = slots - 1u64;
     usize index = (key.hash ^ (key.hash >> 32u64)) & mask;
     while (true) {
@@ -2264,7 +2254,7 @@ bool remember_frame_fact(address table, usize slots, ProjectedFactKey key, Frame
                 let b = host.prefix(host.context, stored.fact - 1u64);
                 if (a.start == b.start && a.bytes == b.bytes && a.word == b.word) { return false; }
             } else if (same_frame_range(host.range(host.context, key.fact - 1u64).fact,
-                                        host.range(host.context, stored.fact - 1u64).fact, host)) { return false; }
+                                        host.range(host.context, stored.fact - 1u64).fact)) { return false; }
         }
         index = (index + 1u64) & mask;
     }
@@ -2337,7 +2327,7 @@ void project_frame_prefix(DomainPrefix prefix, DomainRemapSpan domains, DomainRe
 
 extern "C" void project_frame_input_facts(usize count, StageWriteHost writes, FrameInputHost host) on cpu
     requires nonzero(writes.visit) requires nonzero(host.source) requires nonzero(host.fields)
-    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval)
+    requires nonzero(host.prefix) requires nonzero(host.range)
     requires nonzero(host.allocate) requires nonzero(host.add_prefix) requires nonzero(host.add_range) {
     let missing = ~0u64;
     let slots = first_binding_slots(count);
@@ -2368,7 +2358,7 @@ extern "C" void project_frame_input_facts(usize count, StageWriteHost writes, Fr
             if (address_bits(seen) == 0u64) {
                 seen = host.allocate(host.context, slots * (size_of<ProjectedFactKey>() / size_of<u64>()), 0);
             }
-            let hash = frame_range_hash(frame_fact_hash(0xcbf29ce484222325u64, root), range.fact, host);
+            let hash = frame_range_hash(frame_fact_hash(0xcbf29ce484222325u64, root), range.fact);
             if (!remember_frame_fact(seen, slots, ProjectedFactKey(hash, root, 0u64, index, 0), host)) { continue; }
             let fields = host.fields(host.context, root);
             ProjectedField field = next_frame_input_field(fields, 0u64, range.fact.offset, range.width, writes, true);
@@ -2393,16 +2383,15 @@ i32 compare_domain_prefix(DomainPrefix a, DomainPrefix b) on cpu {
     return compare_domain_word(u64(a.word), u64(b.word));
 }
 
-i32 compare_domain_range(DomainRangeFact a, DomainRangeFact b, DomainOrderHost host) on cpu
-    requires nonzero(host.interval) {
+i32 compare_domain_range(DomainRangeFact a, DomainRangeFact b) on cpu {
     if (a.binding != b.binding) { return compare_domain_word(a.binding, b.binding); }
     if (a.offset != b.offset) { return compare_domain_word(u64(a.offset), u64(b.offset)); }
     if (a.scalar != b.scalar) { return compare_domain_word(u64(a.scalar), u64(b.scalar)); }
     let count = min(a.count, b.count);
     usize index = 0u64;
     while (index < count) {
-        let left = host.interval(a.intervals, index);
-        let right = host.interval(b.intervals, index);
+        let left = read_range_buffer(a.intervals, index);
+        let right = read_range_buffer(b.intervals, index);
         if (left.lower != right.lower) { return compare_domain_word(left.lower, right.lower); }
         if (left.upper != right.upper) { return compare_domain_word(left.upper, right.upper); }
         index += 1u64;
@@ -2413,23 +2402,23 @@ i32 compare_domain_range(DomainRangeFact a, DomainRangeFact b, DomainOrderHost h
 }
 
 i32 compare_domain_relation(usize left, usize right, DomainOrderHost host) on cpu
-    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval) {
+    requires nonzero(host.prefix) requires nonzero(host.range) {
     let a = host.prefix(host.context, left);
     let b = host.prefix(host.context, right);
     if (a.present != b.present) { return compare_domain_word(u64(b.present), u64(a.present)); }
     if (a.present != 0) { return compare_domain_prefix(a, b); }
-    return compare_domain_range(host.range(host.context, left), host.range(host.context, right), host);
+    return compare_domain_range(host.range(host.context, left), host.range(host.context, right));
 }
 
 bool domain_relation_precedes(usize left, usize right, DomainOrderHost host) on cpu
-    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval) {
+    requires nonzero(host.prefix) requires nonzero(host.range) {
     let order = compare_domain_relation(left, right, host);
     return order < i32(0) || (order == i32(0) && left < right);
 }
 
 // The scratch heap contains source positions. Equal facts retain their original order.
 void sift_domain_order(address entries, usize root_at, usize count, DomainOrderHost host) on cpu
-    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval) {
+    requires nonzero(host.prefix) requires nonzero(host.range) {
     let entry = unsafe_position<usize>(frame_slot_at(entries, root_at));
     usize root = root_at;
     while (root < count / 2u64) {
@@ -2450,7 +2439,7 @@ void sift_domain_order(address entries, usize root_at, usize count, DomainOrderH
 }
 
 void sort_domain_order(usize count, DomainOrderHost host) on cpu
-    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval)
+    requires nonzero(host.prefix) requires nonzero(host.range)
     requires nonzero(host.allocate) requires nonzero(host.exchange) {
     let entries = host.allocate(host.context, count);
     usize index = 0u64;
@@ -2489,7 +2478,7 @@ void sort_domain_order(usize count, DomainOrderHost host) on cpu
 }
 
 extern "C" void order_domain_relations(usize count, u32 unique, DomainOrderHost host) on cpu
-    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval)
+    requires nonzero(host.prefix) requires nonzero(host.range)
     requires nonzero(host.allocate) requires nonzero(host.exchange) requires nonzero(host.truncate) {
     if (count < 2u64) { return; }
     usize index = 1u64;

@@ -1149,7 +1149,7 @@ impl<'b, 'w> Scope<'b, 'w> {
                     Binding::OwnedValue(owner) => owner.place.as_ref().map(|place| place.ty().clone()),
                     Binding::ApplicationData(data) => Some(Ty::owned_dataset(data.ty.syntax(), data.count)),
                     Binding::DataReference(data) => Some(Ty::owned_dataset(data.element_layout().1.syntax(), data.count)),
-                    Binding::Data(view) => Some(Ty::owned_dataset(builder.dataset_layout(view).1.syntax(), builder.program.buffers[view.binding].count)),
+                    Binding::Data(view) => Some(Ty::owned_dataset(builder.dataset_layout(view).1.syntax(), builder.program.buffers[view.binding].count.as_option())),
                     Binding::Tile(view) => return Ok(Some(ExpressionType::Tile(view.ty.clone()))),
                     Binding::Texture(resource) => return Ok(Some(ExpressionType::Texture(resource.shape(builder.program)))),
                     Binding::AtomicBorrow(_) | Binding::Acceleration(_) => None,

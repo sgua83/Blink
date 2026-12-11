@@ -188,6 +188,7 @@ struct DataflowLayout {
     stage_selection_present: usize,
     stage_operation: usize,
     stage_locals: usize,
+    buffer_count: usize,
 }
 
 #[cfg(feature = "compiler")]
@@ -234,11 +235,12 @@ const DATAFLOW_LAYOUT: DataflowLayout = DataflowLayout {
     value_code_size: size_of::<ValueCode>(),
     uniform_ty: offset_of!(Uniform, ty),
     uniform_ranges: offset_of!(Uniform, ranges),
-    uniform_range_size: size_of::<(usize, Vec<(Bits, Bits)>)>(),
+    uniform_range_size: size_of::<(usize, OriginList<BitRange>)>(),
     stage_prefix_present: offset_of!(Stage, prefix) + offset_of!(OptionalValue<PrefixCount>, present),
     stage_selection_present: offset_of!(Stage, selection) + offset_of!(OptionalValue<Selection>, present),
     stage_operation: offset_of!(Stage, operation),
     stage_locals: offset_of!(Stage, locals),
+    buffer_count: offset_of!(Buffer, count),
 };
 
 const _: () = {
@@ -267,15 +269,12 @@ const _: () = {
     assert!(offset_of!(CustomScan<CustomReduction>, values) == 0 && offset_of!(CustomScan<ReductionLayout>, values) == 0);
     assert!(offset_of!(Scan, values) == 0 && offset_of!(Uniform, offset) == 0 && offset_of!(TextureBinding, count) == 0);
     assert!(offset_of!(Stage, code) == 0 && offset_of!(Stage, registers) == 24);
+    assert!(size_of::<BitRange>() == 16 && offset_of!(BitRange, lower) == 0 && offset_of!(BitRange, upper) == 8);
 };
 
 unsafe extern "C" {
-    #[link_name = "codec.ir_dataflow::inspect_c_node"]
-    fn inspect_c_node(node: Node) -> View;
     #[link_name = "codec.ir_dataflow::inspect_c_layout_node"]
     fn inspect_c_layout_node(node: Node, layout: *const DataflowLayout) -> View;
-    #[link_name = "codec.ir_dataflow::inspect_c_storage_node"]
-    fn inspect_c_storage_node(node: Node) -> View;
 }
 
 // Each Node points at the original concrete Rust field with the matching
@@ -306,32 +305,9 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             view.second = Span::slice(&ty.components);
             view
         }
-        Kind::DatasetBorrow | Kind::Reference | Kind::Storage | Kind::Indexed
-        | Kind::Stride | Kind::Texture => unsafe { inspect_c_storage_node(node) },
-        Kind::AtomicOp | Kind::Alias | Kind::Effect | Kind::Division | Kind::Divisor | Kind::Words3
-        | Kind::Register | Kind::Comparison | Kind::BinaryOperation | Kind::TilePublication
-        | Kind::TileCollective | Kind::CollectiveOperator | Kind::Scalar | Kind::ScalarAt
-        | Kind::Compaction => unsafe { inspect_c_node(node) },
-        Kind::Instruction | Kind::Call | Kind::Argument | Kind::ValueCode | Kind::Registers
-        | Kind::Component | Kind::FirstComponentScalar | Kind::Buffer | Kind::PageBuffer | Kind::PageType
-        | Kind::PageVariant | Kind::PageField | Kind::Tile | Kind::TileAt | Kind::LengthRelation
-        | Kind::SortKey | Kind::SegmentedReduction | Kind::Operation | Kind::RuntimeOperation
-        | Kind::Scan | Kind::Sorting | Kind::CustomReduction | Kind::Uniform | Kind::TextureBinding
-        | Kind::Stage => unsafe { inspect_c_layout_node(node, &DATAFLOW_LAYOUT) },
-        Kind::LengthBuffer => {
-            let selected = unsafe { &*node.data.cast::<SpanIndex>() };
-            let buffers = unsafe { selected.values.as_slice::<Buffer>() };
-            let buffer = &buffers[selected.index];
-            let mut view = View::tag(u32::from(buffer.count.is_some()));
-            view.a = buffer.count.unwrap_or(0) as usize;
-            view.left = Node::ty(&buffer.ty);
-            view
-        }
+        _ => unsafe { inspect_c_layout_node(node, &DATAFLOW_LAYOUT) },
     }
 }
-
-#[repr(C)]
-struct SpanIndex { values: Span, index: usize }
 
 unsafe extern "C" {
     #[link_name = "codec.ir_dataflow::texture_binding_elements"]

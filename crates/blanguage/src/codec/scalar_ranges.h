@@ -34,6 +34,13 @@ RangeSetNext range_set_accept(RangeSetNext pending, BitRange value, address outp
 void sort_ranges(address values, u64 count, cfn<BitRange,address,u64> get,
     cfn<void,address,u64,BitRange> set) on cpu requires nonzero(get) requires nonzero(set);
 
+extern "C" BitRange read_range_buffer(address values, u64 index) on cpu;
+extern "C" void push_range_rows(address output, BitRange value) on cpu;
+extern "C" bool element_bit_ranges_within(address actual, u64 actual_count,
+    address allowed, u64 allowed_count, u64 order_bias, BitPattern known, BitPattern required) on cpu;
+extern "C" BitPattern intersect_bit_ranges(address left, u64 left_count,
+    address right, u64 right_count, BitPattern left_bits, BitPattern right_bits, address output) on cpu;
+
 // Field coordinates are from the record layout. The exposed write uses the
 // byte offset, width, stride and finite count of the original address request.
 struct DomainFieldSpans { u32 offset; u32 bytes; u32 stride; u32 count; };

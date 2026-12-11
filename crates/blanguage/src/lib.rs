@@ -174,7 +174,7 @@ pub mod spirv {
                 &self, plan: &ExecutionPlan, stage: &crate::ir::ExecutionStage,
             ) -> (StageShaders, &[ShaderCode]) {
                 let shaders = self.additional.as_deref().unwrap_or_default();
-                let count = plan.buffers()[stage.domain].count;
+                let count = plan.buffers()[stage.domain].count.as_option();
                 let scan = unsafe {
                     stage_scan(Node::runtime_operation(&stage.operation), u32::from(stage.selection.is_some()),
                         count.unwrap_or(0), u32::from(count.is_some()), dataflow::HOST)
@@ -781,7 +781,7 @@ pub mod spirv {
                     (ShaderInstructions::stage(&stage.code), &stage.registers, &stage.locals, layout, stage.tile_workgroup_width(), facts)
                 }
             };
-            let capacity = program.buffers[stage.domain].count;
+            let capacity = program.buffers[stage.domain].count.as_option();
             let segment_count = match &stage.operation {
                 Operation::SegmentedReduce(reduction) => Some(reduction.count),
                 _ => None,
@@ -1002,7 +1002,7 @@ pub mod spirv {
             // Stage metadata describes the logical input words; the shader loads each placed wide cell once.
             let layout = ExecutionStage::from_stage(stage, crate::ir::dataflow::input_snapshot_words(&inputs));
             let features = ProgramShaderFeatures::new(requirements, buffers);
-            let capacity = program.buffers[stage.domain].count;
+            let capacity = program.buffers[stage.domain].count.as_option();
             let route = unsafe { stage_route(Node::operation(&stage.operation), Span::slice(&program.buffers), dataflow::HOST) };
             let input = StageDescriptor {
                 route, prefix: stage.prefix.as_option().into(), selection: stage.selection.as_option().map(|value| PrefixCount { binding: value.binding, word: value.word }).into(),

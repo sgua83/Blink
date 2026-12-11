@@ -1023,7 +1023,7 @@ pub(crate) mod layout {
         let buffer = &program.buffers()[index];
         LayoutBuffer {
             name: buffer.name.as_str().into(), access: buffer.access as u32, stride: buffer.stride,
-            count_present: u32::from(buffer.count.is_some()), count: buffer.count.unwrap_or(0),
+            count_present: buffer.count.present, count: buffer.count.value,
             element: ptr::from_ref(&buffer.ty).cast(),
         }
     }
@@ -2356,7 +2356,7 @@ pub(crate) mod execution {
         pub binding: usize,
         pub offset: u32,
         pub scalar: Scalar,
-        pub intervals: Vec<(Bits, Bits)>,
+        pub intervals: OriginList<BitRange>,
         /// Fixed raw bits (mask, value), intersected with these ordered intervals.
         pub known_bits: (Bits, Bits),
     }
@@ -2371,22 +2371,30 @@ pub(crate) mod execution {
                 &self.intervals, &other.intervals, self.known_bits, other.known_bits,
             );
             self.known_bits = known_bits;
-            if intervals.is_empty() {
-                self.intervals.clear();
-            } else {
-                self.intervals = intervals;
-            }
+            self.intervals = intervals;
         }
     }
     pub(crate) type Pair = (Bits, Bits);
     type Read = unsafe extern "C" fn(*const c_void, usize) -> BitRange;
-    type Push = unsafe extern "C" fn(*mut c_void, BitRange);
 
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
     #[repr(C)]
-    pub(crate) struct BitRange {
-        pub(crate) lower: Bits,
-        pub(crate) upper: Bits,
+    pub struct BitRange {
+        pub lower: Bits,
+        pub upper: Bits,
+    }
+
+    impl crate::codec::contracts::Native for BitRange {
+        fn empty() -> Self { Self::default() }
+        unsafe fn write(&self, output: crate::codec::contracts::Slot) {
+            unsafe { (self.lower, self.upper).write(output) }
+        }
+        unsafe fn read(context: crate::codec::contracts::Slot, output: &mut Self) -> crate::codec::ReadStatus {
+            let mut pair = (0u64, 0u64);
+            let status = unsafe { <(Bits, Bits) as crate::codec::contracts::Native>::read(context, &mut pair) };
+            if status == crate::codec::ReadStatus::Success { *output = Self::from(pair); }
+            status
+        }
     }
 
     impl From<Pair> for BitRange {
@@ -2442,21 +2450,19 @@ pub(crate) mod execution {
     unsafe extern "C" {
         #[link_name = "codec.scalar_ranges::covers_range"]
         fn covers_range(query: &RangeQuery, intervals: *const c_void, count: usize, get: Read) -> u32;
-        #[link_name = "codec.scalar_ranges::element_ranges_within"]
-        fn element_ranges_within(actual: RangeInput, allowed: RangeInput, order_bias: Bits,
+        #[link_name = "codec.scalar_ranges::element_bit_ranges_within"]
+        fn element_bit_ranges_within(actual: *const BitRange, actual_count: usize,
+            allowed: *const BitRange, allowed_count: usize, order_bias: Bits,
             known: BitPattern, required: BitPattern) -> u32;
-        #[link_name = "codec.scalar_ranges::intersect_element_ranges"]
-        fn intersect_element_ranges(left: RangeInput, right: RangeInput, left_bits: BitPattern, right_bits: BitPattern, output: *mut c_void,
-            push: Push) -> BitPattern;
+        #[link_name = "codec.scalar_ranges::intersect_bit_ranges"]
+        fn intersect_bit_ranges(left: *const BitRange, left_count: usize,
+            right: *const BitRange, right_count: usize, left_bits: BitPattern, right_bits: BitPattern,
+            output: *mut OriginList<BitRange>) -> BitPattern;
     }
 
     pub(crate) unsafe extern "C" fn interval(source: *const c_void, index: usize) -> BitRange {
         let ranges = unsafe { &*source.cast::<&[Pair]>() };
         ranges[index].into()
-    }
-
-    pub(crate) unsafe extern "C" fn push(source: *mut c_void, value: BitRange) {
-        unsafe { &mut *source.cast::<Vec<Pair>>() }.push(value.into());
     }
 
     pub(super) fn covers(scalar: Scalar, range: Pair, known: Pair, intervals: &[Pair], required: Pair) -> bool {
@@ -2466,18 +2472,18 @@ pub(crate) mod execution {
         unsafe { covers_range(&query, input.values, input.count, input.get) != 0 }
     }
 
-    pub(super) fn within(scalar: Scalar, actual: &[Pair], allowed: &[Pair], known: Pair, required: Pair) -> bool {
+    pub(super) fn within(scalar: Scalar, actual: &[BitRange], allowed: &[BitRange], known: Pair, required: Pair) -> bool {
         unsafe {
-            element_ranges_within(RangeInput::borrowed(&actual), RangeInput::borrowed(&allowed),
+            element_bit_ranges_within(actual.as_ptr(), actual.len(), allowed.as_ptr(), allowed.len(),
                 scalar.order_bias(), known.into(), required.into()) != 0
         }
     }
 
-    fn intersect(left: &[Pair], right: &[Pair], left_bits: Pair, right_bits: Pair) -> (Vec<Pair>, Pair) {
-        let mut output = Vec::new();
+    fn intersect(left: &[BitRange], right: &[BitRange], left_bits: Pair, right_bits: Pair) -> (OriginList<BitRange>, Pair) {
+        let mut output = OriginList::default();
         let bits = unsafe {
-            intersect_element_ranges(RangeInput::borrowed(&left), RangeInput::borrowed(&right),
-                left_bits.into(), right_bits.into(), ptr::from_mut(&mut output).cast(), push)
+            intersect_bit_ranges(left.as_ptr(), left.len(), right.as_ptr(), right.len(),
+                left_bits.into(), right_bits.into(), &mut output)
         };
         (output, (bits.mask, bits.value))
     }
@@ -2855,6 +2861,8 @@ pub(crate) mod execution {
         uniforms: Span,
         stages: usize,
         words: *mut u32,
+        uniform_range_component: usize,
+        uniform_range_intervals: usize,
     }
 
     #[repr(C)]
@@ -2878,9 +2886,6 @@ pub(crate) mod execution {
     struct ArgumentInput { binding: usize, present: u32 }
 
     #[repr(C)]
-    struct ArgumentRange { component: usize, intervals: Span, lower_offset: usize, upper_offset: usize }
-
-    #[repr(C)]
     struct ArgumentHost {
         inspect: Host,
         fields: properties::PathHost,
@@ -2888,7 +2893,6 @@ pub(crate) mod execution {
         shape: unsafe extern "C" fn(*mut c_void) -> ArgumentShape,
         stage: unsafe extern "C" fn(*mut c_void, usize) -> ArgumentStage,
         input: unsafe extern "C" fn(*mut c_void) -> ArgumentInput,
-        range: unsafe extern "C" fn(*const c_void) -> ArgumentRange,
     }
 
     #[repr(C)]
@@ -2911,7 +2915,6 @@ pub(crate) mod execution {
             ArgumentHost {
                 inspect: HOST, fields: properties::path_host(), equal: properties::layout_equal,
                 shape: Self::shape, stage: Self::stage, input: Self::input,
-                range: Self::range,
             }
         }
 
@@ -2941,16 +2944,6 @@ pub(crate) mod execution {
                 None => ArgumentInput { binding: 0, present: 0 },
             }
         }
-
-        unsafe extern "C" fn range(row: *const c_void) -> ArgumentRange {
-            let (component, intervals) = unsafe { &*row.cast::<(usize, Vec<(Bits, Bits)>)>() };
-            ArgumentRange {
-                component: *component,
-                intervals: Span::slice(intervals),
-                lower_offset: std::mem::offset_of!((Bits, Bits), 0),
-                upper_offset: std::mem::offset_of!((Bits, Bits), 1),
-            }
-        }
     }
 
     impl ExecutionPlan {
@@ -2968,6 +2961,8 @@ pub(crate) mod execution {
                 uniforms: Span::slice(program.uniforms()),
                 stages: program.stages().len(),
                 words: words.as_mut_ptr(),
+                uniform_range_component: std::mem::offset_of!((usize, OriginList<BitRange>), 0),
+                uniform_range_intervals: std::mem::offset_of!((usize, OriginList<BitRange>), 1),
             };
             let mut input = ExecutionArguments { program, shapes, inputs: None };
             let result = unsafe {
@@ -2979,7 +2974,7 @@ pub(crate) mod execution {
             let (left_name, right_name, actual_a, actual_b, fixed_count) = match result.status {
                 2 | 3 => {
                     let b = &program.buffers()[index];
-                    (b.name.as_str(), "", 0, 0, b.count)
+                    (b.name.as_str(), "", 0, 0, b.count.as_option())
                 }
                 4 => {
                     let (left, right) = program.length_requirements()[index];
@@ -3214,7 +3209,7 @@ pub(crate) mod execution {
     }
 }
 pub use execution::{
-    DeviceRequirements, ElementRange, ElementFact, ExecutionPlan, ExecutionStage, ProgramInterface, ProgramLayout,
+    BitRange, DeviceRequirements, ElementRange, ElementFact, ExecutionPlan, ExecutionStage, ProgramInterface, ProgramLayout,
     ReductionLayout,
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3757,7 +3752,7 @@ pub struct Buffer {
     pub ty: Ty,
     pub name: String,
     pub access: Access,
-    pub count: Option<u32>,
+    pub count: OptionalValue<u32>,
 }
 #[repr(C)]
 #[derive(Clone, Debug)]
@@ -3765,7 +3760,7 @@ pub struct Uniform {
     pub offset: u32,
     pub ty: Ty,
     /// Integer component index and its allowed intervals in the scalar's ordered encoding.
-    pub ranges: OriginList<(usize, Vec<(Bits, Bits)>)>,
+    pub ranges: OriginList<(usize, OriginList<BitRange>)>,
     pub name: String,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -4305,7 +4300,7 @@ impl<R: ReductionShape> CustomScan<R> {
         collective_summary_words(self.values.value_type().size, u32::from(self.head_word.is_some()))
     }
     pub fn needs_root_add(&self, program: &dyn ProgramInterface) -> bool {
-        let count = program.buffers()[self.values.fields().source].count;
+        let count = program.buffers()[self.values.fields().source].count.as_option();
         unsafe { custom_scan_root(count.unwrap_or_default(), u32::from(count.is_some())) != 0 }
     }
 }

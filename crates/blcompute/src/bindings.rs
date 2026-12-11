@@ -1,7 +1,7 @@
 //! 域关系随实际数据所有权移动；宿主取出可写存储就放弃关系。
 use crate::application::FrameArguments;
 use crate::{Result, error};
-use blanguage::ir::{ElementRange, ElementFact, ExecutionPlan, PrefixCount, PrefixRelation, ProgramInterface, Scalar};
+use blanguage::ir::{BitRange, ElementRange, ElementFact, ExecutionPlan, OriginList, PrefixCount, PrefixRelation, ProgramInterface, Scalar};
 use std::{
     borrow::Cow,
     ffi::c_void,
@@ -198,7 +198,7 @@ impl DomainRelations {
         let mut input = DomainOrderInput { domains: self, scratch: Vec::new() };
         let host = DomainOrderHost {
             context: std::ptr::from_mut(&mut input).cast(), prefix: order_prefix, range: order_range,
-            interval: domain_interval, allocate: allocate_domain_order, exchange: exchange_domain_rows,
+            allocate: allocate_domain_order, exchange: exchange_domain_rows,
             truncate: truncate_domain_rows,
         };
         unsafe { order_domain_relations(count, u32::from(unique), host); }
@@ -215,7 +215,6 @@ struct DomainOrderHost {
     context: *mut std::ffi::c_void,
     prefix: unsafe extern "C" fn(DomainAddress, usize) -> DomainPrefix,
     range: unsafe extern "C" fn(DomainAddress, usize) -> DomainRangeFact,
-    interval: unsafe extern "C" fn(DomainAddress, usize) -> DomainInterval,
     allocate: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> *mut usize,
     exchange: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize),
     truncate: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
@@ -757,7 +756,6 @@ struct FrameInputHost {
     fields: unsafe extern "C" fn(DomainAddress, usize) -> DomainRemapSpan,
     prefix: unsafe extern "C" fn(DomainAddress, usize) -> DomainPrefix,
     range: unsafe extern "C" fn(DomainAddress, usize) -> FrameInputRange,
-    interval: unsafe extern "C" fn(DomainAddress, usize) -> DomainInterval,
     allocate: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> *mut u64,
     add_prefix: unsafe extern "C" fn(*mut std::ffi::c_void, DomainPrefix),
     add_range: unsafe extern "C" fn(*mut std::ffi::c_void, usize, DomainOutputLocation),
@@ -834,7 +832,7 @@ pub(crate) fn initial_frame_relations<D: DomainStorage>(
     let host = FrameInputHost {
         context: std::ptr::from_mut(&mut input).cast(), source: projection_source::<D>,
         fields: projection_fields::<D>, prefix: projection_prefix::<D>, range: projection_range::<D>,
-        interval: domain_interval, allocate: allocate_projection::<D>, add_prefix: add_projection_prefix::<D>,
+        allocate: allocate_projection::<D>, add_prefix: add_projection_prefix::<D>,
         add_range: add_projection_range::<D>,
     };
     unsafe { project_frame_input_facts(domains.len(), stage_write_host(&first_stage.write_regions), host); }
@@ -948,8 +946,7 @@ unsafe extern "C" {
     #[link_name = "codec.type_layout::find_domain_output"]
     fn find_domain_output(key: DomainOutputKey, count: usize, context: DomainAddress, known: KnownDomainOutput) -> usize;
     #[link_name = "codec.type_layout::bound_domain_completion"]
-    fn bound_domain_completion(input: DomainCompletionRanges, output: *mut std::ffi::c_void,
-        push: unsafe extern "C" fn(*mut std::ffi::c_void, DomainInterval));
+    fn bound_domain_completion(input: DomainCompletionRanges, output: *mut OriginList<BitRange>);
 }
 
 unsafe extern "C" fn output_prefix<S, B, C>(address: DomainAddress, index: usize) -> DomainPrefix
@@ -1017,7 +1014,7 @@ unsafe extern "C" fn put_element<S, B, C>(address: *mut std::ffi::c_void, output
         ElementFact::Range(range) => Cow::Borrowed(range),
         ElementFact::Index { .. } => Cow::Owned(ElementRange {
             binding: output.binding, offset: output.offset, scalar: Scalar::U32, known_bits: (0, 0),
-            intervals: (output.interval != 0).then_some((0, output.upper)).into_iter().collect(),
+            intervals: (output.interval != 0).then_some(BitRange { lower: 0, upper: output.upper }).into_iter().collect(),
         }),
     };
     place_domain_range(input.domains, output.merge_at, range, output.binding, output.offset);
@@ -1035,18 +1032,13 @@ fn produced_element(domains: &mut Vec<DomainRelation>, range: ElementRange) {
     place_domain_range(domains, selected, Cow::Owned(range), binding, offset);
 }
 
-pub(crate) fn completion_intervals(intervals: &[blanguage::resource::ElementInterval], limits: &[u32]) -> Vec<(u64, u64)> {
-    let mut output = Vec::<(u64, u64)>::new();
+pub(crate) fn completion_intervals(intervals: &[blanguage::resource::ElementInterval], limits: &[u32]) -> OriginList<BitRange> {
+    let mut output = OriginList::default();
     let input = DomainCompletionRanges {
         intervals: intervals.as_ptr(), count: intervals.len(), limits: limits.as_ptr(), limit_count: limits.len(),
     };
-    unsafe { bound_domain_completion(input, std::ptr::from_mut(&mut output).cast(), push_completion_interval); }
+    unsafe { bound_domain_completion(input, &mut output); }
     output
-}
-
-unsafe extern "C" fn push_completion_interval(address: *mut std::ffi::c_void, interval: DomainInterval) {
-    let output = unsafe { &mut *address.cast::<Vec<(u64, u64)>>() };
-    output.push((interval.lower, interval.upper));
 }
 
 type DomainAddress = *const std::ffi::c_void;
@@ -1130,12 +1122,6 @@ struct DomainElementRequirement {
 }
 
 #[repr(C)]
-struct DomainInterval {
-    lower: u64,
-    upper: u64,
-}
-
-#[repr(C)]
 struct DomainAdmissionHost {
     context: DomainAddress,
     slot: unsafe extern "C" fn(DomainAddress, usize) -> DomainSlot,
@@ -1145,7 +1131,6 @@ struct DomainAdmissionHost {
     known_prefix: unsafe extern "C" fn(DomainAddress, usize) -> DomainPrefix,
     element: unsafe extern "C" fn(DomainAddress, usize) -> DomainElementRequirement,
     known_element: unsafe extern "C" fn(DomainAddress, usize) -> DomainRangeFact,
-    interval: unsafe extern "C" fn(DomainAddress, usize) -> DomainInterval,
 }
 
 #[repr(C)]
@@ -1237,11 +1222,6 @@ unsafe extern "C" fn known_domain_element<F>(address: DomainAddress, index: usiz
     range_fact(&input.relation[index])
 }
 
-unsafe extern "C" fn domain_interval(intervals: DomainAddress, index: usize) -> DomainInterval {
-    let (lower, upper) = unsafe { *intervals.cast::<(u64, u64)>().add(index) };
-    DomainInterval { lower, upper }
-}
-
 pub(crate) fn require<'a, D, F>(
     dataset: F,
     domains: &[DomainRelation],
@@ -1267,7 +1247,6 @@ where
         known_prefix: known_domain_prefix::<F>,
         element: domain_element::<F>,
         known_element: known_domain_element::<F>,
-        interval: domain_interval,
     };
     let result = unsafe { require_domain_facts(prefixes.len(), elements.len(), domains.len(), host) };
     match result.status {

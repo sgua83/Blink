@@ -226,7 +226,7 @@ unsafe extern "C" fn initialized_length(context: *const c_void, domain: usize, b
 }
 
 pub(super) fn initialized(program: &Program, outputs: &[crate::check::compiled_contract::domain::Output], binding: usize, word: u32) -> bool {
-    let count = program.buffers[binding].count;
+    let count = program.buffers[binding].count.as_option();
     unsafe {
         stage_initialized(u32::from(count.is_some()), count.unwrap_or_default(), binding, word,
             DomainOutputs::new(outputs), std::ptr::from_ref(program).cast(), initialized_length) != 0
@@ -336,7 +336,7 @@ where F: Fn(&str) -> Option<(usize, Access)> {
         Some((binding, access)) => {
             let buffer = &context.program.buffers[binding];
             ContractBuffer { ty: &buffer.ty, binding: binding as u64,
-                single: u32::from(buffer.count == Some(1)), readable: u32::from(access.reads()) }
+                single: u32::from(buffer.count.as_option() == Some(1)), readable: u32::from(access.reads()) }
         }
         None => ContractBuffer { ty: std::ptr::null(), binding: 0, single: 0, readable: 0 },
     }
@@ -636,6 +636,7 @@ pub(super) async fn element_requirements(world: &World, buffers: &[Buffer], env:
                 let constants = unsafe { world.call(outputs::range_constants(world, instance.into(),
                     &LexicalScope::Function(instance.clone()), Some(scalar), intervals, contract.span)).await }?;
                 let intervals = bounds::numeric_intervals(scalar, constants.iter().map(|(a,b)| (a.bits[0],b.bits[0])), &d.source, contract.span)?;
+                let intervals: OriginList<BitRange> = intervals.into_iter().map(Into::into).collect();
                 requirements.extend(components.into_iter().map(|component| ElementFact::Range(ElementRange {
                     binding, offset: data.components[component].1, scalar, intervals: intervals.clone(), known_bits: (0,0),
                 })));
@@ -699,15 +700,13 @@ unsafe extern "C" {
         environment: *const c_void,
         requirement: unsafe extern "C" fn(*const c_void, usize) -> ElementContractFact,
         buffer: unsafe extern "C" fn(*const c_void, usize) -> ElementContractBuffer,
-        field: unsafe extern "C" fn(*const c_void, usize) -> ElementContractField,
-        range: unsafe extern "C" fn(*const c_void, usize) -> crate::ir::scalar_ranges::BitRange);
+        field: unsafe extern "C" fn(*const c_void, usize) -> ElementContractField);
     #[link_name = "bootstrap.prefix_facts_elements::impl_prove_element_contracts"]
     fn prove_element_contracts(proofs: ElementProofTree, required: *const c_void, count: usize,
         environment: *const c_void,
         requirement: unsafe extern "C" fn(*const c_void, usize) -> ElementContractFact,
         buffer: unsafe extern "C" fn(*const c_void, usize) -> ElementContractBuffer,
         field: unsafe extern "C" fn(*const c_void, usize) -> ElementContractField,
-        range: unsafe extern "C" fn(*const c_void, usize) -> crate::ir::scalar_ranges::BitRange,
         same_length: unsafe extern "C" fn(*const c_void, usize, usize) -> u32) -> u32;
     #[link_name = "bootstrap.prefix_facts_elements::impl_emit_element_contracts"]
     fn emit_element_contracts(proof: *const c_void, binding: usize, layout: ElementContractBuffer,
@@ -755,7 +754,6 @@ unsafe extern "C" {
     fn prove_application_element(
         requirements: *const c_void, at: usize, proof: *const c_void,
         requirement: unsafe extern "C" fn(*const c_void, usize) -> ElementContractFact,
-        range: unsafe extern "C" fn(*const c_void, usize) -> crate::ir::scalar_ranges::BitRange,
         context: *mut c_void, index: unsafe extern "C" fn(*mut c_void, usize) -> u32,
     ) -> u32;
 }
@@ -780,7 +778,7 @@ pub(super) fn application_element_proven<F: Fn(usize) -> bool>(
 
     let proven = unsafe {
         prove_application_element(requirements.as_ptr().cast(), at, std::ptr::from_ref(proof).cast(),
-            element_contract_fact, read_element_requirement_range,
+            element_contract_fact,
             std::ptr::from_mut(&mut test_index).cast(), index::<F>)
     };
     proven != 0
@@ -796,7 +794,7 @@ unsafe extern "C" fn element_contract_fact(rows: *const c_void, index: usize) ->
         ElementFact::Range(range) => ElementContractFact {
             binding: range.binding, word: range.offset, index: 0, target: 0, scalar: &range.scalar,
             known: [range.known_bits.0, range.known_bits.1],
-            ranges: std::ptr::from_ref(&range.intervals).cast(), count: range.intervals.len(),
+            ranges: range.intervals.as_ptr().cast(), count: range.intervals.len(),
         },
         ElementFact::Index { binding, offset, target } => ElementContractFact {
             binding: *binding, word: *offset, index: 1, target: *target, scalar: std::ptr::null(),
@@ -805,14 +803,9 @@ unsafe extern "C" fn element_contract_fact(rows: *const c_void, index: usize) ->
     }
 }
 
-unsafe extern "C" fn read_element_requirement_range(intervals: *const c_void, index: usize) -> crate::ir::scalar_ranges::BitRange {
-    let ranges = unsafe { &*intervals.cast::<Vec<(Bits, Bits)>>() };
-    ranges[index].into()
-}
-
 unsafe extern "C" fn element_contract_buffer(program: *const c_void, binding: usize) -> ElementContractBuffer {
     let Buffer { ty, count, .. } = &unsafe { &*program.cast::<Program>() }.buffers[binding];
-    ElementContractBuffer::new(ty, *count)
+    ElementContractBuffer::new(ty, count.as_option())
 }
 
 unsafe extern "C" fn element_same_length(program: *const c_void, binding: usize, target: usize) -> u32 {
@@ -822,9 +815,9 @@ unsafe extern "C" fn element_same_length(program: *const c_void, binding: usize,
 fn decode_element_range(fact: ElementContractFact) -> ElementRange {
     let ElementContractFact { binding, word: offset, scalar, known: [mask, value], ranges, count, .. } = fact;
     // B borrows its projected range storage through this transfer.
-    let intervals = unsafe { std::slice::from_raw_parts(ranges.cast::<crate::ir::scalar_ranges::BitRange>(), count) };
+    let intervals = unsafe { std::slice::from_raw_parts(ranges.cast::<BitRange>(), count) };
     ElementRange {
-        binding, offset, scalar: unsafe { *scalar }, intervals: intervals.iter().copied().map(Into::into).collect(),
+        binding, offset, scalar: unsafe { *scalar }, intervals: intervals.iter().copied().collect(),
         known_bits: (mask, value),
     }
 }
@@ -943,7 +936,7 @@ impl Facts {
         let required = &program.element_requirements;
         unsafe {
             assume_element_contracts(tree, required.as_ptr().cast(), required.len(), std::ptr::from_ref(program).cast(),
-                element_contract_fact, element_contract_buffer, element_contract_field, read_element_requirement_range);
+                element_contract_fact, element_contract_buffer, element_contract_field);
         }
     }
     pub fn element_facts(
@@ -957,7 +950,7 @@ impl Facts {
         let tree = ElementProofTree::borrowed(&self.elements);
         let accepted = unsafe {
             prove_element_contracts(tree, required.as_ptr().cast(), required.len(), std::ptr::from_ref(program).cast(),
-                element_contract_fact, element_contract_buffer, element_contract_field, read_element_requirement_range,
+                element_contract_fact, element_contract_buffer, element_contract_field,
                 element_same_length)
         };
         if accepted == 0 { return Err(prefix_error(source, span, 2, 1, "")); }
@@ -1075,7 +1068,7 @@ pub(super) fn clear_prefix(
     };
     let (binding, word, count_access) = collective_field(program, env, &args.at(1), d, Scalar::U32)?;
     let plan = unsafe { clear_prefix_plan(target, binding, target_access, count_access,
-        u32::from(program.buffers[binding].count == Some(1)), word) };
+        u32::from(program.buffers[binding].count.as_option() == Some(1)), word) };
     if plan.allowed == 0 {
         return Err(prefix_error(&d.source, span, 3, 6, ""));
     }
@@ -1120,7 +1113,7 @@ impl Builder<'_> {
         let count = PrefixCount { binding, word };
         let allowed = unsafe { append_targets(target, binding, self.view_access[&target], self.view_access[&binding],
             u32::from(self.initialized.contains(&Position::Element(binding, word))),
-            u32::from(self.program.buffers[binding].count == Some(1) && ty == Ty::scalar(Scalar::U32))) };
+            u32::from(self.program.buffers[binding].count.as_option() == Some(1) && ty == Ty::scalar(Scalar::U32))) };
         if allowed == 0 {
             return Err(prefix_error(self.scope.source(), span, 3, 9, ""));
         }

@@ -31,16 +31,15 @@ extern "C" u64 impl_order_element_requirements(address facts,u64 count,
 struct ElementContractBuffer { address layout; usize width; u32 empty; u32 count; };
 extern "C" void impl_assume_element_contracts(PrefixFieldTree proofs,address required,usize count,
     address environment,cfn<ElementContractFact,address,usize> requirement,
-    cfn<ElementContractBuffer,address,usize> buffer_of,cfn<ElementContractField,address,usize> field,
-    cfn<BitRange,address,usize> range_of) on cpu
+    cfn<ElementContractBuffer,address,usize> buffer_of,cfn<ElementContractField,address,usize> field) on cpu
     requires nonzero(proofs.stride) requires nonzero(requirement) requires nonzero(buffer_of)
-    requires nonzero(field) requires nonzero(range_of);
+    requires nonzero(field);
 extern "C" u32 impl_prove_element_contracts(PrefixFieldTree proofs,address required,usize count,
     address environment,cfn<ElementContractFact,address,usize> requirement,
     cfn<ElementContractBuffer,address,usize> buffer_of,cfn<ElementContractField,address,usize> field,
-    cfn<BitRange,address,usize> range_of,cfn<u32,address,usize,usize> same_length) on cpu
+    cfn<u32,address,usize,usize> same_length) on cpu
     requires nonzero(proofs.stride) requires nonzero(requirement) requires nonzero(buffer_of)
-    requires nonzero(field) requires nonzero(range_of) requires nonzero(same_length);
+    requires nonzero(field) requires nonzero(same_length);
 extern "C" void impl_emit_element_contracts(address proof,usize binding,ElementContractBuffer layout,u32 indices,
     cfn<ElementContractField,address,usize> field,u32 filtered,address writes,usize write_count,
     address output,cfn<void,address,ElementContractFact> emit) on cpu
@@ -58,7 +57,7 @@ extern "C" ApplicationElementStep impl_next_application_element_requirement(addr
     cfn<ElementContractField,address,usize> field,cfn<ElementContractFact,address,usize> requirement) on cpu
     requires nonzero(source) requires nonzero(field) requires nonzero(requirement);
 extern "C" u32 impl_prove_application_element(address requirements,usize at,address proof,
-    cfn<ElementContractFact,address,usize> requirement,cfn<BitRange,address,usize> range,
+    cfn<ElementContractFact,address,usize> requirement,
     address context,cfn<u32,address,usize> index) on cpu
-    requires nonzero(requirement) requires nonzero(range) requires nonzero(index);
+    requires nonzero(requirement) requires nonzero(index);
 BitRange impl_proof_element_hull(address proof,usize component,address scalar) on cpu;

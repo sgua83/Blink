@@ -1342,6 +1342,6 @@ crate::codec::contracts::projected_record!(ElementRange, "codec.value_format::co
     binding: usize,
     offset: u32,
     scalar: Scalar,
-    intervals: Vec<(Bits, Bits)>,
+    intervals: OriginList<BitRange>,
     known_bits: (Bits, Bits),
 });

@@ -245,7 +245,15 @@ extern "C" StorageFacts storage_facts(Span code, StorageHost host, i64 phase, St
 extern "C" void release_tile_groups(address groups) on cpu;
 
 // Typed consumers lend the selected plan, input iterator and one output storage to this call.
-struct ExecutionArgumentLayout { Span buffers; Span relations; Span uniforms; usize stages; address words; };
+struct ExecutionArgumentLayout {
+    Span buffers;
+    Span relations;
+    Span uniforms;
+    usize stages;
+    address words;
+    usize uniform_range_component;
+    usize uniform_range_intervals;
+};
 struct ExecutionArgumentShape { address ty; u32 count; u32 byte_offset; u32 projected; };
 struct ExecutionArgumentInput { usize binding; u32 present; };
 enum ExecutionArgumentStatus:u32 {
@@ -254,7 +262,6 @@ enum ExecutionArgumentStatus:u32 {
     UniformCount=13;UniformType=14;UniformRange=15;
 };
 struct ExecutionArgumentStage { usize domain; usize selection; u32 has_selection; u32 has_prefix; Node operation; };
-struct ExecutionArgumentRange { usize component; Span intervals; usize lower_offset; usize upper_offset; };
 struct ExecutionArgumentScalar { u64 bits; u32 scalar; u32 size; };
 extern "C" ExecutionArgumentScalar read_execution_value(address value) on cpu;
 extern "C" address store_dataset_scalar(address layout,address data,u32 count,u32 stride,u32 record,
@@ -272,15 +279,13 @@ struct ExecutionArgumentHost {
     cfn<ExecutionArgumentShape,address> shape;
     cfn<ExecutionArgumentStage,address,usize> stage;
     cfn<ExecutionArgumentInput,address> input;
-    cfn<ExecutionArgumentRange,address> ensures memory(read) range;
 };
 struct ExecutionArgumentResult { ExecutionArgumentStatus status; usize index; };
 extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgumentLayout layout, usize shapes, Span values,
     address context, ExecutionArgumentHost host) on cpu
     requires nonzero(host.source.inspect) requires nonzero(host.fields.fields.types.inspect)
     requires nonzero(host.fields.entry) requires nonzero(host.equal)
-    requires nonzero(host.shape) requires nonzero(host.stage) requires nonzero(host.input)
-    requires nonzero(host.range);
+    requires nonzero(host.shape) requires nonzero(host.stage) requires nonzero(host.input);
 extern "C" void write_execution_scalar(address words, usize offset, ExecutionArgumentScalar value) on cpu;
 
 // The existing typed layout and actual storage are borrowed through this synchronous operation.
@@ -374,13 +379,12 @@ struct DomainAdmissionHost {
     cfn<DomainPrefix,address,usize> known_prefix;
     cfn<DomainElementRequirement,address,usize> element;
     cfn<DomainRangeFact,address,usize> known_element;
-    cfn<BitRange,address,usize> interval;
 };
 struct DomainAdmission { usize index; u32 status; };
 extern "C" DomainAdmission require_domain_facts(usize prefixes, usize elements, usize known, DomainAdmissionHost host) on cpu
     requires nonzero(host.slot) requires nonzero(host.identity) requires nonzero(host.elements)
     requires nonzero(host.prefix) requires nonzero(host.known_prefix) requires nonzero(host.element)
-    requires nonzero(host.known_element) requires nonzero(host.interval);
+    requires nonzero(host.known_element);
 
 struct DomainOutputLocation { usize binding; u32 offset; };
 struct DomainOutputKey { usize binding; u32 offset; u32 scalar; u32 present; };
@@ -411,8 +415,7 @@ extern "C" void publish_domain_facts(usize prefixes, usize elements, DomainPubli
     requires nonzero(host.add_prefix) requires nonzero(host.put_element);
 
 struct DomainCompletionRanges { address intervals; usize count; address limits; usize limit_count; };
-extern "C" void bound_domain_completion(DomainCompletionRanges input, address output,
-    cfn<void,address,BitRange> push) on cpu requires nonzero(push);
+extern "C" void bound_domain_completion(DomainCompletionRanges input, address output) on cpu;
 
 struct DomainAliasTable { address data; usize count; };
 // Observe every requested slot before freezing any and consume distinct slots in order.
@@ -453,27 +456,25 @@ struct FrameInputHost {
     cfn<DomainRemapSpan,address,usize> fields;
     cfn<DomainPrefix,address,usize> prefix;
     cfn<FrameInputRange,address,usize> range;
-    cfn<BitRange,address,usize> interval;
     cfn<address,address,usize,u32> allocate;
     cfn<void,address,DomainPrefix> add_prefix;
     cfn<void,address,usize,DomainOutputLocation> add_range;
 };
 extern "C" void project_frame_input_facts(usize count, StageWriteHost writes, FrameInputHost host) on cpu
     requires nonzero(writes.visit) requires nonzero(host.source) requires nonzero(host.fields)
-    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval)
+    requires nonzero(host.prefix) requires nonzero(host.range)
     requires nonzero(host.allocate) requires nonzero(host.add_prefix) requires nonzero(host.add_range);
 
 struct DomainOrderHost {
     address context;
     cfn<DomainPrefix,address,usize> prefix;
     cfn<DomainRangeFact,address,usize> range;
-    cfn<BitRange,address,usize> interval;
     cfn<address,address,usize> allocate;
     cfn<void,address,usize,usize> exchange;
     cfn<void,address,usize> truncate;
 };
 extern "C" void order_domain_relations(usize count, u32 unique, DomainOrderHost host) on cpu
-    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval)
+    requires nonzero(host.prefix) requires nonzero(host.range)
     requires nonzero(host.allocate) requires nonzero(host.exchange) requires nonzero(host.truncate);
 
 struct TaskRelationTarget { usize binding; u32 present; };

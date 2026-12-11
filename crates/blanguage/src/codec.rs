@@ -344,7 +344,7 @@ crate::codec::contracts::projected_record!(ir::Buffer, "codec.value_format::cont
     access: ast::Access,
     ty: ir::Ty,
     stride: u32,
-    count: Option<u32>,
+    count: ir::OptionalValue<u32>,
 });
 
 crate::codec::contracts::codec!(ir::Uniform);
@@ -382,7 +382,7 @@ const _: () = {
         #[link_name = "codec.value_format::contract_read_uniform"]
         fn read(input: contracts::Bytes, position: *mut usize, context: Slot, fields: Fields, host: Reader) -> ReadStatus;
     }
-    type Ranges = ir::OriginList<(usize, Vec<(ir::Bits, ir::Bits)>)>;
+    type Ranges = ir::OriginList<(usize, ir::OriginList<ir::BitRange>)>;
 
     impl Native for ir::Uniform {
         fn empty() -> Self {

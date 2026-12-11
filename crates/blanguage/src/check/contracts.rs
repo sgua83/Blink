@@ -751,7 +751,7 @@ unsafe extern "C" fn call_prefix_layout(context: *const std::ffi::c_void, name: 
     let (data, offset, value) = match input.bindings.get(unsafe { name.as_str() }) {
         Some(Binding::Data(view)) => {
             let (offset, value) = input.builder.dataset_layout(view);
-            let single = input.builder.program.buffers[view.binding].count == Some(1);
+            let single = input.builder.program.buffers[view.binding].count.as_option() == Some(1);
             return CallLayout { kind: 1, value, application: std::ptr::null(),
                 binding: view.binding as u64, offset, bytes: value.size,
                 readable_count: u32::from(single && view.access.reads()) };

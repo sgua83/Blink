@@ -2413,7 +2413,7 @@ mod tile {
         TileInputNeed::Name=>{facts.name_exists=u32::from(self.env.contains_key(source.text(step.name)));syntax=Some(step);},
         TileInputNeed::Width=>{let expr=source.node::<ExprNode>(syntax.as_ref().unwrap().width);width=unsafe{self.world.call(self.tile_width(&expr)).await}?;},
         TileInputNeed::Field=>{let expr=source.node::<ExprNode>(syntax.as_ref().unwrap().field);let value=self.dataset_field(&expr)?;facts.access=self.view_access[&value.0] as u32;facts.views=u32::from(value.2.contains_views());facts.nonempty=u32::from(!value.2.components.is_empty());field=Some(value);},
-        TileInputNeed::Capacity=>{let size=self.program.buffers[field.as_ref().unwrap().0].count;let domain=self.program.buffers[self.domain].count;facts.source_known=u32::from(size.is_some());facts.source_size=size.unwrap_or(0);facts.domain_known=u32::from(domain.is_some());facts.domain_size=domain.unwrap_or(0);},
+        TileInputNeed::Capacity=>{let size=self.program.buffers[field.as_ref().unwrap().0].count;let domain=self.program.buffers[self.domain].count;facts.source_known=size.present;facts.source_size=size.value;facts.domain_known=domain.present;facts.domain_size=domain.value;},
         TileInputNeed::ElementDomain=>{self.element_domains.insert(field.as_ref().unwrap().0);},
         TileInputNeed::Find=>{let (binding,word,ty)=field.as_ref().unwrap();let candidates:Vec<_>=self.tiles.iter().map(|t|match &t.source{TileOrigin::Input{binding,word,ty:item}=>TileCandidate{binding:*binding as u64,word:*word,eligible:u32::from(item==ty)},_=>TileCandidate{binding:0,word:0,eligible:0}}).collect();tile=unsafe{tile_find_input(candidates.as_ptr(),candidates.len() as u64,*binding as u64,*word)} as usize;facts.found=u32::from(tile!=self.tiles.len());},
         TileInputNeed::Push=>{let (binding,word,ty)=field.take().unwrap();self.tiles.push(CheckedTile{source:TileOrigin::Input{binding,word,ty},width:TileWidth::Fixed(width),access:Access::Value});},
@@ -2540,7 +2540,7 @@ mod tile {
       loop {let step=unsafe{tile_place_step(cursor,facts)};cursor=step.cursor;match step.need {
        TilePlaceNeed::Type=>self.require_same(&Ty::scalar(Scalar::U32),&value.as_ref().unwrap().ty,index.span())?,
        TilePlaceNeed::Range=>{range=width_range(Some(self.tiles[view.tile].width));facts.fixed=range.fixed;facts.prefix=u32::from(self.prefix.is_some());},
-       TilePlaceNeed::Count=>{count=self.program.buffers[self.domain].count;facts.known=u32::from(count.is_some());},
+       TilePlaceNeed::Count=>{count=self.program.buffers[self.domain].count.as_option();facts.known=u32::from(count.is_some());},
        TilePlaceNeed::Minimum=>{minimum=unsafe{tile_index_minimum(range.width,count.unwrap())};},
        TilePlaceNeed::Bound=>{facts.bounded=u32::from(self.index_in(value.as_ref().unwrap(),IndexDomain::Tile,minimum,None));},
        TilePlaceNeed::Publish=>return Ok(Some(Place::TileElement{ty:view.ty,tile:view.tile,index:value.unwrap().regs[0],words:view.words})),
@@ -2990,7 +2990,7 @@ async fn expand_domain(
             program.element_requirements.extend_from_slice(element_requirements);
             for (parameter, ranges) in uniform_ranges {
                 if let Some(Root::Uniform(index)) = env.get(&parameters[*parameter].name) {
-                    program.uniforms[*index].ranges = OriginList::from(ranges.clone());
+                    program.uniforms[*index].ranges = ranges.iter().map(|(c, iv)| (*c, iv.iter().copied().map(Into::into).collect())).collect();
                 }
             }
             (Vec::new(), Vec::new())
@@ -3327,17 +3327,17 @@ mod collective {
                 },
                 NumericNeed::TargetShape=>{
                     let size=program.buffers[target.as_ref().unwrap().0].count;
-                    control.target_known=u32::from(size.is_some());control.target_size=size.unwrap_or(0);
+                    control.target_known=size.present;control.target_size=size.value;
                 },
                 NumericNeed::CountShape=>{
                     let size=program.buffers[count.unwrap().0].count;
-                    control.count_known=u32::from(size.is_some());control.count_size=size.unwrap_or(0);
+                    control.count_known=size.present;control.count_size=size.value;
                 },
                 NumericNeed::Capacity=>{
                     let source_size=program.buffers[source.as_ref().unwrap().0].count;
                     let target_size=program.buffers[target.as_ref().unwrap().0].count;
-                    control.source_known=u32::from(source_size.is_some());control.source_size=source_size.unwrap_or(0);
-                    control.target_known=u32::from(target_size.is_some());control.target_size=target_size.unwrap_or(0);
+                    control.source_known=source_size.present;control.source_size=source_size.value;
+                    control.target_known=target_size.present;control.target_size=target_size.value;
                 },
                 NumericNeed::Fields=>{
                     let (binding,base,_,_)=target.as_ref().unwrap();
@@ -3456,16 +3456,16 @@ mod collective {
                 },
                 RecordNeed::FlagInitialized=>{let (binding,word,_)=predicate.unwrap();control.initialized=u32::from(facts.initialized(program,binding,word));},
                 RecordNeed::Types=>control.same_type=u32::from(program.buffers[source.unwrap()].ty==program.buffers[target.unwrap()].ty),
-                RecordNeed::CountShape=>{let size=program.buffers[count.unwrap().binding].count;control.count_known=u32::from(size.is_some());control.count_size=size.unwrap_or(0);},
+                RecordNeed::CountShape=>{let size=program.buffers[count.unwrap().binding].count;control.count_known=size.present;control.count_size=size.value;},
                 RecordNeed::PredicateShape=>{
                     let source_size=program.buffers[source.unwrap()].count;let predicate_size=program.buffers[predicate.unwrap().0].count;
-                    control.source_known=u32::from(source_size.is_some());control.source_size=source_size.unwrap_or(0);
-                    control.predicate_known=u32::from(predicate_size.is_some());control.predicate_size=predicate_size.unwrap_or(0);
+                    control.source_known=source_size.present;control.source_size=source_size.value;
+                    control.predicate_known=predicate_size.present;control.predicate_size=predicate_size.value;
                 },
                 RecordNeed::Capacity=>{
                     let source_size=program.buffers[source.unwrap()].count;let target_size=program.buffers[target.unwrap()].count;
-                    control.source_known=u32::from(source_size.is_some());control.source_size=source_size.unwrap_or(0);
-                    control.target_known=u32::from(target_size.is_some());control.target_size=target_size.unwrap_or(0);
+                    control.source_known=source_size.present;control.source_size=source_size.value;
+                    control.target_known=target_size.present;control.target_size=target_size.value;
                 },
                 RecordNeed::Key=>{
                     let value=prefix::typed_field(program,env,&storage.node(step.expression),d,facts)?;
@@ -3701,12 +3701,12 @@ mod collective {
                     let (binding,word,access)=collective_field(program,env,&args.at(step.argument as usize),d,Scalar::U32)?;
                     control.count=binding as u64;control.count_access=access as u32;count=Some(PrefixCount{binding,word});
                 },
-                CustomNeed::CountShape=>{let size=program.buffers[count.unwrap().binding].count;control.count_known=u32::from(size.is_some());control.count_size=size.unwrap_or(0);},
-                CustomNeed::TargetShape=>{let size=program.buffers[target.as_ref().unwrap().0].count;control.target_known=u32::from(size.is_some());control.target_size=size.unwrap_or(0);},
+                CustomNeed::CountShape=>{let size=program.buffers[count.unwrap().binding].count;control.count_known=size.present;control.count_size=size.value;},
+                CustomNeed::TargetShape=>{let size=program.buffers[target.as_ref().unwrap().0].count;control.target_known=size.present;control.target_size=size.value;},
                 CustomNeed::Capacity=>{
                     let source_size=program.buffers[source.as_ref().unwrap().0].count;let target_size=program.buffers[target.as_ref().unwrap().0].count;
-                    control.source_known=u32::from(source_size.is_some());control.source_size=source_size.unwrap_or(0);
-                    control.target_known=u32::from(target_size.is_some());control.target_size=target_size.unwrap_or(0);
+                    control.source_known=source_size.present;control.source_size=source_size.value;
+                    control.target_known=target_size.present;control.target_size=target_size.value;
                 },
                 CustomNeed::Fields=>{
                     let (binding,base,_,ty)=target.as_ref().unwrap();
@@ -4321,7 +4321,7 @@ async fn parallel_environment<'a>(
         },
         ParallelPrepareNeed::Initialized=>{let selected=selection.unwrap();control.initialized=u32::from(facts.initialized(program,selected.binding,selected.word));},
         ParallelPrepareNeed::Counts=>{
-            let selected=selection.unwrap();let domain=program.buffers[domain].count;let count=program.buffers[selected.binding].count;control.known_domain=u32::from(domain.is_some());control.known_selection=u32::from(count.is_some());if let Some(domain)=domain{control.domain_count=domain;}if let Some(count)=count{control.selection_count=count;}
+            let selected=selection.unwrap();let domain=program.buffers[domain].count.as_option();let count=program.buffers[selected.binding].count.as_option();control.known_domain=u32::from(domain.is_some());control.known_selection=u32::from(count.is_some());if let Some(domain)=domain{control.domain_count=domain;}if let Some(count)=count{control.selection_count=count;}
         },
         ParallelPrepareNeed::Frame=>{let b=builder.as_mut().unwrap();let frame=vec![b.reg(Scalar::U32),b.reg(Scalar::U32)];b.application=Some(application::Context{frame:Some(frame),range:true});},
         ParallelPrepareNeed::Context=>{
@@ -5221,7 +5221,8 @@ impl<'a> Builder<'a> {
                 let uniform = &self.program.uniforms[*index];
                 let mut proof = bounds::Proof::default();
                 for (component, intervals) in &uniform.ranges {
-                    proof.constrain_range(*component, intervals);
+                    let pairs: Vec<(Bits, Bits)> = intervals.iter().copied().map(Into::into).collect();
+                    proof.constrain_range(*component, &pairs);
                 }
                 self.env.insert(name.clone(), Binding::Value(Value {
                     proof, literal: false, ty: uniform.ty.clone(),
@@ -5732,7 +5733,7 @@ impl<'a> Builder<'a> {
             IndexPositionNeed::View=>return unsafe {self.world.call(self.view_place(base,index)).await},
             IndexPositionNeed::Index=>{value=unsafe {self.world.call(self.expr(index)).await}?;facts.present=u32::from(value.is_some());},
             IndexPositionNeed::Type=>self.require_same(&Ty::scalar(Scalar::U32),&value.as_ref().unwrap().ty,index.span())?,
-            IndexPositionNeed::Bounds=>{let view=view.as_ref().unwrap();let value=value.as_ref().unwrap();facts.current=u32::from(value.regs[0]==self.global_index);facts.same_domain=u32::from(view.binding==self.domain);facts.same_shape=u32::from(self.program.same_length(view.binding,self.domain));facts.bounded=u32::from(self.index_in(value,IndexDomain::Data(view.binding),self.program.buffers[view.binding].count.unwrap_or(0),None));},
+            IndexPositionNeed::Bounds=>{let view=view.as_ref().unwrap();let value=value.as_ref().unwrap();facts.current=u32::from(value.regs[0]==self.global_index);facts.same_domain=u32::from(view.binding==self.domain);facts.same_shape=u32::from(self.program.same_length(view.binding,self.domain));facts.bounded=u32::from(self.index_in(value,IndexDomain::Data(view.binding),self.program.buffers[view.binding].count.as_option().unwrap_or(0),None));},
             IndexPositionNeed::BadBounds=>return self.body_fail(index.span(),0,43,""),
             IndexPositionNeed::Append=>facts.appending=u32::from(self.appends.contains(view.as_ref().unwrap().binding)),
             IndexPositionNeed::BadAppend=>return self.body_fail(index.span(),0,44,""),
@@ -6761,7 +6762,7 @@ mod invocation {
                 Argument::Value(value) => Actual::value(&value.ty),
                 Argument::Dataset(view) => Actual {
                     ty: Some(std::borrow::Cow::Borrowed(self.dataset_layout(view).1)),
-                    count: self.program.buffers[view.binding].count,
+                    count: self.program.buffers[view.binding].count.as_option(),
                 },
                 Argument::BorrowedData(reference) =>
                     Actual::dataset(reference.element_layout().1, reference.count),
@@ -7060,7 +7061,7 @@ mod invocation {
         InlineNeed::DatasetShape=>{
          let param=unsafe{param.as_ref().unwrap_unchecked()};let Argument::Dataset(view)=(unsafe{argument.as_ref().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};
          facts.expected_count=unsafe{world.call(world.shape(&param.ty.count,&callee.source,param.span,&callee.module,&callee.imports)).await}?.into();
-         facts.actual_count=self.program.buffers[view.binding].count.into();
+         facts.actual_count=self.program.buffers[view.binding].count.as_option().into();
         }
         InlineNeed::InvalidShape=>return self.body_fail(span,1,22,""),
         InlineNeed::InvalidTileAccess=>return self.body_fail(span,1,23,""),
@@ -7187,7 +7188,7 @@ mod invocation {
                     facts.argument = match &value {
                         Root::Data(index, access) => {
                             facts.actual_access = *access;
-                            facts.actual_count = program.buffers[*index].count.into();
+                            facts.actual_count = program.buffers[*index].count.as_option().into();
                             4
                         }
                         Root::Acceleration(_) => 1,
@@ -7290,7 +7291,7 @@ mod invocation {
                     let actual = |index: usize| match &roots[index] {
                         Root::Data(index, _) => generics::Actual {
                             ty: Some(Cow::Borrowed(&program.buffers[*index].ty)),
-                            count: program.buffers[*index].count,
+                            count: program.buffers[*index].count.as_option(),
                         },
                         Root::Uniform(index) => generics::Actual::value(&program.uniforms[*index].ty),
                         Root::Literal(ty, ..) => generics::Actual::value(ty),
@@ -8781,7 +8782,7 @@ mod function_inputs {
                     let ty = inputs.layout.take().unwrap();
                     let count = unsafe { world.call(world.shape(&parameter.ty.count, source, parameter.span, module, imports)).await }?;
                     program.buffers.push(Buffer {
-                        name: parameter.name.clone(), access: parameter.access, ty, stride: work.stride, count,
+                        name: parameter.name.clone(), access: parameter.access, ty, stride: work.stride, count: count.into(),
                     });
                     roots.insert(parameter.name.clone(), Root::Data(binding, parameter.access));
                     if let Some(entry) = entry.as_deref_mut() { entry.dataset(); }
@@ -8818,7 +8819,7 @@ mod function_inputs {
                     ProgramNeed::Buffer => {
                         let ty = unsafe { world.call(cooperative::parameter_type(world, p, context, target)).await }?;
                         let count = unsafe { world.call(world.shape(&p.ty.count, source, p.span, module, imports)).await }?;
-                        buffers.push(Buffer { name: p.name.clone(), access: p.access, stride: ir::align_up(ty.size, ty.align), ty, count });
+                        buffers.push(Buffer { name: p.name.clone(), access: p.access, stride: ir::align_up(ty.size, ty.align), ty, count: count.into() });
                     }
                     ProgramNeed::Acceleration => accelerations.push(p.name.clone()),
                     ProgramNeed::Texture => {

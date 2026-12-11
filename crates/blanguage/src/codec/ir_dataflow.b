@@ -956,13 +956,25 @@ extern "C" View inspect_c_layout_node(Node node, address layout_ptr) on cpu {
         view.c = address_bits(unsafe_address(address_bits(node.data) + layout.stage_locals));
         return view;
     }
+    if (node.kind == N_LENGTH_BUFFER) {
+        let selected = unsafe_position<SpanIndex>(node.data);
+        let item = unsafe_address(address_bits(selected.values.data) + selected.index * selected.values.stride);
+        let count = unsafe_position<NativeOptionalU32>(unsafe_address(address_bits(item) + layout.buffer_count));
+        View view = empty_view(count.present != 0 ? 1 : 0);
+        view.a = count.present != 0 ? usize(count.value) : 0u64;
+        view.left = Node(unsafe_address(address_bits(item) + 8u64), 36);
+        return view;
+    }
     if (node.kind == 19) {
         return inspect_operation(node.data, 0, layout);
     }
     if (node.kind == 48) {
         return inspect_operation(node.data, 1, layout);
     }
-    return empty_view(0);
+    if (node.kind >= N_DATASET_BORROW && node.kind <= N_TEXTURE) {
+        return inspect_c_storage_node(node);
+    }
+    return inspect_c_node(node);
 }
 
 extern "C" Span native_list_span(address list, usize stride) on cpu {

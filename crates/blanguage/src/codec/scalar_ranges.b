@@ -157,6 +157,32 @@ extern "C" void write_range_buffer(address values, u64 index, BitRange value) on
     unsafe_position<BitRange>(range_location(values, index)) = value;
 }
 
+extern "C" void push_range_rows(address output, BitRange value) on cpu {
+    Rows backing = unsafe_position<Rows>(output);
+    if (!reserve_one(backing, size_of<BitRange>())) { abort_memory(); }
+    unsafe_position<BitRange>(range_location(backing.data, backing.count)) = value;
+    backing.count += 1u64;
+    unsafe_position<Rows>(output) = backing;
+}
+
+extern "C" bool element_bit_ranges_within(address actual, u64 actual_count,
+    address allowed, u64 allowed_count, u64 order_bias, BitPattern known, BitPattern required) on cpu {
+    return element_ranges_within(
+        RangeInput(actual, actual_count, c_function(read_range_buffer)),
+        RangeInput(allowed, allowed_count, c_function(read_range_buffer)),
+        order_bias, known, required
+    );
+}
+
+extern "C" BitPattern intersect_bit_ranges(address left, u64 left_count,
+    address right, u64 right_count, BitPattern left_bits, BitPattern right_bits, address output) on cpu {
+    return intersect_element_ranges(
+        RangeInput(left, left_count, c_function(read_range_buffer)),
+        RangeInput(right, right_count, c_function(read_range_buffer)),
+        left_bits, right_bits, output, c_function(push_range_rows)
+    );
+}
+
 bool range_input_ordered(RangeInput input) on cpu requires nonzero(input.get) {
     if (input.count == 0u64) { return true; }
     BitRange previous = input.get(input.values, 0u64);

@@ -2528,7 +2528,7 @@ impl Builder<'_> {
         let input = function_inputs::application_parameter_input(self, scalar, access)?;
         let mut handle = self.application_root(input.root);
         handle.proof.set_view_borrow(0,view::Borrow::source(view::Source::Data(ValueIdentity::ResourceParameter(parameter,0))));
-        let count = self.program.buffers[binding].count;
+        let count = self.program.buffers[binding].count.as_option();
         let mut length = Value {
             ty: Ty::scalar(Scalar::U32),
             regs: vec![input.length],
@@ -4015,8 +4015,10 @@ impl Builder<'_> {
             if intervals.is_some() || !limits.is_empty() {
                 fields.push(crate::application::ElementCompletion {
                     offset, known_bits,
-                    intervals: intervals.unwrap_or_else(|| vec![(0, scalar.bit_mask())]).into_iter()
-                        .map(|(lower, upper)| crate::application::CompletionInterval { lower, upper }).collect(),
+                    intervals: intervals.map_or_else(
+                        || vec![crate::application::CompletionInterval { lower: 0, upper: scalar.bit_mask() }],
+                        |rows| rows.iter().map(|r| crate::application::CompletionInterval { lower: r.lower, upper: r.upper }).collect(),
+                    ),
                     limits: limits.into_iter()
                         .map(|(parameter, distance)| crate::application::CompletionLimit { parameter, distance }).collect(),
                 });
@@ -4475,7 +4477,7 @@ impl Builder<'_> {
             let actual = &state.data[binding];
             ApplicationBufferInput {
                 required_type: ptr::from_ref(&required.ty), actual_type: ptr::from_ref(actual.element_layout().1),
-                required_count: required.count.map_or(u64::MAX, u64::from),
+                required_count: required.count.as_option().map_or(u64::MAX, u64::from),
                 actual_count: actual.count.map_or(u64::MAX, u64::from),
             }
         }

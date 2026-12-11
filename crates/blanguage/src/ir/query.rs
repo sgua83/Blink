@@ -234,6 +234,9 @@ impl ReportRecord for ElementFact {
 impl ReportRecord for (u64, u64) {
     const KIND: Record = Record::BitsPair;
 }
+impl ReportRecord for BitRange {
+    const KIND: Record = Record::BitsPair;
+}
 impl ReportRecord for CallReference {
     const KIND: Record = Record::Reference;
 }
@@ -712,7 +715,7 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
         Record::Region => describe_region(unsafe { value.get::<(u32, u32)>() }),
         Record::Relation => describe_relation(unsafe { value.get::<PrefixRelation>() }),
         Record::Fact => describe_fact(unsafe { value.get::<ElementFact>() }),
-        Record::BitsPair => describe_bits_pair(unsafe { value.get::<(u64, u64)>() }),
+        Record::BitsPair => describe_bits_pair(value.data),
         Record::Parameter => describe_parameter(unsafe { value.get::<CallParameter>() }),
         #[cfg(feature = "compiler")]
         Record::ParameterInput => {
@@ -905,8 +908,13 @@ fn describe_fact(value: &ElementFact) -> Row {
     }
 }
 
-fn describe_bits_pair(value: &(u64, u64)) -> Row {
-    Row::new(Shape::BitsPair, [number!(value.0), number!(value.1)])
+fn describe_bits_pair(data: *const c_void) -> Row {
+    const _: () = {
+        assert!(std::mem::size_of::<(u64, u64)>() == 16 && std::mem::offset_of!((u64, u64), 0) == 0 && std::mem::offset_of!((u64, u64), 1) == 8);
+        assert!(std::mem::size_of::<BitRange>() == 16 && std::mem::offset_of!(BitRange, lower) == 0 && std::mem::offset_of!(BitRange, upper) == 8);
+    };
+    let pair = unsafe { data.cast::<[u64; 2]>().read() };
+    Row::new(Shape::BitsPair, [number!(pair[0]), number!(pair[1])])
 }
 
 fn describe_parameter(value: &CallParameter) -> Row {

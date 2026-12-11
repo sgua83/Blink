@@ -177,10 +177,9 @@ extern "C" void impl_restrict_element_proof(address proof,usize component,RangeI
 }
 extern "C" void impl_assume_element_contracts(PrefixFieldTree proofs,address required,usize count,
     address environment,cfn<ElementContractFact,address,usize> requirement,
-    cfn<ElementContractBuffer,address,usize> buffer_of,cfn<ElementContractField,address,usize> field,
-    cfn<BitRange,address,usize> range_of) on cpu
+    cfn<ElementContractBuffer,address,usize> buffer_of,cfn<ElementContractField,address,usize> field) on cpu
     requires nonzero(proofs.stride) requires nonzero(requirement) requires nonzero(buffer_of)
-    requires nonzero(field) requires nonzero(range_of) {
+    requires nonzero(field) {
     usize at=0u64;
     while(at<count){
         let fact=requirement(required,at);
@@ -199,7 +198,7 @@ extern "C" void impl_assume_element_contracts(PrefixFieldTree proofs,address req
             constrain_proof_range(range,4294967295u64);
             domain_tree_insert(element_domain_slot(fields.domains,component),raw);
         }else{
-            restrict_element_range_slot(range,RangeInput(fact.ranges,fact.count,range_of));
+            restrict_element_range_slot(range,RangeInput(fact.ranges,fact.count,c_function(read_range_buffer)));
             if(fact.known.mask!=0u64){
                 IndexDomainKey key;
                 let raw=unsafe_address(address_bits(address_of(key)));
@@ -256,9 +255,9 @@ bool element_index_accepted(ElementProofView proof,usize target,address environm
 extern "C" u32 impl_prove_element_contracts(PrefixFieldTree proofs,address required,usize count,
     address environment,cfn<ElementContractFact,address,usize> requirement,
     cfn<ElementContractBuffer,address,usize> buffer_of,cfn<ElementContractField,address,usize> field,
-    cfn<BitRange,address,usize> range_of,cfn<u32,address,usize,usize> same_length) on cpu
+    cfn<u32,address,usize,usize> same_length) on cpu
     requires nonzero(proofs.stride) requires nonzero(requirement) requires nonzero(buffer_of)
-    requires nonzero(field) requires nonzero(range_of) requires nonzero(same_length) {
+    requires nonzero(field) requires nonzero(same_length) {
     let full=BitRange(0u64,18446744073709551615u64);
     usize at=0u64;
     while(at<count){
@@ -271,7 +270,7 @@ extern "C" u32 impl_prove_element_contracts(PrefixFieldTree proofs,address requi
             let proof=impl_proof_record_element(prefix_field_value(proofs,place.row),component,address_of(full));
             if(fact.index!=0){
                 if(!element_index_accepted(proof,fact.target,environment,buffer_of,same_length)){return 0;}
-            }else if(element_view_covers(proof,fact.scalar,fact.known,RangeInput(fact.ranges,fact.count,range_of))==0){return 0;}
+            }else if(element_view_covers(proof,fact.scalar,fact.known,RangeInput(fact.ranges,fact.count,c_function(read_range_buffer)))==0){return 0;}
         }
         at+=1u64;
     }
@@ -294,12 +293,12 @@ extern "C" ApplicationElementStep impl_next_application_element_requirement(addr
     return ApplicationElementStep(at,0u64,0u64,0);
 }
 extern "C" u32 impl_prove_application_element(address requirements,usize at,address proof,
-    cfn<ElementContractFact,address,usize> requirement,cfn<BitRange,address,usize> range,
+    cfn<ElementContractFact,address,usize> requirement,
     address context,cfn<u32,address,usize> index) on cpu
-    requires nonzero(requirement) requires nonzero(range) requires nonzero(index) {
+    requires nonzero(requirement) requires nonzero(index) {
     let fact=requirement(requirements,at);
     if(fact.index!=0){return index(context,fact.target);}
-    return impl_proof_element_covers(proof,0u64,fact.scalar,fact.known,RangeInput(fact.ranges,fact.count,range));
+    return impl_proof_element_covers(proof,0u64,fact.scalar,fact.known,RangeInput(fact.ranges,fact.count,c_function(read_range_buffer)));
 }
 void project_element_view_ranges(ElementProofView value,address scalar,address output) on cpu {
     let records=value.ranges;

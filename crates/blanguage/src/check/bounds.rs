@@ -1958,7 +1958,7 @@ impl Builder<'_> {
                 let mut proof = Proof::default().with_identity(ValueIdentity::DataLength(binding));
                 for (other, buffer) in self.program.buffers.iter().enumerate() {
                     if self.program.same_length(binding, other) {
-                        let related = buffer.count.map_or_else(Proof::default, |n| Proof::unsigned(n,n))
+                        let related = buffer.count.as_option().map_or_else(Proof::default, |n| Proof::unsigned(n,n))
                             .with_domains(Domains::from([IndexDomain::DataLength(other)]))
                             .with_identity(ValueIdentity::DataLength(other));
                         proof.assume_same_length(&related);
@@ -2033,7 +2033,7 @@ impl Builder<'_> {
         out
     }
     pub(super) fn data_index_proof(&self, binding: usize) -> Proof {
-        let count = self.program.buffers[binding].count.unwrap_or_else(|| {
+        let count = self.program.buffers[binding].count.as_option().unwrap_or_else(|| {
             let sources = self.env_length_sources();
             let scope = self.path.required_in(&environment_facts(&self.env));
             let (facts, roots) = scope.as_ref().map_or((ptr::null(), ptr::null()), |s| (ptr::from_ref(&s.facts), ptr::from_ref(&s.roots)));
