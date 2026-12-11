@@ -382,7 +382,7 @@ const _: () = {
         #[link_name = "codec.value_format::contract_read_uniform"]
         fn read(input: contracts::Bytes, position: *mut usize, context: Slot, fields: Fields, host: Reader) -> ReadStatus;
     }
-    type Ranges = Vec<(usize, Vec<(ir::Bits, ir::Bits)>)>;
+    type Ranges = ir::OriginList<(usize, Vec<(ir::Bits, ir::Bits)>)>;
 
     impl Native for ir::Uniform {
         fn empty() -> Self {
@@ -390,7 +390,7 @@ const _: () = {
                 name: <String as Native>::empty(),
                 ty: <ir::Ty as Native>::empty(),
                 offset: <u32 as Native>::empty(),
-                ranges: Vec::new(),
+                ranges: ir::OriginList::default(),
             }
         }
         unsafe fn write(&self, output: Slot) {

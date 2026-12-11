@@ -1329,7 +1329,7 @@ const _: () = {
 
 crate::codec::contracts::projected_record!(TextureBinding, "codec.value_format::contract_write_texture_binding", "codec.value_format::contract_read_texture_binding", {
     name: String,
-    count: Option<u32>,
+    count: OptionalValue<u32>,
     kind: TextureBindingKind,
     format: Option<crate::ast::TextureFormat>,
 });

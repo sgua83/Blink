@@ -1095,11 +1095,11 @@ pub(super) fn clear_prefix(
     let code = body.code;
     program.stages.push(Stage {
         operation_source: None, generated_origin: Some(origin), domain: binding,
-        prefix: None, selection: None, operation: Operation::Map, boundary_before: plan.boundary != 0,
-        registers: OriginList::from([Scalar::U32]), locals: Default::default(), code, reads: Vec::new(),
-        writes: vec![binding], write_regions: BTreeMap::from([(binding, BTreeSet::from([(word, plan.end)]))]),
-        prefix_guarantees: vec![relation], element_guarantees: Vec::new(),
-        cross_access: Vec::new(), tiles: OriginList::default(),
+        prefix: OptionalValue::default(), selection: OptionalValue::default(), operation: Operation::Map, boundary_before: plan.boundary != 0,
+        registers: OriginList::from([Scalar::U32]), locals: Default::default(), code, reads: OriginList::default(),
+        writes: OriginList::from([binding]), write_regions: BTreeMap::from([(binding, BTreeSet::from([(word, plan.end)]))]),
+        prefix_guarantees: OriginList::from([relation]), element_guarantees: OriginList::default(),
+        cross_access: OriginList::default(), tiles: OriginList::default(),
     });
     Ok(crate::check::compiled_contract::domain::Output { binding, domain: None, words: vec![word] })
 }

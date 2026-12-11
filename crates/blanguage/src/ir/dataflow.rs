@@ -171,6 +171,23 @@ struct DataflowLayout {
     call_failure_offset: usize,
     arg_ref_ty_offset: usize,
     ty_size: usize,
+    custom_scan_head: usize,
+    scan_ty_offset: usize,
+    scan_op_offset: usize,
+    scan_head_offset: usize,
+    sort_key_size: usize,
+    custom_reduce_ty: usize,
+    custom_reduce_project: usize,
+    custom_reduce_identity: usize,
+    custom_reduce_combine: usize,
+    value_code_size: usize,
+    uniform_ty: usize,
+    uniform_ranges: usize,
+    uniform_range_size: usize,
+    stage_prefix_present: usize,
+    stage_selection_present: usize,
+    stage_operation: usize,
+    stage_locals: usize,
 }
 
 #[cfg(feature = "compiler")]
@@ -205,6 +222,23 @@ const DATAFLOW_LAYOUT: DataflowLayout = DataflowLayout {
     call_failure_offset: CALL_FAILURE_OFFSET,
     arg_ref_ty_offset: 16 + size_of::<CallReference>(),
     ty_size: size_of::<Ty>(),
+    custom_scan_head: offset_of!(CustomScan<CustomReduction>, head_word),
+    scan_ty_offset: offset_of!(Scan, ty),
+    scan_op_offset: offset_of!(Scan, operator),
+    scan_head_offset: offset_of!(Scan, head_word),
+    sort_key_size: size_of::<(u32, Scalar, SortOrder)>(),
+    custom_reduce_ty: offset_of!(CustomReduction, ty),
+    custom_reduce_project: offset_of!(CustomReduction, project),
+    custom_reduce_identity: offset_of!(CustomReduction, identity),
+    custom_reduce_combine: offset_of!(CustomReduction, combine),
+    value_code_size: size_of::<ValueCode>(),
+    uniform_ty: offset_of!(Uniform, ty),
+    uniform_ranges: offset_of!(Uniform, ranges),
+    uniform_range_size: size_of::<(usize, Vec<(Bits, Bits)>)>(),
+    stage_prefix_present: offset_of!(Stage, prefix) + offset_of!(OptionalValue<PrefixCount>, present),
+    stage_selection_present: offset_of!(Stage, selection) + offset_of!(OptionalValue<Selection>, present),
+    stage_operation: offset_of!(Stage, operation),
+    stage_locals: offset_of!(Stage, locals),
 };
 
 const _: () = {
@@ -227,6 +261,12 @@ const _: () = {
     assert!(offset_of!(ValueCode, inputs) == 48 && offset_of!(ValueCode, outputs) == 72 && offset_of!(ValueCode, locals) == 96);
     assert!(size_of::<Option<Box<Ty>>>() == size_of::<*const c_void>());
     assert!(size_of::<Option<Box<DatasetBorrow>>>() == size_of::<*const c_void>());
+    assert!(size_of::<Option<Box<ValueCode>>>() == size_of::<*const c_void>());
+    assert!(offset_of!(OptionalValue<u32>, value) == 0 && offset_of!(OptionalValue<u32>, present) == 4);
+    assert!(offset_of!(Sorting, source) == 0 && offset_of!(Sorting, keys) == 8 && offset_of!(Sorting, target) == 32);
+    assert!(offset_of!(CustomScan<CustomReduction>, values) == 0 && offset_of!(CustomScan<ReductionLayout>, values) == 0);
+    assert!(offset_of!(Scan, values) == 0 && offset_of!(Uniform, offset) == 0 && offset_of!(TextureBinding, count) == 0);
+    assert!(offset_of!(Stage, code) == 0 && offset_of!(Stage, registers) == 24);
 };
 
 unsafe extern "C" {
@@ -275,48 +315,9 @@ unsafe extern "C" fn inspect(node: Node) -> View {
         Kind::Instruction | Kind::Call | Kind::Argument | Kind::ValueCode | Kind::Registers
         | Kind::Component | Kind::FirstComponentScalar | Kind::Buffer | Kind::PageBuffer | Kind::PageType
         | Kind::PageVariant | Kind::PageField | Kind::Tile | Kind::TileAt | Kind::LengthRelation
-        | Kind::SortKey | Kind::SegmentedReduction => unsafe { inspect_c_layout_node(node, &DATAFLOW_LAYOUT) },
-        Kind::Stage => {
-            let stage = unsafe { &*node.data.cast::<Stage>() };
-            let mut view = View::tag(0); view.first = Span::slice(&stage.code);
-            view.a = usize::from(stage.prefix.is_some()); view.b = usize::from(stage.selection.is_some());
-            view.left = Node::of(&stage.operation, Kind::Operation);
-            view.second = Span::slice(&stage.registers); view.c = ptr::from_ref(&stage.locals).addr(); view
-        }
-        Kind::Operation => match unsafe { &*node.data.cast::<Operation>() } {
-            Operation::CustomScan(v) => custom_scan(v, true),
-            Operation::ScanExclusive(v) => scan_range(v),
-            Operation::StableSort(v) => sort_range(v),
-            _ => unsafe { inspect_c_layout_node(node, &DATAFLOW_LAYOUT) },
-        },
-        Kind::RuntimeOperation => match unsafe { &*node.data.cast::<Operation<ReductionLayout>>() } {
-            Operation::CustomScan(v) => custom_scan(v, false),
-            Operation::ScanExclusive(v) => scan_range(v),
-            Operation::StableSort(v) => sort_range(v),
-            _ => unsafe { inspect_c_layout_node(node, &DATAFLOW_LAYOUT) },
-        },
-        Kind::Scan => scan_range(unsafe { &*node.data.cast::<Scan>() }),
-        Kind::Sorting => sort_range(unsafe { &*node.data.cast::<Sorting>() }),
-        Kind::TextureBinding => {
-            let texture = unsafe { &*node.data.cast::<TextureBinding>() };
-            let mut view = View::tag(u32::from(texture.count.is_some()));
-            view.a = texture.count.unwrap_or(0) as usize;
-            view
-        }
-        Kind::Uniform => {
-            let value = unsafe { &*node.data.cast::<Uniform>() };
-            let mut view = View::tag(0);
-            view.a = value.offset as usize;
-            view.first = Span::slice(&value.ty.components);
-            view.second = Span::slice(&value.ranges);
-            view
-        }
-        Kind::CustomReduction => {
-            let value = unsafe { &*node.data.cast::<CustomReduction>() };
-            let mut view = View::tag(0); view.left = Node::of(&value.identity, Kind::ValueCode);
-            view.right = Node::of(&value.combine, Kind::ValueCode); view.first = Span::slice(value.project.as_slice());
-            view.a = value.ty.components.len(); view.b = value.ty.size as usize; view
-        }
+        | Kind::SortKey | Kind::SegmentedReduction | Kind::Operation | Kind::RuntimeOperation
+        | Kind::Scan | Kind::Sorting | Kind::CustomReduction | Kind::Uniform | Kind::TextureBinding
+        | Kind::Stage => unsafe { inspect_c_layout_node(node, &DATAFLOW_LAYOUT) },
         Kind::LengthBuffer => {
             let selected = unsafe { &*node.data.cast::<SpanIndex>() };
             let buffers = unsafe { selected.values.as_slice::<Buffer>() };
@@ -327,33 +328,6 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             view
         }
     }
-}
-
-fn scan_range(value: &Scan) -> View {
-    let mut view = View::tag(6);
-    view.a = value.values.source; view.b = value.values.target;
-    view.c = value.values.source_word as usize; view.d = value.values.target_word as usize;
-    view.first = Span::slice(&value.ty.components); view.second = Span::slice(value.head_word.as_slice());
-    view.left = Node::of(&value.ty, Kind::FirstComponentScalar);
-    view.right = Node::of(&value.operator, Kind::CollectiveOperator);
-    view
-}
-
-fn custom_scan<R: ReductionShape>(value: &CustomScan<R>, with_node: bool) -> View {
-    let mut view = View::tag(3);
-    view.a = value.values.fields().source; view.b = value.values.fields().target;
-    if with_node {
-        view.left = Node::of(&value.values, Kind::CustomReduction);
-        view.second = Span::slice(value.head_word.as_slice());
-    }
-    view
-}
-
-fn sort_range(value: &Sorting) -> View {
-    let mut view = View::tag(8);
-    view.a = value.source; view.b = value.target;
-    view.second = Span::slice(&value.keys);
-    view
 }
 
 #[repr(C)]

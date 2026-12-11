@@ -1738,7 +1738,7 @@ mod x64 {
             source_site: stage.operation_source.clone(),
             generated_origin: stage.generated_origin.clone(),
         };
-        let (binding, word, selected) = stage.selection.map_or((0, 0, 0), |selection| {
+        let (binding, word, selected) = stage.selection.as_option().map_or((0, 0, 0), |selection| {
             (selection.binding, selection.word, 1)
         });
         let input = MapEntryInput {

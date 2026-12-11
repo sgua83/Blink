@@ -152,6 +152,13 @@ impl<T> Drop for OriginList<T> {
         unsafe { origin_rows_release(std::ptr::from_mut(self).cast(), size_of::<T>(), drop_slot::<T>); }
     }
 }
+impl<T: crate::codec::contracts::Native> crate::codec::contracts::Native for OriginList<T> {
+    fn empty() -> Self { Self::default() }
+    unsafe fn write(&self, output: crate::codec::contracts::Slot) { unsafe { crate::codec::contracts::write_slice(self, output) } }
+    unsafe fn read(context: crate::codec::contracts::Slot, output: &mut Self) -> crate::codec::ReadStatus {
+        unsafe { crate::codec::contracts::read_elements(context, &mut |value| output.push(value)) }
+    }
+}
 #[cfg(feature = "compiler")]
 mod origin {
     //! Compiler-only definition facts retain the original immutable source snapshot.
@@ -2279,7 +2286,7 @@ mod external {
         pub name: String,
         #[cfg(feature = "compiler")]
         pub source_origin: Option<SourceOrigin>,
-        pub parameters: Vec<CallParameter>,
+        pub parameters: OriginList<CallParameter>,
         pub result: Option<Ty>,
         pub body: ValueCode,
     }
@@ -2634,16 +2641,16 @@ pub(crate) mod execution {
         pub write_regions: BTreeMap<usize, BTreeSet<(u32, u32)>>,
         pub name: String,
         pub target: crate::ast::Target,
-        pub buffers: Vec<Buffer>,
-        pub accelerations: Vec<String>,
-        pub textures: Vec<TextureBinding>,
-        pub uniforms: Vec<Uniform>,
+        pub buffers: OriginList<Buffer>,
+        pub accelerations: OriginList<String>,
+        pub textures: OriginList<TextureBinding>,
+        pub uniforms: OriginList<Uniform>,
         pub uniform_bytes: u32,
-        pub prefix_requirements: Vec<PrefixRelation>,
-        pub prefix_guarantees: Vec<PrefixRelation>,
-        pub element_requirements: Vec<ElementFact>,
-        pub element_guarantees: Vec<ElementFact>,
-        pub length_requirements: Vec<(usize, usize)>,
+        pub prefix_requirements: OriginList<PrefixRelation>,
+        pub prefix_guarantees: OriginList<PrefixRelation>,
+        pub element_requirements: OriginList<ElementFact>,
+        pub element_guarantees: OriginList<ElementFact>,
+        pub length_requirements: OriginList<(usize, usize)>,
         pub requirements: DeviceRequirements,
     }
     crate::codec::contracts::projected_record!(ProgramLayout,
@@ -2651,16 +2658,16 @@ pub(crate) mod execution {
             write_regions: BTreeMap<usize, BTreeSet<(u32, u32)>>,
             name: String,
             target: crate::ast::Target,
-            buffers: Vec<Buffer>,
-            accelerations: Vec<String>,
-            textures: Vec<TextureBinding>,
-            uniforms: Vec<Uniform>,
+            buffers: OriginList<Buffer>,
+            accelerations: OriginList<String>,
+            textures: OriginList<TextureBinding>,
+            uniforms: OriginList<Uniform>,
             uniform_bytes: u32,
-            prefix_requirements: Vec<PrefixRelation>,
-            prefix_guarantees: Vec<PrefixRelation>,
-            element_requirements: Vec<ElementFact>,
-            element_guarantees: Vec<ElementFact>,
-            length_requirements: Vec<(usize, usize)>,
+            prefix_requirements: OriginList<PrefixRelation>,
+            prefix_guarantees: OriginList<PrefixRelation>,
+            element_requirements: OriginList<ElementFact>,
+            element_guarantees: OriginList<ElementFact>,
+            length_requirements: OriginList<(usize, usize)>,
             requirements: DeviceRequirements,
         });
 
@@ -2714,16 +2721,16 @@ pub(crate) mod execution {
         pub prefix: Option<PrefixCount>,
         pub selection: Option<Selection>,
         pub operation: Operation<ReductionLayout>,
-        pub reads: Vec<usize>,
-        pub writes: Vec<usize>,
+        pub reads: OriginList<usize>,
+        pub writes: OriginList<usize>,
         pub write_regions: BTreeMap<usize, BTreeSet<(u32, u32)>>,
-        pub prefix_guarantees: Vec<PrefixRelation>,
-        pub element_guarantees: Vec<ElementFact>,
+        pub prefix_guarantees: OriginList<PrefixRelation>,
+        pub element_guarantees: OriginList<ElementFact>,
         pub inputs: BTreeSet<(usize, u32)>,
         pub tile_scope: bool,
         pub width: u32,
         /// 该阶段实际着色器使用的展平纹理绑定位置。
-        pub texture_slots: Vec<usize>,
+        pub texture_slots: OriginList<usize>,
         /// GPU各入口静态Workgroup声明总字节的峰值，由发射者交出；CPU映像不分配Workgroup。
         pub shared_bytes: u64,
     }
@@ -2734,8 +2741,8 @@ pub(crate) mod execution {
             let tile_width = stage.tile_workgroup_width();
             Self {
                 domain: stage.domain,
-                prefix: stage.prefix,
-                selection: stage.selection,
+                prefix: stage.prefix.as_option(),
+                selection: stage.selection.as_option(),
                 operation,
                 reads: stage.reads.clone(),
                 writes: stage.writes.clone(),
@@ -2746,7 +2753,7 @@ pub(crate) mod execution {
                 tile_scope: tile_width.is_some(),
                 width: tile_width.unwrap_or(Stage::DEFAULT_WORKGROUP_WIDTH),
                 shared_bytes: 0,
-                texture_slots: Vec::new(),
+                texture_slots: OriginList::default(),
             }
         }
 
@@ -2767,7 +2774,7 @@ pub(crate) mod execution {
     #[derive(Clone, Debug)]
     pub struct ExecutionPlan {
         pub interface: ProgramLayout,
-        pub stages: Vec<ExecutionStage>,
+        pub stages: OriginList<ExecutionStage>,
         pub indirect_buffer: usize,
         pub auxiliary_buffers: usize,
         pub(crate) native_frame: Option<u32>,
@@ -2813,7 +2820,7 @@ pub(crate) mod execution {
         }
         #[cfg(feature = "compiler")]
         pub(crate) fn from_program(
-            program: &Program, stages: Vec<ExecutionStage>, requirements: DeviceRequirements,
+            program: &Program, stages: OriginList<ExecutionStage>, requirements: DeviceRequirements,
             buffers: ExecutionBuffers,
         ) -> Self {
             Self {
@@ -3006,20 +3013,20 @@ pub(crate) mod execution {
             prefix: Option<PrefixCount>,
             selection: Option<Selection>,
             operation: Operation<ReductionLayout>,
-            reads: Vec<usize>,
-            writes: Vec<usize>,
+            reads: OriginList<usize>,
+            writes: OriginList<usize>,
             write_regions: BTreeMap<usize, BTreeSet<(u32, u32)>>,
-            prefix_guarantees: Vec<PrefixRelation>,
-            element_guarantees: Vec<ElementFact>,
+            prefix_guarantees: OriginList<PrefixRelation>,
+            element_guarantees: OriginList<ElementFact>,
             inputs: BTreeSet<(usize, u32)>,
             tile_scope: bool,
             width: u32,
             shared_bytes: u64,
-        },{ texture_slots: Vec::new() });
+        },{ texture_slots: OriginList::default() });
 
         projected_record!(ExecutionPlan,"codec.resource_plan::resource_write_execution_plan","codec.resource_plan::resource_read_execution_plan", {
             interface: ProgramLayout,
-            stages: Vec<ExecutionStage>,
+            stages: OriginList<ExecutionStage>,
             indirect_buffer: usize,
             auxiliary_buffers: usize,
             native_frame: Option<u32>,
@@ -3057,7 +3064,7 @@ pub(crate) mod execution {
         contracts::codec!(SortOrder);
 
         type PlanOperation = Operation<ReductionLayout>;
-        type SortKeys = Vec<(u32, Scalar, SortOrder)>;
+        type SortKeys = OriginList<(u32, Scalar, SortOrder)>;
 
         #[repr(C)]
         struct PlanOperationOffsets {
@@ -3105,7 +3112,7 @@ pub(crate) mod execution {
         const WRITE_OPERATION: Writer = Writer {
             ty: contracts::write_value::<Ty>,
             sort_keys: contracts::write_value::<SortKeys>,
-            optional_word: contracts::write_value::<Option<u32>>,
+            optional_word: contracts::write_value::<OptionalValue<u32>>,
         };
 
         unsafe extern "C" fn read_payload<T: Native>(context: Slot, output: Slot) -> ReadStatus {
@@ -3115,16 +3122,12 @@ pub(crate) mod execution {
             status
         }
 
-        unsafe extern "C" fn drop_slot<T>(slot: Slot) {
-            unsafe { std::ptr::drop_in_place(slot.cast::<T>()) };
-        }
-
         const READ_OPERATION: Reader = Reader {
             ty: read_payload::<Ty>,
             sort_keys: read_payload::<SortKeys>,
-            optional_word: read_payload::<Option<u32>>,
-            drop_ty: drop_slot::<Ty>,
-            drop_sort_keys: drop_slot::<SortKeys>,
+            optional_word: read_payload::<OptionalValue<u32>>,
+            drop_ty: crate::ir::drop_slot::<Ty>,
+            drop_sort_keys: crate::ir::drop_slot::<SortKeys>,
         };
 
         unsafe extern "C" {
@@ -3187,7 +3190,7 @@ pub(crate) mod execution {
             const COPIES: Copies = Copies {
                 ty: clone_payload::<Ty>,
                 sort_keys: clone_payload::<SortKeys>,
-                optional_word: clone_payload::<Option<u32>>,
+                optional_word: clone_payload::<OptionalValue<u32>>,
             };
 
             unsafe extern "C" {
@@ -3756,13 +3759,14 @@ pub struct Buffer {
     pub access: Access,
     pub count: Option<u32>,
 }
+#[repr(C)]
 #[derive(Clone, Debug)]
 pub struct Uniform {
-    pub name: String,
-    pub ty: Ty,
     pub offset: u32,
+    pub ty: Ty,
     /// Integer component index and its allowed intervals in the scalar's ordered encoding.
-    pub ranges: Vec<(usize, Vec<(Bits, Bits)>)>,
+    pub ranges: OriginList<(usize, Vec<(Bits, Bits)>)>,
+    pub name: String,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -3951,10 +3955,11 @@ pub enum TextureBindingKind {
     Storage2D = 4,
 }
 
+#[repr(C)]
 #[derive(Clone, Debug)]
 pub struct TextureBinding {
+    pub count: OptionalValue<u32>,
     pub name: String,
-    pub count: Option<u32>,
     pub kind: TextureBindingKind,
     pub format: Option<crate::ast::TextureFormat>,
 }
@@ -3998,17 +4003,28 @@ impl Inst {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
-pub struct OptionalReg {
-    pub value: Reg,
+pub struct OptionalValue<T> {
+    pub value: T,
     pub present: u32,
 }
-impl OptionalReg {
+pub type OptionalReg = OptionalValue<Reg>;
+impl<T: Copy> OptionalValue<T> {
     pub const fn is_some(self) -> bool { self.present != 0 }
-    pub const fn as_option(self) -> Option<Reg> { if self.present != 0 { Some(self.value) } else { None } }
+    pub const fn as_option(self) -> Option<T> { if self.present != 0 { Some(self.value) } else { None } }
 }
-impl From<Option<Reg>> for OptionalReg {
-    fn from(value: Option<Reg>) -> Self {
+impl<T: Default> From<Option<T>> for OptionalValue<T> {
+    fn from(value: Option<T>) -> Self {
         match value { Some(value) => Self { value, present: 1 }, None => Self::default() }
+    }
+}
+impl<T: crate::codec::contracts::Native + Copy + Default> crate::codec::contracts::Native for OptionalValue<T> {
+    fn empty() -> Self { Self::default() }
+    unsafe fn write(&self, output: crate::codec::contracts::Slot) { unsafe { self.as_option().write(output) } }
+    unsafe fn read(context: crate::codec::contracts::Slot, output: &mut Self) -> crate::codec::ReadStatus {
+        let mut value = None;
+        let status = unsafe { Option::<T>::read(context, &mut value) };
+        if status == crate::codec::ReadStatus::Success { *output = Self::from(value); }
+        status
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4241,7 +4257,7 @@ pub struct CustomReduction {
     pub fields: Reduction,
     pub source_ty: Ty,
     pub ty: Ty,
-    pub project: Option<ValueCode>,
+    pub project: Option<Box<ValueCode>>,
     pub identity: ValueCode,
     pub combine: ValueCode,
 }
@@ -4249,7 +4265,7 @@ pub struct CustomReduction {
 #[repr(C)]
 pub struct CustomScan<R = CustomReduction> {
     pub values: R,
-    pub head_word: Option<u32>,
+    pub head_word: OptionalValue<u32>,
 }
 #[derive(Clone, Debug)]
 #[repr(C)]
@@ -4422,7 +4438,7 @@ pub struct Scan {
     pub ty: Ty,
     pub operator: CollectiveOperator,
     /// 同一不可变源记录的 bool 段起点；None 表示普通连续扫描。
-    pub head_word: Option<u32>,
+    pub head_word: OptionalValue<u32>,
 }
 impl Scan {
     pub fn summary_words(&self) -> usize {
@@ -4464,7 +4480,7 @@ pub enum SortOrder {
 #[repr(C)]
 pub struct Sorting {
     pub source: usize,
-    pub keys: Vec<(u32, Scalar, SortOrder)>,
+    pub keys: OriginList<(u32, Scalar, SortOrder)>,
     pub target: usize,
 }
 #[derive(Clone, Debug)]
@@ -4480,7 +4496,7 @@ pub enum Operation<R = CustomReduction> {
     Compact(Compaction) = 7,
     StableSort(Sorting) = 8,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(C)]
 pub struct PrefixCount {
     pub binding: usize,
@@ -4500,33 +4516,34 @@ impl PrefixRelation {
         self.domain==required.domain&&self.count==required.count&&a<=b&&u64::from(b)+u64::from(needed)<=u64::from(a)+u64::from(bytes)
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct Selection {
     pub binding: usize,
     pub word: u32,
 }
+#[repr(C)]
 #[derive(Clone, Debug)]
 pub struct Stage {
-    pub domain: usize,
-    pub prefix: Option<PrefixCount>,
-    pub selection: Option<Selection>,
+    pub code: InstList,
+    pub registers: OriginList<Scalar>,
+    pub prefix: OptionalValue<PrefixCount>,
+    pub selection: OptionalValue<Selection>,
     pub operation: Operation,
+    // Key is the first logical component after this declaration; padding has no slot.
+    pub locals: BTreeMap<usize, Ty>,
+    pub domain: usize,
     #[cfg(feature = "compiler")]
     pub(crate) operation_source: Option<std::sync::Arc<SourceSite>>,
     #[cfg(feature = "compiler")]
     pub(crate) generated_origin: Option<std::sync::Arc<GeneratedOrigin>>,
     pub boundary_before: bool,
-    pub registers: OriginList<Scalar>,
-    // Key is the first logical component after this declaration; padding has no slot.
-    pub locals: BTreeMap<usize, Ty>,
-    pub code: InstList,
-    pub reads: Vec<usize>,
-    pub writes: Vec<usize>,
+    pub reads: OriginList<usize>,
+    pub writes: OriginList<usize>,
     pub write_regions: BTreeMap<usize, BTreeSet<(u32, u32)>>,
-    pub prefix_guarantees: Vec<PrefixRelation>,
-    pub element_guarantees: Vec<ElementFact>,
-    pub cross_access: Vec<usize>,
+    pub prefix_guarantees: OriginList<PrefixRelation>,
+    pub element_guarantees: OriginList<ElementFact>,
+    pub cross_access: OriginList<usize>,
     pub tiles: OriginList<Tile>,
 }
 #[derive(Clone, Debug)]
@@ -4816,24 +4833,24 @@ pub struct Program {
     #[cfg(feature = "compiler")]
     pub(crate) generated_origin: Option<std::sync::Arc<GeneratedOrigin>>,
     pub(crate) target: Target,
-    pub(crate) buffers: Vec<Buffer>,
-    pub(crate) accelerations: Vec<String>,
-    pub(crate) textures: Vec<TextureBinding>,
-    pub(crate) uniforms: Vec<Uniform>,
+    pub(crate) buffers: OriginList<Buffer>,
+    pub(crate) accelerations: OriginList<String>,
+    pub(crate) textures: OriginList<TextureBinding>,
+    pub(crate) uniforms: OriginList<Uniform>,
     pub(crate) uniform_bytes: u32,
     pub(crate) native_frame: Option<u32>,
     pub(crate) source_stages: usize,
-    pub(crate) stages: Vec<Stage>,
+    pub(crate) stages: OriginList<Stage>,
     pub(crate) imports: BTreeMap<String, Vec<u8>>,
     #[cfg(feature = "compiler")]
     pub(crate) functions: std::sync::Arc<[FunctionBody]>,
     #[cfg(feature = "compiler")]
     pub(crate) resources: Option<Box<crate::application::Resources>>,
-    pub(crate) prefix_requirements: Vec<PrefixRelation>,
-    pub(crate) prefix_guarantees: Vec<PrefixRelation>,
-    pub(crate) element_requirements: Vec<ElementFact>,
-    pub(crate) element_guarantees: Vec<ElementFact>,
-    pub(crate) length_requirements: Vec<(usize, usize)>,
+    pub(crate) prefix_requirements: OriginList<PrefixRelation>,
+    pub(crate) prefix_guarantees: OriginList<PrefixRelation>,
+    pub(crate) element_requirements: OriginList<ElementFact>,
+    pub(crate) element_guarantees: OriginList<ElementFact>,
+    pub(crate) length_requirements: OriginList<(usize, usize)>,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]

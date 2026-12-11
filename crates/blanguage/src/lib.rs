@@ -358,7 +358,7 @@ pub mod spirv {
             TextureDeclaration {
                 dimensions: texture.dimension().components() as u32,
                 arrayed: u32::from(texture.count.is_some()),
-                length: texture.count.unwrap_or(0),
+                length: texture.count.as_option().unwrap_or(0),
                 image_format,
             }
         }
@@ -812,7 +812,7 @@ pub mod spirv {
             let kernel = reduction.map(PreparedReduction::borrow);
             let input = ShaderStageInput {
                 route, pass: request, domain: stage.domain,
-                prefix: stage.prefix.into(), selection: stage.selection.map(|value| PrefixCount { binding: value.binding, word: value.word }).into(),
+                prefix: stage.prefix.as_option().into(), selection: stage.selection.as_option().map(|value| PrefixCount { binding: value.binding, word: value.word }).into(),
                 capacity: ShaderCount { binding: 0, word: capacity.unwrap_or(0), present: u32::from(capacity.is_some()) },
                 segment_count: segment_count.into(),
                 tile, paging, storage,
@@ -1005,7 +1005,7 @@ pub mod spirv {
             let capacity = program.buffers[stage.domain].count;
             let route = unsafe { stage_route(Node::operation(&stage.operation), Span::slice(&program.buffers), dataflow::HOST) };
             let input = StageDescriptor {
-                route, prefix: stage.prefix.into(), selection: stage.selection.map(|value| PrefixCount { binding: value.binding, word: value.word }).into(),
+                route, prefix: stage.prefix.as_option().into(), selection: stage.selection.as_option().map(|value| PrefixCount { binding: value.binding, word: value.word }).into(),
                 capacity: ShaderCount { binding: 0, word: capacity.unwrap_or(0), present: u32::from(capacity.is_some()) },
                 workgroup_width: layout.workgroup_width(),
                 textures: StageTextureBindings {

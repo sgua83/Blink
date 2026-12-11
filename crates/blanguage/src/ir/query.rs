@@ -1063,8 +1063,8 @@ fn describe_custom_reduction(value: &CustomReduction) -> Row {
             Value::raw(&v.source_ty),
             Value::raw(&v.ty),
             v.project
-                .as_ref()
-                .map_or(Value::NULL, |item| Value::node(item)),
+                .as_deref()
+                .map_or(Value::NULL, Value::node),
             Value::node(&v.identity),
             Value::node(&v.combine),
         ],
@@ -1077,12 +1077,8 @@ fn describe_stage(value: &Stage) -> Row {
         Shape::Stage,
         [
             number!(v.domain),
-            v.prefix
-                .as_ref()
-                .map_or(Value::NULL, |item| Value::node(item)),
-            v.selection
-                .as_ref()
-                .map_or(Value::NULL, |item| Value::node(item)),
+            if v.prefix.is_some() { Value::node(&v.prefix.value) } else { Value::NULL },
+            if v.selection.is_some() { Value::node(&v.selection.value) } else { Value::NULL },
             Value::node(&v.operation),
             Value::boolean(v.boundary_before),
             compiler_value!(v.operation_source().map_or(Value::NULL, Value::node)),
@@ -1109,8 +1105,8 @@ fn describe_texture_binding(value: &TextureBinding) -> Row {
             Value::text(&v.name),
             number!(v.dimension().components()),
             v.count
-                .as_ref()
-                .map_or(Value::NULL, |number| number!(*number)),
+                .as_option()
+                .map_or(Value::NULL, |number| number!(number)),
             v.format
                 .as_ref()
                 .map_or(Value::NULL, |format| Value::text(format.name())),

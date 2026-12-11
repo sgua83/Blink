@@ -1153,7 +1153,7 @@ fn prepare_declaration(
     let name=function.name.clone();
     let contract = Contract {
         fallible: false,
-        parameters: function.parameters.clone(),
+        parameters: function.parameters.to_vec(),
         result: function.result.clone(),
         inputs: checked.inputs,
         element_inputs:std::mem::take(&mut checked.view_model.element_inputs),
@@ -4114,7 +4114,7 @@ async fn bind_range_program(
             _=>None,
         };
         if let Some(values)=values {
-            for body in values.project.iter_mut().chain([&mut values.identity,&mut values.combine]){
+            for body in values.project.as_deref_mut().into_iter().chain([&mut values.identity,&mut values.combine]){
                 unsafe { world.call(bind_range_body(world, body, framed, fallible, program.native_frame, false)).await }?;
             }
         }
@@ -4153,7 +4153,7 @@ fn prune_frames(body: &mut ValueCode, unframed: &BTreeSet<String>) {
 fn prepare_function(function: &mut FunctionBody, unframed: &BTreeSet<String>) {
     prune_frames(&mut function.body, unframed);
     if unframed.contains(&function.name) {
-        function.parameters.remove(0);
+        function.parameters.discard_prefix(1);
         function.body.inputs.discard_prefix(2);
         GeneratedOrigin::remove_input_prefix(&mut function.body.generated_origin, 2);
     }
@@ -4902,12 +4902,12 @@ async fn build_domain(
     if !signature.accelerations.is_empty() || target == Target::Gpu && !signature.textures.is_empty() {
         return Err(native_error(&d.source, input.span(), NativeDiagnostic::UnsupportedDomainResources, ""));
     }
-    let mut stages = std::mem::take(&mut signature.stages).into_iter();
+    let mut stages = std::mem::take(&mut signature.stages).into_vec().into_iter();
     let expansion = signature.generated_origin.take();
-    let mut required = std::mem::take(&mut signature.prefix_requirements);
-    let guaranteed = std::mem::take(&mut signature.prefix_guarantees);
-    let element_requirements = std::mem::take(&mut signature.element_requirements);
-    let element_guarantees = std::mem::take(&mut signature.element_guarantees);
+    let mut required = std::mem::take(&mut signature.prefix_requirements).into_vec();
+    let guaranteed = std::mem::take(&mut signature.prefix_guarantees).into_vec();
+    let element_requirements = std::mem::take(&mut signature.element_requirements).into_vec();
+    let element_guarantees = std::mem::take(&mut signature.element_guarantees).into_vec();
     let mut element_required = Cow::Borrowed(element_requirements.as_slice());
     let DomainEntry { frame, mut registers, parameters, data, textures: texture_values, uniforms: uniform_inputs } = entry;
     let inputs: Vec<_> = (0..registers.len()).collect();
@@ -4922,9 +4922,9 @@ async fn build_domain(
     };
     let mut interface = crate::check::compiled_contract::domain::Interface {
         instance: signature.name.clone(), target,
-        buffers: signature.buffers.clone(), textures: signature.textures.clone(), uniforms: signature.uniforms.clone(),
+        buffers: signature.buffers.to_vec(), textures: signature.textures.to_vec(), uniforms: signature.uniforms.to_vec(),
         write_regions: expanded.tail_writes,
-        length_requirements: signature.length_requirements.clone(),
+        length_requirements: signature.length_requirements.to_vec(),
         element_requirements: element_requirements.clone(),
         prefix_guarantees: guaranteed.clone(),
         outputs: expanded.outputs,
@@ -5058,7 +5058,7 @@ async fn build_domain(
         fallible: false,
         name: name.clone(),
         source_origin: input.source_origin(),
-        parameters: parameters.clone(),
+        parameters: OriginList::from(parameters.clone()),
         result: None,
         body,
     };
@@ -5129,11 +5129,11 @@ fn emit_domain_part(
     *part += 1;
     let stage_count = stages.len();
     program.source_stages = stage_count;
-    program.stages = stages;
-    program.prefix_requirements = required;
-    program.prefix_guarantees = guaranteed;
-    program.element_requirements = element_required.into_owned();
-    program.element_guarantees = element_guaranteed;
+    program.stages = OriginList::from(stages);
+    program.prefix_requirements = OriginList::from(required);
+    program.prefix_guarantees = OriginList::from(guaranteed);
+    program.element_requirements = OriginList::from(element_required.into_owned());
+    program.element_guarantees = OriginList::from(element_guaranteed);
     let scopes = scopes
         .extract_if(start..start + stage_count, |_, _| true)
         .map(|(index, scope)| (index - start, scope))

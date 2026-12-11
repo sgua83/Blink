@@ -2938,21 +2938,21 @@ async fn expand_domain(
         source_origin: input.source_origin(),
         generated_origin: None,
         target: input.target(),
-        buffers: Vec::new(),
-        accelerations: Vec::new(),
-        textures: Vec::new(),
-        uniforms: Vec::new(),
+        buffers: OriginList::default(),
+        accelerations: OriginList::default(),
+        textures: OriginList::default(),
+        uniforms: OriginList::default(),
         uniform_bytes: 0,
         native_frame: None,
         resources: None,
         source_stages: 0,
-        stages: Vec::new(),
+        stages: OriginList::default(),
         functions: Arc::from([]),
-        prefix_requirements: Vec::new(),
-        prefix_guarantees: Vec::new(),
-        element_requirements: Vec::new(),
-        element_guarantees: Vec::new(),
-        length_requirements: Vec::new(),
+        prefix_requirements: OriginList::default(),
+        prefix_guarantees: OriginList::default(),
+        element_requirements: OriginList::default(),
+        element_guarantees: OriginList::default(),
+        length_requirements: OriginList::default(),
         imports: BTreeMap::new(),
     };
     unsafe {
@@ -2973,12 +2973,12 @@ async fn expand_domain(
         DomainStage::Declaration => {
             let instance = input.owner();
             let bound: Vec<_> = instance.contracts().collect();
-            program.length_requirements = contracts::root_lengths(&env, &instance.definition, &bound)?;
-            program.prefix_requirements = prefix::requirements(&program, &env, &instance.definition, &bound)?;
+            program.length_requirements = OriginList::from(contracts::root_lengths(&env, &instance.definition, &bound)?);
+            program.prefix_requirements = OriginList::from(prefix::requirements(&program, &env, &instance.definition, &bound)?);
             let guarantees = prefix::declared_guarantees(&program, &env, &instance.definition, &bound)?;
-            program.element_requirements = unsafe {
+            program.element_requirements = OriginList::from(unsafe {
                 world.call(prefix::element_requirements(world, &program.buffers, &env, instance, &bound)).await
-            }?;
+            }?);
             (bound, guarantees)
         }
         DomainStage::Parallel => {
@@ -2990,7 +2990,7 @@ async fn expand_domain(
             program.element_requirements.extend_from_slice(element_requirements);
             for (parameter, ranges) in uniform_ranges {
                 if let Some(Root::Uniform(index)) = env.get(&parameters[*parameter].name) {
-                    program.uniforms[*index].ranges.clone_from(ranges);
+                    program.uniforms[*index].ranges = OriginList::from(ranges.clone());
                 }
             }
             (Vec::new(), Vec::new())
@@ -3015,13 +3015,13 @@ async fn expand_domain(
         }
     }
     program.source_stages = program.stages.len();
-    program.prefix_guarantees = prefix::proved_guarantees(&program, d, &facts, &guarantees)?;
+    program.prefix_guarantees = OriginList::from(prefix::proved_guarantees(&program, d, &facts, &guarantees)?);
     let finish = unsafe {
         native_domain_finish(calls.as_ptr().cast(), calls.len(), std::mem::size_of::<DomainCall>(),
             std::mem::offset_of!(DomainCall, stage), standalone)
     };
     let tail_writes = Program::stage_write_regions(&program.stages[finish.start..]);
-    program.element_guarantees = facts.element_facts(&program, Some(&tail_writes));
+    program.element_guarantees = OriginList::from(facts.element_facts(&program, Some(&tail_writes)));
     if finish.requires_module != 0 { return Err(body_error(&d.source, input.span(), 3, 27, "", "")); }
     Ok((ExpandedDomain {
         program, tail_writes, scopes, calls, outputs: facts.outputs, elements: facts.elements,
@@ -3213,7 +3213,7 @@ mod collective {
     }
 
     unsafe extern "C" fn publish_stage_head(source: *const std::ffi::c_void, dest: *mut std::ffi::c_void) {
-        unsafe { dest.cast::<Option<u32>>().write(*source.cast::<Option<u32>>()) };
+        unsafe { dest.cast::<OptionalValue<u32>>().write(OptionalValue::from(*source.cast::<Option<u32>>())) };
     }
 
     unsafe extern "C" fn move_stage_value<T>(source: *mut std::ffi::c_void, dest: *mut std::ffi::c_void) {
@@ -3257,10 +3257,10 @@ mod collective {
         element_guarantees: Vec<ElementFact>,
     ) {
         program.stages.push(Stage {
-            operation_source, generated_origin: None, domain: source, prefix,
-            selection: None, operation, boundary_before: true, registers: OriginList::default(),
-            locals: Default::default(), code: InstList::default(), reads: reads.clone(), writes,
-            write_regions, prefix_guarantees, element_guarantees, cross_access: reads,
+            operation_source, generated_origin: None, domain: source, prefix: OptionalValue::from(prefix),
+            selection: OptionalValue::default(), operation, boundary_before: true, registers: OriginList::default(),
+            locals: Default::default(), code: InstList::default(), reads: OriginList::from(reads.clone()), writes: OriginList::from(writes),
+            write_regions, prefix_guarantees: OriginList::from(prefix_guarantees), element_guarantees: OriginList::from(element_guarantees), cross_access: OriginList::from(reads),
             tiles: OriginList::default(),
         });
     }
@@ -3517,7 +3517,7 @@ mod collective {
                     let source = source.unwrap();
                     let target = target.unwrap();
                     let predicate = predicate.map(|(binding, word, _)| PrefixCount { binding, word }).unwrap_or(NO_COUNT);
-                    let (operation, writes) = stage_operation(keys, |storage| unsafe {
+                    let (operation, writes) = stage_operation(OriginList::from(keys), |storage| unsafe {
                         write_record_stage(kind, source, target, predicate, count.unwrap_or(NO_COUNT), storage)
                     });
                     publish_stage(program, operation_source, source, prefix, operation,
@@ -3739,7 +3739,7 @@ mod collective {
                     let (target, target_word, _, ty) = target.unwrap();
                     let values = CustomReduction {
                         fields: Reduction { source, source_word, target, target_word }, source_ty, ty,
-                        project, identity: identity.unwrap(), combine: combine.unwrap(),
+                        project: project.map(Box::new), identity: identity.unwrap(), combine: combine.unwrap(),
                     };
                     let head = head.map(|(_, word, _, _)| word);
                     let end = StageCollectiveEnd::new(&head, count);
@@ -3819,7 +3819,7 @@ async fn expand_stages(
                 }
                 let memory_regions=std::mem::take(&mut b.memory_regions);let write_regions=parallel_write_regions(&memory_regions);
                 *functions=std::mem::take(&mut b.functions);let(elements,access,appends)=(b.env,b.view_access,b.appends);
-                let mut stage=Stage{domain,prefix,selection,operation:Operation::Map,operation_source,generated_origin:None,tiles:OriginList::from(tiles),boundary_before:std::mem::take(boundary),registers:OriginList::from(b.registers),locals:b.locals,code:b.code,reads:b.reads.into_iter().collect(),writes:b.writes.into_iter().collect(),write_regions,prefix_guarantees:appended,element_guarantees:Vec::new(),cross_access:b.cross_access.into_iter().collect()};
+                let mut stage=Stage{domain,prefix:OptionalValue::from(prefix),selection:OptionalValue::from(selection),operation:Operation::Map,operation_source,generated_origin:None,tiles:OriginList::from(tiles),boundary_before:std::mem::take(boundary),registers:OriginList::from(b.registers),locals:b.locals,code:b.code,reads:b.reads.into_iter().collect(),writes:b.writes.into_iter().collect(),write_regions,prefix_guarantees:OriginList::from(appended),element_guarantees:OriginList::default(),cross_access:b.cross_access.into_iter().collect()};
                 let plan = unsafe { parallel_publish_plan(&control) };
                 if plan.bind_scope != 0 { scopes.insert(program.stages.len(), RangeContext { output_scopes: b.output_scopes, view_model: b.view_model, residency: b.residency }); }
                 if plan.commit_frame != 0 { let offset = range_frame.unwrap(); program.native_frame = Some(offset); program.uniform_bytes = offset + 8; }
@@ -4267,8 +4267,10 @@ fn parallel_stage_facts(
         ParallelEffectsNeed::Output=>{output=parallel_output(program,facts,binding,access[&binding],index,stage.prefix.is_some(),stage.selection.is_some(),appends,elements,memory_regions);control.output=u32::from(output.is_some());},
         ParallelEffectsNeed::Written=>{let &(start,end)=regions.as_mut().unwrap().next().unwrap();facts.written(program,binding,start,end,output.as_ref());},
         ParallelEffectsNeed::Elements=>{
+            let mut added = Vec::new();
             prefix::append_element_contracts(output.as_ref().unwrap(), binding, &program.buffers[binding].ty,
-                true, Some(written.unwrap()), &mut stage.element_guarantees);
+                true, Some(written.unwrap()), &mut added);
+            stage.element_guarantees.extend(added);
         },
         ParallelEffectsNeed::Grant=>facts.grant(stage.prefix_guarantees[part]),
     }, |ctx, apply| unsafe { publish_parallel_effects(&mut control, ctx, apply) });
@@ -4615,7 +4617,7 @@ async fn checked_function(
                 let mut context = CheckedPrefixes { definition: d, program, relations: Vec::new(), result: Ok(()) };
                 unsafe { checked_prefixes(d.function.signature_node(), std::ptr::from_mut(&mut context).cast(), bind_checked_prefix) };
                 context.result?;
-                program.prefix_requirements = context.relations;
+                program.prefix_requirements = OriginList::from(context.relations);
             }
             CheckedProgramNeed::Builder => break Arc::new(program.unwrap()),
         }
@@ -4728,7 +4730,7 @@ async fn finish_checked_function(
         fallible: false,
         name: name.to_string(),
         source_origin,
-        parameters,
+        parameters: OriginList::from(parameters),
         result,
         body: ValueCode {
             entry_origin: None,
@@ -7201,7 +7203,7 @@ mod invocation {
                     let Some(Root::Texture(index)) = root.as_ref() else { unsafe { std::hint::unreachable_unchecked() } };
                     let resource = &program.textures[*index];
                     facts.present = u32::from(unsafe {
-                        world.call(texture::compatible(world, p, resource, resource.count,
+                        world.call(texture::compatible(world, p, resource, resource.count.as_option(),
                             (&callee.source, &callee.module, &callee.imports))).await
                     }?);
                 }
@@ -7293,7 +7295,7 @@ mod invocation {
                         Root::Uniform(index) => generics::Actual::value(&program.uniforms[*index].ty),
                         Root::Literal(ty, ..) => generics::Actual::value(ty),
                         Root::Acceleration(_) => generics::Actual { ty: None, count: None },
-                        Root::Texture(index) => generics::Actual { ty: None, count: program.textures[*index].count },
+                        Root::Texture(index) => generics::Actual { ty: None, count: program.textures[*index].count.as_option() },
                     };
                     instance = Some(unsafe {
                         world.call(generics::specialize_projected(world, key, roots.len(), &actual, arguments.as_deref(),
@@ -8771,7 +8773,7 @@ mod function_inputs {
                     let parameter = &parameters[work.index];
                     let ty = inputs.layout.take().unwrap();
                     if let Some(entry) = entry.as_deref_mut() { entry.uniform(&ty); }
-                    program.uniforms.push(Uniform { name: parameter.name.clone(), ty, offset: 0, ranges: Vec::new() });
+                    program.uniforms.push(Uniform { name: parameter.name.clone(), ty, offset: 0, ranges: OriginList::default() });
                 }
                 DomainWorkKind::Dataset => {
                     let parameter = &parameters[work.index];
@@ -8834,20 +8836,20 @@ mod function_inputs {
             generated_origin: None,
             target,
             uniform_bytes,
-            buffers,
-            accelerations,
-            textures,
-            uniforms: Vec::new(),
+            buffers: OriginList::from(buffers),
+            accelerations: OriginList::from(accelerations),
+            textures: OriginList::from(textures),
+            uniforms: OriginList::default(),
             native_frame: None,
             resources: None,
             source_stages: 0,
-            stages: Vec::new(),
+            stages: OriginList::default(),
             functions: Arc::from([]),
-            prefix_requirements: Vec::new(),
-            prefix_guarantees: Vec::new(),
-            element_requirements: Vec::new(),
-            element_guarantees: Vec::new(),
-            length_requirements: Vec::new(),
+            prefix_requirements: OriginList::default(),
+            prefix_guarantees: OriginList::default(),
+            element_requirements: OriginList::default(),
+            element_guarantees: OriginList::default(),
+            length_requirements: OriginList::default(),
             imports: BTreeMap::new(),
         })
     }
@@ -9373,7 +9375,7 @@ mod function_inputs {
                 if self.source.element.present != 0 {
                     None
                 } else {
-                    program.textures[self.source.binding].count
+                    program.textures[self.source.binding].count.as_option()
                 }
             }
         }
@@ -9459,7 +9461,7 @@ mod function_inputs {
             };
             Ok(TextureBinding {
                 name: param.name.clone(),
-                count: unsafe { world.call(shape(world, texture, context, param.span)).await }?,
+                count: OptionalValue::from(unsafe { world.call(shape(world, texture, context, param.span)).await }?),
                 kind,
                 format: texture.format,
             })
@@ -9940,18 +9942,18 @@ mod constant {
                 source_origin: None,
                 generated_origin: None,
                 target: Target::Compute,
-                buffers: Vec::new(),
-                accelerations: Vec::new(),
-                textures: Vec::new(),
-                uniforms: Vec::new(),
+                buffers: OriginList::default(),
+                accelerations: OriginList::default(),
+                textures: OriginList::default(),
+                uniforms: OriginList::default(),
                 uniform_bytes: 0,
                 native_frame: None,
                 resources: None,
                 source_stages: 0,
-                stages: Vec::new(),
+                stages: OriginList::default(),
             functions: std::sync::Arc::from([]),
-                prefix_requirements: Vec::new(),
-                prefix_guarantees: Vec::new(), element_requirements: Vec::new(), element_guarantees: Vec::new(), length_requirements: Vec::new(), imports: BTreeMap::new(),
+                prefix_requirements: OriginList::default(),
+                prefix_guarantees: OriginList::default(), element_requirements: OriginList::default(), element_guarantees: OriginList::default(), length_requirements: OriginList::default(), imports: BTreeMap::new(),
             }
     }
     pub(crate) use self::shape as borrowed_shape;

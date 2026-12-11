@@ -14,7 +14,7 @@ unsafe extern "C" {
     fn merge_bindings(output: *mut usize, left_count: usize, right: *const usize, right_count: usize) -> usize;
 }
 
-fn union_bindings(left: &mut Vec<usize>, right: Vec<usize>) {
+fn union_bindings(left: &mut OriginList<usize>, right: OriginList<usize>) {
     if right.is_empty() {
         return;
     }
@@ -24,13 +24,13 @@ fn union_bindings(left: &mut Vec<usize>, right: Vec<usize>) {
     }
     let left_count = left.len();
     let total = left_count + right.len();
-    left.reserve(right.len());
-    let output = left.as_mut_ptr();
+    let mut merged = std::mem::take(left).into_vec();
+    merged.reserve(right.len());
     unsafe {
-        let start = merge_bindings(output, left_count, right.as_ptr(), right.len());
-        let count = total - start;
-        left.set_len(count);
+        let start = merge_bindings(merged.as_mut_ptr(), left_count, right.as_ptr(), right.len());
+        merged.set_len(total - start);
     }
+    *left = OriginList::from(merged);
 }
 
 #[repr(C)]
@@ -115,8 +115,8 @@ unsafe extern "C" fn stage_access(owner: *const c_void) -> StageAccess {
     StageAccess {
         reads: Span::slice(&stage.reads), writes: Span::slice(&stage.writes),
         cross: Span::slice(&stage.cross_access), domain: stage.domain,
-        prefix: stage.prefix.map(|v| (v.binding, v.word)).into(),
-        selection: stage.selection.map(|v| (v.binding, v.word)).into(),
+        prefix: stage.prefix.as_option().map(|v| (v.binding, v.word)).into(),
+        selection: stage.selection.as_option().map(|v| (v.binding, v.word)).into(),
         boundary: u32::from(stage.boundary_before),
     }
 }
@@ -244,8 +244,8 @@ unsafe extern "C" fn fusion_commit(context: *mut c_void, target: usize, source: 
     previous.code.append(&mut stage.code);
     union_bindings(&mut previous.reads, std::mem::take(&mut stage.reads));
     union_bindings(&mut previous.writes, std::mem::take(&mut stage.writes));
-    previous.prefix_guarantees.extend(std::mem::take(&mut stage.prefix_guarantees));
-    previous.element_guarantees.extend(std::mem::take(&mut stage.element_guarantees));
+    previous.prefix_guarantees.append(&mut stage.prefix_guarantees);
+    previous.element_guarantees.append(&mut stage.element_guarantees);
     for (binding, written) in std::mem::take(&mut stage.write_regions) {
         previous.write_regions.entry(binding).or_default().extend(written);
     }
@@ -307,7 +307,7 @@ unsafe extern "C" fn custom(context: *mut c_void) -> Values {
         Operation::CustomReduce(value)
         | Operation::CustomScan(CustomScan { values: value, .. })
         | Operation::CustomSegmentedReduce(CustomSegmentedReduction { values: value, .. }) => Values {
-            project: value.project.as_mut().map_or(ptr::null_mut(), |v| ptr::from_mut(v).cast()),
+            project: value.project.as_deref_mut().map_or(ptr::null_mut(), |v| ptr::from_mut(v).cast()),
             identity: ptr::from_mut(&mut value.identity).cast(), combine: ptr::from_mut(&mut value.combine).cast(),
         },
         _ => Values { project: ptr::null_mut(), identity: ptr::null_mut(), combine: ptr::null_mut() },
