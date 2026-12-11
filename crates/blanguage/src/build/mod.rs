@@ -128,7 +128,7 @@ mod object {
 
     fn reuse_object(
         artifact: &Path,
-        source: &identity::SourceInputs,
+        source: &identity::SourceManifest,
         declarations: &crate::Declarations,
         imported: Option<&Imports>,
     ) -> Result<Option<ObjectCompilation>> {
@@ -152,7 +152,7 @@ mod object {
 
     pub(super) struct ModuleSource {
         input: DeclaredObject,
-        identity: identity::SourceInputs,
+        identity: identity::SourceManifest,
         interface: Option<crate::module::ModuleInterface>,
     }
 
@@ -257,7 +257,7 @@ mod object {
             let direct = world.build_declarations.as_ref().unwrap().borrow();
             let declarations = super::used_declarations(&world, &direct);
             let imports = identity::references(&world.declarations, imported,
-                contract.contract.definitions.imports.keys(), declarations.iter());
+                contract.contract.definitions.imports.keys(), &declarations);
             let manifest = identity::encode(&source, &imports, None, &declarations);
             Ok(ModuleEmission { contracts: contract, code, manifest, artifact, replace_existing })
         }
@@ -391,7 +391,7 @@ mod object {
                 };
                 let direct = world.build_declarations.as_ref().unwrap().borrow();
                 let declarations = super::used_declarations(&world, &direct);
-                let imports = identity::references(definitions, imported, object.import_names(), declarations.iter());
+                let imports = identity::references(definitions, imported, object.import_names(), &declarations);
                 let stored = identity::encode(&source, &imports, None, &declarations);
                 let bytes = object.build_bytes(&stored).map_err(error)?;
                 publish(&artifact, replace_existing, &bytes, None, ArtifactPublication::Generation)?;
@@ -518,9 +518,9 @@ mod object {
 }
 mod identity {
     //! 构建输入只交接已消费的声明与实际实现；COFF和入口映像共用同一编码。
-    use super::{ByteField, UsedDeclarations, Result};
-    use crate::{frontend::declarations::{ResolutionCatalog, import_name}, names::Bytes};
-    use std::{ffi::c_void, io::Error, ptr};
+    use super::{ByteField, InputDeclarations, Result};
+    use crate::frontend::declarations::ResolutionCatalog;
+    use std::{ffi::c_void, io::Error, mem::MaybeUninit, ptr::{self, NonNull}};
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub enum Declaration {
         Constant(String),
@@ -534,7 +534,7 @@ mod identity {
         CompiledContract { name: String, provider: String },
     }
     impl Declaration {
-        fn fields(&self) -> (u32, &str, Option<(&str, &[String])>) {
+        pub(super) fn fields(&self) -> (u32, &str, Option<(&str, &[String])>) {
             match self {
                 Self::Constant(name) => (0, name, None),
                 Self::Record(name) => (1, name, None),
@@ -592,15 +592,6 @@ mod identity {
     }
 
     #[repr(C)]
-    struct ReferenceKey {
-        name: ByteField,
-        module_name: ByteField,
-        imports: *const c_void,
-        import_count: usize,
-        tag: u32,
-    }
-
-    #[repr(C)]
     struct FunctionReference {
         declaration: ByteField,
         constant: u32,
@@ -625,11 +616,9 @@ mod identity {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.build_dependencies::dependency_digest"]
-        fn dependency_digest(
-            entries: *const ReferenceKey, declaration_count: usize,
-            import_name: unsafe extern "C" fn(*const c_void, u64) -> Bytes,
-            imported: u32, host: ReferenceHost<'_>, output: *mut [u8; 32],
+        #[link_name = "bootstrap.build_dependencies::dependency_digest_set"]
+        fn dependency_digest_set(
+            declarations: *mut c_void, imported: u32, host: ReferenceHost<'_>, output: *mut [u8; 32],
         );
         #[link_name = "bootstrap.build_dependencies::matches_dependency_reuse"]
         fn matches_dependency_reuse(
@@ -731,28 +720,19 @@ mod identity {
         }
     }
 
-    pub(super) fn references<'symbol, 'declaration, S, D>(
-        declarations: &crate::Declarations, imported: Option<&crate::module::Imports>, symbols: S, used: D,
+    pub(super) fn references<'symbol, S>(
+        declarations: &crate::Declarations, imported: Option<&crate::module::Imports>,
+        symbols: S, used: &InputDeclarations,
     ) -> [u8; 32]
     where
         S: IntoIterator<Item = &'symbol str>,
-        D: ExactSizeIterator<Item = &'declaration Declaration>,
     {
         let sources = ReferenceSources { declarations, imported };
         let symbols: Vec<ByteField> = symbols.into_iter().map(|name| name.as_bytes().into()).collect();
-        let entries: Vec<ReferenceKey> = used.map(|entry| {
-            let (tag, name, scope) = entry.fields();
-            let (module_name, imports, import_count) = scope.map_or((ABSENT, ptr::null(), 0), |(module, imports)| {
-                (module.as_bytes().into(), imports.as_ptr().cast(), imports.len())
-            });
-            ReferenceKey { name: name.as_bytes().into(), module_name, imports, import_count, tag }
-        }).collect();
         let host = reference_host(&sources, &symbols);
         let mut digest = [0; 32];
         unsafe {
-            dependency_digest(
-                entries.as_ptr(), entries.len(), import_name, u32::from(imported.is_some()), host, &mut digest,
-            );
+            dependency_digest_set(used.handle(), u32::from(imported.is_some()), host, &mut digest);
         }
         digest
     }
@@ -786,6 +766,7 @@ mod identity {
     struct SourceContent {
         source: *const c_void,
         text: ByteField,
+        path: ByteField,
     }
 
     #[repr(C)]
@@ -821,11 +802,6 @@ mod identity {
         execution: u32,
     }
 
-    #[repr(u32)]
-    #[derive(Clone, Copy)]
-    #[allow(dead_code)] // The B source capture selects the projected range.
-    enum SourceScope { Full, Preamble, Signatures }
-
     #[repr(C)]
     struct SourceHost {
         module_sources: unsafe extern "C" fn(*const c_void) -> ModuleSources,
@@ -834,47 +810,50 @@ mod identity {
     }
 
     #[repr(C)]
-    struct CapturedSourceRow {
-        source: *const c_void,
+    struct SourceManifestRequest {
+        path: ByteField,
+        root: ByteField,
+        working_directory: ByteField,
         module_name: ByteField,
-        scope: SourceScope,
-        reserved: u32,
-        fingerprint: [u8; 32],
+        compiler: ByteField,
+        max_parameter_bytes: u32,
+        selection_tag: u32,
+        selection_first: ByteField,
+        selection_second: ByteField,
+        selection_instances: *const ByteField,
+        selection_instance_count: usize,
     }
 
-    #[repr(C)]
-    struct CapturedRequirementRow {
-        name: ByteField,
-        execution: u32,
-    }
+    // Pure-B owned SourceManifestStore handle; immutable after capture.
+    pub(super) struct SourceManifest(NonNull<c_void>);
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CapturedSources {
-        sources: *const CapturedSourceRow,
-        source_count: usize,
-        requirements: *const CapturedRequirementRow,
-        requirement_count: usize,
-    }
+    unsafe impl Send for SourceManifest {}
+    unsafe impl Sync for SourceManifest {}
 
-    struct OwnedCapturedSources(CapturedSources);
-
-    impl Drop for OwnedCapturedSources {
+    impl Drop for SourceManifest {
         fn drop(&mut self) {
-            unsafe { release_captured_sources(self.0); }
+            unsafe { release_source_manifest(self.0.as_ptr()); }
         }
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.build_dependencies::capture_sources"]
-        fn capture_sources(
-            modules: *const crate::frontend::declarations::Catalog, root: ByteField,
+        #[link_name = "bootstrap.build_dependencies::capture_source_manifest"]
+        fn capture_source_manifest(
+            request: SourceManifestRequest,
+            modules: *const crate::frontend::declarations::Catalog,
             definitions: *const SourceDefinition, definition_count: usize,
             requirements: *const SourceRequirement, requirement_count: usize,
             host: SourceHost, exports: u32,
-        ) -> CapturedSources;
-        #[link_name = "bootstrap.build_dependencies::release_captured_sources"]
-        fn release_captured_sources(captured: CapturedSources);
+        ) -> *mut c_void;
+        #[link_name = "bootstrap.build_dependencies::release_source_manifest"]
+        fn release_source_manifest(manifest: *mut c_void);
+        #[link_name = "bootstrap.build_dependencies::match_source_manifest"]
+        fn match_source_manifest(input: ByteField, manifest: *mut c_void, out_result: *mut ManifestReadResult);
+        #[link_name = "bootstrap.build_dependencies::encode_source_manifest"]
+        fn encode_source_manifest(
+            manifest: *mut c_void, imports_digest: *const u8, native_digest: *const u8,
+            declarations: *mut c_void,
+        ) -> crate::file_bytes::FileBytes;
     }
 
     unsafe extern "C" fn module_sources(module: *const c_void) -> ModuleSources {
@@ -882,6 +861,7 @@ mod identity {
         let content = |source: &crate::ast::Source| SourceContent {
             source: ptr::from_ref(source).cast(),
             text: source.text.as_bytes().into(),
+            path: source.path.as_os_str().as_encoded_bytes().into(),
         };
         ModuleSources { interface: content(&module.interface.source), implementation: content(module.source()) }
     }
@@ -905,7 +885,8 @@ mod identity {
     pub(super) fn sources(path: &std::path::Path, root: &std::path::Path,
         selection: Selection, max_parameter_bytes: u32, world: &crate::World,
         module: &str, exports: bool,
-    ) -> Result<SourceInputs> {
+    ) -> Result<SourceManifest> {
+        let working_directory = std::env::current_dir()?;
         let definitions: Vec<SourceDefinition> = world.declarations.functions.iter().map(|(name, definition)| {
             let function = &definition.function;
             SourceDefinition {
@@ -926,51 +907,38 @@ mod identity {
             public: u32::from(definition.public), root: u32::from(definition.module == module),
             execution: definition.execution as u32,
         }).collect();
-        let captured = OwnedCapturedSources(unsafe {
-            capture_sources(
-                world.modules.catalog(), module.as_bytes().into(),
+        let instances: Vec<ByteField> = match &selection {
+            Selection::Module(names) => names.iter().map(|n| n.as_bytes().into()).collect(),
+            _ => Vec::new(),
+        };
+        let (selection_tag, first, second) = match &selection {
+            Selection::Application(entry) => (0, entry.as_str(), ""),
+            Selection::Module(_) => (1, "", ""),
+            Selection::Library { entry, prefix } => (2, entry.as_str(), prefix.as_str()),
+            Selection::Entry { entry, target } => (3, entry.as_str(), target.as_str()),
+        };
+        let request = SourceManifestRequest {
+            path: path.as_os_str().as_encoded_bytes().into(),
+            root: root.as_os_str().as_encoded_bytes().into(),
+            working_directory: working_directory.as_os_str().as_encoded_bytes().into(),
+            module_name: module.as_bytes().into(),
+            compiler: env!("BLINK_COMPILER_ID").as_bytes().into(),
+            max_parameter_bytes,
+            selection_tag,
+            selection_first: first.as_bytes().into(),
+            selection_second: second.as_bytes().into(),
+            selection_instances: instances.as_ptr(),
+            selection_instance_count: instances.len(),
+        };
+        let handle = unsafe {
+            capture_source_manifest(
+                request, world.modules.catalog(),
                 definitions.as_ptr(), definitions.len(),
                 raw_requirements.as_ptr(), raw_requirements.len(),
                 SOURCE_HOST, u32::from(exports),
             )
-        });
-        let source_rows = if captured.0.source_count == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(captured.0.sources, captured.0.source_count) }
         };
-        let req_rows = if captured.0.requirement_count == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(captured.0.requirements, captured.0.requirement_count) }
-        };
-        let sources = source_rows.iter().map(|row| {
-            let source = unsafe { &*row.source.cast::<crate::ast::Source>() };
-            let scope = match row.scope {
-                SourceScope::Full => "full_source",
-                SourceScope::Preamble => "preamble",
-                SourceScope::Signatures => "preamble_and_function_signatures",
-            };
-            SourceInput {
-                module: unsafe { reference_text(&row.module_name) }.into(),
-                path: source.path.as_os_str().as_encoded_bytes().to_vec(),
-                scope: scope.into(),
-                fingerprint: row.fingerprint,
-            }
-        }).collect();
-        let requirements = req_rows.iter().map(|row| {
-            let name = unsafe { reference_text(&row.name) };
-            let label = ["invocation", "domain", "host"][row.execution as usize];
-            (name.into(), label.into())
-        }).collect();
-        Ok(SourceInputs {
-            path: path.as_os_str().as_encoded_bytes().to_vec(),
-            root: root.as_os_str().as_encoded_bytes().to_vec(),
-            working_directory: std::env::current_dir()?.as_os_str().as_encoded_bytes().to_vec(),
-            module: module.into(),
-            compiler: env!("BLINK_COMPILER_ID").into(), max_parameter_bytes,
-            selection, sources, requirements,
-        })
+        Ok(SourceManifest(NonNull::new(handle).expect("source manifest allocation")))
     }
 
     #[repr(C)]
@@ -1004,15 +972,6 @@ mod identity {
     struct ManifestRequirement {
         name: ByteField,
         kind: ByteField,
-    }
-
-    #[repr(C)]
-    struct ManifestDeclaration {
-        name: ByteField,
-        module_name: ByteField,
-        imports: *const ByteField,
-        import_count: usize,
-        tag: u32,
     }
 
     #[repr(C)]
@@ -1070,28 +1029,13 @@ mod identity {
         }
     }
 
-    #[repr(C)]
-    struct ManifestExpected {
-        identity: ManifestIdentity,
-        selection: ManifestSelection,
-        sources: *const ManifestSource,
-        source_count: usize,
-        requirements: *const ManifestRequirement,
-        requirement_count: usize,
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.metadata_read::read_manifest"]
-        fn read_manifest(input: ByteField, decode: u32, expected: *const ManifestExpected) -> ManifestReadResult;
+        fn read_manifest(input: ByteField, decode: u32, expected: *const c_void) -> ManifestReadResult;
         #[link_name = "bootstrap.metadata_read::release_manifest_decoded"]
         fn release_manifest_decoded(decoded: *mut ManifestDecoded);
         #[link_name = "bootstrap.metadata_read::render_manifest_json"]
         fn render_manifest_json(input: ByteField, artifact_digest: ByteField) -> ManifestJsonResult;
-        #[link_name = "bootstrap.metadata_read::encode_manifest_bytes"]
-        fn encode_manifest_bytes(
-            expected: ManifestExpected, imports_digest: *const u8, native_digest: *const u8,
-            declarations: *const ManifestDeclaration, declaration_count: usize,
-        ) -> crate::file_bytes::FileBytes;
     }
 
     unsafe fn own_manifest_bytes(field: &ByteField) -> Vec<u8> {
@@ -1121,16 +1065,15 @@ mod identity {
         }
     }
 
-    fn read_manifest_raw(
-        bytes: &[u8], decode: u32, expected: Option<&ManifestExpected>,
-    ) -> Result<Option<OwnedManifest>> {
-        let expected = expected.map_or(ptr::null(), ptr::from_ref);
-        let manifest = OwnedManifest(unsafe { read_manifest(bytes.into(), decode, expected) });
+    fn check_manifest(raw: ManifestReadResult) -> Result<Option<OwnedManifest>> {
+        let manifest = OwnedManifest(raw);
         Ok(manifest_status(manifest.0.status, &manifest.0.invalid_text)?.then_some(manifest))
     }
 
     pub(super) fn decode(bytes: &[u8]) -> Result<Option<Inputs>> {
-        let Some(manifest) = read_manifest_raw(bytes, 1, None)? else { return Ok(None); };
+        let Some(manifest) = check_manifest(unsafe { read_manifest(bytes.into(), 1, ptr::null()) })? else {
+            return Ok(None);
+        };
         let identity = &manifest.0.identity;
         let dec = unsafe { &*manifest.0.decoded };
         let names = if dec.name_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(dec.names, dec.name_count) } };
@@ -1209,70 +1152,22 @@ mod identity {
         bytes: std::marker::PhantomData<&'a [u8]>,
     }
 
-    fn with_manifest_expected<R>(source: &SourceInputs, run: impl FnOnce(ManifestExpected) -> R) -> R {
-        let instances: Vec<ByteField> = match &source.selection {
-            Selection::Module(names) => names.iter().map(|n| n.as_bytes().into()).collect(),
-            _ => Vec::new(),
-        };
-        let sources: Vec<ManifestSource> = source.sources.iter().map(|s| ManifestSource {
-            module_name: s.module.as_bytes().into(), path: s.path.as_slice().into(),
-            scope: s.scope.as_bytes().into(), fingerprint: s.fingerprint.as_ptr(),
-        }).collect();
-        let requirements: Vec<ManifestRequirement> = source.requirements.iter().map(|(name, kind)| ManifestRequirement {
-            name: name.as_bytes().into(), kind: kind.as_bytes().into(),
-        }).collect();
-        let (tag, first, second) = match &source.selection {
-            Selection::Application(entry) => (0, entry.as_str(), ""),
-            Selection::Module(_) => (1, "", ""),
-            Selection::Library { entry, prefix } => (2, entry.as_str(), prefix.as_str()),
-            Selection::Entry { entry, target } => (3, entry.as_str(), target.as_str()),
-        };
-        run(ManifestExpected {
-            identity: ManifestIdentity {
-                path: source.path.as_slice().into(), root: source.root.as_slice().into(),
-                working_directory: source.working_directory.as_slice().into(),
-                module_name: source.module.as_bytes().into(), compiler: source.compiler.as_bytes().into(),
-                max_parameter_bytes: source.max_parameter_bytes,
-            },
-            selection: ManifestSelection {
-                first: first.as_bytes().into(), second: second.as_bytes().into(),
-                instances: instances.as_ptr(), instance_count: instances.len(), tag,
-            },
-            sources: sources.as_ptr(), source_count: sources.len(),
-            requirements: requirements.as_ptr(), requirement_count: requirements.len(),
-        })
-    }
-
-    pub(super) fn match_source<'a>(bytes: &'a [u8], source: &SourceInputs) -> Result<Option<ReuseInputs<'a>>> {
-        with_manifest_expected(source, |expected| {
-            Ok(read_manifest_raw(bytes, 0, Some(&expected))?
-                .map(|manifest| ReuseInputs { manifest, bytes: std::marker::PhantomData }))
-        })
+    pub(super) fn match_source<'a>(bytes: &'a [u8], source: &SourceManifest) -> Result<Option<ReuseInputs<'a>>> {
+        let mut raw = MaybeUninit::<ManifestReadResult>::uninit();
+        unsafe { match_source_manifest(bytes.into(), source.0.as_ptr(), raw.as_mut_ptr()) };
+        Ok(check_manifest(unsafe { raw.assume_init() })?
+            .map(|manifest| ReuseInputs { manifest, bytes: std::marker::PhantomData }))
     }
 
     pub(super) fn encode(
-        source: &SourceInputs, imports: &[u8; 32], native: Option<&[u8; 32]>, declarations: &UsedDeclarations<'_>,
+        source: &SourceManifest, imports: &[u8; 32], native: Option<&[u8; 32]>, declarations: &InputDeclarations,
     ) -> Vec<u8> {
-        let mut import_names: Vec<ByteField> = Vec::new();
-        let mut raw_decls: Vec<(u32, ByteField, ByteField, usize, usize)> = Vec::with_capacity(declarations.len());
-        for entry in declarations.iter() {
-            let (tag, name, query) = entry.fields();
-            let (module, names) = query.unwrap_or(("", &[]));
-            let start = import_names.len();
-            import_names.extend(names.iter().map(|n| n.as_bytes().into()));
-            raw_decls.push((tag, name.as_bytes().into(), module.as_bytes().into(), start, names.len()));
-        }
-        let decls: Vec<ManifestDeclaration> = raw_decls.into_iter().map(|(tag, name, module_name, start, count)| {
-            ManifestDeclaration {
-                name, module_name,
-                imports: if count == 0 { ptr::null() } else { unsafe { import_names.as_ptr().add(start) } },
-                import_count: count, tag,
-            }
-        }).collect();
-        let bytes = with_manifest_expected(source, |expected| unsafe {
-            encode_manifest_bytes(expected, imports.as_ptr(), native.map_or(ptr::null(), |d| d.as_ptr()),
-                decls.as_ptr(), decls.len())
-        });
+        let bytes = unsafe {
+            encode_source_manifest(
+                source.0.as_ptr(), imports.as_ptr(), native.map_or(ptr::null(), |d| d.as_ptr()),
+                declarations.handle(),
+            )
+        };
         bytes.check().expect("build manifest allocation");
         bytes.to_vec()
     }
@@ -2174,7 +2069,7 @@ fn prepare_entry(
             let declarations = used_declarations(&world, &direct);
             let link = image.entry_link();
             let imports_identity = identity::references(
-                &world.declarations, imported, referenced_symbols(link.as_ref()), declarations.iter(),
+                &world.declarations, imported, referenced_symbols(link.as_ref()), &declarations,
             );
             let identity = identity::encode(&source, &imports_identity, None, &declarations);
             Ok(EntryCode { image, identity: ArtifactIdentity::Captured(identity) })
@@ -2188,184 +2083,74 @@ fn prepare_entry(
     }).collect();
     Ok(PreparedEntry { code, contracts, artifact, replace_existing, reused, cpu_object })
 }
-#[repr(C)]
-#[derive(Default)]
-pub(crate) struct InputDeclarations {
-    records: *mut c_void,
-    root: usize,
-    count: usize,
-    capacity: usize,
+
+// Pure-B owned DeclSet handle storing deduplicated ordered build input declarations.
+#[repr(transparent)]
+pub(crate) struct InputDeclarations(*mut c_void);
+
+impl Default for InputDeclarations {
+    fn default() -> Self { Self(ptr::null_mut()) }
 }
 
-// The Blink tree holds owned Declarations. Shared references only read its payloads.
 unsafe impl Send for InputDeclarations {}
 unsafe impl Sync for InputDeclarations {}
 
-type InputDeclarationOrder = unsafe extern "C" fn(*const c_void, *const c_void) -> i32;
-type StoreInputDeclaration = unsafe extern "C" fn(*mut c_void, *mut c_void);
-const DECLARATION_BYTES: u32 = std::mem::size_of::<Declaration>() as u32;
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.build_dependencies::insert_input_declaration"]
-    fn insert_input_declaration(owner: &mut InputDeclarations, bytes: u32, row: *mut c_void,
-        order: InputDeclarationOrder, store: StoreInputDeclaration);
-    #[link_name = "bootstrap.build_dependencies::merge_input_declarations"]
-    fn merge_input_declarations(owner: &mut InputDeclarations, source: *const InputDeclarations,
-        bytes: u32, consume: u32, order: InputDeclarationOrder, store: StoreInputDeclaration);
-    #[link_name = "bootstrap.build_dependencies::next_input_declaration"]
-    fn next_input_declaration(owner: &InputDeclarations, cursor: &mut usize, bytes: u32) -> *const c_void;
-    #[link_name = "bootstrap.build_dependencies::release_input_declarations"]
-    fn release_input_declarations(owner: &mut InputDeclarations, bytes: u32,
-        release: unsafe extern "C" fn(*mut c_void));
-}
-
-unsafe extern "C" fn input_declaration_order(left: *const c_void, right: *const c_void) -> i32 {
-    unsafe { (&*left.cast::<Declaration>()).cmp(&*right.cast::<Declaration>()) as i32 }
-}
-
-unsafe extern "C" fn move_input_declaration(slot: *mut c_void, row: *mut c_void) {
-    if slot.is_null() {
-        unsafe { drop_input_declaration(row) };
-    } else {
-        unsafe { slot.cast::<Declaration>().write(row.cast::<Declaration>().read()) };
-    }
-}
-
-unsafe extern "C" fn clone_input_declaration(slot: *mut c_void, row: *mut c_void) {
-    if !slot.is_null() {
-        unsafe { slot.cast::<Declaration>().write((&*row.cast::<Declaration>()).clone()) };
-    }
-}
-
-unsafe extern "C" fn drop_input_declaration(row: *mut c_void) {
-    unsafe { ptr::drop_in_place(row.cast::<Declaration>()) };
+    #[link_name = "bootstrap.build_dependencies::decl_set_insert"]
+    fn decl_set_insert(
+        set: &mut *mut c_void, tag: u32, name: ByteField, module_name: ByteField,
+        imports: *const ByteField, import_count: usize,
+    );
+    #[link_name = "bootstrap.build_dependencies::decl_set_merge"]
+    fn decl_set_merge(dst: &mut *mut c_void, src: &mut *mut c_void, consume: u32);
+    #[link_name = "bootstrap.build_dependencies::decl_set_release"]
+    fn decl_set_release(set: *mut c_void);
+    #[link_name = "bootstrap.build_dependencies::decl_set_complete"]
+    fn decl_set_complete(
+        direct: *mut c_void, world: *const c_void,
+        constant_inputs: unsafe extern "C" fn(*const c_void, ByteField) -> *mut c_void,
+    ) -> *mut c_void;
 }
 
 impl InputDeclarations {
+    fn handle(&self) -> *mut c_void { self.0 }
+
     pub(crate) fn insert(&mut self, declaration: Declaration) {
-        let mut declaration = std::mem::ManuallyDrop::new(declaration);
+        let (tag, name, scope) = declaration.fields();
+        let (module_name, imports) = scope.unwrap_or(("", &[]));
+        let import_fields: Vec<ByteField> = imports.iter().map(|n| n.as_bytes().into()).collect();
         unsafe {
-            insert_input_declaration(self, DECLARATION_BYTES, ptr::from_mut(&mut *declaration).cast(),
-                input_declaration_order, move_input_declaration)
-        };
+            decl_set_insert(
+                &mut self.0, tag, name.as_bytes().into(), module_name.as_bytes().into(),
+                import_fields.as_ptr(), import_fields.len(),
+            );
+        }
     }
 
     pub(crate) fn merge(&mut self, mut source: Self) {
-        unsafe {
-            merge_input_declarations(self, ptr::from_mut(&mut source), DECLARATION_BYTES, 1,
-                input_declaration_order, move_input_declaration)
-        };
+        unsafe { decl_set_merge(&mut self.0, &mut source.0, 1); }
     }
 
     pub(crate) fn merge_shared(&mut self, source: &Self) {
-        unsafe {
-            merge_input_declarations(self, ptr::from_ref(source), DECLARATION_BYTES, 0,
-                input_declaration_order, clone_input_declaration)
-        };
-    }
-
-    fn iter(&self) -> impl ExactSizeIterator<Item = &Declaration> {
-        let mut cursor = 0;
-        (0..self.count).map(move |_| unsafe {
-            &*next_input_declaration(self, &mut cursor, DECLARATION_BYTES).cast::<Declaration>()
-        })
+        let mut src = source.0;
+        unsafe { decl_set_merge(&mut self.0, &mut src, 0); }
     }
 }
 
 impl Drop for InputDeclarations {
     fn drop(&mut self) {
-        unsafe { release_input_declarations(self, DECLARATION_BYTES, drop_input_declaration) };
+        unsafe { decl_set_release(self.0); }
     }
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct UsedDeclarations<'a> {
-    records: *mut c_void,
-    root: usize,
-    count: usize,
-    capacity: usize,
-    sources: std::marker::PhantomData<&'a Declaration>,
-}
-
-#[repr(C)]
-struct UsedDeclaration<'a> {
-    declaration: &'a Declaration,
-    constant: ByteField,
-}
-
-type DeclarationOrder = unsafe extern "C" fn(*const UsedDeclaration<'_>, *const UsedDeclaration<'_>) -> i32;
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.build_dependencies::insert_used_declaration"]
-    fn insert_used_declaration(owner: &mut UsedDeclarations<'_>, row: UsedDeclaration<'_>, compare: DeclarationOrder);
-    #[link_name = "bootstrap.build_dependencies::complete_declarations"]
-    fn complete_declarations(owner: &mut UsedDeclarations<'_>, world: *const c_void,
-        inputs: unsafe extern "C" fn(*const c_void, *mut c_void, ByteField));
-    #[link_name = "bootstrap.build_dependencies::next_used_declaration"]
-    fn next_used_declaration(owner: &UsedDeclarations<'_>, cursor: &mut usize) -> *const Declaration;
-}
-
-unsafe extern "C" fn declaration_order(left: *const UsedDeclaration<'_>, right: *const UsedDeclaration<'_>) -> i32 {
-    unsafe { (*left).declaration.cmp((*right).declaration) as i32 }
-}
-
-impl<'a> UsedDeclarations<'a> {
-    fn extend(&mut self, declarations: &'a InputDeclarations) {
-        for declaration in declarations.iter() {
-            let constant = match declaration {
-                Declaration::Constant(name) => name.as_bytes().into(),
-                _ => identity::ABSENT,
-            };
-            unsafe { insert_used_declaration(self, UsedDeclaration { declaration, constant }, declaration_order) };
-        }
-    }
-
-    fn iter(&self) -> UsedDeclarationIter<'_> {
-        UsedDeclarationIter { owner: self, index: 0, remaining: self.count }
-    }
-
-    fn len(&self) -> usize { self.count }
-}
-
-impl Drop for UsedDeclarations<'_> {
-    fn drop(&mut self) { unsafe { crate::check::clear_ordered_tree(std::ptr::from_mut(self).cast()) } }
-}
-
-struct UsedDeclarationIter<'a> {
-    owner: &'a UsedDeclarations<'a>,
-    index: usize,
-    remaining: usize,
-}
-
-impl<'a> Iterator for UsedDeclarationIter<'a> {
-    type Item = &'a Declaration;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 { return None; }
-        let declaration = unsafe { &*next_used_declaration(self.owner, &mut self.index) };
-        self.remaining -= 1;
-        Some(declaration)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) { (self.remaining, Some(self.remaining)) }
-}
-impl ExactSizeIterator for UsedDeclarationIter<'_> {}
-
-unsafe extern "C" fn add_constant_inputs(world: *const c_void, owner: *mut c_void, name: ByteField) {
+unsafe extern "C" fn constant_inputs(world: *const c_void, name: ByteField) -> *mut c_void {
     let world = unsafe { &*world.cast::<crate::frontend::World>() };
-    let owner = unsafe { &mut *owner.cast::<UsedDeclarations<'_>>() };
     let name = unsafe { identity::reference_text(&name) };
-    if let Some(value) = world.functions[name].constant.get() {
-        owner.extend(&value.inputs);
-    }
+    world.functions[name].constant.get().map_or(ptr::null_mut(), |value| value.inputs.handle())
 }
 
-fn used_declarations<'a>(world: &'a crate::frontend::World, direct: &'a InputDeclarations) -> UsedDeclarations<'a> {
-    let mut used = UsedDeclarations::default();
-    used.extend(direct);
-    unsafe { complete_declarations(&mut used, ptr::from_ref(world).cast(), add_constant_inputs) };
-    used
+fn used_declarations(world: &crate::frontend::World, direct: &InputDeclarations) -> InputDeclarations {
+    InputDeclarations(unsafe { decl_set_complete(direct.handle(), ptr::from_ref(world).cast(), constant_inputs) })
 }
 
 fn referenced_symbols<'a>(link: Option<&ModuleLink<'a>>) -> impl Iterator<Item = &'a str> {
