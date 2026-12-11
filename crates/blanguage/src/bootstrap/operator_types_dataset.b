@@ -336,15 +336,18 @@ extern "C" DatasetStoreResult generate_application_stores(DatasetMemoryInput inp
 extern "C" DatasetDescriptorAbi dataset_descriptor_abi(u32 access, u32 invocation, u32 domain_argument) on cpu {
     if (domain_argument != 0) {
         VectorLayout layout = vector(4, 4, 2u64);
-        return DatasetDescriptorAbi(array<u32,4>(4,4,0,0), array<u32,4>(0,4,0,0),
-            u32(layout.size), layout.alignment, 2, DatasetDescriptorKind::Domain);
+        return DatasetDescriptorAbi(array<u32,4>(0,4,0,0),
+            u32(layout.size), layout.alignment, 2, DatasetDescriptorKind::Domain,
+            array<u8,4>(NATIVE_U32,NATIVE_U32,NATIVE_U32,NATIVE_U32));
     }
     if (invocation != 0 && access >= 1 && access <= 4) {
-        return DatasetDescriptorAbi(array<u32,4>(8,4,8,4), array<u32,4>(0,8,16,24), 32, 8, 4, DatasetDescriptorKind::Address);
+        return DatasetDescriptorAbi(array<u32,4>(0,8,16,24), 32, 8, 4, DatasetDescriptorKind::Address,
+            array<u8,4>(NATIVE_U64,NATIVE_U32,NATIVE_U64,NATIVE_U32));
     }
     VectorLayout layout = vector(4, 4, 4u64);
-    return DatasetDescriptorAbi(array<u32,4>(4,4,4,4), array<u32,4>(0,4,8,12),
-        u32(layout.size), layout.alignment, 4, DatasetDescriptorKind::Handle);
+    return DatasetDescriptorAbi(array<u32,4>(0,4,8,12),
+        u32(layout.size), layout.alignment, 4, DatasetDescriptorKind::Handle,
+        array<u8,4>(NATIVE_U32,NATIVE_U32,NATIVE_U32,NATIVE_U32));
 }
 extern "C" DatasetFields generate_dataset_fields(DatasetFieldInput input, DatasetAddressIr ir) on cpu
     requires nonzero(input.alignment) requires nonzero(ir.reg) requires nonzero(ir.emit) {

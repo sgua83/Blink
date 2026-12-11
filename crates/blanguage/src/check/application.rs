@@ -183,25 +183,10 @@ mod task_packets {
     }
 
     #[repr(C)]
-    struct PacketNames {
-        read: crate::ir::layout::Text,
-        owned_position: crate::ir::layout::Text,
-        dataset: crate::ir::layout::Text,
-        frame: crate::ir::layout::Text,
-        reference: dataflow::Node,
-    }
-
-    #[repr(C)]
     struct PacketPlacement { offset: u32, cleanup: u32, field: usize, guard: usize }
 
     #[repr(C)]
-    struct PacketField {
-        placement: PacketPlacement,
-        dataset: u32,
-        prefix: crate::ir::layout::Text,
-        access: crate::ir::layout::Text,
-        ordinal: crate::ir::layout::Text,
-    }
+    struct PacketField { placement: PacketPlacement, dataset: u32, name: crate::ir::layout::Text }
 
     #[repr(C)]
     struct LaunchGuard { parameter: usize, applicable: u32 }
@@ -212,7 +197,7 @@ mod task_packets {
     unsafe extern "C" {
         #[link_name = "bootstrap.task_parameters::pack_task_arguments"]
         fn pack_task_arguments(context: *mut c_void, guards: *const LaunchGuard, guard_count: usize,
-            names: PacketNames, ir: dataflow::Host,
+            reference: dataflow::Node, ir: dataflow::Host,
             next: unsafe extern "C" fn(*mut c_void) -> PacketArgument,
             append: unsafe extern "C" fn(*mut c_void, PacketField),
             output: *mut c_void, layout: PlanLayout, planning: PlanHost) -> PackedArguments;
@@ -280,9 +265,7 @@ mod task_packets {
                 packet.places.push(TaskOutputPlace { field: placement.field, ty,
                     guard: packet.guards.get(placement.guard).map(|(_, guard)| guard), access });
             }
-            let mut name = unsafe { field.prefix.as_str() }.to_owned();
-            name.push_str(unsafe { field.access.as_str() });
-            name.push_str(unsafe { field.ordinal.as_str() });
+            let name = unsafe { field.name.as_str() }.to_owned();
             packet.ty.components.extend(ty.components.iter().map(|&(kind, word)| (kind, placement.offset + word)));
             packet.ty.fields.push((name, placement.offset, Box::new(ty)));
             packet.registers.extend(values);
@@ -295,17 +278,10 @@ mod task_packets {
             .map(|(parameter, guard)| LaunchGuard { parameter: *parameter, applicable: u32::from(guard.frame_output_type().is_some()) }).collect();
         let mut packet = Packet { builder, arguments: arguments.into_iter().enumerate(), borrowed, guards, pending: None,
             reference: &reference, ty, registers: Vec::new(), places: Vec::new() };
-        let names = PacketNames {
-            read: Ty::TASK_READ_FIELD_PREFIX.into(),
-            owned_position: Ty::TASK_OWNED_REFERENCE_PREFIX.into(),
-            dataset: Ty::TASK_BORROWED_DATASET_PREFIX.into(),
-            frame: "__blink_frame".into(),
-            reference: dataflow::Node::ty(&reference),
-        };
         let mut rows = Vec::new();
         let packed = unsafe {
             pack_task_arguments(ptr::from_mut(&mut packet).cast(), launch_guards.as_ptr(), launch_guards.len(),
-                names, dataflow::HOST, next, append,
+                dataflow::Node::ty(&reference), dataflow::HOST, next, append,
                 ptr::from_mut(&mut rows).cast(), PLAN_LAYOUT, PLAN_HOST)
         };
         unsafe { rows.set_len(packed.completions.rows) };
@@ -882,21 +858,11 @@ mod sdk_resources {
     }
 
     #[repr(C)]
-    struct PacketName { length: u32, text: [u8; 22] }
-
-    impl PacketName {
-        fn owned(&self) -> String {
-            let bytes = &self.text[..self.length as usize];
-            unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned()
-        }
-    }
-
-    #[repr(C)]
-    struct PacketField { name: PacketName, scalar: Scalar, offset: u32 }
+    struct PacketField { name: IrSpan, scalar: Scalar, offset: u32 }
 
     #[repr(C)]
     struct PacketLayout {
-        name: PacketName,
+        name: IrSpan,
         scalar: Scalar,
         size: u32,
         alignment: u32,
@@ -928,11 +894,12 @@ mod sdk_resources {
     fn packet_element(layout: PacketLayout) -> Ty {
         if layout.fields == 0 { return Ty::scalar(layout.scalar); }
         let mut ty = Ty::unit();
-        ty.name = layout.name.owned();
+        ty.name = unsafe { std::str::from_utf8_unchecked(layout.name.as_slice::<u8>()) }.into();
         ty.size = layout.size;
         ty.align = layout.alignment;
         ty.fields = layout.members.into_iter().take(layout.fields as usize).map(|field| {
-            (field.name.owned(), field.offset, Box::new(Ty::scalar(field.scalar)))
+            let name = unsafe { std::str::from_utf8_unchecked(field.name.as_slice::<u8>()) }.into();
+            (name, field.offset, Box::new(Ty::scalar(field.scalar)))
         }).collect();
         ty.fill_components();
         ty
@@ -1058,26 +1025,22 @@ struct DatasetIoExtent { fields: usize, words: usize, values: usize }
 
 #[repr(C)]
 struct DatasetDescriptorAbi {
-    widths: [u32; 4],
     offsets: [u32; 4],
     size: u32,
     alignment: u32,
     count: u32,
     kind: u32,
+    scalars: [Scalar; 4],
 }
 
 impl DatasetDescriptorAbi {
     fn ty(self) -> Ty {
+        const NAMES: [&str; 3] = ["__blink_domain_dataset", "__blink_borrowed_dataset", "__blink_address_dataset"];
         let mut ty = Ty::unit();
-        ty.name = match self.kind {
-            0 => "__blink_domain_dataset",
-            1 => "__blink_borrowed_dataset",
-            _ => "__blink_address_dataset",
-        }.into();
+        ty.name = NAMES[self.kind as usize].into();
         ty.size = self.size;
         ty.align = self.alignment;
-        ty.components = self.widths.into_iter().zip(self.offsets).take(self.count as usize)
-            .map(|(width, offset)| (if width == 8 { Scalar::U64 } else { Scalar::U32 }, offset)).collect();
+        ty.components = self.scalars.into_iter().zip(self.offsets).take(self.count as usize).collect();
         ty
     }
 }
@@ -1710,56 +1673,40 @@ impl ApplicationLoads<'_, '_> {
             ).as_ref()
         }
     }
-    fn field_store(&self, source: &IndexedSource, word: u32, scalar: Scalar, inst: &Inst, exact_index: bool) -> Option<Reg> {
-        unsafe {
-            source_field_store(self.register_source(), REGISTER_HOST, dataflow::Node::indexed(source),
-                word, scalar as u32, ptr::from_ref(inst).cast(), u32::from(exact_index))
-        }.option()
-    }
-    fn current_reference_writes(&self, call: &Call, source: &IndexedSource, word: u32, scalar: Scalar) -> bool {
-        let CallTarget::Defined(name) = &call.target else { return false; };
-        self.0.functions.writes_only_references(name) && unsafe {
-            source_current_reference_writes(self.register_source(), REGISTER_HOST, dataflow::Node::call(call),
-                dataflow::Node::indexed(source), word, scalar.size()) != 0
-        }
-    }
-    fn stored_write(
-        &self, inst: &Inst, current: bounds::Proof, data: &Data, source: &IndexedSource,
-        word: u32, scalar: Scalar, path: &bounds::Clause, state: &flow::LoopState,
+    fn stored_write_call(
+        &self, call: &Call, data: &Data, word: u32, scalar: Scalar,
+        path: &bounds::Clause, state: &flow::LoopState,
     ) -> bounds::Proof {
-        if let InstKind::Call(call @ Call{target:CallTarget::Defined(name),..}) = &inst.kind
-            && self.current_reference_writes(call, source, word, scalar)
-            && self.writes_indexed(inst, source, word, scalar)
-        {
-            let contract=&self.0.functions.units[name].as_ref().unwrap().contract;
-            let mut common:Option<bounds::Proof>=None;
-            if let Some((_, invocation)) = call.memory_use.and_then(|memory| self.0.view_model.call_at_memory(memory, false)) {
-                for (identity,storage) in &invocation.arguments {
-                    let ValueIdentity::ParameterStorage(index)=identity else{continue};
-                    for source in &storage.view_borrow(0).sources {
-                        let view::Source::Position(origin)=source else{continue};
-                        if !matches!(&origin.root,address::Root::Resource{borrow:root,..}if self.0.application_element_scopes(&[],root,data,(path,&state.env)).into_iter().any(|(scope,complete,_)|scope.is_empty()&&complete)){continue;}
-                        for (component,_) in origin.words.iter().enumerate().filter(|(component,at)|**at==word&&origin.layout.parts[*component].0==scalar){
-                            let proof=contract.written.get(*index).and_then(Option::as_ref).map(|written|{
-                                let value=self.0.returned_storage(written);
-                                bounds::Proof::capture_selected(&value, &[component], value.regs.len()).at_call(&invocation.arguments)
-                            }).unwrap_or_default();
-                            if let Some(common)=&mut common{common.join_condition(&proof,1,None);}else{common=Some(proof);}
-                        }
+        let CallTarget::Defined(name) = &call.target else { unreachable!() };
+        let contract = &self.0.functions.units[name].as_ref().unwrap().contract;
+        let mut common: Option<bounds::Proof> = None;
+        if let Some((_, invocation)) = call.memory_use.and_then(|memory| self.0.view_model.call_at_memory(memory, false)) {
+            for (identity, storage) in &invocation.arguments {
+                let ValueIdentity::ParameterStorage(index) = identity else { continue };
+                for source in &storage.view_borrow(0).sources {
+                    let view::Source::Position(origin) = source else { continue };
+                    if !matches!(&origin.root, address::Root::Resource { borrow: root, .. }
+                        if self.0.application_element_scopes(&[], root, data, (path, &state.env))
+                            .into_iter().any(|(scope, complete, _)| scope.is_empty() && complete)) { continue; }
+                    for (component, _) in origin.words.iter().enumerate()
+                        .filter(|(component, at)| **at == word && origin.layout.parts[*component].0 == scalar) {
+                        let proof = contract.written.get(*index).and_then(Option::as_ref).map(|written| {
+                            let value = self.0.returned_storage(written);
+                            bounds::Proof::capture_selected(&value, &[component], value.regs.len()).at_call(&invocation.arguments)
+                        }).unwrap_or_default();
+                        common = join_stored(common, Some(proof), None);
                     }
                 }
             }
-            common.unwrap_or_default()
-        } else if let Some(value) = self.field_store(source, word, scalar, inst, true) {
-            bounds::Proof::capture(&Value {
-                ty: Ty::scalar(scalar), regs: vec![value],
-                proof: bounds::scoped_proof(&Ty::scalar(scalar), bounds::Proof::default().with_identity(ValueIdentity::Register(value)), path, &state.env),
-                literal: false, uniform: false, constant: self.constant(value).map(|bits| vec![bits]),
-            })
-        } else if self.writes_indexed(inst, source, word, scalar) {
-            bounds::Proof::default()
-        } else {
-            current
+        }
+        common.unwrap_or_default()
+    }
+
+    fn write_query(&self, source: &IndexedSource, word: u32, scalar: Scalar) -> StoredWriteQuery {
+        StoredWriteQuery {
+            source: self.register_source(), host: REGISTER_HOST, target_source: dataflow::Node::indexed(source),
+            word, scalar: scalar as u32, width: scalar.size(),
+            indexed_call: snapshot_indexed_call, writes_only_refs: snapshot_writes_only_refs,
         }
     }
 
@@ -1784,12 +1731,12 @@ impl Builder<'_> {
             for state in states.clone() {
                 if let Some(source) = loads.stored_position(&self.code, &data.data, index, offset + word, scalar, state, writes) {
                     let mut run = InterferenceRun {
-                        builder: self, source, word: offset + word, scalar, state, controls,
-                        paths: vec![state.path.clone()], result: None,
+                        scalar, state, controls, paths: vec![state.path.clone()], result: None,
                     };
                     unsafe {
-                        source_iteration_interference(dataflow::Span::slice(&self.code), ptr::from_mut(&mut run).cast(),
-                            dataflow::HOST, interference_branch, interference_write);
+                        source_iteration_interference(dataflow::Span::slice(&self.code),
+                            loads.write_query(source, offset + word, scalar),
+                            ptr::from_mut(&mut run).cast(), interference_branch, interference_write);
                     }
                     if let Some(other) = run.result { current.join_condition(&other, 1, None); }
                 } else { current = bounds::Proof::default(); }
@@ -1806,14 +1753,15 @@ impl Builder<'_> {
             for state in states.clone() {
                 let paths=if let Some(source) = loads.stored_position(&self.code, data, index, word, scalar, state, writes) {
                     let mut run = StoredWriteRun {
-                        builder: self, data, source, word, scalar, state, controls,
+                        builder: self, data, word, scalar, state, controls,
                         paths: vec![state.path.clone()],
                         frames: vec![StoredWritePaths { next: Some(initial.project(&[component], data.ty.components.len())), ..StoredWritePaths::default() }],
                         branches: Vec::new(),
                     };
                     unsafe {
-                        source_stored_write_paths(dataflow::Span::slice(&self.code), ptr::from_mut(&mut run).cast(),
-                            dataflow::HOST, stored_write_control, stored_write_instruction);
+                        source_stored_write_paths(dataflow::Span::slice(&self.code),
+                            loads.write_query(source, word, scalar),
+                            ptr::from_mut(&mut run).cast(), stored_write_control, stored_write_instruction);
                     }
                     let paths = run.frames.pop().unwrap();
                     [join_stored(paths.next, paths.continued, None), paths.broken]
@@ -2029,6 +1977,18 @@ impl AddressWord {
     fn option(self) -> Option<usize> { (self.present != 0).then_some(self.value) }
 }
 
+#[repr(C)]
+struct StoredWriteQuery {
+    source: SnapshotSource,
+    host: RegisterHost,
+    target_source: dataflow::Node,
+    word: u32,
+    scalar: u32,
+    width: u32,
+    indexed_call: unsafe extern "C" fn(*const c_void, *const c_void, u32, u32) -> u32,
+    writes_only_refs: unsafe extern "C" fn(*const c_void, dataflow::Span) -> u32,
+}
+
 unsafe extern "C" {
     #[link_name = "bootstrap.application_snapshot::application_byte_range"]
     fn source_byte_range(index: u64, stride: u64, word: u32, width: u32) -> ApplicationByteRange;
@@ -2062,16 +2022,18 @@ unsafe extern "C" {
     #[link_name = "bootstrap.application_writes::application_condition_writes"]
     fn source_condition_writes(code: dataflow::Span, slot: usize, has_slot: u32, ir: dataflow::Host,
         context: *const c_void, call_overlaps: unsafe extern "C" fn(*const c_void, *const c_void) -> u32) -> u32;
-    #[link_name = "bootstrap.application_writes::application_field_store"]
-    fn source_field_store(source: SnapshotSource, host: RegisterHost, target_source: dataflow::Node,
-        word: u32, scalar: u32, item: *const c_void, exact_index: u32) -> AddressWord;
-    #[link_name = "bootstrap.application_writes::application_current_reference_writes"]
-    fn source_current_reference_writes(source: SnapshotSource, host: RegisterHost, call: dataflow::Node,
-        target_source: dataflow::Node, word: u32, width: u32) -> u32;
     #[link_name = "bootstrap.application_writes::application_stored_position"]
     fn source_stored_position(code: dataflow::Span, source: SnapshotSource, host: RegisterHost,
         word: u32, scalar: u32, frame: StoredDatasetFrame, index_context: *const c_void,
         matches: unsafe extern "C" fn(*const c_void, Reg) -> u32) -> *const IndexedSource;
+    #[link_name = "bootstrap.application_writes::application_stored_write_paths"]
+    fn source_stored_write_paths(code: dataflow::Span, query: StoredWriteQuery, context: *mut c_void,
+        control: unsafe extern "C" fn(*mut c_void, u32, usize) -> u32,
+        write: unsafe extern "C" fn(*mut c_void, u32, usize));
+    #[link_name = "bootstrap.application_writes::application_iteration_interference"]
+    fn source_iteration_interference(code: dataflow::Span, query: StoredWriteQuery, context: *mut c_void,
+        branch: unsafe extern "C" fn(*mut c_void, u32, usize) -> u32,
+        record: unsafe extern "C" fn(*mut c_void, u32, usize));
     #[link_name = "bootstrap.application_snapshot::application_register_constant"]
     fn source_register_constant(source: SnapshotSource, host: RegisterHost, register: Reg) -> AddressWord;
     #[link_name = "bootstrap.application_snapshot::application_register_equal"]
@@ -2079,14 +2041,6 @@ unsafe extern "C" {
     #[link_name = "bootstrap.application_snapshot::read_snapshot"]
     fn source_read_snapshot(source: SnapshotSource, registers: RegisterHost, truth_context: *mut c_void,
         truth: unsafe extern "C" fn(*mut c_void, Reg) -> u32, register: Reg) -> Reg;
-    #[link_name = "bootstrap.ir_control::stored_write_paths"]
-    fn source_stored_write_paths(code: dataflow::Span, context: *mut c_void, ir: dataflow::Host,
-        control: unsafe extern "C" fn(*mut c_void, u32, usize) -> u32,
-        write: unsafe extern "C" fn(*mut c_void, *const Inst));
-    #[link_name = "bootstrap.ir_control::iteration_interference"]
-    fn source_iteration_interference(code: dataflow::Span, context: *mut c_void, ir: dataflow::Host,
-        branch: unsafe extern "C" fn(*mut c_void, u32, usize) -> u32,
-        write: unsafe extern "C" fn(*mut c_void, *const Inst));
 }
 
 struct ConditionWrite<'a, 'builder, 'world> {
@@ -2204,6 +2158,12 @@ unsafe extern "C" fn snapshot_indexed_call(
     }))
 }
 
+unsafe extern "C" fn snapshot_writes_only_refs(context: *const c_void, name: dataflow::Span) -> u32 {
+    let loads = unsafe { &*context.cast::<ApplicationLoads<'_, '_>>() };
+    let name = unsafe { std::str::from_utf8_unchecked(name.as_slice::<u8>()) };
+    u32::from(loads.0.functions.writes_only_references(name))
+}
+
 // The borrowed locals and storage remain part of the original immutable loop summary.
 unsafe extern "C" fn snapshot_loop_effects(context: *const c_void, at: usize) -> LoopEffects {
     let loads = unsafe { &*context.cast::<ApplicationLoads<'_, '_>>() };
@@ -2272,7 +2232,6 @@ fn stored_branch(
 struct StoredWriteRun<'a, 'w> {
     builder: &'a Builder<'w>,
     data: &'a Data,
-    source: &'a IndexedSource,
     word: u32,
     scalar: Scalar,
     state: &'a flow::LoopState,
@@ -2338,19 +2297,24 @@ unsafe extern "C" fn stored_write_control(context: *mut c_void, op: u32, value: 
     }
 }
 
-unsafe extern "C" fn stored_write_instruction(context: *mut c_void, inst: *const Inst) {
+unsafe extern "C" fn stored_write_instruction(context: *mut c_void, kind: u32, value: usize) {
     let run = unsafe { &mut *context.cast::<StoredWriteRun<'_, '_>>() };
-    let frame = run.frames.last_mut().unwrap();
-    frame.next = Some(ApplicationLoads(run.builder).stored_write(
-        unsafe { &*inst }, frame.next.take().unwrap(), run.data, run.source,
-        run.word, run.scalar, run.paths.last().unwrap(), run.state,
-    ));
+    let loads = ApplicationLoads(run.builder);
+    let path = run.paths.last().unwrap();
+    let proof = match kind {
+        3 => loads.stored_write_call(unsafe { &*(value as *const Call) }, run.data, run.word, run.scalar, path, run.state),
+        2 => bounds::Proof::capture(&Value {
+            ty: Ty::scalar(run.scalar), regs: vec![value],
+            proof: bounds::scoped_proof(&Ty::scalar(run.scalar),
+                bounds::Proof::default().with_identity(ValueIdentity::Register(value)), path, &run.state.env),
+            literal: false, uniform: false, constant: loads.constant(value).map(|bits| vec![bits]),
+        }),
+        _ => bounds::Proof::default(),
+    };
+    run.frames.last_mut().unwrap().next = Some(proof);
 }
 
-struct InterferenceRun<'a, 'w> {
-    builder: &'a Builder<'w>,
-    source: &'a IndexedSource,
-    word: u32,
+struct InterferenceRun<'a> {
     scalar: Scalar,
     state: &'a flow::LoopState,
     controls: &'a BTreeMap<Reg, Value>,
@@ -2359,7 +2323,7 @@ struct InterferenceRun<'a, 'w> {
 }
 
 unsafe extern "C" fn interference_branch(context: *mut c_void, op: u32, value: usize) -> u32 {
-    let run = unsafe { &mut *context.cast::<InterferenceRun<'_, '_>>() };
+    let run = unsafe { &mut *context.cast::<InterferenceRun<'_>>() };
     if op == 1 { run.paths.pop(); return 0; }
     let parent = run.paths.last().unwrap();
     let (condition, truth) = stored_branch(run.controls, value, parent);
@@ -2370,20 +2334,15 @@ unsafe extern "C" fn interference_branch(context: *mut c_void, op: u32, value: u
     truth
 }
 
-unsafe extern "C" fn interference_write(context: *mut c_void, inst: *const Inst) {
-    let run = unsafe { &mut *context.cast::<InterferenceRun<'_, '_>>() };
-    let inst = unsafe { &*inst };
-    let loads = ApplicationLoads(run.builder);
-    let (source, word, scalar) = (run.source, run.word, run.scalar);
-    if matches!(&inst.kind, InstKind::Call(call) if loads.current_reference_writes(call, source, word, scalar))
-        || loads.field_store(source, word, scalar, inst, true).is_some()
-        || !loads.writes_indexed(inst, source, word, scalar) { return; }
+unsafe extern "C" fn interference_write(context: *mut c_void, has_value: u32, value: usize) {
+    let run = unsafe { &mut *context.cast::<InterferenceRun<'_>>() };
     // An overlapping store to another index can affect an earlier iteration.
-    let proof = match loads.field_store(source, word, scalar, inst, false) {
-        Some(value) => bounds::scoped_proof(&Ty::scalar(scalar),
+    let proof = if has_value != 0 {
+        bounds::scoped_proof(&Ty::scalar(run.scalar),
             bounds::Proof::default().with_identity(ValueIdentity::Register(value)),
-            run.paths.last().unwrap(), &run.state.env),
-        None => bounds::Proof::default(),
+            run.paths.last().unwrap(), &run.state.env)
+    } else {
+        bounds::Proof::default()
     };
     run.result = join_stored(run.result.take(), Some(proof), None);
 }
@@ -2502,14 +2461,6 @@ pub(crate) async fn compile_application(
     })
 }
 
-#[repr(u32)]
-#[derive(Clone, Copy)]
-#[allow(dead_code)] // Returned by bootstrap.ir_sdk_resources.
-enum ApplicationResourceKind { Allocate = 0, Run = 1, Complete = 2, TaskStart = 3, Other = 4 }
-
-#[repr(C)]
-struct StageCodeSpans { main: dataflow::Span, project: dataflow::Span, identity: dataflow::Span, combine: dataflow::Span }
-
 #[repr(C)]
 struct ResourceCompactionInput {
     blocks: dataflow::Span,
@@ -2524,8 +2475,7 @@ struct ResourceCompactionInput {
 struct ResourceCompactionHost {
     ir: dataflow::Host,
     stages: unsafe extern "C" fn(*mut c_void, usize) -> dataflow::Span,
-    stage: unsafe extern "C" fn(*mut c_void) -> StageCodeSpans,
-    rename: unsafe extern "C" fn(*mut c_void, ApplicationResourceKind, usize),
+    rename: unsafe extern "C" fn(*mut c_void, dataflow::Span),
     retain: unsafe extern "C" fn(*mut c_void, *const usize, *const usize, *const usize),
 }
 
@@ -2538,33 +2488,10 @@ unsafe extern "C" fn compaction_program_stages(programs: *mut c_void, index: usi
     dataflow::Span::mutable(&mut unsafe { &mut *programs.cast::<(Target, Program)>().add(index) }.1.stages)
 }
 
-unsafe extern "C" fn compaction_stage_codes(stage: *mut c_void) -> StageCodeSpans {
-    let stage = unsafe { &mut *stage.cast::<Stage>() };
-    let main = dataflow::Span::mutable(&mut stage.code);
-    let values = match &mut stage.operation {
-        Operation::CustomReduce(values) => values,
-        Operation::CustomScan(scan) => &mut scan.values,
-        Operation::CustomSegmentedReduce(reduction) => &mut reduction.values,
-        _ => return StageCodeSpans { main, project: dataflow::Span::EMPTY, identity: dataflow::Span::EMPTY, combine: dataflow::Span::EMPTY },
-    };
-    StageCodeSpans {
-        main,
-        project: values.project.as_mut().map_or(dataflow::Span::EMPTY, |body| dataflow::Span::mutable(&mut body.code)),
-        identity: dataflow::Span::mutable(&mut values.identity.code),
-        combine: dataflow::Span::mutable(&mut values.combine.code),
-    }
-}
-
-unsafe extern "C" fn rename_resource_call(inst: *mut c_void, kind: ApplicationResourceKind, index: usize) {
+unsafe extern "C" fn rename_resource_call(inst: *mut c_void, symbol: dataflow::Span) {
     let InstKind::Call(call) = &mut unsafe { &mut *inst.cast::<Inst>() }.kind else { unreachable!() };
     let CallTarget::External(name) = &mut call.target else { unreachable!() };
-    let prefix = match kind {
-        ApplicationResourceKind::Allocate => "allocate",
-        ApplicationResourceKind::Run => "run",
-        ApplicationResourceKind::Complete => "complete",
-        _ => unreachable!(),
-    };
-    name.symbol = format!("blink_{prefix}_{index}");
+    name.symbol = unsafe { std::str::from_utf8_unchecked(symbol.as_slice::<u8>()) }.into();
 }
 
 fn retain_mapped<T>(values: &mut Vec<T>, map: *const usize) {
@@ -2582,7 +2509,7 @@ unsafe extern "C" fn retain_application_resources(
 }
 
 const COMPACTION_HOST: ResourceCompactionHost = ResourceCompactionHost {
-    ir: dataflow::HOST, stages: compaction_program_stages, stage: compaction_stage_codes,
+    ir: dataflow::HOST, stages: compaction_program_stages,
     rename: rename_resource_call, retain: retain_application_resources,
 };
 

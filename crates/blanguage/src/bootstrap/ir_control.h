@@ -1,14 +1,6 @@
 module bootstrap.ir_control;
 import codec.ir_dataflow;
 
-extern "C" void stored_write_paths(Span code,address context,Host ir,
- cfn<u32,address,u32,usize> control,cfn<void,address,address> write) on cpu
- requires nonzero(ir.inspect) requires nonzero(control) requires nonzero(write);
-
-extern "C" void iteration_interference(Span code,address context,Host ir,
- cfn<u32,address,u32,usize> branch,cfn<void,address,address> write) on cpu
- requires nonzero(ir.inspect) requires nonzero(branch) requires nonzero(write);
-
 struct LoopPaths { address live; address exited; };
 enum LoopPathOp:u32 { RecordBreak=0; Clear=1; Union=2; };
 struct LoopPathHost {

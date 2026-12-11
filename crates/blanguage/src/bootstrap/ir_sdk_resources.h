@@ -20,10 +20,9 @@ enum SdkArgumentKind:u32 {
     Original=0; U32=1; U64=2; Datasets=3; Uniforms=4; Textures=5; Intervals=6; Limits=7;
 };
 struct SdkArgument { SdkArgumentKind kind; usize value; usize count; };
-struct SdkPacketName { u32 length; array<u8,22> text; };
-struct SdkPacketField { SdkPacketName name; u8 scalar; u32 offset; };
+struct SdkPacketField { Span name; u8 scalar; u32 offset; };
 struct SdkPacketLayout {
-    SdkPacketName name;
+    Span name;
     u8 scalar; u32 size; u32 alignment; u32 fields;
     array<SdkPacketField,2> members;
 };
@@ -63,7 +62,6 @@ extern "C" void sdk_resource_block(address state,read SdkResourceInput input,
     requires nonzero(host.call) requires nonzero(host.layout)
     requires nonzero(host.completions) requires nonzero(host.completion);
 
-struct StageCodeSpans { Span main; Span project; Span identity; Span combine; };
 struct ResourceCompactionInput {
     Span blocks;
     address programs;
@@ -75,10 +73,9 @@ struct ResourceCompactionInput {
 struct ResourceCompactionHost {
     Host ir;
     cfn<Span,address,usize> stages;
-    cfn<StageCodeSpans,address> stage;
-    cfn<void,address,ApplicationResourceKind,usize> rename;
+    cfn<void,address,Span> rename;
     cfn<void,address,address,address,address> retain;
 };
 extern "C" u32 compact_application_resources(read ResourceCompactionInput input, ResourceCompactionHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.stages) requires nonzero(host.stage)
+    requires nonzero(host.ir.inspect) requires nonzero(host.stages)
     requires nonzero(host.rename) requires nonzero(host.retain);

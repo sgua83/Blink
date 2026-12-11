@@ -101,7 +101,7 @@ extern "C" DatasetStoreResult generate_application_stores(DatasetMemoryInput inp
     requires nonzero(memory.cpu_source) requires nonzero(memory.acquire) requires nonzero(store);
 enum DatasetDescriptorKind:u32 { Domain=0; Handle=1; Address=2; };
 struct DatasetDescriptorAbi {
-    array<u32,4> widths; array<u32,4> offsets; u32 size; u32 alignment; u32 count; DatasetDescriptorKind kind;
+    array<u32,4> offsets; u32 size; u32 alignment; u32 count; DatasetDescriptorKind kind; array<u8,4> scalars;
 };
 extern "C" DatasetDescriptorAbi dataset_descriptor_abi(u32 access, u32 invocation, u32 domain_argument) on cpu;
 enum DatasetLayoutValueKind:u32 { Existing=0; Constant=1; Field=2; };

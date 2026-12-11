@@ -62,15 +62,11 @@ struct PacketArgument {
     u32 borrowed;
     usize parameter;
 };
-struct PacketNames {
-    NameBytes read; NameBytes owned_position; NameBytes dataset; NameBytes frame;
-    Node reference;
-};
 struct PacketPlacement { u32 offset; u32 cleanup; usize field; usize guard; };
-struct PacketField { PacketPlacement placement; u32 dataset; NameBytes prefix; NameBytes access; NameBytes ordinal; };
+struct PacketField { PacketPlacement placement; u32 dataset; NameBytes name; };
 struct LaunchGuard { usize parameter; u32 applicable; };
 struct PackedArguments { WaitExtent extent; PlanCounts completions; };
-extern "C" PackedArguments pack_task_arguments(address context,address guards,usize guard_count,PacketNames names,
+extern "C" PackedArguments pack_task_arguments(address context,address guards,usize guard_count,Node reference,
     Host ir,cfn<PacketArgument,address> next,cfn<void,address,PacketField> append,
     address output,PlanLayout layout,PlanHost planning) on cpu
     requires nonzero(ir.inspect) requires nonzero(next) requires nonzero(append)

@@ -216,7 +216,7 @@ extern "C" u32 application_writes_indexed(SnapshotSource source, RegisterHost ho
     return 0;
 }
 
-extern "C" Word application_field_store(SnapshotSource source, RegisterHost host, Node target_source,
+Word field_store(SnapshotSource source, RegisterHost host, Node target_source,
     u32 word, u32 scalar, address item, u32 exact_index) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.block)
     requires nonzero(host.writes_local) requires nonzero(host.loop_effects)
@@ -231,7 +231,7 @@ extern "C" Word application_field_store(SnapshotSource source, RegisterHost host
     return Word(1, inst.b);
 }
 
-extern "C" u32 application_current_reference_writes(SnapshotSource source, RegisterHost host, Node call_node,
+u32 current_reference_writes(SnapshotSource source, RegisterHost host, Node call_node,
     Node target_source, u32 word, u32 width) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.block)
     requires nonzero(host.writes_local) requires nonzero(host.loop_effects)
@@ -328,4 +328,174 @@ extern "C" address application_stored_position(Span code, SnapshotSource source,
     }
     free_bytes(stack.data);
     return address();
+}
+
+bool is_current_reference_call(View inst, StoredWriteQuery query) on cpu
+    requires nonzero(query.host.ir.inspect) requires nonzero(query.host.block)
+    requires nonzero(query.host.writes_local) requires nonzero(query.host.loop_effects)
+    requires nonzero(query.host.writes_load) requires nonzero(query.writes_only_refs) {
+    if (inst.tag != OP_INVOKE) { return false; }
+    View call = query.host.ir.inspect(inst.left);
+    View target = query.host.ir.inspect(call.left);
+    if (target.tag != 1) { return false; }
+    return query.writes_only_refs(query.source.context, target.first) != 0
+        && current_reference_writes(query.source, query.host, inst.left, query.target_source, query.word, query.width) != 0;
+}
+
+struct WritePathFrame { Span code; usize index; Span pending_no; u32 kind; u32 has_no; };
+
+void push_write_frame(inout Rows stack, Span code, Span pending_no, u32 kind, u32 has_no) on cpu {
+    if (!reserve_one(stack, size_of<WritePathFrame>())) { return; }
+    unsafe_position<WritePathFrame>(unsafe_address(address_bits(stack.data) + stack.count * size_of<WritePathFrame>()))
+        = WritePathFrame(code, 0u64, pending_no, kind, has_no);
+    stack.count += 1u64;
+}
+
+extern "C" void application_stored_write_paths(Span code, StoredWriteQuery query, address context,
+    cfn<u32,address,u32,usize> control, cfn<void,address,u32,usize> write) on cpu
+    requires nonzero(query.host.ir.inspect) requires nonzero(query.host.block)
+    requires nonzero(query.host.writes_local) requires nonzero(query.host.loop_effects)
+    requires nonzero(query.host.writes_load) requires nonzero(query.indexed_call)
+    requires nonzero(query.writes_only_refs) requires nonzero(control) requires nonzero(write) {
+    Span empty = Span(address(), 0u64, 0u64);
+    Rows stack = empty_rows();
+    push_write_frame(stack, code, empty, 0, 0);
+    while (stack.count != 0u64) {
+        address top = unsafe_address(address_bits(stack.data) + (stack.count - 1u64) * size_of<WritePathFrame>());
+        WritePathFrame frame = unsafe_position<WritePathFrame>(top);
+        if (frame.index < frame.code.count) {
+            address item = item_at(frame.code, frame.index);
+            unsafe_position<WritePathFrame>(top).index = frame.index + 1u64;
+            View inst = instruction(item, query.host.ir);
+            u32 kind = inst.tag;
+            if (kind == OP_CONTINUE_VALUE) {
+                control(context, 0, 0u64);
+                unsafe_position<WritePathFrame>(top).index = frame.code.count;
+            } else if (kind == OP_EXIT_VALUE) {
+                control(context, 1, 0u64);
+                unsafe_position<WritePathFrame>(top).index = frame.code.count;
+            } else if (kind == OP_BREAK_VALUE) {
+                control(context, 2, 0u64);
+                unsafe_position<WritePathFrame>(top).index = frame.code.count;
+            } else if (kind == OP_SCOPE) {
+                control(context, 3, 0u64);
+                push_write_frame(stack, inst.first, empty, 1, 0);
+                continue;
+            } else if (kind == OP_BRANCH) {
+                u32 truth = control(context, 5, inst.a);
+                if (truth != 2) {
+                    control(context, 6, 1u64);
+                    push_write_frame(stack, inst.first, inst.second, 2, u32(truth != 1));
+                    continue;
+                }
+                if (truth != 1) {
+                    control(context, 6, 0u64);
+                    push_write_frame(stack, inst.second, empty, 3, 0);
+                    continue;
+                }
+                if (control(context, 8, 0u64) == 0) {
+                    unsafe_position<WritePathFrame>(top).index = frame.code.count;
+                }
+            } else {
+                if (is_current_reference_call(inst, query)
+                    && application_writes_indexed(query.source, query.host, query.indexed_call,
+                        item, query.target_source, query.word, query.width) != 0) {
+                    write(context, 3, address_bits(inst.left.data));
+                } else {
+                    Word exact = field_store(query.source, query.host, query.target_source,
+                        query.word, query.scalar, item, 1);
+                    if (exact.present != 0) {
+                        write(context, 2, exact.value);
+                    } else if (application_writes_indexed(query.source, query.host, query.indexed_call,
+                        item, query.target_source, query.word, query.width) != 0) {
+                        write(context, 1, 0u64);
+                    }
+                }
+                continue;
+            }
+        }
+        while (stack.count != 0u64) {
+            address finish_top = unsafe_address(address_bits(stack.data) + (stack.count - 1u64) * size_of<WritePathFrame>());
+            WritePathFrame finished = unsafe_position<WritePathFrame>(finish_top);
+            if (finished.index < finished.code.count) { break; }
+            stack.count -= 1u64;
+            if (finished.kind == 0) { continue; }
+            if (finished.kind == 1) {
+                if (control(context, 4, 0u64) == 0 && stack.count != 0u64) {
+                    address parent_top = unsafe_address(address_bits(stack.data) + (stack.count - 1u64) * size_of<WritePathFrame>());
+                    unsafe_position<WritePathFrame>(parent_top).index = unsafe_position<WritePathFrame>(parent_top).code.count;
+                }
+            } else if (finished.kind == 2) {
+                control(context, 7, 1u64);
+                if (finished.has_no != 0) {
+                    control(context, 6, 0u64);
+                    push_write_frame(stack, finished.pending_no, empty, 3, 0);
+                    break;
+                }
+                if (control(context, 8, 0u64) == 0 && stack.count != 0u64) {
+                    address parent_top = unsafe_address(address_bits(stack.data) + (stack.count - 1u64) * size_of<WritePathFrame>());
+                    unsafe_position<WritePathFrame>(parent_top).index = unsafe_position<WritePathFrame>(parent_top).code.count;
+                }
+            } else {
+                control(context, 7, 0u64);
+                if (control(context, 8, 0u64) == 0 && stack.count != 0u64) {
+                    address parent_top = unsafe_address(address_bits(stack.data) + (stack.count - 1u64) * size_of<WritePathFrame>());
+                    unsafe_position<WritePathFrame>(parent_top).index = unsafe_position<WritePathFrame>(parent_top).code.count;
+                }
+            }
+        }
+    }
+    free_bytes(stack.data);
+}
+
+struct InterferenceFrame { Span code; usize index; u32 pop_path; };
+
+void push_interference_frame(inout Rows stack, Span code, u32 pop_path) on cpu {
+    if (pop_path == 0 && code.count == 0u64) { return; }
+    if (!reserve_one(stack, size_of<InterferenceFrame>())) { return; }
+    unsafe_position<InterferenceFrame>(unsafe_address(address_bits(stack.data) + stack.count * size_of<InterferenceFrame>()))
+        = InterferenceFrame(code, 0u64, pop_path);
+    stack.count += 1u64;
+}
+
+extern "C" void application_iteration_interference(Span code, StoredWriteQuery query, address context,
+    cfn<u32,address,u32,usize> branch, cfn<void,address,u32,usize> record) on cpu
+    requires nonzero(query.host.ir.inspect) requires nonzero(query.host.block)
+    requires nonzero(query.host.writes_local) requires nonzero(query.host.loop_effects)
+    requires nonzero(query.host.writes_load) requires nonzero(query.indexed_call)
+    requires nonzero(query.writes_only_refs) requires nonzero(branch) requires nonzero(record) {
+    Rows stack = empty_rows();
+    push_interference_frame(stack, code, 0);
+    while (stack.count != 0u64) {
+        address top = unsafe_address(address_bits(stack.data) + (stack.count - 1u64) * size_of<InterferenceFrame>());
+        InterferenceFrame frame = unsafe_position<InterferenceFrame>(top);
+        if (frame.index >= frame.code.count) {
+            stack.count -= 1u64;
+            if (frame.pop_path != 0) { branch(context, 1, 0u64); }
+            continue;
+        }
+        unsafe_position<InterferenceFrame>(top).index = frame.index + 1u64;
+        address item = item_at(frame.code, frame.index);
+        View inst = instruction(item, query.host.ir);
+        u32 kind = inst.tag;
+        if (kind == OP_BRANCH) {
+            u32 truth = branch(context, 0, inst.a);
+            if (truth != 1) { push_interference_frame(stack, inst.second, 1); }
+            if (truth != 2) { push_interference_frame(stack, inst.first, 1); }
+        } else if (kind == OP_SCOPE || kind == OP_LOOP_VALUE) {
+            push_interference_frame(stack, inst.second, 0);
+            push_interference_frame(stack, inst.first, 0);
+        } else if (kind == OP_STORE || kind == OP_STORE_INDEXED || kind == OP_INVOKE
+            || kind == OP_ATOMIC || kind == OP_APPEND) {
+            if (is_current_reference_call(inst, query)) { continue; }
+            if (field_store(query.source, query.host, query.target_source,
+                query.word, query.scalar, item, 1).present != 0) { continue; }
+            if (application_writes_indexed(query.source, query.host, query.indexed_call,
+                item, query.target_source, query.word, query.width) == 0) { continue; }
+            Word any_value = field_store(query.source, query.host, query.target_source,
+                query.word, query.scalar, item, 0);
+            record(context, any_value.present, any_value.value);
+        }
+    }
+    free_bytes(stack.data);
 }

@@ -64,66 +64,6 @@ extern "C" InitialLoopStep initial_loop_step(InitialLoopCursor cursor,u32 produc
  }
  return InitialLoopStep(c,InitialLoopNeed::Complete);
 }
-extern "C" void stored_write_paths(Span code,address context,Host ir,
- cfn<u32,address,u32,usize> control,cfn<void,address,address> write) on cpu
- requires nonzero(ir.inspect) requires nonzero(control) requires nonzero(write) {
- usize index=0u64;
- while(index<code.count){
-  Node current=node_at(code,index,N_INSTRUCTION);
-  View instruction=ir.inspect(current);
-  u32 kind=instruction.tag;
-  if(kind==OP_CONTINUE_VALUE){control(context,0,0u64);return;}
-  if(kind==OP_EXIT_VALUE){control(context,1,0u64);return;}
-  if(kind==OP_BREAK_VALUE){control(context,2,0u64);return;}
-  if(kind==OP_SCOPE){
-   control(context,3,0u64);
-   stored_write_paths(instruction.first,context,ir,control,write);
-   if(control(context,4,0u64)==0){return;}
-  }else if(kind==OP_BRANCH){
-   u32 truth=control(context,5,instruction.a);
-   if(truth!=2){
-    control(context,6,1u64);
-    stored_write_paths(instruction.first,context,ir,control,write);
-    control(context,7,1u64);
-   }
-   if(truth!=1){
-    control(context,6,0u64);
-    stored_write_paths(instruction.second,context,ir,control,write);
-    control(context,7,0u64);
-   }
-   if(control(context,8,0u64)==0){return;}
-  }else{write(context,current.data);}
-  index+=1u64;
- }
-}
-
-extern "C" void iteration_interference(Span code,address context,Host ir,
- cfn<u32,address,u32,usize> branch,cfn<void,address,address> write) on cpu
- requires nonzero(ir.inspect) requires nonzero(branch) requires nonzero(write) {
- usize index=0u64;
- while(index<code.count){
-  Node current=node_at(code,index,N_INSTRUCTION);
-  View instruction=ir.inspect(current);
-  u32 kind=instruction.tag;
-  if(kind==OP_BRANCH){
-   u32 truth=branch(context,0,instruction.a);
-   if(truth!=2){
-    iteration_interference(instruction.first,context,ir,branch,write);
-    branch(context,1,0u64);
-   }
-   if(truth!=1){
-    iteration_interference(instruction.second,context,ir,branch,write);
-    branch(context,1,0u64);
-   }
-  }else if(kind==OP_SCOPE||kind==OP_LOOP_VALUE){
-   iteration_interference(instruction.first,context,ir,branch,write);
-   if(instruction.second.count!=0u64){iteration_interference(instruction.second,context,ir,branch,write);}
-  }else if(kind==OP_STORE||kind==OP_STORE_INDEXED||kind==OP_INVOKE||kind==OP_ATOMIC||kind==OP_APPEND){
-   write(context,current.data);
-  }
-  index+=1u64;
- }
-}
 
 extern "C" void loop_path_branch(Span yes_code,Span no_code,LoopPaths parent,
  LoopPaths yes,LoopPaths no,LoopPathHost host) on cpu
