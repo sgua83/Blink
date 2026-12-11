@@ -14,14 +14,14 @@ enum ConstructArgument:u32 { Append=0; ReplaceProof=1; Matrix=2; Diagonal=3; };
 enum ConstructComponent:u32 { Project=0; Diagonal=1; Zero=2; };
 enum ConstructControl:u32 { Zero=0; Identity=1; Enumeration=2; Begin=3; Argument=4; Component=5; Splat=6; };
 struct ConstructStep { usize size; ConstructControl control; u32 value; u32 mode; };
-ConstructStatus impl_construct_value(Operand target,address args,usize count,address context,
+extern "C" ConstructStatus impl_construct_value(Operand target,address args,usize count,address context,
     cfn<usize,address,ConstructStep> step) on cpu requires nonzero(step);
 
 struct BitcastSignature { u32 present; u32 source; u32 target; usize maximum; };
 enum BitcastStatus:u32 { Valid=0; Arity=1; Type=2; };
 struct BitcastPlan { BitcastStatus status; u32 source; u32 target; usize width; };
-BitcastSignature impl_source_bitcast(address bytes,usize length) on cpu;
-BitcastPlan impl_bitcast_plan(BitcastSignature signature,usize count,Operand input,usize width) on cpu;
+extern "C" BitcastSignature impl_source_bitcast(address bytes,usize length) on cpu;
+extern "C" BitcastPlan impl_bitcast_plan(BitcastSignature signature,usize count,Operand input,usize width) on cpu;
 
 enum ConversionMode:u32 { Numeric=0; Bitcast=1; };
 enum ConversionAction:u32 {
@@ -34,27 +34,27 @@ struct ConversionInput {
     ConversionMode mode; u32 target; ComponentSlice components; address register_scalars;
     usize registers; address constants; usize constant_count; u32 constant_present;
 };
-ConversionOutcome impl_convert_value(ConversionInput input,address context,
+extern "C" ConversionOutcome impl_convert_value(ConversionInput input,address context,
     cfn<usize,address,ConversionAction,usize,u64> action) on cpu requires nonzero(action);
 
 enum MathPath:u32 { Floating=0; Minimum=1; Maximum=2; };
 enum MathPreparationStatus:u32 {Valid=0;Arity=1;Type=2;};
 struct MathPreparation { MathPreparationStatus status; MathPath path; u32 pair; };
-MathPreparation impl_prepare_math(usize arity,u32 extremum,address args,usize count) on cpu;
-MathShape impl_math_shape(MathPath path,address args,usize count) on cpu;
+extern "C" MathPreparation impl_prepare_math(usize arity,u32 extremum,address args,usize count) on cpu;
+extern "C" MathShape impl_math_shape(MathPath path,address args,usize count) on cpu;
 enum MathAction:u32 {
     IntegerProof=0; IntegerConstant=1; KnownOrigin=2; CompareMinimum=3; CompareMaximum=4;
     Select=5; FloatBegin=6; FloatInput=7; FloatEnd=8; FloatingProof=9; InputPreserve=10; ResultPreserve=11;
 };
 struct MathStep { MathAction action; usize component; usize left; usize right; u32 float_preserve; };
 struct MathOutcome { u32 constant; u32 literal; u32 uniform; };
-MathOutcome impl_expand_math(MathPath path,u32 operation,address args,usize count,usize width,
+extern "C" MathOutcome impl_expand_math(MathPath path,u32 operation,address args,usize count,usize width,
     address context,cfn<usize,address,MathStep> action) on cpu requires nonzero(action);
 
 enum ValueUnaryAction:u32 { BeginConstants=0; Proof=1; ConstantValue=2; Origin=3; Emit=4; PushConstant=5; };
 enum ValueUnaryOutcome:u32 { Registers=0; Constant=1; };
 struct ValueUnaryInput { u32 operation; u32 scalar; usize registers; address constants; usize constant_count; u32 constant_present; };
-ValueUnaryOutcome impl_expand_unary_value(ValueUnaryInput input,address context,
+extern "C" ValueUnaryOutcome impl_expand_unary_value(ValueUnaryInput input,address context,
     cfn<usize,address,ValueUnaryAction,usize,u64> action) on cpu requires nonzero(action);
 
 struct BinaryWords { address constants; usize constant_count; usize registers; u32 constant_present; };
@@ -71,7 +71,7 @@ enum ValueBinaryAction:u32 {
 };
 enum ValueBinaryOutcome:u32 { Registers=0; Constant=1; };
 struct ValueBinaryStep { ValueBinaryAction action; usize component; usize left; usize right; usize divisor; u64 bits; };
-ValueBinaryOutcome impl_expand_binary_value(ValueBinaryInput input,address context,
+extern "C" ValueBinaryOutcome impl_expand_binary_value(ValueBinaryInput input,address context,
     cfn<usize,address,ValueBinaryStep> action) on cpu requires nonzero(action);
 
 enum SourceBinaryAction:u32 {
@@ -80,7 +80,7 @@ enum SourceBinaryAction:u32 {
     DeferredDivisors=10; MissingDivisors=11; Numeric=12; Reenter=13;
 };
 struct SourceBinaryInput { Plan plan; u32 division; u32 left_literal; u32 right_literal; };
-u32 impl_lower_source_binary(SourceBinaryInput input,address context,
+extern "C" u32 impl_lower_source_binary(SourceBinaryInput input,address context,
     cfn<u32,address,SourceBinaryAction,u32> action) on cpu requires nonzero(action);
 
 struct WordConstants { u64 left; u64 right; u32 left_present; u32 right_present; };
@@ -92,9 +92,9 @@ enum WordAction:u32 {
     NonzeroBytes=12; MarkNonzero=13;
 };
 struct WordStep { WordAction action; usize index; u32 scalar; WordOperation operation; u32 present; u64 bits; };
-void impl_lower_variant_component(u32 source,u32 target,usize index,address context,
+extern "C" void impl_lower_variant_component(u32 source,u32 target,usize index,address context,
     cfn<u32,address,WordStep> action) on cpu requires nonzero(action);
-void impl_lower_variant_word(WordInput input,address context,
+extern "C" void impl_lower_variant_word(WordInput input,address context,
     cfn<WordConstants,address> ensures memory(read) known,
     cfn<u32,address,WordStep> action) on cpu requires nonzero(known) requires nonzero(action);
 
@@ -109,12 +109,7 @@ enum VariantAction:u32 {
     InitializeRead=6; StoreRead=7; Borrow=8; FinishRead=9; ExpectedTag=10; CompareTag=11; ZeroBuild=12;
 };
 struct VariantStep { VariantAction action; usize component; usize other; u32 scalar; u32 offset; u32 known; u64 bits; };
-void impl_build_variant_value(VariantInput input,address context,
-    cfn<VariantWord,address,u32,u32> load,
-    cfn<void,address,VariantStep> action) on cpu requires nonzero(load) requires nonzero(action);
-void impl_read_variant_payload(VariantInput input,address context,
-    cfn<VariantWord,address,u32,u32> load,
-    cfn<void,address,VariantStep> action) on cpu requires nonzero(load) requires nonzero(action);
-void impl_test_variant_tag(VariantInput input,address context,
+enum VariantMode:u32 { Build=0; Read=1; Test=2; };
+extern "C" void impl_variant_value(VariantMode mode,VariantInput input,address context,
     cfn<VariantWord,address,u32,u32> load,
     cfn<void,address,VariantStep> action) on cpu requires nonzero(load) requires nonzero(action);

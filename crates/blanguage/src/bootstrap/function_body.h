@@ -36,16 +36,12 @@ extern "C" MatchStep match_step(LocalCursor cursor,MatchFacts facts) on cpu;
 extern "C" MatchBranch match_branch(u64 index,u64 count,u32 kind) on cpu;
 extern "C" u32 match_binding(u32 present,address data,u64 length) on cpu;
 extern "C" MatchArmStep match_arm_step(LocalCursor cursor,MatchArmFacts facts) on cpu;
-extern "C" PatternLabel pattern_label(SeekName spelling) on cpu;
-extern "C" u64 pattern_find(SeekName name,address variants,u64 count) on cpu;
-extern "C" PatternStep pattern_step(ValueCursor cursor,PatternFacts facts) on cpu;
 extern "C" TryStep try_step(LocalCursor cursor,TryFacts facts) on cpu;
 extern "C" TryErrorStep try_error_step(LocalCursor cursor,TryErrorFacts facts) on cpu;
 extern "C" ReadStep read_step(ReadCursor cursor,ReadFacts facts) on cpu;
 extern "C" ReadMemberStep read_member_step(LocalCursor cursor,ReadMemberFacts facts) on cpu;
 extern "C" u64 read_field(SeekName name,u64 count,address context,cfn<SeekName,address,u64> field) on cpu requires nonzero(field);
 extern "C" ReadIndexStep read_index_step(ReadIndexCursor cursor,ReadIndexFacts facts) on cpu;
-extern "C" VariantBuildStep variant_build_step(LocalCursor cursor,VariantBuildFacts facts) on cpu;
 extern "C" ReturnExprStep return_expr_step(LocalCursor cursor,SignatureNode source,ReturnExprFacts facts) on cpu;
 extern "C" MemberStep member_step(LocalCursor cursor,MemberFacts facts) on cpu;
 extern "C" OwnedIndexStep owned_index_step(LocalCursor cursor,OwnedIndexFacts facts) on cpu;
@@ -74,15 +70,7 @@ extern "C" TextureUseStep texture_use_step(inout u32 phase,TextureUse use_kind,u
     usize count,TextureUseFacts facts) on cpu;
 extern "C" u32 texture_store_row(u32 first,usize binding,address context,
     cfn<u32,address,usize> ensures memory(read) storage) on cpu requires nonzero(storage);
-extern "C" AtomicOrder atomic_argument_order(StorageView source,Slice arguments,usize index) on cpu;
 extern "C" OrdinalStep ordinal_step(LocalCursor cursor,StorageView source,Slice arguments,OrdinalFacts facts) on cpu;
-extern "C" RecordConstructStep record_construct_step(Cursor cursor,RecordConstructFacts facts) on cpu;
-extern "C" AggregateResult pack_aggregate(AggregateInput input,address context,
-    cfn<AggregateField,address,u32,usize,u32,u32> action) on cpu requires nonzero(action);
-extern "C" u32 dataset_layout(u64 count,address context,cfn<u32,address,u64> part) on cpu requires nonzero(part);
-extern "C" DatasetProjection dataset_projection(SignatureNode source,DatasetProjectionUse usage,address context,
-    cfn<DatasetStep,address,DatasetProjectionAction,Text,u64,u32> step) on cpu requires nonzero(step);
-extern "C" u32 dataset_element_words(u32 base,address components,u64 count,usize stride,usize byte_offset,address output,u32 access,u32 requested) on cpu;
 extern "C" StageRootRequest route_stage_root(SignatureNode source, address context, cfn<u32,address,StageRootQuery,Text> query)
     on cpu requires nonzero(query);
 extern "C" StageControlRequest advance_stage_control(inout StageControlCursor cursor, StageSyntax syntax,

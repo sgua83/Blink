@@ -84,7 +84,7 @@ u32 binary_instruction(u32 op,u32 scalar) on cpu {
     if(op==16){return signed_integer(scalar) ? 19 : 18;}
     return 0;
 }
-Plan impl_numeric(Operand a,bool a_literal,Operand b,bool b_literal) on cpu {
+extern "C" Plan impl_numeric(Operand a,bool a_literal,Operand b,bool b_literal) on cpu {
     Plan result=decision(0);
     if(a.scalar==b.scalar){result.scalar=a.scalar;}
     else if(a_literal&&b_literal){
@@ -98,7 +98,7 @@ Plan impl_numeric(Operand a,bool a_literal,Operand b,bool b_literal) on cpu {
     result.count=a.components>b.components ? a.components : b.components;
     return result;
 }
-Plan impl_binary(address bytes,u64 length,Operand a,bool a_literal,Operand b,bool b_literal,u32 same) on cpu {
+extern "C" Plan impl_binary(address bytes,u64 length,Operand a,bool a_literal,Operand b,bool b_literal,u32 same) on cpu {
     u32 op=operation(bytes,length);
     if(has(a,7)||has(b,7)){
         if(same==0){return decision(124);}
@@ -132,7 +132,7 @@ Plan impl_binary(address bytes,u64 length,Operand a,bool a_literal,Operand b,boo
     if(result.operation==0){return decision(178);}
     return result;
 }
-Plan impl_unary(address bytes,u64 length,Operand value) on cpu {
+extern "C" Plan impl_unary(address bytes,u64 length,Operand value) on cpu {
     u32 op=operation(bytes,length);
     if(op==18){if(!is_builtin_vector(value,3,1u64)){return decision(124);}}
     else if(!has(value,256)&&!((op==1||op==2)&&has(value,128))){return decision(146);}

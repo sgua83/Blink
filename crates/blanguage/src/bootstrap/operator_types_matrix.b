@@ -13,7 +13,7 @@ struct GeometryPlan { GeometryStatus status; u32 side; usize width; usize result
 GeometryArg geometry_arg(address args,usize index) on cpu {
     return unsafe_position<GeometryArg>(unsafe_address(address_bits(args)+u64(index)*size_of<GeometryArg>()));
 }
-GeometryBuiltin impl_source_geometry(address bytes,usize length) on cpu {
+extern "C" GeometryBuiltin impl_source_geometry(address bytes,usize length) on cpu {
     if (source_spelling(bytes,length,"dot")) { return GeometryBuiltin::Dot; }
     if (source_spelling(bytes,length,"length")) { return GeometryBuiltin::Length; }
     if (source_spelling(bytes,length,"normalize")) { return GeometryBuiltin::Normalize; }
@@ -105,7 +105,7 @@ void expand_geometry_internal(GeometryBuiltin builtin,usize width,address contex
     }
     step(context,GeometryStep(GeometryCommand::Output,GeometryAction::Add,0,3,0u64));
 }
-GeometryOutcome impl_geometry_value(GeometryBuiltin builtin,address args,usize count,u32 same,
+extern "C" GeometryOutcome impl_geometry_value(GeometryBuiltin builtin,address args,usize count,u32 same,
     address context,cfn<void,address,GeometryStep> step) on cpu requires nonzero(step) {
     GeometryPlan plan=geometry_plan_internal(builtin,args,count,same);
     if(plan.status!=GeometryStatus::Valid){return GeometryOutcome(plan.status,plan.side);}
@@ -118,7 +118,7 @@ GeometryOutcome impl_geometry_value(GeometryBuiltin builtin,address args,usize c
     expand_geometry_internal(builtin,plan.width,context,step);
     return GeometryOutcome(GeometryStatus::Valid,0);
 }
-MatrixBuiltin impl_source_matrix_intrinsic(address bytes,usize length) on cpu {
+extern "C" MatrixBuiltin impl_source_matrix_intrinsic(address bytes,usize length) on cpu {
     if (source_spelling(bytes,length,"transpose")) { return MatrixBuiltin::Transpose; }
     if (source_spelling(bytes,length,"determinant")) { return MatrixBuiltin::Determinant; }
     if (source_spelling(bytes,length,"inverse")) { return MatrixBuiltin::Inverse; }
@@ -276,7 +276,7 @@ void matrix_input(address context,cfn<u64,address,MatrixCommand> action,u64 side
         action(context,MatrixCommand(MatrixControl::Release,0u64,0u64));
     }
 }
-void impl_matrix_binary_value(Plan plan,address context,
+extern "C" void impl_matrix_binary_value(Plan plan,address context,
     cfn<u64,address,MatrixCommand> action,cfn<void,address,MatrixStep> emit) on cpu
     requires nonzero(action) requires nonzero(emit) {
     if(plan.cast_left!=0){action(context,MatrixCommand(MatrixControl::Cast,0u64,0u64));}
@@ -288,7 +288,7 @@ void impl_matrix_binary_value(Plan plan,address context,
     action(context,MatrixCommand(MatrixControl::ResultBegin,0u64,0u64));
     expand_matrix_binary_internal(plan,u32(left),u32(left+right),context,action,emit);
 }
-MatrixIntrinsicStatus impl_matrix_intrinsic_value(MatrixBuiltin builtin,u64 count,MatrixIntrinsicInput input,
+extern "C" MatrixIntrinsicStatus impl_matrix_intrinsic_value(MatrixBuiltin builtin,u64 count,MatrixIntrinsicInput input,
     address context,cfn<u64,address,MatrixCommand> action,cfn<void,address,MatrixStep> emit) on cpu
     requires nonzero(action) requires nonzero(emit) {
     MatrixIntrinsicPlan plan=matrix_intrinsic_plan(builtin,usize(count),input);

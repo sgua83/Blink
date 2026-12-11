@@ -1,62 +1,9 @@
 module bootstrap.operator_types;
 
-extern "C" Plan numeric(Operand a,bool a_literal,Operand b,bool b_literal) on cpu { return impl_numeric(a, a_literal, b, b_literal); }
-extern "C" Plan binary(address bytes,u64 length,Operand a,bool a_literal,Operand b,bool b_literal,u32 same) on cpu { return impl_binary(bytes, length, a, a_literal, b, b_literal, same); }
-extern "C" Plan unary(address bytes,u64 length,Operand value) on cpu { return impl_unary(bytes, length, value); }
-extern "C" GeometryBuiltin source_geometry(address bytes,usize length) on cpu { return impl_source_geometry(bytes, length); }
-extern "C" GeometryOutcome geometry_value(GeometryBuiltin builtin,address args,usize count,u32 same,
-    address context,cfn<void,address,GeometryStep> step) on cpu requires nonzero(step) { return impl_geometry_value(builtin, args, count, same, context, step); }
-extern "C" MatrixBuiltin source_matrix_intrinsic(address bytes,usize length) on cpu { return impl_source_matrix_intrinsic(bytes, length); }
-extern "C" AtomicBuiltin source_atomic_name(address bytes, usize length, bool statement) on cpu { return impl_source_atomic_name(bytes, length, statement); }
 extern "C" u32 source_custom_reduce(address bytes, usize length) on cpu { return impl_source_custom_reduce(bytes, length); }
-extern "C" bool atomic_order_allowed(AtomicSourceKind kind, u32 order, u32 failure) on cpu { return impl_atomic_order_allowed(kind, order, failure); }
-extern "C" SubgroupResult subgroup_result(SubgroupRule rule, u32 flags) on cpu { return impl_subgroup_result(rule, flags); }
 extern "C" CollectiveBuiltin source_collective(address bytes, usize length) on cpu { return impl_source_collective(bytes, length); }
 extern "C" bool collective_accepts(CollectiveOperator operation, bool numeric, bool integer) on cpu { return impl_collective_accepts(operation, numeric, integer); }
-extern "C" ConstructStatus construct_value(Operand target,address args,usize count,address context,
-    cfn<usize,address,ConstructStep> step) on cpu requires nonzero(step) { return impl_construct_value(target, args, count, context, step); }
-extern "C" BitcastSignature source_bitcast(address bytes,usize length) on cpu { return impl_source_bitcast(bytes, length); }
-extern "C" BitcastPlan bitcast_plan(BitcastSignature signature,usize count,Operand input,usize width) on cpu { return impl_bitcast_plan(signature, count, input, width); }
-extern "C" ConversionOutcome convert_value(ConversionInput input,address context,
-    cfn<usize,address,ConversionAction,usize,u64> action) on cpu requires nonzero(action) { return impl_convert_value(input, context, action); }
-extern "C" MathPreparation prepare_math(usize arity,u32 extremum,address args,usize count) on cpu { return impl_prepare_math(arity, extremum, args, count); }
-extern "C" MathShape math_shape(MathPath path,address args,usize count) on cpu { return impl_math_shape(path, args, count); }
-extern "C" MathOutcome expand_math(MathPath path,u32 operation,address args,usize count,usize width,
-    address context,cfn<usize,address,MathStep> action) on cpu requires nonzero(action) { return impl_expand_math(path, operation, args, count, width, context, action); }
-extern "C" ValueUnaryOutcome expand_unary_value(ValueUnaryInput input,address context,
-    cfn<usize,address,ValueUnaryAction,usize,u64> action) on cpu requires nonzero(action) { return impl_expand_unary_value(input, context, action); }
-extern "C" ValueBinaryOutcome expand_binary_value(ValueBinaryInput input,address context,
-    cfn<usize,address,ValueBinaryStep> action) on cpu requires nonzero(action) { return impl_expand_binary_value(input, context, action); }
-extern "C" u32 lower_source_binary(SourceBinaryInput input,address context,
-    cfn<u32,address,SourceBinaryAction,u32> action) on cpu requires nonzero(action) { return impl_lower_source_binary(input, context, action); }
-extern "C" void lower_variant_component(u32 source,u32 target,usize index,address context,
-    cfn<u32,address,WordStep> action) on cpu requires nonzero(action) { impl_lower_variant_component(source, target, index, context, action); }
-extern "C" void lower_variant_word(WordInput input,address context,
-    cfn<WordConstants,address> ensures memory(read) known,
-    cfn<u32,address,WordStep> action) on cpu requires nonzero(known) requires nonzero(action) { impl_lower_variant_word(input, context, known, action); }
-extern "C" void build_variant_value(VariantInput input,address context,
-    cfn<VariantWord,address,u32,u32> load,
-    cfn<void,address,VariantStep> action) on cpu requires nonzero(load) requires nonzero(action) { impl_build_variant_value(input, context, load, action); }
-extern "C" void read_variant_payload(VariantInput input,address context,
-    cfn<VariantWord,address,u32,u32> load,
-    cfn<void,address,VariantStep> action) on cpu requires nonzero(load) requires nonzero(action) { impl_read_variant_payload(input, context, load, action); }
-extern "C" void test_variant_tag(VariantInput input,address context,
-    cfn<VariantWord,address,u32,u32> load,
-    cfn<void,address,VariantStep> action) on cpu requires nonzero(load) requires nonzero(action) { impl_test_variant_tag(input, context, load, action); }
 extern "C" BuiltinValueCursor builtin_value_start(address bytes,u64 length) on cpu { return impl_builtin_value_start(bytes, length); }
 extern "C" BuiltinValueStep builtin_value_step(BuiltinValueCursor cursor,BuiltinValueFacts facts,address bytes,u64 length) on cpu { return impl_builtin_value_step(cursor, facts, bytes, length); }
 extern "C" FunctionFromAddressStep function_from_address_step(FunctionFromAddressCursor cursor,FunctionFromAddressFacts facts) on cpu { return impl_function_from_address_step(cursor, facts); }
 extern "C" BuiltinCallStep builtin_call_step(BuiltinCallCursor cursor,BuiltinCallFacts facts,address bytes,usize length) on cpu { return impl_builtin_call_step(cursor, facts, bytes, length); }
-extern "C" AtomicTargetPlan atomic_target(u32 kind,u32 access,u32 indexed) on cpu { return impl_atomic_target(kind, access, indexed); }
-extern "C" bool atomic_scalar_supported(u32 scalar) on cpu { return impl_atomic_scalar_supported(scalar); }
-extern "C" AtomicOperationPlan atomic_operation_plan(AtomicBuiltin builtin,usize count) on cpu { return impl_atomic_operation_plan(builtin, count); }
-extern "C" SubgroupBuiltin source_subgroup_name(address bytes,usize length) on cpu { return impl_source_subgroup_name(bytes, length); }
-extern "C" SubgroupInput subgroup_input(SubgroupBuiltin builtin,usize count,bool gpu) on cpu { return impl_subgroup_input(builtin, count, gpu); }
-extern "C" void subgroup_emit(address operands,usize count,address context,
-    cfn<void,address,usize,usize,bool> emit) on cpu requires nonzero(emit) { impl_subgroup_emit(operands, count, context, emit); }
-extern "C" void matrix_binary_value(Plan plan,address context,
-    cfn<u64,address,MatrixCommand> action,cfn<void,address,MatrixStep> emit) on cpu
-    requires nonzero(action) requires nonzero(emit) { impl_matrix_binary_value(plan, context, action, emit); }
-extern "C" MatrixIntrinsicStatus matrix_intrinsic_value(MatrixBuiltin builtin,u64 count,MatrixIntrinsicInput input,
-    address context,cfn<u64,address,MatrixCommand> action,cfn<void,address,MatrixStep> emit) on cpu
-    requires nonzero(action) requires nonzero(emit) { return impl_matrix_intrinsic_value(builtin, count, input, context, action, emit); }

@@ -10,16 +10,16 @@ enum AtomicSourceKind:u32 {
 };
 struct AtomicBuiltin { AtomicSourceKind kind; Access access; u32 arity; u32 order_index; };
 AtomicBuiltin impl_source_atomic(address bytes, usize length, bool statement) on cpu;
-AtomicBuiltin impl_source_atomic_name(address bytes, usize length, bool statement) on cpu;
+extern "C" AtomicBuiltin impl_source_atomic_name(address bytes, usize length, bool statement) on cpu;
 u32 impl_source_custom_reduce(address bytes, usize length) on cpu;
-bool impl_atomic_order_allowed(AtomicSourceKind kind, u32 order, u32 failure) on cpu;
+extern "C" bool impl_atomic_order_allowed(AtomicSourceKind kind, u32 order, u32 failure) on cpu;
 enum SubgroupRule:u32 { Unknown=0; Index=1; Elect=2; Vote=3; VoteCount=4; Transfer=5; Arithmetic=6; Bits=7; };
 struct SubgroupBuiltin { SubgroupOperation operation; u32 arity; SubgroupRule rule; };
 enum SubgroupResult:u32 {
     U32=0; Bool=1; PredicateU32=2; PredicateBool=3; Operand=4; BadShape=5; BadBits=6;
 };
 SubgroupBuiltin impl_source_subgroup(address bytes, usize length) on cpu;
-SubgroupResult impl_subgroup_result(SubgroupRule rule, u32 flags) on cpu;
+extern "C" SubgroupResult impl_subgroup_result(SubgroupRule rule, u32 flags) on cpu;
 enum CollectiveForm:u32 { Unknown=0; TileReduce=1; TileScan=2; Reduce=3; SegmentedReduce=4; Scan=5; SegmentedScan=6; };
 enum CollectiveOperator:u32 { Sum=0; Min=1; Max=2; BitAnd=3; BitOr=4; BitXor=5; };
 struct CollectiveBuiltin { CollectiveForm form; CollectiveOperator operation; };
@@ -44,14 +44,14 @@ struct BuiltinCallStep {BuiltinCallCursor cursor;BuiltinCallNeed need;AtomicBuil
 BuiltinCallStep impl_builtin_call_step(BuiltinCallCursor cursor,BuiltinCallFacts facts,address bytes,usize length) on cpu;
 enum AtomicLocation:u32 {Invalid=0;Parameter=1;Data=2;Tile=3;Array=4;Reference=5;Application=6;};
 struct AtomicTargetPlan {AtomicLocation location;u32 reference_effect;};
-AtomicTargetPlan impl_atomic_target(u32 kind,u32 access,u32 indexed) on cpu;
-bool impl_atomic_scalar_supported(u32 scalar) on cpu;
+extern "C" AtomicTargetPlan impl_atomic_target(u32 kind,u32 access,u32 indexed) on cpu;
+extern "C" bool impl_atomic_scalar_supported(u32 scalar) on cpu;
 enum AtomicArity:u32 {Valid=0;Store=1;Other=2;};
 enum AtomicInputs:u32 {Load=0;Store=1;Update=2;Compare=3;};
 struct AtomicOperationPlan {AtomicArity arity;AtomicInputs inputs;u32 proof_value;u32 result;};
-AtomicOperationPlan impl_atomic_operation_plan(AtomicBuiltin builtin,usize count) on cpu;
-SubgroupBuiltin impl_source_subgroup_name(address bytes,usize length) on cpu;
+extern "C" AtomicOperationPlan impl_atomic_operation_plan(AtomicBuiltin builtin,usize count) on cpu;
+extern "C" SubgroupBuiltin impl_source_subgroup_name(address bytes,usize length) on cpu;
 enum SubgroupInput:u32 { None=0; Operand=1; Pair=2; BadTarget=3; BadArity=4; };
-SubgroupInput impl_subgroup_input(SubgroupBuiltin builtin,usize count,bool gpu) on cpu;
-void impl_subgroup_emit(address operands,usize count,address context,
+extern "C" SubgroupInput impl_subgroup_input(SubgroupBuiltin builtin,usize count,bool gpu) on cpu;
+extern "C" void impl_subgroup_emit(address operands,usize count,address context,
     cfn<void,address,usize,usize,bool> emit) on cpu requires nonzero(emit);

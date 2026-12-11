@@ -69,22 +69,19 @@ impl Operand {
     }
 }
 unsafe extern "C" {
-    #[link_name="bootstrap.operator_types::numeric"]
+    #[link_name="bootstrap.operator_types_core::impl_numeric"]
     fn source_numeric(a:Operand,a_literal:u32,b:Operand,b_literal:u32)->Plan;
-    #[link_name="bootstrap.operator_types::binary"]
+    #[link_name="bootstrap.operator_types_core::impl_binary"]
     fn source_binary(op:*const u8,length:u64,a:Operand,a_literal:u32,b:Operand,b_literal:u32,same:u32)->Plan;
-    #[link_name="bootstrap.operator_types::unary"]
+    #[link_name="bootstrap.operator_types_core::impl_unary"]
     fn source_unary(op:*const u8,length:u64,value:Operand)->Plan;
     #[link_name="bootstrap.operator_diagnostics::format_operator_diagnostic"]
     fn format_operator_diagnostic(domain:u32,status:u32,first:Bytes,second:Bytes,third:Bytes,value:u64,
-        context:*mut (u32,String),emit:unsafe extern "C" fn(*mut (u32,String),u32,Bytes));
-}
-unsafe extern "C" fn record_diagnostic(out:*mut (u32,String),code:u32,message:Bytes) {
-    unsafe { *out=(code,message.text().into()); }
+        context:*mut c_void,emit:unsafe extern "C" fn(*mut c_void,u32,Bytes));
 }
 fn operator_error(source:&Source,span:Span,domain:u32,status:u32,first:&str,second:&str,third:&str,value:u64)->Diagnostic {
     let mut out=(0u32,String::new());
-    unsafe { format_operator_diagnostic(domain,status,Bytes::new(first),Bytes::new(second),Bytes::new(third),value,&mut out,record_diagnostic); }
+    unsafe { format_operator_diagnostic(domain,status,Bytes::new(first),Bytes::new(second),Bytes::new(third),value,std::ptr::from_mut(&mut out).cast(),record_body_diagnostic); }
     let code=match out.0 {
         124=>"B124",141=>"B141",146=>"B146",147=>"B147",148=>"B148",149=>"B149",
         150=>"B150",151=>"B151",153=>"B153",154=>"B154",157=>"B157",158=>"B158",
@@ -167,11 +164,11 @@ enum GeometryCommand { Inputs,Cross,Copy,Move,Project,Release,Emit,Output }
 #[repr(C)]
 struct GeometryStep { command:GeometryCommand, action:GeometryAction, destination:u32, source:u32, index:usize }
 unsafe extern "C" {
-    #[link_name="bootstrap.operator_types::source_geometry"]
+    #[link_name="bootstrap.operator_types_matrix::impl_source_geometry"]
     fn source_geometry(bytes:*const u8,length:usize)->GeometryBuiltin;
-    #[link_name="bootstrap.operator_types::geometry_value"]
+    #[link_name="bootstrap.operator_types_matrix::impl_geometry_value"]
     fn source_geometry_value(builtin:GeometryBuiltin,args:*const GeometryArg,count:usize,same:u32,
-        context:*mut GeometryValues<'_,'_>,step:unsafe extern "C" fn(*mut GeometryValues<'_,'_>,GeometryStep))->GeometryOutcome;
+        context:*mut c_void,step:unsafe extern "C" fn(*mut c_void,GeometryStep))->GeometryOutcome;
 }
 impl GeometryBuiltin {
     pub(super) fn recognize(name:&str)->Self { unsafe { source_geometry(name.as_ptr(),name.len()) } }
@@ -181,8 +178,8 @@ impl GeometryBuiltin {
 struct GeometryValues<'a,'w> {
     builder:&'a mut Builder<'w>,args:Vec<Value>,slots:[Option<Value>;7],output:Option<Value>,
 }
-unsafe extern "C" fn geometry_step(context:*mut GeometryValues<'_,'_>,step:GeometryStep) {
-    let values=unsafe { &mut *context };
+unsafe extern "C" fn geometry_step(context:*mut c_void,step:GeometryStep) {
+    let values=unsafe { &mut *context.cast::<GeometryValues<'_,'_>>() };
     match step.command {
         GeometryCommand::Inputs=>{
             let mut inputs=std::mem::take(&mut values.args).into_iter();
@@ -231,7 +228,7 @@ impl Builder<'_> {
         }).collect();
         let same=u32::from(values.len()>=2 && values[0].ty==values[1].ty);
         let mut context=GeometryValues {builder:self,args:values,slots:std::array::from_fn(|_|None),output:None};
-        let outcome=unsafe { source_geometry_value(builtin,args.as_ptr(),args.len(),same,&mut context,geometry_step) };
+        let outcome=unsafe { source_geometry_value(builtin,args.as_ptr(),args.len(),same,std::ptr::from_mut(&mut context).cast(),geometry_step) };
         if outcome.status!=0 {
             let first=context.args.first().map_or("",|v|v.ty.name.as_str());
             let second=context.args.get(1).map_or("",|v|v.ty.name.as_str());
@@ -249,16 +246,16 @@ enum ConstructControl { Zero,Identity,Enumeration,Begin,Argument,Component,Splat
 #[repr(C)]
 struct ConstructStep { size:usize, control:ConstructControl, value:u32, mode:u32 }
 unsafe extern "C" {
-    #[link_name="bootstrap.operator_types::construct_value"]
+    #[link_name="bootstrap.operator_types_values::impl_construct_value"]
     fn source_construct_value(target:Operand,args:*const ConstructArg,count:usize,
-        context:*mut ConstructValues<'_,'_>,step:unsafe extern "C" fn(*mut ConstructValues<'_,'_>,ConstructStep)->usize)->u32;
+        context:*mut c_void,step:unsafe extern "C" fn(*mut c_void,ConstructStep)->usize)->u32;
 }
 struct ConstructValues<'a,'w> {
     builder:&'a mut Builder<'w>,target:Option<Ty>,input:std::vec::IntoIter<Value>,
     current:Option<Value>,zero:Option<Value>,output:Option<Value>,
 }
-unsafe extern "C" fn construct_step(context:*mut ConstructValues<'_,'_>,step:ConstructStep)->usize {
-    let values=unsafe { &mut *context };
+unsafe extern "C" fn construct_step(context:*mut c_void,step:ConstructStep)->usize {
+    let values=unsafe { &mut *context.cast::<ConstructValues<'_,'_>>() };
     match step.control {
         ConstructControl::Zero=>values.output=Some(values.builder.constant_value(values.target.take().unwrap(),vec![0;step.size],None)),
         ConstructControl::Identity=>{
@@ -309,7 +306,7 @@ impl Builder<'_> {
             uniform:u32::from(v.uniform),
         }).collect();
         let mut context=ConstructValues {builder:self,target:Some(ty),input:values.into_iter(),current:None,zero:None,output:None};
-        let status=unsafe { source_construct_value(target,args.as_ptr(),args.len(),&mut context,construct_step) };
+        let status=unsafe { source_construct_value(target,args.as_ptr(),args.len(),std::ptr::from_mut(&mut context).cast(),construct_step) };
         if status!=0 { return Err(operator_error(context.builder.scope.source(),span,2,status,"","","",0)); }
         Ok(context.output.unwrap())
     }
@@ -322,9 +319,9 @@ pub(super) struct BitcastSignature { present:u32,source:u32,target:u32,maximum:u
 #[repr(C)]
 struct BitcastPlan { status:u32,source:u32,target:u32,width:usize }
 unsafe extern "C" {
-    #[link_name="bootstrap.operator_types::source_bitcast"]
+    #[link_name="bootstrap.operator_types_values::impl_source_bitcast"]
     fn source_bitcast(bytes:*const u8,length:usize)->BitcastSignature;
-    #[link_name="bootstrap.operator_types::bitcast_plan"]
+    #[link_name="bootstrap.operator_types_values::impl_bitcast_plan"]
     fn source_bitcast_plan(signature:BitcastSignature,count:usize,input:Operand,width:usize)->BitcastPlan;
 }
 impl BitcastSignature {
@@ -343,9 +340,9 @@ struct ConversionInput {
     constants:*const Bits,constant_count:usize,constant_present:u32,
 }
 unsafe extern "C" {
-    #[link_name="bootstrap.operator_types::convert_value"]
-    fn source_convert_value(input:ConversionInput,context:*mut ConversionValues<'_,'_>,
-        action:unsafe extern "C" fn(*mut ConversionValues<'_,'_>,ConversionAction,usize,Bits)->usize)->ConversionOutcome;
+    #[link_name="bootstrap.operator_types_values::impl_convert_value"]
+    fn source_convert_value(input:ConversionInput,context:*mut c_void,
+        action:unsafe extern "C" fn(*mut c_void,ConversionAction,usize,Bits)->usize)->ConversionOutcome;
 }
 struct ConversionValues<'a,'w> {
     builder:&'a mut Builder<'w>,input:Value,target:Scalar,ty:Option<Ty>,proof:Option<bounds::Proof>,
@@ -358,8 +355,8 @@ impl ConversionValues<'_,'_> {
         self.builder.code.len()-self.first
     }
 }
-unsafe extern "C" fn conversion_action(context:*mut ConversionValues<'_,'_>,action:ConversionAction,index:usize,bits:Bits)->usize {
-    let values=unsafe { &mut *context };
+unsafe extern "C" fn conversion_action(context:*mut c_void,action:ConversionAction,index:usize,bits:Bits)->usize {
+    let values=unsafe { &mut *context.cast::<ConversionValues<'_,'_>>() };
     match action {
         ConversionAction::DiscardConstants=>values.constant=None,
         ConversionAction::CastProof=>values.proof=Some(bounds::Proof::cast(&values.input,values.target)),
@@ -417,7 +414,7 @@ impl Builder<'_> {
         };
         let ty=Some(Ty::vector(target,input.regs.len()));
         let mut context=ConversionValues { builder:self,input,target,ty,proof:None,constant:None,registers:Vec::new(),first:0,output:None };
-        let outcome=unsafe { source_convert_value(fact,&mut context,conversion_action) };
+        let outcome=unsafe { source_convert_value(fact,std::ptr::from_mut(&mut context).cast(),conversion_action) };
         match outcome {
             ConversionOutcome::Constant=>context.output.unwrap(),
             ConversionOutcome::Registers=>Value {
@@ -448,21 +445,21 @@ struct MathStep { action:MathAction,component:usize,left:usize,right:usize,float
 #[repr(C)]
 struct MathOutcome { constant:u32,literal:u32,uniform:u32 }
 unsafe extern "C" {
-    #[link_name="bootstrap.operator_types::prepare_math"]
+    #[link_name="bootstrap.operator_types_values::impl_prepare_math"]
     fn prepare_math(arity:usize,extremum:u32,args:*const MathArg,count:usize)->MathPreparation;
-    #[link_name="bootstrap.operator_types::math_shape"]
+    #[link_name="bootstrap.operator_types_values::impl_math_shape"]
     fn source_math_shape(path:MathPath,args:*const MathArg,count:usize)->MathShape;
-    #[link_name="bootstrap.operator_types::expand_math"]
+    #[link_name="bootstrap.operator_types_values::impl_expand_math"]
     fn expand_math(path:MathPath,operation:u32,args:*const MathArg,count:usize,width:usize,
-        context:*mut MathValues<'_,'_>,action:unsafe extern "C" fn(*mut MathValues<'_,'_>,MathStep)->usize)->MathOutcome;
+        context:*mut c_void,action:unsafe extern "C" fn(*mut c_void,MathStep)->usize)->MathOutcome;
 }
 struct MathValues<'a,'w> {
     builder:&'a mut Builder<'w>,name:&'a str,args:Vec<Value>,operation:Option<MathOp>,scalar:Scalar,width:usize,
     ty:Option<Ty>,proof:Option<bounds::Proof>,known:Option<Vec<(Bits,IntegerKnownValueBasis)>>,
     comparison:Option<Value>,registers:Vec<Reg>,current:Vec<Reg>,pending:Option<Reg>,first:usize,output:Option<Value>,
 }
-unsafe extern "C" fn math_action(context:*mut MathValues<'_,'_>,step:MathStep)->usize {
-    let values=unsafe { &mut *context };
+unsafe extern "C" fn math_action(context:*mut c_void,step:MathStep)->usize {
+    let values=unsafe { &mut *context.cast::<MathValues<'_,'_>>() };
     match step.action {
         MathAction::IntegerProof=>{
             let proof=bounds::arithmetic(values.builder,values.name,&values.args[0],&values.args[1]);
@@ -545,7 +542,7 @@ impl Builder<'_> {
         let facts:Vec<MathArg>=args.iter().map(MathArg::of).collect();
         let mut values=MathValues { builder:self,name,args,operation,scalar,width,ty:Some(Ty::vector(scalar,width)),proof:None,known:None,
             comparison:None,registers:Vec::new(),current:Vec::new(),pending:None,first:0,output:None };
-        let outcome=unsafe { expand_math(path,operation.map_or(u32::MAX,|op|op as u32),facts.as_ptr(),facts.len(),width,&mut values,math_action) };
+        let outcome=unsafe { expand_math(path,operation.map_or(u32::MAX,|op|op as u32),facts.as_ptr(),facts.len(),width,std::ptr::from_mut(&mut values).cast(),math_action) };
         if outcome.constant!=0 {
             let mut value=values.output.unwrap();value.literal=outcome.literal!=0;value.uniform=outcome.uniform!=0;value
         } else { Value {proof:values.proof.unwrap(),literal:outcome.literal!=0,ty:values.ty.unwrap(),regs:values.registers,
@@ -561,17 +558,17 @@ enum ValueUnaryOutcome { Registers,Constant }
 #[repr(C)]
 struct ValueUnaryInput { operation:u32,scalar:u32,registers:usize,constants:*const Bits,constant_count:usize,constant_present:u32 }
 unsafe extern "C" {
-    #[link_name="bootstrap.operator_types::expand_unary_value"]
-    fn expand_unary_value(input:ValueUnaryInput,context:*mut UnaryValues<'_,'_>,
-        action:unsafe extern "C" fn(*mut UnaryValues<'_,'_>,ValueUnaryAction,usize,Bits)->usize)->ValueUnaryOutcome;
+    #[link_name="bootstrap.operator_types_values::impl_expand_unary_value"]
+    fn expand_unary_value(input:ValueUnaryInput,context:*mut c_void,
+        action:unsafe extern "C" fn(*mut c_void,ValueUnaryAction,usize,Bits)->usize)->ValueUnaryOutcome;
 }
 struct UnaryValues<'a,'w> {
     builder:&'a mut Builder<'w>,input:Option<Value>,operation:UnaryOp,scalar:Scalar,
     constant:Option<Vec<Bits>>,source_bits:Option<Vec<Bits>>,proof:Option<bounds::Proof>,
     registers:Vec<Reg>,first:usize,output:Option<Value>,
 }
-unsafe extern "C" fn unary_action(context:*mut UnaryValues<'_,'_>,action:ValueUnaryAction,index:usize,bits:Bits)->usize {
-    let values=unsafe { &mut *context };
+unsafe extern "C" fn unary_action(context:*mut c_void,action:ValueUnaryAction,index:usize,bits:Bits)->usize {
+    let values=unsafe { &mut *context.cast::<UnaryValues<'_,'_>>() };
     match action {
         ValueUnaryAction::BeginConstants=>values.constant=Some(Vec::with_capacity(values.input.as_ref().unwrap().constant.as_ref().unwrap().len())),
         ValueUnaryAction::PushConstant=>values.constant.as_mut().unwrap().push(bits),
@@ -614,7 +611,7 @@ impl Builder<'_> {
             constant_present:u32::from(bits.is_some()) };
         let mut values=UnaryValues {builder:self,input:Some(input),operation,scalar,constant:None,source_bits:None,
             proof:None,registers:Vec::new(),first:0,output:None};
-        let outcome=unsafe { expand_unary_value(facts,&mut values,unary_action) };
+        let outcome=unsafe { expand_unary_value(facts,std::ptr::from_mut(&mut values).cast(),unary_action) };
         Ok(match outcome {
             ValueUnaryOutcome::Constant=>values.output.unwrap(),
             ValueUnaryOutcome::Registers=>{
@@ -661,9 +658,9 @@ enum ValueBinaryOutcome { Registers,Constant }
 #[repr(C)]
 struct ValueBinaryStep {action:ValueBinaryAction,component:usize,left:usize,right:usize,divisor:usize,bits:Bits}
 unsafe extern "C" {
-    #[link_name="bootstrap.operator_types::expand_binary_value"]
-    fn expand_binary_value(input:ValueBinaryInput,context:*mut BinaryValues<'_,'_>,
-        action:unsafe extern "C" fn(*mut BinaryValues<'_,'_>,ValueBinaryStep)->usize)->ValueBinaryOutcome;
+    #[link_name="bootstrap.operator_types_values::impl_expand_binary_value"]
+    fn expand_binary_value(input:ValueBinaryInput,context:*mut c_void,
+        action:unsafe extern "C" fn(*mut c_void,ValueBinaryStep)->usize)->ValueBinaryOutcome;
 }
 struct BinaryValues<'a,'w> {
     builder:&'a mut Builder<'w>,name:&'a str,left:&'a Value,right:&'a Value,scalar:Scalar,
@@ -672,8 +669,8 @@ struct BinaryValues<'a,'w> {
     proof:Option<bounds::Proof>,known:Option<Vec<(Bits,[bool;2])>>,constant:Option<Vec<Bits>>,
     registers:Vec<Reg>,first:usize,origin_operation:Option<Arc<str>>,output:Option<Value>,
 }
-unsafe extern "C" fn binary_action(context:*mut BinaryValues<'_,'_>,step:ValueBinaryStep)->usize {
-    let values=unsafe { &mut *context };
+unsafe extern "C" fn binary_action(context:*mut c_void,step:ValueBinaryStep)->usize {
+    let values=unsafe { &mut *context.cast::<BinaryValues<'_,'_>>() };
     let a=values.left;let b=values.right;let scalar=values.scalar;
     match step.action {
         ValueBinaryAction::BeginConstants=>values.constant=Some(Vec::with_capacity(values.ty.as_ref().unwrap().components.len())),
@@ -771,7 +768,7 @@ impl Builder<'_> {
             divisor_count:divisors.as_ref().map_or(0,|divisors|divisors.len()),divisors_present:u32::from(divisors.is_some())};
         let mut values=BinaryValues {builder:self,name,left:a,right:b,scalar,comparison,operation,literal,ty:Some(ty),divisors,generated_origin,
             proof:None,known:None,constant:None,registers:Vec::new(),first:0,origin_operation:None,output:None};
-        unsafe {expand_binary_value(input,&mut values,binary_action)};
+        unsafe {expand_binary_value(input,std::ptr::from_mut(&mut values).cast(),binary_action)};
         values.output.unwrap()
     }
 }
@@ -785,16 +782,16 @@ enum SourceBinaryAction {
 #[repr(C)]
 struct SourceBinaryInput {plan:Plan,division:u32,left_literal:u32,right_literal:u32}
 unsafe extern "C" {
-    #[link_name="bootstrap.operator_types::lower_source_binary"]
-    fn lower_source_binary(input:SourceBinaryInput,context:*mut SourceBinaryValues<'_,'_>,
-        action:unsafe extern "C" fn(*mut SourceBinaryValues<'_,'_>,SourceBinaryAction,u32)->u32)->u32;
+    #[link_name="bootstrap.operator_types_values::impl_lower_source_binary"]
+    fn lower_source_binary(input:SourceBinaryInput,context:*mut c_void,
+        action:unsafe extern "C" fn(*mut c_void,SourceBinaryAction,u32)->u32)->u32;
 }
 struct SourceBinaryValues<'a,'w> {
     builder:&'a mut Builder<'w>,name:&'a str,span:Span,plan:Plan,left:Option<Value>,right:Option<Value>,
     origin:Option<Arc<GeneratedOrigin>>,divisors:Option<Vec<IntegerDivisor>>,path:Option<bounds::Clause>,result:Option<Result<Value>>,
 }
-unsafe extern "C" fn source_binary_action(context:*mut SourceBinaryValues<'_,'_>,action:SourceBinaryAction,argument:u32)->u32 {
-    let values=unsafe {&mut *context};let plan=values.plan;
+unsafe extern "C" fn source_binary_action(context:*mut c_void,action:SourceBinaryAction,argument:u32)->u32 {
+    let values=unsafe {&mut *context.cast::<SourceBinaryValues<'_,'_>>()};let plan=values.plan;
     match action {
         SourceBinaryAction::Reenter=>{
             let name=match argument {1=>"^",2=>"|",_=>values.name};
@@ -857,7 +854,7 @@ impl Builder<'_> {
         let plan=binary_plan(name,&a.ty,a.literal,&b.ty,b.literal,self.scope.source(),span)?;
         let input=SourceBinaryInput {plan,division:u32::from(matches!(name,"/"|"%")),left_literal:u32::from(a.literal),right_literal:u32::from(b.literal)};
         let mut values=SourceBinaryValues {builder:self,name,span,plan,left:Some(a),right:Some(b),origin,divisors:None,path:None,result:None};
-        unsafe {lower_source_binary(input,&mut values,source_binary_action)};
+        unsafe {lower_source_binary(input,std::ptr::from_mut(&mut values).cast(),source_binary_action)};
         values.result.unwrap()
     }
 }
@@ -883,13 +880,13 @@ mod subgroup {
     enum Input { None, Operand, Pair, BadTarget, BadArity }
 
     unsafe extern "C" {
-        #[link_name="bootstrap.operator_types::source_subgroup_name"]
+        #[link_name="bootstrap.operator_types_builtins::impl_source_subgroup_name"]
         fn source_subgroup_name(bytes: *const u8, length: usize) -> Builtin;
-        #[link_name="bootstrap.operator_types::subgroup_input"]
+        #[link_name="bootstrap.operator_types_builtins::impl_subgroup_input"]
         fn subgroup_input(builtin: Builtin, count: usize, gpu: u32) -> Input;
-        #[link_name="bootstrap.operator_types::subgroup_result"]
+        #[link_name="bootstrap.operator_types_builtins::impl_subgroup_result"]
         fn subgroup_result(rule: u32, flags: u32) -> OutputShape;
-        #[link_name="bootstrap.operator_types::subgroup_emit"]
+        #[link_name="bootstrap.operator_types_builtins::impl_subgroup_emit"]
         fn subgroup_emit(operands: *const Reg, count: usize, context: *mut c_void,
             emit: unsafe extern "C" fn(*mut c_void, usize, Reg, u32));
     }
@@ -1013,17 +1010,17 @@ pub(super) mod atomic {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.operator_types::source_atomic_name"]
+        #[link_name = "bootstrap.operator_types_builtins::impl_source_atomic_name"]
         fn source_atomic_name(bytes: *const u8, length: usize, statement: u32) -> AtomicBuiltin;
-        #[link_name = "bootstrap.operator_types::atomic_target"]
+        #[link_name = "bootstrap.operator_types_builtins::impl_atomic_target"]
         fn atomic_target(kind: u32, access: u32, indexed: u32) -> TargetPlan;
-        #[link_name = "bootstrap.operator_types::atomic_scalar_supported"]
+        #[link_name = "bootstrap.operator_types_builtins::impl_atomic_scalar_supported"]
         fn atomic_scalar_supported(scalar: u32) -> u32;
-        #[link_name = "bootstrap.function_body::atomic_argument_order"]
+        #[link_name = "bootstrap.function_body_places::impl_atomic_argument_order"]
         fn argument_order(source: crate::syntax::wire::StorageView, arguments: crate::syntax::wire::Slice, index: usize) -> AtomicOrder;
-        #[link_name = "bootstrap.operator_types::atomic_order_allowed"]
+        #[link_name = "bootstrap.operator_types_builtins::impl_atomic_order_allowed"]
         fn order_allowed(kind: AtomicSourceKind, order: u32, failure: u32) -> u32;
-        #[link_name = "bootstrap.operator_types::atomic_operation_plan"]
+        #[link_name = "bootstrap.operator_types_builtins::impl_atomic_operation_plan"]
         fn atomic_operation_plan(builtin: AtomicBuiltin, count: usize) -> OperationPlan;
     }
 
@@ -1289,7 +1286,7 @@ pub(super) mod matrix {
     #[repr(C)]
     struct MatrixIntrinsicInput { present:u32, rows:u32, columns:u32 }
     unsafe extern "C" {
-        #[link_name="bootstrap.operator_types::source_matrix_intrinsic"]
+        #[link_name="bootstrap.operator_types_matrix::impl_source_matrix_intrinsic"]
         fn source_matrix_intrinsic(bytes:*const u8,length:usize)->MatrixBuiltin;
     }
     impl MatrixBuiltin {
@@ -1320,15 +1317,15 @@ pub(super) mod matrix {
     #[repr(C)]
     struct MatrixCommand { need:MatrixControl,first:u64,second:u64 }
     unsafe extern "C" {
-        #[link_name="bootstrap.operator_types::matrix_binary_value"]
-        fn matrix_binary_value(plan:operators::Plan,context:*mut MatrixValues<'_,'_>,
-            action:unsafe extern "C" fn(*mut MatrixValues<'_,'_>,MatrixCommand)->u64,
-            emit:unsafe extern "C" fn(*mut MatrixValues<'_,'_>,MatrixStep));
-        #[link_name="bootstrap.operator_types::matrix_intrinsic_value"]
+        #[link_name="bootstrap.operator_types_matrix::impl_matrix_binary_value"]
+        fn matrix_binary_value(plan:operators::Plan,context:*mut c_void,
+            action:unsafe extern "C" fn(*mut c_void,MatrixCommand)->u64,
+            emit:unsafe extern "C" fn(*mut c_void,MatrixStep));
+        #[link_name="bootstrap.operator_types_matrix::impl_matrix_intrinsic_value"]
         fn matrix_intrinsic_value(builtin:MatrixBuiltin,count:u64,input:MatrixIntrinsicInput,
-            context:*mut MatrixValues<'_,'_>,
-            action:unsafe extern "C" fn(*mut MatrixValues<'_,'_>,MatrixCommand)->u64,
-            emit:unsafe extern "C" fn(*mut MatrixValues<'_,'_>,MatrixStep))->u32;
+            context:*mut c_void,
+            action:unsafe extern "C" fn(*mut c_void,MatrixCommand)->u64,
+            emit:unsafe extern "C" fn(*mut c_void,MatrixStep))->u32;
     }
 
     enum MatrixInputs { Binary([Option<Value>;2]),Intrinsic(Vec<Value>) }
@@ -1407,8 +1404,8 @@ pub(super) mod matrix {
         }
     }
 
-    unsafe extern "C" fn matrix_action(context:*mut MatrixValues<'_,'_>,command:MatrixCommand)->u64 {
-        let values=unsafe { &mut *context };
+    unsafe extern "C" fn matrix_action(context:*mut c_void,command:MatrixCommand)->u64 {
+        let values=unsafe { &mut *context.cast::<MatrixValues<'_,'_>>() };
         let first=command.first as usize;
         match command.need {
             MatrixControl::Cast=>{
@@ -1449,8 +1446,8 @@ pub(super) mod matrix {
         0
     }
 
-    unsafe extern "C" fn emit_matrix(context: *mut MatrixValues<'_, '_>, step: MatrixStep) {
-        let values = unsafe { &mut *context };
+    unsafe extern "C" fn emit_matrix(context: *mut c_void, step: MatrixStep) {
+        let values = unsafe { &mut *context.cast::<MatrixValues<'_, '_>>() };
         let destination = step.destination as usize;
         let value = values.emit(step);
         if destination >= values.slots.len() {
@@ -1478,7 +1475,7 @@ pub(super) mod matrix {
         }
         pub(in crate::check) fn matrix_binary(&mut self, ty: Ty, plan: operators::Plan, a: Value, b: Value) -> Value {
             let mut values=MatrixValues::new(self,MatrixInputs::Binary([Some(a),Some(b)]),Some(ty));
-            unsafe { matrix_binary_value(plan,&mut values,matrix_action,emit_matrix); }
+            unsafe { matrix_binary_value(plan,std::ptr::from_mut(&mut values).cast(),matrix_action,emit_matrix); }
             values.result.take().unwrap()
         }
 
@@ -1494,7 +1491,7 @@ pub(super) mod matrix {
                 |(rows,columns)|MatrixIntrinsicInput { present:1,rows:rows as u32,columns:columns as u32 },
             );
             let mut values=MatrixValues::new(self,MatrixInputs::Intrinsic(args),None);
-            let status=unsafe { matrix_intrinsic_value(builtin,count,input,&mut values,matrix_action,emit_matrix) };
+            let status=unsafe { matrix_intrinsic_value(builtin,count,input,std::ptr::from_mut(&mut values).cast(),matrix_action,emit_matrix) };
             if status!=0 { return Err(operator_error(values.builder.scope.source(),span,7,status,"","","",0)); }
             Ok(values.result.take().unwrap())
         }
@@ -1538,7 +1535,7 @@ pub(super) mod results {
 
         #[inline(never)]
         pub(in crate::check) async fn value_variant_constructor(&mut self,ty:Ty,index:usize,args:&Expressions,span:Span)->Result<Option<Value>> {
-            unsafe { self.world.call(self.variant_values(ty,index,args.len(),span,async |builder,expected|unsafe { builder.world.call(builder.expr_expected(&args.at(0),Some(expected))).await })).await }
+            unsafe { self.world.call(self.variant_values(ty,index,args.len(),span,async |builder,expected| builder.world.call(builder.expr_expected(&args.at(0),Some(expected))).await)).await }
         }
         pub(in crate::check) async fn variant_values(&mut self,ty:Ty,index:usize,count:usize,span:Span,
             argument:impl std::ops::AsyncFnOnce(&mut Self,&Ty)->Result<Option<Value>>)->Result<Option<Value>> {
@@ -1562,13 +1559,13 @@ pub(super) mod results {
         fn result_component(&mut self,value:&Value,index:usize,scalar:Scalar)->Value {
             let source=value.ty.components[index].0;
             let mut values=WordValues {builder:self,input:value,offset:0,current:None,right:None,joined:None};
-            unsafe {lower_variant_component(source as u32,scalar as u32,index,&mut values,word_action)};
+            unsafe {lower_variant_component(source as u32,scalar as u32,index,std::ptr::from_mut(&mut values).cast(),word_action)};
             values.current.unwrap()
         }
         fn result_word(&mut self,value:&Value,offset:u32,scalar:Scalar)->Value {
             let input=WordInput {components:ComponentSlice::of(&value.ty.components),offset,target:scalar as u32};
             let mut values=WordValues {builder:self,input:value,offset,current:None,right:None,joined:None};
-            unsafe {lower_variant_word(input,&mut values,word_known,word_action)};
+            unsafe {lower_variant_word(input,std::ptr::from_mut(&mut values).cast(),word_known,word_action)};
             values.current.unwrap()
         }
         pub(in crate::check) fn result_value(&mut self, ty: Ty, success: bool, payload: Option<Value>) -> Value {
@@ -1593,7 +1590,7 @@ pub(super) mod results {
             };
             let mut values=VariantValues {builder:self,mode:VariantMode::Build,input:None,ty:Some(ty),payload,output:None,
                 index,offset:input.offset,word:None,expected:None,span:None,origin:None,test:None};
-            unsafe {build_variant_value(input,&mut values,variant_load,variant_action)};values.output.unwrap()
+            unsafe {run_variant_value(VariantMode::Build,input,std::ptr::from_mut(&mut values).cast(),variant_load,variant_action)};values.output.unwrap()
         }
         pub(in crate::check) fn result_payload(&mut self, value: &Value, success: bool) -> Option<Value> {
             self.variant_payload(value,usize::from(!success))
@@ -1615,7 +1612,7 @@ pub(super) mod results {
             };
             let mut values=VariantValues {builder:self,mode:VariantMode::Read,input:Some(value),ty:None,payload:None,output:None,
                 index,offset:input.offset,word:None,expected:None,span:None,origin:None,test:None};
-            unsafe {read_variant_payload(input,&mut values,variant_load,variant_action)};values.output
+            unsafe {run_variant_value(VariantMode::Read,input,std::ptr::from_mut(&mut values).cast(),variant_load,variant_action)};values.output
         }
         pub(in crate::check) fn result_condition(&mut self, value: &Value, span: Span) -> Result<Value> {
             self.variant_condition(value,0,span,None)
@@ -1629,7 +1626,7 @@ pub(super) mod results {
             };
             let mut values=VariantValues {builder:self,mode:VariantMode::Test,input:Some(value),ty:None,payload:None,output:None,
                 index,offset:input.offset,word:None,expected:None,span:Some(span),origin,test:None};
-            unsafe {test_variant_tag(input,&mut values,variant_load,variant_action)};values.test.unwrap()
+            unsafe {run_variant_value(VariantMode::Test,input,std::ptr::from_mut(&mut values).cast(),variant_load,variant_action)};values.test.unwrap()
         }
         pub(in crate::check) async fn check_variant_patterns(&self,ty:&Ty,arms:&MatchArms,span:Span)->Result<Vec<MatchArm>> {
             let mut cursor=PatternCursor {phase:0,index:0};
@@ -1667,23 +1664,23 @@ pub(super) mod results {
     #[repr(C)]
     struct WordStep {action:WordAction,index:usize,scalar:u32,operation:WordOperation,present:u32,bits:Bits}
     unsafe extern "C" {
-        #[link_name="bootstrap.operator_types::lower_variant_component"]
-        fn lower_variant_component(source:u32,target:u32,index:usize,context:*mut WordValues<'_,'_>,
-            action:unsafe extern "C" fn(*mut WordValues<'_,'_>,WordStep)->u32);
-        #[link_name="bootstrap.operator_types::lower_variant_word"]
-        fn lower_variant_word(input:WordInput,context:*mut WordValues<'_,'_>,
-            known:unsafe extern "C" fn(*const WordValues<'_,'_>)->WordConstants,
-            action:unsafe extern "C" fn(*mut WordValues<'_,'_>,WordStep)->u32);
+        #[link_name="bootstrap.operator_types_values::impl_lower_variant_component"]
+        fn lower_variant_component(source:u32,target:u32,index:usize,context:*mut c_void,
+            action:unsafe extern "C" fn(*mut c_void,WordStep)->u32);
+        #[link_name="bootstrap.operator_types_values::impl_lower_variant_word"]
+        fn lower_variant_word(input:WordInput,context:*mut c_void,
+            known:unsafe extern "C" fn(*const c_void)->WordConstants,
+            action:unsafe extern "C" fn(*mut c_void,WordStep)->u32);
     }
     struct WordValues<'a,'w> {builder:&'a mut Builder<'w>,input:&'a Value,offset:u32,current:Option<Value>,right:Option<Value>,joined:Option<Value>}
-    unsafe extern "C" fn word_known(context:*const WordValues<'_,'_>)->WordConstants {
-        let values=unsafe {&*context};
+    unsafe extern "C" fn word_known(context:*const c_void)->WordConstants {
+        let values=unsafe {&*context.cast::<WordValues<'_,'_>>()};
         let bits=|value:&Value|value.constant.as_ref().map_or((0,0),|bits|(bits[0],1));
         let(left,left_present)=bits(values.current.as_ref().unwrap());let(right,right_present)=bits(values.right.as_ref().unwrap());
         WordConstants {left,right,left_present,right_present}
     }
-    unsafe extern "C" fn word_action(context:*mut WordValues<'_,'_>,step:WordStep)->u32 {
-        let values=unsafe {&mut *context};let scalar=operators::SCALARS[step.scalar as usize];
+    unsafe extern "C" fn word_action(context:*mut c_void,step:WordStep)->u32 {
+        let values=unsafe {&mut *context.cast::<WordValues<'_,'_>>()};let scalar=operators::SCALARS[step.scalar as usize];
         match step.action {
             WordAction::BeginComponent=>{
                 let input=values.input;let index=step.index;
@@ -1735,33 +1732,26 @@ pub(super) mod results {
         InitializeRead,StoreRead,Borrow,FinishRead,ExpectedTag,CompareTag,ZeroBuild}
     #[repr(C)]
     struct VariantStep {action:VariantAction,component:usize,other:usize,scalar:u32,offset:u32,known:u32,bits:Bits}
-    unsafe extern "C" {
-        #[link_name="bootstrap.operator_types::build_variant_value"]
-        fn build_variant_value(input:VariantInput,context:*mut VariantValues<'_,'_>,
-            load:unsafe extern "C" fn(*mut VariantValues<'_,'_>,u32,u32)->VariantWord,
-            action:unsafe extern "C" fn(*mut VariantValues<'_,'_>,VariantStep));
-        #[link_name="bootstrap.operator_types::read_variant_payload"]
-        fn read_variant_payload(input:VariantInput,context:*mut VariantValues<'_,'_>,
-            load:unsafe extern "C" fn(*mut VariantValues<'_,'_>,u32,u32)->VariantWord,
-            action:unsafe extern "C" fn(*mut VariantValues<'_,'_>,VariantStep));
-        #[link_name="bootstrap.operator_types::test_variant_tag"]
-        fn test_variant_tag(input:VariantInput,context:*mut VariantValues<'_,'_>,
-            load:unsafe extern "C" fn(*mut VariantValues<'_,'_>,u32,u32)->VariantWord,
-            action:unsafe extern "C" fn(*mut VariantValues<'_,'_>,VariantStep));
-    }
+    #[repr(u32)]
     enum VariantMode {Build,Read,Test}
+    unsafe extern "C" {
+        #[link_name="bootstrap.operator_types_values::impl_variant_value"]
+        fn run_variant_value(mode:VariantMode,input:VariantInput,context:*mut c_void,
+            load:unsafe extern "C" fn(*mut c_void,u32,u32)->VariantWord,
+            action:unsafe extern "C" fn(*mut c_void,VariantStep));
+    }
     struct VariantValues<'a,'w> {
         builder:&'a mut Builder<'w>,mode:VariantMode,input:Option<&'a Value>,ty:Option<Ty>,payload:Option<Value>,output:Option<Value>,
         index:usize,offset:u32,word:Option<Value>,expected:Option<Value>,
         span:Option<Span>,origin:Option<Arc<GeneratedOrigin>>,test:Option<Result<Value>>,
     }
-    unsafe extern "C" fn variant_load(context:*mut VariantValues<'_,'_>,offset:u32,scalar:u32)->VariantWord {
-        let values=unsafe {&mut *context};let source=match values.mode {VariantMode::Build=>values.payload.as_ref().unwrap(),VariantMode::Read|VariantMode::Test=>values.input.unwrap()};
+    unsafe extern "C" fn variant_load(context:*mut c_void,offset:u32,scalar:u32)->VariantWord {
+        let values=unsafe {&mut *context.cast::<VariantValues<'_,'_>>()};let source=match values.mode {VariantMode::Build=>values.payload.as_ref().unwrap(),VariantMode::Read|VariantMode::Test=>values.input.unwrap()};
         let word=values.builder.result_word(source,offset,operators::SCALARS[scalar as usize]);
         let(bits,constant)=word.constant.as_ref().map_or((0,0),|bits|(bits[0],1));values.word=Some(word);VariantWord {bits,constant}
     }
-    unsafe extern "C" fn variant_action(context:*mut VariantValues<'_,'_>,step:VariantStep) {
-        let values=unsafe {&mut *context};
+    unsafe extern "C" fn variant_action(context:*mut c_void,step:VariantStep) {
+        let values=unsafe {&mut *context.cast::<VariantValues<'_,'_>>()};
         match step.action {
             VariantAction::InitializeBuild=>{
                 let ty = values.ty.take().unwrap();
@@ -1816,17 +1806,17 @@ pub(super) mod results {
     #[repr(u32)]enum PatternNeed {InvalidType,Arm,Owner,Find,Unknown,Select,Duplicate,Inspect,MissingBinding,UnitBinding,Coverage,Incomplete,Complete}
     #[repr(C)]struct PatternStep {cursor:PatternCursor,need:PatternNeed}
     unsafe extern "C" {
-     #[link_name="bootstrap.function_body::pattern_label"]fn pattern_label(spelling:Bytes)->PatternLabel;
-     #[link_name="bootstrap.function_body::pattern_find"]fn pattern_find(name:Bytes,variants:*const Bytes,count:usize)->usize;
-     #[link_name="bootstrap.function_body::match_binding"]fn pattern_binding(present:u32,data:*const u8,length:usize)->u32;
-     #[link_name="bootstrap.function_body::pattern_step"]fn pattern_step(cursor:PatternCursor,facts:PatternFacts)->PatternStep;
+     #[link_name="bootstrap.function_body_values::impl_pattern_label"]fn pattern_label(spelling:Bytes)->PatternLabel;
+     #[link_name="bootstrap.function_body_values::impl_pattern_find"]fn pattern_find(name:Bytes,variants:*const Bytes,count:usize)->usize;
+     #[link_name="bootstrap.function_body_values::impl_match_binding"]fn pattern_binding(present:u32,data:*const u8,length:usize)->u32;
+     #[link_name="bootstrap.function_body_values::impl_pattern_step"]fn pattern_step(cursor:PatternCursor,facts:PatternFacts)->PatternStep;
     }
 
     #[repr(C)]#[derive(Clone,Copy)]pub(in crate::check) struct VariantBuildFacts {pub owned:u32,pub cpu:u32,pub application:u32,pub unit:u32,pub arguments:usize,pub continuing:u32,pub present:u32}
     #[repr(u32)]pub(in crate::check) enum VariantBuildNeed {InvalidTarget,Payload,VoidArguments,PayloadArguments,Unit,Evaluate,Missing,Check,Storage,Build,Complete}
     #[repr(C)]pub(in crate::check) struct VariantBuildStep {pub cursor:crate::check::flow::LocalCursor,pub need:VariantBuildNeed}
     unsafe extern "C" {
-     #[link_name="bootstrap.function_body::variant_build_step"]pub(in crate::check) fn variant_build_step(cursor:crate::check::flow::LocalCursor,facts:VariantBuildFacts)->VariantBuildStep;
+     #[link_name="bootstrap.function_body_values::impl_variant_build_step"]pub(in crate::check) fn variant_build_step(cursor:crate::check::flow::LocalCursor,facts:VariantBuildFacts)->VariantBuildStep;
     }
 }
 
@@ -1878,7 +1868,7 @@ pub(super) mod records {
                 self.scope.imports(),
             )).await }?;
             unsafe { self.world.call(self.record_values(ty,args.len(),span,async |builder,index,expected|
-                unsafe { builder.world.call(builder.expr_expected(&args.at(index),expected)).await })).await }
+                builder.world.call(builder.expr_expected(&args.at(index),expected)).await)).await }
         }
         pub(in crate::check) async fn record_values(&mut self,ty:Ty,count:usize,span:Span,
             mut argument:impl std::ops::AsyncFnMut(&mut Self,usize,Option<&Ty>)->Result<Option<Value>>)->Result<Option<Value>> {
@@ -1946,8 +1936,8 @@ pub(super) mod records {
     #[repr(u32)]enum AggregateStatus {Value,BadCount,BadType}
     #[repr(C)]struct AggregateResult {status:AggregateStatus,flags:u32}
     unsafe extern "C" {
-        #[link_name="bootstrap.function_body::record_construct_step"]fn record_construct_step(cursor:LexicalCursor,facts:RecordConstructFacts)->RecordConstructStep;
-        #[link_name="bootstrap.function_body::pack_aggregate"]
+        #[link_name="bootstrap.function_body_values::impl_record_construct_step"]fn record_construct_step(cursor:LexicalCursor,facts:RecordConstructFacts)->RecordConstructStep;
+        #[link_name="bootstrap.function_body_values::impl_pack_aggregate"]
         fn pack_aggregate(input:AggregateInput,context:*mut std::ffi::c_void,action:unsafe extern "C" fn(*mut std::ffi::c_void,u32,usize,u32,u32)->AggregateField)->AggregateResult;
     }
 
@@ -2007,7 +1997,7 @@ pub(super) mod records {
     #[derive(Clone,Copy)]#[repr(u32)]enum DatasetProjectionKind {Missing,Found,BadField,BadRoot}
     #[repr(u32)]#[allow(dead_code)]enum DatasetProjectionAction {Root,Declared,Selected,Append}
     #[repr(C)]struct DatasetProjection {kind:DatasetProjectionKind,offset:u32,binding:u64,fields:u64,span:crate::syntax::wire::Span}
-    #[repr(C)]struct DatasetStep {kind:DatasetProjectionKind,offset:u32,binding:u64,fields:u64,name:SourceOperation}
+    #[repr(C)]struct DatasetStep {kind:DatasetProjectionKind,offset:u32,binding:u64,fields:u64,name:Bytes}
     struct DatasetProjectionContext<'a,'b,'c> {builder:&'a Builder<'b>,source:crate::syntax::SourceView<'c>,view:Option<DatasetView>,ty:Option<&'a Ty>}
     struct DatasetLayoutContext<'a,'b> {ty:&'a Ty,view:&'b DatasetView}
     pub(in crate::check) fn element_at(ty:&Ty,binding:usize,index:Reg,offset:u32,access:Access,writable:bool)->Place {
@@ -2021,7 +2011,7 @@ pub(super) mod records {
     }
     unsafe extern "C" fn dataset_projection_step(context:*mut std::ffi::c_void,action:DatasetProjectionAction,name:crate::syntax::wire::Text,index:u64,collect:u32)->DatasetStep {
         let context=unsafe {&mut *context.cast::<DatasetProjectionContext<'_,'_,'_>>()};
-        let empty=||SourceOperation {data:std::ptr::null(),length:0};
+        let empty=||Bytes::new("");
         let missing=DatasetStep {kind:DatasetProjectionKind::Missing,offset:0,binding:0,fields:0,name:empty()};
         match action {
             DatasetProjectionAction::Root=>match context.builder.env.get(context.source.text(name)) {
@@ -2030,7 +2020,7 @@ pub(super) mod records {
             },
             DatasetProjectionAction::Declared=>{
                 let (name,offset,field)=&context.ty.unwrap().fields[index as usize];
-                DatasetStep {kind:DatasetProjectionKind::Found,offset:*offset,binding:0,fields:field.fields.len()as u64,name:SourceOperation {data:name.as_ptr(),length:name.len()as u64}}
+                DatasetStep {kind:DatasetProjectionKind::Found,offset:*offset,binding:0,fields:field.fields.len()as u64,name:Bytes::new(name)}
             },
             DatasetProjectionAction::Selected=>{
                 let ty=context.ty.unwrap();
@@ -2044,8 +2034,8 @@ pub(super) mod records {
         }
     }
     unsafe extern "C" {
-        #[link_name="bootstrap.function_body::dataset_layout"]fn dataset_layout(count:u64,context:*mut std::ffi::c_void,part:unsafe extern "C" fn(*mut std::ffi::c_void,u64)->u32)->u32;
-        #[link_name="bootstrap.function_body::dataset_projection"]fn dataset_projection(source:crate::syntax::wire::SignatureNode,usage:DatasetProjectionUse,context:*mut std::ffi::c_void,step:unsafe extern "C" fn(*mut std::ffi::c_void,DatasetProjectionAction,crate::syntax::wire::Text,u64,u32)->DatasetStep)->DatasetProjection;
-        #[link_name="bootstrap.function_body::dataset_element_words"]fn dataset_element_words(base:u32,components:*const std::ffi::c_void,count:u64,stride:usize,byte_offset:usize,output:*mut u32,access:u32,requested:u32)->u32;
+        #[link_name="bootstrap.function_body_values::impl_dataset_layout"]fn dataset_layout(count:u64,context:*mut std::ffi::c_void,part:unsafe extern "C" fn(*mut std::ffi::c_void,u64)->u32)->u32;
+        #[link_name="bootstrap.function_body_values::impl_dataset_projection"]fn dataset_projection(source:crate::syntax::wire::SignatureNode,usage:DatasetProjectionUse,context:*mut std::ffi::c_void,step:unsafe extern "C" fn(*mut std::ffi::c_void,DatasetProjectionAction,crate::syntax::wire::Text,u64,u32)->DatasetStep)->DatasetProjection;
+        #[link_name="bootstrap.function_body_values::impl_dataset_element_words"]fn dataset_element_words(base:u32,components:*const std::ffi::c_void,count:u64,stride:usize,byte_offset:usize,output:*mut u32,access:u32,requested:u32)->u32;
     }
 }

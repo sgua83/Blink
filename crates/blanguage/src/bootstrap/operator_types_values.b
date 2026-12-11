@@ -119,7 +119,7 @@ void expand_construct(ConstructPlan plan,usize count,address context,
         index+=1u64;
     }
 }
-ConstructStatus impl_construct_value(Operand target,address args,usize count,address context,
+extern "C" ConstructStatus impl_construct_value(Operand target,address args,usize count,address context,
     cfn<usize,address,ConstructStep> step) on cpu requires nonzero(step) {
     ConstructPlan plan=construct_plan(target,args,count);
     if(plan.status!=ConstructStatus::Valid){return plan.status;}
@@ -144,14 +144,14 @@ ConstructStatus impl_construct_value(Operand target,address args,usize count,add
     expand_construct(plan,count,context,step);
     return ConstructStatus::Valid;
 }
-BitcastSignature impl_source_bitcast(address bytes,usize length) on cpu {
+extern "C" BitcastSignature impl_source_bitcast(address bytes,usize length) on cpu {
     if (source_spelling(bytes,length,"bitcast_u32")) { return BitcastSignature(1,0,1,4u64); }
     if (source_spelling(bytes,length,"bitcast_f32")) { return BitcastSignature(1,1,0,4u64); }
     if (source_spelling(bytes,length,"bitcast_u64")) { return BitcastSignature(1,6,4,1u64); }
     if (source_spelling(bytes,length,"bitcast_f64")) { return BitcastSignature(1,4,6,1u64); }
     return BitcastSignature(0,0,0,0u64);
 }
-BitcastPlan impl_bitcast_plan(BitcastSignature signature,usize count,Operand input,usize width) on cpu {
+extern "C" BitcastPlan impl_bitcast_plan(BitcastSignature signature,usize count,Operand input,usize width) on cpu {
     BitcastPlan result=BitcastPlan(BitcastStatus::Valid,signature.source,signature.target,0u64);
     if (count!=1u64) { result.status=BitcastStatus::Arity;return result; }
     result.width=width;
@@ -160,7 +160,7 @@ BitcastPlan impl_bitcast_plan(BitcastSignature signature,usize count,Operand inp
     }
     return result;
 }
-ConversionOutcome impl_convert_value(ConversionInput input,address context,
+extern "C" ConversionOutcome impl_convert_value(ConversionInput input,address context,
     cfn<usize,address,ConversionAction,usize,u64> action) on cpu requires nonzero(action) {
     bool constant=input.constant_present!=0;
     usize index=0u64;
@@ -214,7 +214,7 @@ ConversionOutcome impl_convert_value(ConversionInput input,address context,
     }
     return ConversionOutcome::Registers;
 }
-MathPreparation impl_prepare_math(usize arity,u32 extremum,address args,usize count) on cpu {
+extern "C" MathPreparation impl_prepare_math(usize arity,u32 extremum,address args,usize count) on cpu {
     if(count!=arity){return MathPreparation(MathPreparationStatus::Arity,MathPath::Floating,0);}
     bool integer=extremum!=0;usize index=0u64;
     while(index<count){
@@ -229,12 +229,12 @@ MathPreparation impl_prepare_math(usize arity,u32 extremum,address args,usize co
     if(integer){path=extremum==1 ? MathPath::Minimum : MathPath::Maximum;}
     return MathPreparation(MathPreparationStatus::Valid,path,count==2u64 ? 1 : 0);
 }
-MathShape impl_math_shape(MathPath path,address args,usize count) on cpu {
+extern "C" MathShape impl_math_shape(MathPath path,address args,usize count) on cpu {
     if (path==MathPath::Floating) { return impl_floating_math(args,count); }
     MathArg first=math_arg(args,0u64);MathArg second=math_arg(args,1u64);
     return MathShape(0,first.scalar,first.width>second.width ? first.width : second.width);
 }
-MathOutcome impl_expand_math(MathPath path,u32 operation,address args,usize count,usize width,
+extern "C" MathOutcome impl_expand_math(MathPath path,u32 operation,address args,usize count,usize width,
     address context,cfn<usize,address,MathStep> action) on cpu requires nonzero(action) {
     if (path!=MathPath::Floating) {
         MathArg left=math_arg(args,0u64);MathArg right=math_arg(args,1u64);
@@ -284,7 +284,7 @@ MathOutcome impl_expand_math(MathPath path,u32 operation,address args,usize coun
     }
     return MathOutcome(0,0,uniform ? 1 : 0);
 }
-ValueUnaryOutcome impl_expand_unary_value(ValueUnaryInput input,address context,
+extern "C" ValueUnaryOutcome impl_expand_unary_value(ValueUnaryInput input,address context,
     cfn<usize,address,ValueUnaryAction,usize,u64> action) on cpu requires nonzero(action) {
     if (input.constant_present!=0) {
         action(context,ValueUnaryAction::BeginConstants,0u64,0u64);
@@ -341,7 +341,7 @@ struct RawIntegerDivisor { u32 kind; u64 bits; };
 RawIntegerDivisor read_divisor(address divisors,usize index) on cpu {
     return unsafe_position<RawIntegerDivisor>(unsafe_address(address_bits(divisors)+u64(index)*size_of<RawIntegerDivisor>()));
 }
-ValueBinaryOutcome impl_expand_binary_value(ValueBinaryInput input,address context,
+extern "C" ValueBinaryOutcome impl_expand_binary_value(ValueBinaryInput input,address context,
     cfn<usize,address,ValueBinaryStep> action) on cpu requires nonzero(action) {
     ScalarEncoding scalar=scalar_encoding(input.scalar);
     bool folded=input.left.constant_present!=0 && input.right.constant_present!=0;
@@ -410,7 +410,7 @@ ValueBinaryOutcome impl_expand_binary_value(ValueBinaryInput input,address conte
     action(context,ValueBinaryStep(ValueBinaryAction::ObserveInteger,0u64,0u64,0u64,0u64,0u64));
     return ValueBinaryOutcome::Registers;
 }
-u32 impl_lower_source_binary(SourceBinaryInput input,address context,
+extern "C" u32 impl_lower_source_binary(SourceBinaryInput input,address context,
     cfn<u32,address,SourceBinaryAction,u32> action) on cpu requires nonzero(action) {
     if (input.plan.kind==1) {
         action(context,SourceBinaryAction::Identity,0);
@@ -441,7 +441,7 @@ u32 impl_lower_source_binary(SourceBinaryInput input,address context,
 u32 word_raw(u32 width) on cpu {
     return width==64 ? u32(BuiltinScalar::U64) : u32(BuiltinScalar::U32);
 }
-void impl_lower_variant_component(u32 source,u32 target,usize index,address context,
+extern "C" void impl_lower_variant_component(u32 source,u32 target,usize index,address context,
     cfn<u32,address,WordStep> action) on cpu requires nonzero(action) {
     action(context,WordStep(WordAction::BeginComponent,index,source,WordOperation::ShiftRight,0,0u64));
     ScalarEncoding from=scalar_encoding(source);
@@ -485,7 +485,7 @@ void emit_word_slice(WordOperation operation,u32 target,u64 bits,bool needed,add
     action(context,WordStep(WordAction::RightConstant,0u64,target,WordOperation::ShiftRight,0,bits));
     emit_word_operation(operation,target,context,known,action);
 }
-void impl_lower_variant_word(WordInput input,address context,
+extern "C" void impl_lower_variant_word(WordInput input,address context,
     cfn<WordConstants,address> ensures memory(read) known,
     cfn<u32,address,WordStep> action) on cpu requires nonzero(known) requires nonzero(action) {
     ScalarEncoding target=scalar_encoding(input.target);
@@ -613,4 +613,11 @@ void impl_test_variant_tag(VariantInput input,address context,
     load(context,0,input.scalar);
     action(context,VariantStep(VariantAction::ExpectedTag,0u64,0u64,input.scalar,0,0,input.discriminant));
     action(context,VariantStep(VariantAction::CompareTag,0u64,0u64,0,0,0,0u64));
+}
+extern "C" void impl_variant_value(VariantMode mode,VariantInput input,address context,
+    cfn<VariantWord,address,u32,u32> load,
+    cfn<void,address,VariantStep> action) on cpu requires nonzero(load) requires nonzero(action) {
+    if (mode==VariantMode::Build) { impl_build_variant_value(input,context,load,action); }
+    else if (mode==VariantMode::Read) { impl_read_variant_payload(input,context,load,action); }
+    else { impl_test_variant_tag(input,context,load,action); }
 }

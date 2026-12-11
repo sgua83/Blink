@@ -32,7 +32,7 @@ AtomicBuiltin impl_source_atomic(address bytes, usize length, bool statement) on
     else { return AtomicBuiltin(AtomicSourceKind::Unknown, Access::Value, 0, 0); }
     return AtomicBuiltin(kind, Access::InOut, 3, 2);
 }
-AtomicBuiltin impl_source_atomic_name(address bytes,usize length,bool statement) on cpu {
+extern "C" AtomicBuiltin impl_source_atomic_name(address bytes,usize length,bool statement) on cpu {
     if(length>=7u64&&source_spelling(bytes,7u64,"atomic_")){
         return impl_source_atomic(unsafe_address(address_bits(bytes)+7u64),length-7u64,statement);
     }
@@ -103,7 +103,7 @@ BuiltinCallStep impl_builtin_call_step(BuiltinCallCursor cursor,BuiltinCallFacts
     if(c.index>=facts.count){return builtin_call_need(c,BuiltinCallNeed::ArgumentsComplete);}
     c.phase=4;return builtin_call_need(c,BuiltinCallNeed::Argument);
 }
-bool impl_atomic_order_allowed(AtomicSourceKind kind, u32 order, u32 failure) on cpu {
+extern "C" bool impl_atomic_order_allowed(AtomicSourceKind kind, u32 order, u32 failure) on cpu {
     // Compiler MemoryOrder encodes acquire in bit 0 and release in bit 1.
     if (kind == AtomicSourceKind::Load) { return (order & 2) == 0; }
     if (kind == AtomicSourceKind::Store) { return (order & 1) == 0; }
@@ -135,7 +135,7 @@ SubgroupBuiltin impl_source_subgroup(address bytes, usize length) on cpu {
     if (source_spelling(bytes, length, "exclusive_bit_xor")) { return SubgroupBuiltin(SubgroupOperation::ExclusiveBitXor, 1, SubgroupRule::Bits); }
     return SubgroupBuiltin(SubgroupOperation::Lane, 0, SubgroupRule::Unknown);
 }
-SubgroupResult impl_subgroup_result(SubgroupRule rule, u32 flags) on cpu {
+extern "C" SubgroupResult impl_subgroup_result(SubgroupRule rule, u32 flags) on cpu {
     if (rule == SubgroupRule::Index) { return SubgroupResult::U32; }
     if (rule == SubgroupRule::Elect) { return SubgroupResult::Bool; }
     if (rule == SubgroupRule::Vote) { return SubgroupResult::PredicateBool; }
@@ -227,7 +227,7 @@ FunctionFromAddressStep impl_function_from_address_step(FunctionFromAddressCurso
  if(c.phase==3){c.phase=4;return FunctionFromAddressStep(c,FunctionFromAddressNeed::Retype);}
  return FunctionFromAddressStep(c,FunctionFromAddressNeed::Complete);
 }
-AtomicTargetPlan impl_atomic_target(u32 kind,u32 access,u32 indexed) on cpu {
+extern "C" AtomicTargetPlan impl_atomic_target(u32 kind,u32 access,u32 indexed) on cpu {
     if(kind==1){return AtomicTargetPlan(AtomicLocation::Parameter,0);}
     if(access!=u32(Access::Atomic)){return AtomicTargetPlan(AtomicLocation::Invalid,0);}
     if(kind==2){return AtomicTargetPlan(indexed!=0 ? AtomicLocation::Array : AtomicLocation::Reference,1);}
@@ -236,10 +236,10 @@ AtomicTargetPlan impl_atomic_target(u32 kind,u32 access,u32 indexed) on cpu {
     if(kind==5){return AtomicTargetPlan(AtomicLocation::Tile,0);}
     return AtomicTargetPlan(AtomicLocation::Invalid,0);
 }
-bool impl_atomic_scalar_supported(u32 scalar) on cpu {
+extern "C" bool impl_atomic_scalar_supported(u32 scalar) on cpu {
     return scalar==1 || scalar==2 || scalar==4 || scalar==5;
 }
-AtomicOperationPlan impl_atomic_operation_plan(AtomicBuiltin builtin,usize count) on cpu {
+extern "C" AtomicOperationPlan impl_atomic_operation_plan(AtomicBuiltin builtin,usize count) on cpu {
     let kind=builtin.kind;
     let arity=count==usize(builtin.arity) ? AtomicArity::Valid
         : (kind==AtomicSourceKind::Store ? AtomicArity::Store : AtomicArity::Other);
@@ -251,20 +251,20 @@ AtomicOperationPlan impl_atomic_operation_plan(AtomicBuiltin builtin,usize count
     let proof=u32(kind==AtomicSourceKind::Exchange || kind==AtomicSourceKind::Min || kind==AtomicSourceKind::Max);
     return AtomicOperationPlan(arity,AtomicInputs::Update,proof,1);
 }
-SubgroupBuiltin impl_source_subgroup_name(address bytes,usize length) on cpu {
+extern "C" SubgroupBuiltin impl_source_subgroup_name(address bytes,usize length) on cpu {
  if(length>=9u64&&source_spelling(bytes,9u64,"subgroup_")){
   return impl_source_subgroup(unsafe_address(address_bits(bytes)+9u64),length-9u64);
  }
  return SubgroupBuiltin(SubgroupOperation::Lane,0,SubgroupRule::Unknown);
 }
-SubgroupInput impl_subgroup_input(SubgroupBuiltin builtin,usize count,bool gpu) on cpu {
+extern "C" SubgroupInput impl_subgroup_input(SubgroupBuiltin builtin,usize count,bool gpu) on cpu {
     if(!gpu){return SubgroupInput::BadTarget;}
     if(count!=usize(builtin.arity)){return SubgroupInput::BadArity;}
     if(count==0u64){return SubgroupInput::None;}
     if(count==1u64){return SubgroupInput::Operand;}
     return SubgroupInput::Pair;
 }
-void impl_subgroup_emit(address operands,usize count,address context,
+extern "C" void impl_subgroup_emit(address operands,usize count,address context,
     cfn<void,address,usize,usize,bool> emit) on cpu requires nonzero(emit) {
     bool has_operand=address_bits(operands)!=0u64;
     usize index=0u64;

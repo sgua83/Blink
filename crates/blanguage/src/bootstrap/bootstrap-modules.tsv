@@ -267,7 +267,7 @@ c	s	operator_types_dataset	bootstrap/operator_types_dataset.b	operator_types_cor
 c	s	operator_types_matrix	bootstrap/operator_types_matrix.b	operator_types_core;ir_dataflow;shared_ir_dataflow	
 c	s	operator_types_builtins	bootstrap/operator_types_builtins.b	operator_types_core;ir_dataflow;shared_ir_dataflow	
 c	s	operator_types_values	bootstrap/operator_types_values.b	operator_types_core;ir_dataflow;shared_ir_dataflow;scalar_fold;scalar_values;builtin_type;shared_type_layout	
-c	s	operator_types	bootstrap/operator_types.b	ir_dataflow;shared_ir_dataflow;scalar_fold;operator_types_core;operator_types_matrix;operator_types_builtins;operator_types_values	
+c	s	operator_types	bootstrap/operator_types.b	ir_dataflow;shared_ir_dataflow;operator_types_core;operator_types_builtins	
 c	s	operator_diagnostics	bootstrap/operator_diagnostics.b	native_rows;names	
 c	s	contract_condition	bootstrap/contract_condition.b	native_rows;scalar_values	
 c	s	output_diagnostics	bootstrap/output_diagnostics.b	native_rows;names	

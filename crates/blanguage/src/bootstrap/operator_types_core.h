@@ -15,9 +15,9 @@ struct ComponentSlice { address data; usize count; usize stride; usize scalar_of
 struct UsizeSlice { address data; usize count; };
 enum AtomicOrder:u32 {Unknown=0;Relaxed=1;Acquire=2;Release=3;AcquireRelease=4;};
 
-Plan impl_numeric(Operand a,bool a_literal,Operand b,bool b_literal) on cpu;
-Plan impl_binary(address bytes,u64 length,Operand a,bool a_literal,Operand b,bool b_literal,u32 same) on cpu;
-Plan impl_unary(address bytes,u64 length,Operand value) on cpu;
+extern "C" Plan impl_numeric(Operand a,bool a_literal,Operand b,bool b_literal) on cpu;
+extern "C" Plan impl_binary(address bytes,u64 length,Operand a,bool a_literal,Operand b,bool b_literal,u32 same) on cpu;
+extern "C" Plan impl_unary(address bytes,u64 length,Operand value) on cpu;
 MathShape impl_floating_math(address args,usize count) on cpu;
 Plan decision(u32 status) on cpu;
 bool floating(u32 scalar) on cpu;
