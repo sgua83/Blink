@@ -1,4 +1,5 @@
 module bootstrap.build_dependencies;
+import blink.windows.memory;
 import blink.windows.native_rows;
 import bootstrap.build_digest;
 import bootstrap.ordered_tree;
@@ -915,9 +916,17 @@ extern "C" void release_source_manifest(address manifest) on cpu {
     free_bytes(manifest);
 }
 
-extern "C" void match_source_manifest(DigestField input, address manifest, address out_result) on cpu {
+extern "C" ReuseMatch match_source_manifest(DigestField input, address manifest) on cpu {
     address expected = address_of(unsafe_position<SourceManifestStore>(manifest).expected);
-    unsafe_position<ManifestReadResult>(out_result) = read_manifest(ReadBytes(input.bytes, input.length), 0, expected);
+    ManifestReadResult r = read_manifest(ReadBytes(input.bytes, input.length), 0, expected);
+    return ReuseMatch(
+        r.imports_digest,
+        r.native_digest,
+        DigestField(r.declarations.bytes.bytes, r.declarations.bytes.length),
+        r.declarations.count,
+        DigestField(r.invalid_text.bytes, r.invalid_text.length),
+        r.status
+    );
 }
 
 struct DeclEncodeRow {
@@ -973,4 +982,49 @@ extern "C" ManifestHostBytes encode_source_manifest(
     free_bytes(enc_decls.data);
     free_bytes(enc_imps.data);
     return ManifestHostBytes(res.data, res.length, res.error.kind, res.error.native_code);
+}
+
+void bd_write_u64_le(address dst, u64 off, u64 value) on cpu {
+    u64 i = 0u64;
+    while (i < 8u64) {
+        unsafe_position<u8>(at(dst, off + i)) = u8(value >> (i * 8u64));
+        i += 1u64;
+    }
+}
+
+extern "C" ManifestHostBytes encode_entry_contracts(address entries, u64 count) on cpu {
+    u64 total = 8u64;
+    u64 i = 0u64;
+    while (i < count) {
+        EntryContract item = unsafe_position<EntryContract>(at(entries, i * size_of<EntryContract>()));
+        if (item.name.length > 0xffffffffffffffffu64 - 16u64) { return ManifestHostBytes(address(), 0u64, 1, 8); }
+        u64 entry_size = 16u64 + item.name.length;
+        if (item.bytes.length > 0xffffffffffffffffu64 - entry_size) { return ManifestHostBytes(address(), 0u64, 1, 8); }
+        entry_size += item.bytes.length;
+        if (entry_size > 0xffffffffffffffffu64 - total) { return ManifestHostBytes(address(), 0u64, 1, 8); }
+        total += entry_size;
+        i += 1u64;
+    }
+    address data = HeapAlloc(GetProcessHeap(), 0, total);
+    if (data == address()) { return ManifestHostBytes(address(), 0u64, 1, 8); }
+    bd_write_u64_le(data, 0u64, count);
+    u64 pos = 8u64;
+    i = 0u64;
+    while (i < count) {
+        EntryContract item = unsafe_position<EntryContract>(at(entries, i * size_of<EntryContract>()));
+        bd_write_u64_le(data, pos, item.name.length);
+        pos += 8u64;
+        if (item.name.length != 0u64) {
+            copy_bytes(at(data, pos), item.name.bytes, item.name.length);
+            pos += item.name.length;
+        }
+        bd_write_u64_le(data, pos, item.bytes.length);
+        pos += 8u64;
+        if (item.bytes.length != 0u64) {
+            copy_bytes(at(data, pos), item.bytes.bytes, item.bytes.length);
+            pos += item.bytes.length;
+        }
+        i += 1u64;
+    }
+    return ManifestHostBytes(data, total, 0, 0);
 }

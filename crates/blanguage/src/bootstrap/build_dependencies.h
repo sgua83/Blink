@@ -93,10 +93,25 @@ extern "C" address capture_source_manifest(
 ) on cpu;
 
 extern "C" void release_source_manifest(address manifest) on cpu;
-extern "C" void match_source_manifest(DigestField input, address manifest, address out_result) on cpu;
+struct ReuseMatch {
+    address imports_digest;
+    address native_digest;
+    DigestField declarations;
+    u64 declaration_count;
+    DigestField invalid_text;
+    u32 status;
+};
+
+struct EntryContract {
+    DigestField name;
+    DigestField bytes;
+};
+
+extern "C" ReuseMatch match_source_manifest(DigestField input, address manifest) on cpu;
 extern "C" ManifestHostBytes encode_source_manifest(
     address manifest, address imports_digest, address native_digest, address declarations
 ) on cpu;
+extern "C" ManifestHostBytes encode_entry_contracts(address entries, u64 count) on cpu;
 
 extern "C" void decl_set_insert(
     inout address set, u32 tag, DigestField name, DigestField module_name, address imports, u64 import_count

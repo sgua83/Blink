@@ -65,6 +65,7 @@ struct CaptureStore {
     OrderedTree selected;
     OrderedTree files;
     InterfaceTable parsed;
+    Rows units;
 };
 
 OrderedPlace seek_selected(address store, NameBytes key) on cpu {
@@ -167,8 +168,50 @@ extern "C" address capture_store_create(NameBytes library) on cpu {
     return mem;
 }
 
+void ci_ensure_units(inout Rows units, u64 needed) on cpu {
+    if (needed <= units.capacity) { return; }
+    u64 cap = units.capacity == 0u64 ? 8u64 : units.capacity;
+    while (cap < needed) {
+        if (cap > 0x7fffffffffffffffu64) { abort_memory(); }
+        cap = cap * 2u64;
+    }
+    u64 stride = size_of<InterfaceTable>();
+    if (cap > 0xffffffffffffffffu64 / stride) { abort_memory(); }
+    address next = address_bits(units.data) == 0u64 ? alloc_bytes(cap * stride) : realloc_bytes(units.data, cap * stride);
+    if (next == address()) { abort_memory(); }
+    units.data = next;
+    units.capacity = cap;
+}
+
+u64 capture_store_alloc_unit(address store) on cpu {
+    Rows units = unsafe_position<CaptureStore>(store).units;
+    u64 idx = units.count;
+    ci_ensure_units(units, idx + 1u64);
+    unsafe_position<InterfaceTable>(ci_at(units.data, idx * size_of<InterfaceTable>())) =
+        InterfaceTable(OrderedTree(address(), 0u64, 0u64, 0u64), empty_rows());
+    units.count = idx + 1u64;
+    unsafe_position<CaptureStore>(store).units = units;
+    return idx + 1u64;
+}
+
+address capture_store_unit_table(address store, u64 unit_id) on cpu {
+    if (store == address() || unit_id == 0u64) { return address(); }
+    Rows units = unsafe_position<CaptureStore>(store).units;
+    if (unit_id > units.count) { return address(); }
+    return ci_at(units.data, (unit_id - 1u64) * size_of<InterfaceTable>());
+}
+
 extern "C" void capture_store_release(address store) on cpu {
     if (store == address()) { return; }
+    Rows units = unsafe_position<CaptureStore>(store).units;
+    u64 i = 0u64;
+    while (i < units.count) {
+        address tbl = ci_at(units.data, i * size_of<InterfaceTable>());
+        fact_tree_clear(address_of(unsafe_position<InterfaceTable>(tbl).tree));
+        free_bytes(unsafe_position<InterfaceTable>(tbl).arena.data);
+        i += 1u64;
+    }
+    free_bytes(units.data);
     fact_tree_clear(address_of(unsafe_position<CaptureStore>(store).selected));
     fact_tree_clear(address_of(unsafe_position<CaptureStore>(store).files));
     fact_tree_clear(address_of(unsafe_position<CaptureStore>(store).parsed.tree));
@@ -246,23 +289,8 @@ extern "C" void capture_store_put_parsed(address store, NameBytes name, NameByte
     iface_table_put(address_of(unsafe_position<CaptureStore>(store).parsed), name, text, slot);
 }
 
-extern "C" u64 unit_interfaces_find(address table, NameBytes name, NameBytes text) on cpu {
-    return iface_table_find(table, name, text);
-}
-
-extern "C" void unit_interfaces_put(inout address table, NameBytes name, NameBytes text, u64 slot) on cpu {
-    if (table == address()) {
-        table = alloc_zeroed(size_of<InterfaceTable>());
-        if (table == address()) { abort_memory(); }
-    }
-    iface_table_put(table, name, text, slot);
-}
-
-extern "C" void unit_interfaces_release(address table) on cpu {
-    if (table == address()) { return; }
-    fact_tree_clear(address_of(unsafe_position<InterfaceTable>(table).tree));
-    free_bytes(unsafe_position<InterfaceTable>(table).arena.data);
-    free_bytes(table);
+extern "C" u64 capture_store_unit_interface(address store, u64 unit_id, NameBytes name, NameBytes text) on cpu {
+    return iface_table_find(capture_store_unit_table(store, unit_id), name, text);
 }
 
 struct CaptureStep { NameRows imports; u32 status; };
@@ -291,16 +319,21 @@ u64 lookup_provider(CaptureProviders providers,NameBytes name) on cpu {
     return NO_CAPTURE_PROVIDER;
 }
 
-CaptureStep open_capture(CaptureHost host, address visited, NameBytes name) on cpu
+CaptureStep open_capture(CaptureHost host, address visited, u64 unit_id, NameBytes name) on cpu
     requires nonzero(host.source) requires nonzero(host.open_provider) {
     CaptureOpened opened;
     if (name.bytes==address()) {
         opened=host.source(host.context,name,CapturePath(host.entry,1));
     } else {
         u64 provider=lookup_provider(host.providers,name);
-        opened=provider==NO_CAPTURE_PROVIDER ?
-            host.source(host.context,name,capture_store_import_path(host.store,host.root,name)) :
-            host.open_provider(host.context,name,provider);
+        if (provider==NO_CAPTURE_PROVIDER) {
+            opened=host.source(host.context,name,capture_store_import_path(host.store,host.root,name));
+        } else {
+            opened=host.open_provider(host.context,name,provider);
+            if (opened.slot!=0u64) {
+                iface_table_put(capture_store_unit_table(host.store,unit_id),name,opened.interface_text,opened.slot);
+            }
+        }
     }
     NameRows empty=NameRows(address(),0u64);
     if (opened.status == CaptureStatus::Failed) { return CaptureStep(empty,0); }
@@ -343,9 +376,9 @@ void release_capture(inout CaptureStack stack,handle heap) on cpu {
     if(stack.rows!=address()){HeapFree(heap,0,stack.rows);}
 }
 
-u32 capture_branch(CaptureHost host, address visited, NameBytes name) on cpu
+u32 capture_branch(CaptureHost host, address visited, u64 unit_id, NameBytes name) on cpu
     requires nonzero(host.source) requires nonzero(host.open_provider) {
-    CaptureStep step=open_capture(host,visited,name);
+    CaptureStep step=open_capture(host,visited,unit_id,name);
     NameRows imports=step.imports;
     if (imports.count == 0u64) { return step.status; }
     handle heap=GetProcessHeap();
@@ -366,7 +399,7 @@ u32 capture_branch(CaptureHost host, address visited, NameBytes name) on cpu
         NameBytes next=name_at(frame.imports.data,frame.next);
         unsafe_position<CaptureFrame>(slot).next+=1u64;
         if (find(visited,next)!=address()) { continue; }
-        CaptureStep child=open_capture(host,visited,next);
+        CaptureStep child=open_capture(host,visited,unit_id,next);
         status=child.status;
         if (status!=1) { break; }
         if (child.imports.count!=0u64 && !push_capture(active,heap,child.imports)) {
@@ -379,7 +412,7 @@ u32 capture_branch(CaptureHost host, address visited, NameBytes name) on cpu
     return status;
 }
 
-u32 capture_export(CaptureHost host,address visited,usize index) on cpu
+u32 capture_export(CaptureHost host,address visited,u64 unit_id,usize index) on cpu
     requires nonzero(host.export) requires nonzero(host.export_owner)
     requires nonzero(host.source) requires nonzero(host.open_provider) {
     let view=host.export(host.context,index);
@@ -389,7 +422,7 @@ u32 capture_export(CaptureHost host,address visited,usize index) on cpu
     u32 status=1;
     while (name.bytes!=address()) {
         if (find(visited,name)==address() && lookup_provider(host.providers,name)!=NO_CAPTURE_PROVIDER) {
-            status=capture_branch(host,visited,name);
+            status=capture_branch(host,visited,unit_id,name);
             if (status==CAPTURE_OUT_OF_MEMORY) { break; }
             host.export_owner(view.owners,name);
             if (status!=1) { break; }
@@ -403,19 +436,20 @@ u32 capture_export(CaptureHost host,address visited,usize index) on cpu
 extern "C" CaptureResult capture_build_inputs(CaptureHost host, usize requests) on cpu
     requires nonzero(host.source) requires nonzero(host.open_provider)
     requires nonzero(host.export) requires nonzero(host.export_owner) {
+    u64 unit_id = capture_store_alloc_unit(host.store);
     Catalog visited=Catalog(address(),0u64,0u64,address());
     // The export ABI borrows the catalog only for synchronous re-entry.
     address names=unsafe_address(address_bits(address_of(visited)));
-    u32 complete=capture_branch(host,names,NameBytes(address(),0u64));
+    u32 complete=capture_branch(host,names,unit_id,NameBytes(address(),0u64));
     u32 exports=host.providers.count!=0u64 && requests!=0u64 ? 1 : 0;
     usize index = 0u64;
     while (exports!=0 && index<requests && complete==1) {
-        complete=capture_export(host,names,index);
+        complete=capture_export(host,names,unit_id,index);
         index += 1u64;
     }
     bootstrap.declarations::release(names,c_function(discard_capture_value));
     // Source failures are held in the original snapshot for ordered replay.
-    return CaptureResult(complete==CAPTURE_OUT_OF_MEMORY ? i32(CAPTURE_OUT_OF_MEMORY) : i32(0),exports);
+    return CaptureResult(complete==CAPTURE_OUT_OF_MEMORY ? i32(CAPTURE_OUT_OF_MEMORY) : i32(0),exports,unit_id);
 }
 
 struct CaptureSlot { address record; u32 occupied; };

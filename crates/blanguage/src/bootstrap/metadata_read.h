@@ -91,7 +91,6 @@ struct ManifestReadResult {
     ManifestReferences declarations;
     address decoded;
     ReadBytes invalid_text;
-    u32 same_source;
     u32 status;
 };
 
@@ -110,3 +109,4 @@ extern "C" void release_manifest_decoded(address decoded) on cpu;
 extern "C" ManifestJsonResult render_manifest_json(ReadBytes input, ReadBytes artifact_digest) on cpu;
 extern "C" HostBytes encode_manifest_bytes(ManifestExpected expected, address imports_digest,
     address native_digest, address declarations, u64 declaration_count) on cpu;
+extern "C" HostBytes manifest_error_message(u32 status) on cpu;

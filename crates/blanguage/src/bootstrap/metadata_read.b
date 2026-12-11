@@ -693,7 +693,7 @@ extern "C" ManifestReadResult read_manifest(ReadBytes input, u32 decode, address
         ManifestIdentity identity = ManifestIdentity(empty(), empty(), empty(), empty(), empty(), 0);
         address absent = unsafe_address(0u64);
         return ManifestReadResult(identity, absent, absent, ManifestReferences(empty(), 0u64),
-            address(), empty(), 0, MANIFEST_ABSENT);
+            address(), empty(), MANIFEST_ABSENT);
     }
     ReadBytes payload = ReadBytes(at(input.bytes, cursor.position), input.length - cursor.position);
     ManifestScan scan = ManifestScan(MetaCursor(payload, 0u64), empty(), 0, expected, true);
@@ -725,7 +725,7 @@ extern "C" ManifestReadResult read_manifest(ReadBytes input, u32 decode, address
     }
     let bytes = ReadBytes(at(scan.cursor.input.bytes, first_declaration), scan.cursor.position - first_declaration);
     return ManifestReadResult(identity, imports_digest, native_digest, ManifestReferences(bytes, declarations),
-        decoded, scan.invalid_text, u32(scan.same_source), status);
+        decoded, scan.invalid_text, status);
 }
 
 MetadataBytes meta_bytes(ReadBytes field) on cpu {
@@ -759,4 +759,25 @@ extern "C" HostBytes encode_manifest_bytes(ManifestExpected expected, address im
         sel, expected.sources, expected.source_count, expected.requirements, expected.requirement_count,
         imports_digest, native_digest, declarations, declaration_count);
     return encode_build_manifest(request);
+}
+
+HostBytes alloc_manifest_error<const N:u32>(read array<u8,N> text) on cpu {
+    address data = HeapAlloc(GetProcessHeap(), 0, u64(N));
+    if (data == address()) { return HostBytes(address(), 0u64, HostReadError(1, 8)); }
+    u32 i = 0;
+    while (i < N) {
+        unsafe_position<u8>(at(data, u64(i))) = text[i];
+        i += 1;
+    }
+    return HostBytes(data, u64(N), HostReadError(0, 0));
+}
+
+extern "C" HostBytes manifest_error_message(u32 status) on cpu {
+    if (status == 8) { return alloc_manifest_error("模块接口被截断"); }
+    if (status == 9) { return alloc_manifest_error("模块接口长度溢出"); }
+    if (status == 10) { return alloc_manifest_error("模块布尔值编码错误"); }
+    if (status == MANIFEST_SELECTION) { return alloc_manifest_error("模块枚举编码错误：Selection"); }
+    if (status == MANIFEST_DECLARATION) { return alloc_manifest_error("模块枚举编码错误：Declaration"); }
+    if (status == MANIFEST_ALLOC) { return alloc_manifest_error("无法为构建清单分配内存"); }
+    return alloc_manifest_error("模块接口有未消费内容");
 }
