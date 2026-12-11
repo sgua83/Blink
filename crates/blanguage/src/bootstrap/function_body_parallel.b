@@ -28,7 +28,7 @@ StageSyntax empty_stage_syntax() on cpu {
     return StageSyntax(StageForm::Invalid,Text(0,bootstrap.ast_storage::Span(0u64,0u64)),0u64,
         Optional<u64>(0,0u64),Slice(0u64,0u64),Slice(0u64,0u64));
 }
-StageSyntax inspect_stage(SignatureNode source) on cpu {
+extern "C" StageSyntax impl_inspect_stage(SignatureNode source) on cpu {
     StageSyntax syntax = empty_stage_syntax();
     StmtNode statement = binding_node<StmtNode>(source.storage.nodes,source.offset);
     match (statement.kind) {
@@ -64,17 +64,6 @@ StageSyntax inspect_stage(SignatureNode source) on cpu {
         StmtKind::Break() {} StmtKind::Continue() {} StmtKind::Match(unused) {} StmtKind::Seek(unused) {}
     }
     return syntax;
-}
-extern "C" StageDispatch impl_advance_stage_sequence(inout u32 started, u32 returned, address context,
-    cfn<StageSequenceSource,address> next_fn, cfn<void,address> begin, cfn<void,address> outputs)
-    on cpu requires nonzero(next_fn) requires nonzero(begin) requires nonzero(outputs) {
-    if (returned != 0) { return StageDispatch(0,empty_stage_syntax()); }
-    if (started != 0) { outputs(context); }
-    let next = next_fn(context);
-    if (next.present == 0) { return StageDispatch(0,empty_stage_syntax()); }
-    begin(context);
-    started = 1;
-    return StageDispatch(1,inspect_stage(next.source));
 }
 extern "C" StageControlRequest impl_advance_stage_control(inout StageControlCursor cursor, StageSyntax syntax,
     inout StageControlFacts facts, address context, cfn<u32,address,StageControlAction,u32,u64,inout<StageControlFacts>> apply)
@@ -264,16 +253,9 @@ extern "C" void impl_produce_parallel_output(inout ParallelOutputFacts facts, ad
         }
         return;
     }
-    if (facts.prefix != 0 || facts.selection != 0) { return; }
-    apply(context,ParallelOutputNeed::Appends,0u64,facts);
-    u64 item = 0u64;
-    while (item < facts.items) {
-        apply(context,ParallelOutputNeed::Append,item,facts);
-        if (facts.append_output == facts.binding || facts.append_count == facts.binding) { return; }
-        item += 1u64;
-    }
+    if (facts.prefix != 0 || facts.selection != 0 || facts.appending != 0) { return; }
     apply(context,ParallelOutputNeed::Elements,0u64,facts);
-    item = 0u64;
+    u64 item = 0u64;
     while (item < facts.items) {
         apply(context,ParallelOutputNeed::Element,item,facts);
         if (facts.present != 0 && facts.source_binding == facts.binding && facts.source_index == facts.expected_index) {
@@ -375,18 +357,7 @@ extern "C" void impl_publish_parallel_initialization(inout StageWriteInitFacts f
     u64 binding = 0u64;
     while (binding < facts.writes) {
         apply(context,StageWriteInitNeed::Binding,binding,facts);
-        if (facts.access == 2) {
-            bool append_bound = false;
-            u64 append = 0u64;
-            while (append < facts.appends) {
-                apply(context,StageWriteInitNeed::Append,append,facts);
-                if (facts.append_output == facts.binding || facts.append_count == facts.binding) {
-                    append_bound = true;
-                    break;
-                }
-                append += 1u64;
-            }
-            if (!append_bound) {
+        if (facts.access == 2 && facts.appending == 0) {
                 u64 part = 0u64;
                 while (part < facts.components) {
                     apply(context,StageWriteInitNeed::Component,part,facts);
@@ -396,8 +367,7 @@ extern "C" void impl_publish_parallel_initialization(inout StageWriteInitFacts f
                     }
                     part += 1u64;
                 }
-                if (facts.selected != 0) { apply(context,StageWriteInitNeed::Emit,binding,facts); }
-            }
+            if (facts.selected != 0) { apply(context,StageWriteInitNeed::Emit,binding,facts); }
         }
         binding += 1u64;
     }
@@ -427,49 +397,6 @@ extern "C" void impl_publish_collective_initialization(inout CollectiveInitFacts
         stage += 1u64;
     }
 }
-ParallelAccessResult earliest_append_read(address context,cfn<u32,address,usize> has_reads,
- ParallelAccessResult earliest,usize binding) on cpu requires nonzero(has_reads) {
- if((earliest.issue==ParallelAccessIssue::Clear||binding<earliest.binding)&&has_reads(context,binding)!=0){
-  return ParallelAccessResult(ParallelAccessIssue::AppendRead,binding);
- }
- return earliest;
-}
-extern "C" ParallelAccessResult impl_parallel_access(address context,
- cfn<ParallelAccessAppend,address> next_append,
- cfn<u32,address,usize> has_reads,
- cfn<ParallelAccessBinding,address> next_binding,
- cfn<ParallelAccessRange,address> next_region_read,
- cfn<ParallelAccessRange,address> next_region_write) on cpu
- requires nonzero(next_append) requires nonzero(has_reads) requires nonzero(next_binding)
- requires nonzero(next_region_read) requires nonzero(next_region_write) {
- ParallelAccessResult append_read=ParallelAccessResult(ParallelAccessIssue::Clear,0u64);
- ParallelAccessAppend append=next_append(context);
- while(append.present!=0){
-  append_read=earliest_append_read(context,has_reads,append_read,append.output);
-  append_read=earliest_append_read(context,has_reads,append_read,append.counter);
-  append=next_append(context);
- }
- ParallelAccessBinding binding=next_binding(context);
- while(binding.present!=0){
-  // Only a real binding with reads was selected for the append conflict.
-  if(append_read.issue==ParallelAccessIssue::AppendRead&&binding.binding==append_read.binding){return append_read;}
-  ParallelAccessRange input=next_region_read(context);
-  ParallelAccessRange output=next_region_write(context);
-  while(input.present!=0&&output.present!=0){
-   if(input.cross==0||input.start>=input.end){
-    input=next_region_read(context);
-   }else if(output.start>=output.end||output.end<=input.start){
-    output=next_region_write(context);
-   }else if(output.start<input.end){
-    return ParallelAccessResult(ParallelAccessIssue::CrossWrite,binding.binding);
-   }else{
-    input=next_region_read(context);
-   }
-  }
-  binding=next_binding(context);
- }
- return ParallelAccessResult(ParallelAccessIssue::Clear,0u64);
-}
 extern "C" ParallelBuildNeed impl_advance_parallel_build(inout u32 phase, inout ParallelBuildFacts facts, address context, cfn<u32,address,ParallelBuildNeed,u32,inout<ParallelBuildFacts>> apply) on cpu requires nonzero(apply) {
     if (phase == 0) {
         if (facts.prefix != 0) { apply(context,ParallelBuildNeed::Prefix,0,facts); }
@@ -497,19 +424,8 @@ extern "C" ParallelBuildNeed impl_advance_parallel_build(inout u32 phase, inout 
     } else if (facts.scope == 0) { apply(context,ParallelBuildNeed::Scope,0,facts); }
     return ParallelBuildNeed::Seal;
 }
-extern "C" void impl_publish_parallel_stage(read ParallelBuildFacts facts, address context, cfn<void,address,ParallelBuildNeed> apply) on cpu requires nonzero(apply) {
-    if (facts.used != 0 || facts.scope != 0) { apply(context,ParallelBuildNeed::BindScope); }
-    if (facts.used != 0) { apply(context,ParallelBuildNeed::CommitFrame); }
-    apply(context,ParallelBuildNeed::Facts);
-    apply(context,ParallelBuildNeed::Publish);
-}
-extern "C" u32 impl_produce_parallel_relations(u64 count, address context, cfn<u32,address> apply) on cpu requires nonzero(apply) {
-    u64 index = 0u64;
-    while (index < count) {
-        if (apply(context) == 0) { return 0; }
-        index += 1u64;
-    }
-    return 1;
+extern "C" ParallelPublishPlan impl_parallel_publish_plan(read ParallelBuildFacts facts) on cpu {
+    return ParallelPublishPlan((facts.used != 0 || facts.scope != 0) ? 1 : 0, facts.used != 0 ? 1 : 0);
 }
 extern "C" StageExpressionNeed impl_advance_stage_expression(inout StageExpressionState state, SignatureNode source,
     address context, cfn<u32,address,StageExpressionAction,StageExpressionSyntax,CollectiveOperator> apply)

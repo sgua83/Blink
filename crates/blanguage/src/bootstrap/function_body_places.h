@@ -27,8 +27,6 @@ struct IndexPositionFacts {u32 present;u32 bounded;u32 current;u32 same_domain;u
 enum IndexPositionNeed:u32 {Application=0;ApplicationIndex=1;TileBinding=2;TileIndex=3;Dataset=4;View=5;Index=6;Type=7;Bounds=8;BadBounds=9;Append=10;BadAppend=11;Domain=12;Element=13;Empty=14;};
 struct IndexPositionStep {LocalCursor cursor;IndexPositionNeed need;Text name;u32 writable;};
 extern "C" IndexPositionStep impl_index_position_step(LocalCursor cursor,SignatureNode source,IndexPositionFacts facts) on cpu;
-struct PositionAppend {u32 present;u64 output;u64 count;u32 word;};
-extern "C" u32 impl_position_append(u64 binding,address context,cfn<PositionAppend,address> next) on cpu requires nonzero(next);
 struct ViewPositionFacts {u32 placed;u32 present;u32 dataset;u32 indexed;u32 continuing;u32 kind;u32 array;};
 enum ViewPositionNeed:u32 {Parent=0;DatasetType=1;IndexedType=2;Reference=3;ApplicationIndex=4;Read=5;Returned=6;Kind=7;OwnedArray=8;HoldDataset=9;HoldOwned=10;Ordinary=11;ArrayType=12;Materialize=13;ArrayPlace=14;View=15;Empty=16;};
 struct ViewPositionStep {LocalCursor cursor;ViewPositionNeed need;};
@@ -93,10 +91,6 @@ enum PrefixOutputKind:u32 { BadArguments=0; BadOutput=1; Name=2; };
 struct PrefixOutput { PrefixOutputKind kind; Text name; };
 extern "C" PrefixOutput impl_prefix_output(StorageView source,Slice arguments,usize count) on cpu;
 extern "C" bool impl_append_targets(usize target,usize count,u32 target_access,u32 count_access,bool initialized,bool single_u32) on cpu;
-enum AppendAdmission:u32 { Accepted=0; Views=1; Domain=2; Pair=3; };
-extern "C" AppendAdmission impl_append_admission(bool views,bool overlaps,usize target,usize count,u32 word,
-    address context,cfn<PositionAppend,address> next) on cpu requires nonzero(next);
-extern "C" void impl_append_fields(usize count,address context,cfn<void,address,usize> field) on cpu requires nonzero(field);
 struct ClearPrefixPlan { u32 allowed; u32 end; u64 bits; u32 boundary; };
 extern "C" ClearPrefixPlan impl_clear_prefix_plan(usize target,usize count,u32 target_access,u32 count_access,bool single,u32 word) on cpu;
 extern "C" AtomicOrder impl_atomic_argument_order(StorageView source,Slice arguments,usize index) on cpu;

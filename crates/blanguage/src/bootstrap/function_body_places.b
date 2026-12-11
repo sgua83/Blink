@@ -125,9 +125,6 @@ extern "C" IndexPositionStep impl_index_position_step(LocalCursor cursor,Signatu
  if(cursor.phase==7){if(facts.appending!=0){r.need=IndexPositionNeed::BadAppend;return r;}r.cursor.phase=8;r.need=IndexPositionNeed::Domain;return r;}
  r.need=IndexPositionNeed::Element;r.writable=(facts.access==2||facts.access==3||facts.access==4)&&(facts.whole!=0||facts.current!=0) ? 1 : 0;return r;
 }
-extern "C" u32 impl_position_append(u64 binding,address context,cfn<PositionAppend,address> next) on cpu requires nonzero(next) {
- while(true){PositionAppend item=next(context);if(item.present==0){return 0;}if(item.output==binding||item.count==binding){return 1;}}
-}
 extern "C" ViewPositionStep impl_view_position_step(LocalCursor cursor,ViewPositionFacts facts) on cpu {
  LocalCursor c=cursor;
  if(c.phase==0){c.phase=facts.placed!=0 ? 1 : 5;return ViewPositionStep(c,facts.placed!=0 ? ViewPositionNeed::Parent : ViewPositionNeed::Returned);}
@@ -527,26 +524,6 @@ bool prefix_writable(u32 access) on cpu {
 extern "C" bool impl_append_targets(usize target,usize count,u32 target_access,u32 count_access,bool initialized,bool single_u32) on cpu {
     return prefix_writable(target_access) && prefix_writable(count_access)
         && (count_access==3 || initialized) && target!=count && single_u32;
-}
-extern "C" AppendAdmission impl_append_admission(bool views,bool overlaps,usize target,usize count,u32 word,
-    address context,cfn<PositionAppend,address> next) on cpu requires nonzero(next) {
-    if (views) { return AppendAdmission::Views; }
-    if (overlaps) { return AppendAdmission::Domain; }
-    while (true) {
-        let item=next(context);
-        if (item.present==0) { return AppendAdmission::Accepted; }
-        if ((item.output==target || item.count==count)
-            && (item.output!=target || item.count!=count || item.word!=word)) {
-            return AppendAdmission::Pair;
-        }
-    }
-}
-extern "C" void impl_append_fields(usize count,address context,cfn<void,address,usize> field) on cpu requires nonzero(field) {
-    usize index=0u64;
-    while (index<count) {
-        field(context,index);
-        index+=1u64;
-    }
 }
 extern "C" ClearPrefixPlan impl_clear_prefix_plan(usize target,usize count,u32 target_access,u32 count_access,bool single,u32 word) on cpu {
     if (!prefix_writable(target_access) || !prefix_writable(count_access) || target==count || !single) {

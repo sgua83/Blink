@@ -516,3 +516,140 @@ extern "C" SourceStatementStep impl_source_statement_step(LocalCursor cursor,Sig
  }
  return result;
 }
+StageAppendRow stage_append_row(address records, u64 stride, u64 index) on cpu {
+    return unsafe_position<StageAppendRow>(unsafe_address(address_bits(records) + index * stride + size_of<OrderedNode>()));
+}
+StageReadRow stage_read_row(address reads, usize index) on cpu {
+    return unsafe_position<StageReadRow>(unsafe_address(address_bits(reads) + index * size_of<StageReadRow>()));
+}
+StageWriteRow stage_write_row(address writes, usize index) on cpu {
+    return unsafe_position<StageWriteRow>(unsafe_address(address_bits(writes) + index * size_of<StageWriteRow>()));
+}
+extern "C" void impl_stage_appends_insert(inout StageAppends store, usize output, usize counter, u32 word) on cpu {
+    u64 stride = size_of<OrderedNode>() + size_of<StageAppendRow>();
+    u64 current = store.root;
+    u64 parent = 0u64;
+    i32 order = i32(0);
+    while (current != 0u64) {
+        address node = ordered_tree_row(store.records, stride, current);
+        address payload = unsafe_address(address_bits(node) + size_of<OrderedNode>());
+        StageAppendRow row = unsafe_position<StageAppendRow>(payload);
+        if (output == row.output) {
+            unsafe_position<StageAppendRow>(payload) = StageAppendRow(output, counter, word);
+            return;
+        }
+        parent = current;
+        OrderedNode links = unsafe_position<OrderedNode>(node);
+        if (output < row.output) {
+            order = i32(-1);
+            current = links.left;
+        } else {
+            order = i32(1);
+            current = links.right;
+        }
+    }
+    address slot = ordered_tree_insert_slot(address_of(store), stride, parent, order);
+    unsafe_position<StageAppendRow>(slot) = StageAppendRow(output, counter, word);
+}
+extern "C" void impl_stage_appends_drop(inout StageAppends store) on cpu {
+    fact_tree_clear(address_of(store));
+}
+extern "C" u32 impl_stage_appends_contains(read StageAppends store, usize binding) on cpu {
+    u64 stride = size_of<OrderedNode>() + size_of<StageAppendRow>();
+    u64 index = 0u64;
+    while (index < store.count) {
+        StageAppendRow row = stage_append_row(store.records, stride, index);
+        if (row.output == binding || row.counter == binding) { return 1; }
+        index += 1u64;
+    }
+    return 0;
+}
+extern "C" u32 impl_stage_appends_admission(u32 views, u32 overlaps, usize target, usize counter, u32 word, read StageAppends store) on cpu {
+    if (views != 0) { return 1; }
+    if (overlaps != 0) { return 2; }
+    u64 stride = size_of<OrderedNode>() + size_of<StageAppendRow>();
+    u64 index = 0u64;
+    while (index < store.count) {
+        StageAppendRow item = stage_append_row(store.records, stride, index);
+        if ((item.output == target || item.counter == counter)
+            && (item.output != target || item.counter != counter || item.word != word)) {
+            return 3;
+        }
+        index += 1u64;
+    }
+    return 0;
+}
+extern "C" void impl_stage_appends_copy(read StageAppends store, address out) on cpu {
+    OrderedTree tree = OrderedTree(store.records, store.root, store.count, store.capacity);
+    u64 stride = size_of<OrderedNode>() + size_of<StageAppendRow>();
+    u64 current = ordered_tree_first(tree, stride);
+    u64 written = 0u64;
+    while (current != 0u64) {
+        StageAppendRow row = stage_append_row(store.records, stride, current - 1u64);
+        unsafe_position<StageAppendRow>(unsafe_address(address_bits(out) + written * size_of<StageAppendRow>())) = row;
+        written += 1u64;
+        current = ordered_tree_next(tree, stride, current);
+    }
+}
+bool stage_reads_contain(address reads, usize read_count, usize binding) on cpu {
+    usize low = 0u64;
+    usize high = read_count;
+    while (low < high) {
+        usize mid = low + (high - low) / 2u64;
+        usize current = stage_read_row(reads, mid).binding;
+        if (current == binding) { return true; }
+        if (current < binding) { low = mid + 1u64; } else { high = mid; }
+    }
+    return false;
+}
+StageParallelAccessResult earliest_stage_append_read(address reads, usize read_count,
+    StageParallelAccessResult earliest, usize binding) on cpu {
+    if ((earliest.issue == StageParallelAccessIssue::Clear || binding < earliest.binding)
+        && stage_reads_contain(reads, read_count, binding)) {
+        return StageParallelAccessResult(StageParallelAccessIssue::AppendRead, binding);
+    }
+    return earliest;
+}
+extern "C" StageParallelAccessResult impl_stage_parallel_access(read StageAppends store,
+    address reads, usize read_count, address writes, usize write_count) on cpu {
+    StageParallelAccessResult append_read = StageParallelAccessResult(StageParallelAccessIssue::Clear, 0u64);
+    u64 stride = size_of<OrderedNode>() + size_of<StageAppendRow>();
+    u64 index = 0u64;
+    while (index < store.count) {
+        StageAppendRow row = stage_append_row(store.records, stride, index);
+        append_read = earliest_stage_append_read(reads, read_count, append_read, row.output);
+        append_read = earliest_stage_append_read(reads, read_count, append_read, row.counter);
+        index += 1u64;
+    }
+    usize r = 0u64;
+    usize w = 0u64;
+    while (r < read_count) {
+        usize binding = stage_read_row(reads, r).binding;
+        usize r_end = r + 1u64;
+        while (r_end < read_count && stage_read_row(reads, r_end).binding == binding) { r_end += 1u64; }
+        if (append_read.issue == StageParallelAccessIssue::AppendRead && binding == append_read.binding) {
+            return append_read;
+        }
+        while (w < write_count && stage_write_row(writes, w).binding < binding) { w += 1u64; }
+        usize w_end = w;
+        while (w_end < write_count && stage_write_row(writes, w_end).binding == binding) { w_end += 1u64; }
+        usize ri = r;
+        usize wi = w;
+        while (ri < r_end && wi < w_end) {
+            StageReadRow input = stage_read_row(reads, ri);
+            StageWriteRow output = stage_write_row(writes, wi);
+            if (input.cross == 0 || input.start >= input.end) {
+                ri += 1u64;
+            } else if (output.start >= output.end || output.end <= input.start) {
+                wi += 1u64;
+            } else if (output.start < input.end) {
+                return StageParallelAccessResult(StageParallelAccessIssue::CrossWrite, binding);
+            } else {
+                ri += 1u64;
+            }
+        }
+        r = r_end;
+        w = w_end;
+    }
+    return StageParallelAccessResult(StageParallelAccessIssue::Clear, 0u64);
+}

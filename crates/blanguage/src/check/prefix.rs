@@ -1039,11 +1039,6 @@ unsafe extern "C" {
     fn prefix_output(source: crate::syntax::wire::StorageView, args: crate::syntax::wire::Slice, count: usize) -> PrefixOutput;
     #[link_name = "bootstrap.function_body_places::impl_append_targets"]
     fn append_targets(output: usize, counter: usize, target: Access, count: Access, initialized: u32, single_u32: u32) -> u32;
-    #[link_name = "bootstrap.function_body_places::impl_append_admission"]
-    fn append_admission(views: u32, overlaps: u32, target: usize, count: usize, word: u32,
-        context: *mut PositionAppendIter<'_>, next: unsafe extern "C" fn(*mut PositionAppendIter<'_>) -> PositionAppend) -> u32;
-    #[link_name = "bootstrap.function_body_places::impl_append_fields"]
-    fn append_fields(count: usize, context: *mut c_void, field: unsafe extern "C" fn(*mut c_void, usize));
     #[link_name = "bootstrap.function_body_places::impl_clear_prefix_plan"]
     fn clear_prefix_plan(output: usize, counter: usize, target: Access, count: Access, single: u32, word: u32) -> ClearPlan;
     #[link_name = "codec.ir_dataflow::emit_clear_prefix_ir"]
@@ -1113,21 +1108,6 @@ pub(super) fn clear_prefix(
     Ok(crate::check::compiled_contract::domain::Output { binding, domain: None, words: vec![word] })
 }
 
-struct AppendFields<'a, 'w> {
-    builder: &'a mut Builder<'w>,
-    target: usize,
-    value: &'a Value,
-    fields: Vec<(u32, Reg)>,
-}
-
-unsafe extern "C" fn append_field(context: *mut c_void, index: usize) {
-    let append = unsafe { &mut *context.cast::<AppendFields<'_, '_>>() };
-    let (scalar, word) = append.value.ty.components[index];
-    append.builder.memory_regions.entry(append.target).or_default().1
-        .insert((word, word + scalar.size()), None);
-    append.fields.push((word, append.value.regs[index]));
-}
-
 impl Builder<'_> {
     pub(in crate::check) async fn append(&mut self, args: &Expressions, span: Span) -> Result<Option<Value>> {
         let source = args.source_view();
@@ -1152,8 +1132,7 @@ impl Builder<'_> {
         let Some(value) = (unsafe { self.world.call(self.expr(&argument)).await })? else { return Ok(None); };
         self.require_same(&self.program.buffers[target].ty, &value.ty, argument.span())?;
         let overlaps = self.element_domains.contains(&target) || self.element_domains.contains(&binding);
-        let admission = unsafe { append_admission(u32::from(value.ty.contains_views()), u32::from(overlaps),
-            target, binding, word, &mut self.appends.iter(), next_position_append) };
+        let admission = self.appends.admission(value.ty.contains_views(), overlaps, target, count);
         if admission != 0 {
             return Err(prefix_error(self.scope.source(), if admission == 1 { argument.span() } else { span }, 3, admission, ""));
         }
@@ -1162,10 +1141,12 @@ impl Builder<'_> {
         self.writes.extend([target, binding]);
         self.memory_regions.entry(binding).or_default().1.insert((word, word + 4), None);
         self.cross_access.extend([target, binding]);
-        let width = value.ty.components.len();
-        let mut append = AppendFields { builder: self, target, value: &value, fields: Vec::with_capacity(width) };
-        unsafe { append_fields(width, std::ptr::from_mut(&mut append).cast(), append_field) };
-        let mut fields = append.fields;
+        let mut fields = Vec::with_capacity(value.ty.components.len());
+        let writes = &mut self.memory_regions.entry(target).or_default().1;
+        for (&(scalar, word), &reg) in value.ty.components.iter().zip(&value.regs) {
+            writes.insert((word, word + scalar.size()), None);
+            fields.push((word, reg));
+        }
         let mut output = std::mem::MaybeUninit::uninit();
         let emitter = NativeEmitter::new(self, output.as_mut_ptr());
         let accepted = unsafe { emit_append_ir(emitter, target, count, std::ptr::from_mut(&mut fields).cast(), take_append_fields) };

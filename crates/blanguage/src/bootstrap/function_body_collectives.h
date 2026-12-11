@@ -14,12 +14,10 @@ extern "C" ValueKernelSource impl_value_kernel_source(SignatureNode source) on c
 extern "C" u32 impl_value_kernel_signature(SignatureNode declaration,u32 invocation,u64 parameters,u64 captures) on cpu;
 extern "C" ValueKernelStep impl_advance_value_kernel(inout ValueCursor cursor, inout ValueKernelFacts facts,
     address context, cfn<u32,address,ValueKernelStep,inout<ValueKernelFacts>> apply) on cpu requires nonzero(apply);
-struct CollectiveFieldSyntax {u32 member;u32 named;Text name;};
+struct CollectiveFieldSyntax {u32 member;u32 named;Text name;u64 base;};
 enum CollectivePrefixKind:u32 {Plain=0;Arity=1;Prefix=2;WrongName=3;};
 struct CollectivePrefixInput {CollectivePrefixKind kind;u64 root;u64 count;Text name;};
 extern "C" CollectiveFieldSyntax impl_collective_field_syntax(SignatureNode source) on cpu;
-extern "C" u32 impl_collective_project(SignatureNode source,address context,
- cfn<u32,address,u64> root,cfn<u32,address,Text> field) on cpu requires nonzero(root) requires nonzero(field);
 extern "C" CollectivePrefixInput impl_collective_prefix_input(SignatureNode source) on cpu;
 extern "C" u32 impl_collective_read_access(u32 access,u64 components,address context,cfn<u32,address,u64> initialized) on cpu requires nonzero(initialized);
 enum ValueKind:u32 {Reduce=0;Scan=1;SegmentedScan=2;SegmentedReduce=3;};
@@ -56,7 +54,8 @@ struct RecordStep {RecordCursor cursor;RecordNeed need;RecordError error;u64 arg
 struct RecordComponent {u32 scalar;u32 offset;u32 size;};
 extern "C" RecordStep impl_advance_record(RecordKind kind, StorageView source, Slice arguments, inout RecordCursor cursor, inout RecordFacts facts,
     address context, cfn<u32,address,RecordStep,inout<RecordFacts>> apply) on cpu requires nonzero(apply);
-extern "C" void impl_record_sort_components(address type,address keys,u32 word,u32 order,u64 count,cfn<RecordComponent,address,u64> component,cfn<void,address,u32,u32,u32> push) on cpu requires nonzero(component) requires nonzero(push);
+struct RecordSortParts {u32 count;array<u32,2> words;array<u32,2> scalars;};
+extern "C" RecordSortParts impl_record_sort_component(RecordComponent value,u32 word) on cpu;
 enum CustomNeed:u32 {Source=0;Head=1;Target=2;Types=3;Access=4;Count=5;CountShape=6;TargetShape=7;Capacity=8;Project=9;Identity=10;Combine=11;Fields=12;CountWrite=13;GrantInput=14;GrantOutput=15;Reads=16;Publish=17;Error=18;};
 enum CustomError:u32 {Arity=0;Head=1;Type=2;Access=3;CountAccess=4;CountShape=5;Capacity=6;TargetShape=7;};
 struct CustomFacts {

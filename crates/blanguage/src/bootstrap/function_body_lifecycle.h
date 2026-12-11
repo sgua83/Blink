@@ -103,3 +103,16 @@ extern "C" void impl_recursive_ranges(address context,SeekName function,usize mo
 extern "C" void impl_recursive_call(address state,RecursiveNativeCall call) on cpu;
 extern "C" void impl_recursive_domain(address state,usize component,RecursiveDomain domain) on cpu;
 extern "C" void impl_recursive_apply(address state,RecursiveValue value) on cpu;
+struct StageAppends { address records; u64 root; u64 count; u64 capacity; };
+struct StageAppendRow { usize output; usize counter; u32 word; };
+struct StageReadRow { usize binding; u32 start; u32 end; u32 cross; };
+struct StageWriteRow { usize binding; u32 start; u32 end; };
+enum StageParallelAccessIssue:u32 { Clear=0; AppendRead=1; CrossWrite=2; };
+struct StageParallelAccessResult { StageParallelAccessIssue issue; usize binding; };
+extern "C" void impl_stage_appends_insert(inout StageAppends store, usize output, usize counter, u32 word) on cpu;
+extern "C" void impl_stage_appends_drop(inout StageAppends store) on cpu;
+extern "C" u32 impl_stage_appends_contains(read StageAppends store, usize binding) on cpu;
+extern "C" u32 impl_stage_appends_admission(u32 views, u32 overlaps, usize target, usize counter, u32 word, read StageAppends store) on cpu;
+extern "C" void impl_stage_appends_copy(read StageAppends store, address out) on cpu;
+extern "C" StageParallelAccessResult impl_stage_parallel_access(read StageAppends store,
+    address reads, usize read_count, address writes, usize write_count) on cpu;

@@ -93,11 +93,11 @@ extern "C" ValueKernelStep impl_advance_value_kernel(inout ValueCursor cursor, i
     }
 }
 extern "C" CollectiveFieldSyntax impl_collective_field_syntax(SignatureNode source) on cpu {
- CollectiveFieldSyntax result=CollectiveFieldSyntax(0,0,Text(0,bootstrap.ast_storage::Span(0u64,0u64)));
+ CollectiveFieldSyntax result=CollectiveFieldSyntax(0,0,Text(0,bootstrap.ast_storage::Span(0u64,0u64)),0u64);
  ExprNode expression=binding_node<ExprNode>(source.storage.nodes,source.offset);
  match(expression.kind){
  ExprKind::Name(value){result.named=1;result.name=value;}
- ExprKind::Member(value){result.member=1;}
+ ExprKind::Member(value){result.member=1;result.name=value.field;result.base=value.base.offset;}
  ExprKind::Number(unused){}
  ExprKind::StaticU32(unused){}
  ExprKind::Bool(unused){}
@@ -115,29 +115,6 @@ extern "C" CollectiveFieldSyntax impl_collective_field_syntax(SignatureNode sour
 
  }
  return result;
-}
-extern "C" u32 impl_collective_project(SignatureNode source,address context,
- cfn<u32,address,u64> root,cfn<u32,address,Text> field) on cpu requires nonzero(root) requires nonzero(field) {
- ExprNode expression=binding_node<ExprNode>(source.storage.nodes,source.offset);
- match(expression.kind){
- ExprKind::Member(value){if(impl_collective_project(SignatureNode(source.storage,value.base.offset),context,root,field)==0){return 0;}return field(context,value.field);}
- ExprKind::Number(unused){return root(context,source.offset);}
- ExprKind::StaticU32(unused){return root(context,source.offset);}
- ExprKind::Bool(unused){return root(context,source.offset);}
- ExprKind::Name(unused){return root(context,source.offset);}
- ExprKind::Index(unused){return root(context,source.offset);}
- ExprKind::Call(unused){return root(context,source.offset);}
- ExprKind::Invoke(unused){return root(context,source.offset);}
- ExprKind::Construct(unused){return root(context,source.offset);}
- ExprKind::Specialize(unused){return root(context,source.offset);}
- ExprKind::FunctionRef(unused){return root(context,source.offset);}
- ExprKind::Cooperate(unused){return root(context,source.offset);}
- ExprKind::Target(unused){return root(context,source.offset);}
- ExprKind::Unary(unused){return root(context,source.offset);}
- ExprKind::Binary(unused){return root(context,source.offset);}
- ExprKind::Select(unused){return root(context,source.offset);}
-
- }
 }
 extern "C" CollectivePrefixInput impl_collective_prefix_input(SignatureNode source) on cpu {
  CollectivePrefixInput result=CollectivePrefixInput(CollectivePrefixKind::Plain,source.offset,0u64,Text(0,bootstrap.ast_storage::Span(0u64,0u64)));
@@ -348,11 +325,10 @@ extern "C" RecordStep impl_advance_record(RecordKind kind, StorageView source, S
         if (apply(context,step,facts) == 0) { return step; }
     }
 }
-extern "C" void impl_record_sort_components(address type,address keys,u32 word,u32 order,u64 count,cfn<RecordComponent,address,u64> component,cfn<void,address,u32,u32,u32> push) on cpu requires nonzero(component) requires nonzero(push) {
- u64 i=0u64;while(i<count){RecordComponent value=component(type,i);u32 offset=word+value.offset;
-  if(value.size==8){u32 high=value.scalar==6?0:(value.scalar==5?2:1);push(keys,offset+4,high,order);}
-  push(keys,offset,value.scalar,order);i+=1u64;
- }
+extern "C" RecordSortParts impl_record_sort_component(RecordComponent value,u32 word) on cpu {
+ u32 offset=word+value.offset;
+ if(value.size==8){u32 high=value.scalar==6?0:(value.scalar==5?2:1);return RecordSortParts(2,array<u32,2>(offset+4,offset),array<u32,2>(high,value.scalar));}
+ return RecordSortParts(1,array<u32,2>(offset,0),array<u32,2>(value.scalar,0));
 }
 CustomStep custom_collection_operation(ValueKind kind,u32 map,LocalCursor cursor,CustomFacts facts) on cpu {
  bool scan=numeric_scan(kind);bool counted=kind==ValueKind::SegmentedReduce;bool segmented=kind==ValueKind::SegmentedScan||counted;

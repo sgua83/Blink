@@ -3164,19 +3164,6 @@ where F: FnMut(ParallelInitializeNeed, usize, u32, &mut ParallelInitializeFacts)
     unsafe { initialize_parallel_environment(facts, std::ptr::from_mut(&mut apply).cast(), apply_initialize_parallel_environment::<F>) }
 }
 
-unsafe extern "C" fn apply_parallel_relation<F: FnMut() -> Result<()>>(context: *mut std::ffi::c_void) -> u32 {
-    let (apply, error) = unsafe { &mut *context.cast::<(F, Option<Diagnostic>)>() };
-    match apply() {
-        Ok(()) => 1,
-        Err(diagnostic) => { *error = Some(diagnostic); 0 }
-    }
-}
-fn run_parallel_relations<F: FnMut() -> Result<()>>(count: u64, apply: F) -> Result<()> {
-    let mut context = (apply, None);
-    let complete = unsafe { produce_parallel_relations(count, std::ptr::from_mut(&mut context).cast(), apply_parallel_relation::<F>) };
-    if complete == 0 { Err(context.1.unwrap()) } else { Ok(()) }
-}
-
 unsafe extern "C" fn apply_parallel_prepare<F>(context: *mut std::ffi::c_void, step: ParallelPrepareStep, facts: &mut ParallelPrepareFacts) -> u32
 where F: FnMut(ParallelPrepareStep, &mut ParallelPrepareFacts) -> Result<()> {
     let (apply, error) = unsafe { &mut *context.cast::<(F, Option<Diagnostic>)>() };
@@ -3206,13 +3193,6 @@ where F: FnMut(ParallelBuildNeed, u32, &mut ParallelBuildFacts) -> Result<()> {
     let mut context = (apply, None);
     let need = unsafe { advance_parallel_build(phase, facts, std::ptr::from_mut(&mut context).cast(), apply_parallel_build::<F>) };
     if matches!(need, ParallelBuildNeed::Failed) { Err(context.1.unwrap()) } else { Ok(need) }
-}
-unsafe extern "C" fn commit_parallel_stage<F: FnMut(ParallelBuildNeed)>(context: *mut std::ffi::c_void, action: ParallelBuildNeed) {
-    let apply = unsafe { &mut *context.cast::<F>() };
-    apply(action);
-}
-fn finish_parallel_stage<F: FnMut(ParallelBuildNeed)>(facts: &ParallelBuildFacts, mut apply: F) {
-    unsafe { publish_parallel_stage(facts, std::ptr::from_mut(&mut apply).cast(), commit_parallel_stage::<F>) }
 }
 
 mod collective {
@@ -3527,19 +3507,11 @@ mod collective {
         #[link_name = "bootstrap.function_body::advance_record"]
         fn advance_record(kind: RecordKind, source: crate::syntax::wire::StorageView, arguments: crate::syntax::wire::Slice, cursor: &mut RecordCursor, facts: &mut RecordFacts, context: *mut std::ffi::c_void,
             apply: unsafe extern "C" fn(*mut std::ffi::c_void, RecordStep, &mut RecordFacts) -> u32) -> RecordStep;
-        #[link_name="bootstrap.function_body::record_sort_components"]
-        fn record_sort_components(ty:*const std::ffi::c_void,keys:*mut std::ffi::c_void,word:u32,order:u32,count:u64,
-            component:unsafe extern "C" fn(*const std::ffi::c_void,u64)->RecordComponent,
-            push:unsafe extern "C" fn(*mut std::ffi::c_void,u32,u32,u32));
+        #[link_name="bootstrap.function_body_collectives::impl_record_sort_component"]
+        fn record_sort_component(value:RecordComponent,word:u32)->RecordSortParts;
     }
-    unsafe extern "C" fn record_component(ty:*const std::ffi::c_void,index:u64)->RecordComponent {
-        let ty=unsafe{&*ty.cast::<Ty>()};let (scalar,offset)=ty.components[index as usize];
-        RecordComponent{scalar:scalar as u32,offset,size:scalar.size()}
-    }
-    unsafe extern "C" fn record_key_push(keys:*mut std::ffi::c_void,word:u32,scalar:u32,order:u32) {
-        let keys=unsafe{&mut *keys.cast::<Vec<(u32,Scalar,SortOrder)>>()};
-        keys.push((word,operators::SCALARS[scalar as usize],match order{0=>SortOrder::Ascending,_=>SortOrder::Descending}));
-    }
+    #[repr(C)]
+    struct RecordSortParts {count:u32,words:[u32;2],scalars:[u32;2]}
     fn record_data(env:&BTreeMap<String,Root>,expr:&Expr,d:&Definition)->Result<(usize,Access)> {
         let source=unsafe{collective_field_syntax(expr.signature_node())};
         if source.named!=0 {
@@ -3598,7 +3570,11 @@ mod collective {
                 RecordNeed::RootRead=>control.root_read=u32::from(env.values().any(|root|matches!(root,Root::Data(binding,Access::Read|Access::InOut) if *binding==source.unwrap()))),
                 RecordNeed::KeyComponents=>{
                     let (_,word,_,_,ty)=key.take().unwrap();
-                    unsafe{record_sort_components((&ty as *const Ty).cast(),(&mut keys as *mut Vec<(u32,Scalar,SortOrder)>).cast(),word,order,ty.components.len() as u64,record_component,record_key_push)};
+                    let sort_order=match order{0=>SortOrder::Ascending,_=>SortOrder::Descending};
+                    for &(scalar,offset) in &ty.components {
+                        let parts=unsafe{record_sort_component(RecordComponent{scalar:scalar as u32,offset,size:scalar.size()},word)};
+                        for i in 0..parts.count as usize {keys.push((parts.words[i],operators::SCALARS[parts.scalars[i] as usize],sort_order));}
+                    }
                 },
                 RecordNeed::SourceFacts=>control.source_proof=u32::from(facts.elements.get(&source.unwrap()).is_some()),
                 RecordNeed::Elements=>output=Some(facts.elements.get(&source.unwrap()).unwrap().element_facts(|binding|bounds::Proof::default().with_domains(Domains::from([IndexDomain::Data(binding)])))),
@@ -3877,51 +3853,6 @@ mod collective {
 }
 
 
-struct StageSequence<'a, I> {
-    body: &'a mut I,
-    statement: &'a mut Option<Stmt>,
-    env: &'a mut BTreeMap<String, Root>,
-    program: &'a Program,
-    facts: &'a mut prefix::Facts,
-    first_stage: &'a mut usize,
-}
-
-impl<I: Iterator<Item = Stmt>> StageSequence<'_, I> {
-    fn advance(&mut self, started: &mut u32, returned: u32) -> StageDispatch {
-        unsafe { advance_stage_sequence(started, returned, std::ptr::from_mut(self).cast(), Self::next, Self::begin, Self::outputs) }
-    }
-
-    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> StageSequenceSource {
-        let sequence = unsafe { &mut *context.cast::<Self>() };
-        *sequence.statement = sequence.body.next();
-        match sequence.statement.as_ref() {
-            Some(statement) => StageSequenceSource { present: 1, source: statement.signature_node() },
-            None => StageSequenceSource {
-                present: 0,
-                source: crate::syntax::wire::SignatureNode {
-                    storage: crate::syntax::wire::StorageView {
-                        nodes: std::ptr::null_mut(), node_bytes: 0, text: std::ptr::null_mut(), text_bytes: 0,
-                        source: std::ptr::null_mut(), source_bytes: 0,
-                    },
-                    offset: 0,
-                },
-            },
-        }
-    }
-
-    unsafe extern "C" fn begin(context: *mut std::ffi::c_void) {
-        let sequence = unsafe { &mut *context.cast::<Self>() };
-        promote_stage_access(sequence.env, sequence.program, sequence.facts);
-        *sequence.first_stage = sequence.program.stages.len();
-    }
-
-    unsafe extern "C" fn outputs(context: *mut std::ffi::c_void) {
-        let sequence = unsafe { &mut *context.cast::<Self>() };
-        let stages = &sequence.program.stages[*sequence.first_stage..];
-        collective_initialized_outputs(sequence.program, stages, &mut sequence.facts.outputs);
-    }
-}
-
 async fn expand_stages(
     world: &World,
     input: DomainInput<'_>,
@@ -3938,17 +3869,10 @@ async fn expand_stages(
 ) -> Result<bool> {
     let instance=input.owner();
     let d = &instance.definition;
-    let mut body = body;
-    let mut statement = None;
-    let mut started = 0;
-    let mut stage_returned = 0;
-    let mut first_stage = 0;
-    loop {
-        let step = StageSequence { body: &mut body, statement: &mut statement, env, program, facts, first_stage: &mut first_stage }
-            .advance(&mut started, stage_returned);
-        if step.present == 0 { return Ok(stage_returned != 0); }
-        let statement = statement.as_ref().unwrap();
-        let start = step.syntax;
+    for statement in body {
+        promote_stage_access(env, program, facts);
+        let mut first_stage = program.stages.len();
+        let start = unsafe { inspect_stage(statement.signature_node()) };
         match start.form {
             StageForm::Parallel => {
                     let source=statement.source_view();let name=source.text(start.name);let syntax:ParallelDomain=statement.child(start.expression);let body:Block=statement.list(start.body);
@@ -3990,21 +3914,20 @@ async fn expand_stages(
                 }
                 let memory_regions=std::mem::take(&mut b.memory_regions);let write_regions=parallel_write_regions(&memory_regions);
                 *functions=std::mem::take(&mut b.functions);let(elements,access,appends)=(b.env,b.view_access,b.appends);
-                let output_scopes=b.output_scopes;let mut view_model=Some(b.view_model);let mut residency=Some(b.residency);
-                let mut stage=Some(Stage{domain,prefix,selection,operation:Operation::Map,operation_source,generated_origin:None,tiles,boundary_before:std::mem::take(boundary),registers:b.registers,locals:b.locals,code:b.code,reads:b.reads.into_iter().collect(),writes:b.writes.into_iter().collect(),write_regions,prefix_guarantees:appended,element_guarantees:Vec::new(),cross_access:b.cross_access.into_iter().collect()});
-                finish_parallel_stage(&control, |need| match need {
-                    ParallelBuildNeed::BindScope=>{scopes.insert(program.stages.len(),RangeContext{output_scopes,view_model:view_model.take().unwrap(),residency:residency.take().unwrap()});},
-                    ParallelBuildNeed::CommitFrame=>{let offset=range_frame.unwrap();program.native_frame=Some(offset);program.uniform_bytes=offset+8;},
-                    ParallelBuildNeed::Facts=>parallel_stage_facts(program,facts,stage.as_mut().unwrap(),&access,&appends,&elements,&memory_regions,index),
-                    ParallelBuildNeed::Publish=>program.stages.push(stage.take().unwrap()),
-                    _=>unsafe{std::hint::unreachable_unchecked()},
-                });
+                let mut stage=Stage{domain,prefix,selection,operation:Operation::Map,operation_source,generated_origin:None,tiles,boundary_before:std::mem::take(boundary),registers:b.registers,locals:b.locals,code:b.code,reads:b.reads.into_iter().collect(),writes:b.writes.into_iter().collect(),write_regions,prefix_guarantees:appended,element_guarantees:Vec::new(),cross_access:b.cross_access.into_iter().collect()};
+                let plan = unsafe { parallel_publish_plan(&control) };
+                if plan.bind_scope != 0 { scopes.insert(program.stages.len(), RangeContext { output_scopes: b.output_scopes, view_model: b.view_model, residency: b.residency }); }
+                if plan.commit_frame != 0 { let offset = range_frame.unwrap(); program.native_frame = Some(offset); program.uniform_bytes = offset + 8; }
+                parallel_stage_facts(program, facts, &mut stage, &access, &appends, &elements, &memory_regions, index);
+                program.stages.push(stage);
                 },
-                StageForm::Expression=>{let expression:Expr=statement.child(start.expression);unsafe{world.call(expand_stage_expression(world,input,statement,&expression,env,program,stack,boundary,facts,calls,domain_path,functions,scopes,&mut first_stage)).await}?;},
-                _=>{let(returned,after)=unsafe{world.call(expand_stage_control(world,input,statement,env,program,stack,boundary,facts,calls,domain_path,functions,scopes,start,first_stage)).await}?;first_stage=after;
-                    stage_returned=u32::from(returned);},
+                StageForm::Expression=>{let expression:Expr=statement.child(start.expression);unsafe{world.call(expand_stage_expression(world,input,&statement,&expression,env,program,stack,boundary,facts,calls,domain_path,functions,scopes,&mut first_stage)).await}?;},
+                _=>{let(returned,after)=unsafe{world.call(expand_stage_control(world,input,&statement,env,program,stack,boundary,facts,calls,domain_path,functions,scopes,start,first_stage)).await}?;first_stage=after;
+                    if returned { return Ok(true); }},
             }
+        collective_initialized_outputs(program, &program.stages[first_stage..], &mut facts.outputs);
     }
+    Ok(false)
 }
 
 unsafe extern "C" fn apply_stage_expression<F>(
@@ -4321,11 +4244,10 @@ fn promote_stage_access(env:&mut BTreeMap<String,Root>,program:&Program,facts:&p
     });
 }
 fn parallel_initialized_outputs(b:&Builder<'_>,outputs:&mut Vec<crate::check::compiled_contract::domain::Output>,first:usize,domain:usize,prefix:bool,selection:bool) {
-    let mut control=StageWriteInitFacts{writes:b.writes.len()as u64,appends:b.appends.len()as u64,components:0,binding:0,append_output:0,append_count:0,selected:0,access:0,prefix:u32::from(prefix),selection:u32::from(selection),local:0,known:0};
-    let mut writes=b.writes.iter();let mut appends=None;let mut words=Vec::new();let mut binding=0;let mut offset=0;
+    let mut control=StageWriteInitFacts{writes:b.writes.len()as u64,components:0,binding:0,selected:0,access:0,prefix:u32::from(prefix),selection:u32::from(selection),appending:0,local:0,known:0};
+    let mut writes=b.writes.iter();let mut words=Vec::new();let mut binding=0;let mut offset=0;
     run_publish_parallel_initialization(&mut control, |need, part, control| match need {
-        StageWriteInitNeed::Binding=>{binding=*writes.next().unwrap();control.binding=binding as u64;control.access=b.view_access[&binding]as u32;control.components=b.program.buffers[binding].ty.components.len()as u64;control.selected=words.len()as u64;appends=Some(b.appends.iter());},
-        StageWriteInitNeed::Append=>{let(&output,count)=appends.as_mut().unwrap().next().unwrap();control.append_output=output as u64;control.append_count=count.binding as u64;},
+        StageWriteInitNeed::Binding=>{binding=*writes.next().unwrap();control.binding=binding as u64;control.access=b.view_access[&binding]as u32;control.components=b.program.buffers[binding].ty.components.len()as u64;control.selected=words.len()as u64;control.appending=u32::from(b.appends.contains(binding));},
         StageWriteInitNeed::Component=>{offset=b.program.buffers[binding].ty.components[part].1;control.local=u32::from(b.initialized.contains(&Position::Element(binding,offset)));},
         StageWriteInitNeed::Known=>control.known=u32::from(prefix::initialized(b.program,&outputs[first..],binding,offset)),
         StageWriteInitNeed::Word=>{words.push(offset);control.selected=words.len()as u64;},
@@ -4361,94 +4283,66 @@ type StageReads = BTreeSet<(bool, u32, u32)>;
 type StageWrites = BTreeMap<(u32, u32), Option<Box<bounds::Proof>>>;
 type StageMemoryRegions = BTreeMap<usize, (StageReads, StageWrites)>;
 
-struct StageAccessCursor<'a> {
-    regions: &'a StageMemoryRegions,
-    bindings: std::collections::btree_map::Iter<'a, usize, (StageReads, StageWrites)>,
-    appends: std::collections::btree_map::Iter<'a, usize, PrefixCount>,
-    reads: Option<std::collections::btree_set::Iter<'a, (bool, u32, u32)>>,
-    writes: Option<std::collections::btree_map::Keys<'a, (u32, u32), Option<Box<bounds::Proof>>>>,
+#[repr(C)]
+pub(super) struct StageAppends { records: *mut std::ffi::c_void, root: u64, count: u64, capacity: u64 }
+impl Default for StageAppends {
+    fn default() -> Self { Self { records: std::ptr::null_mut(), root: 0, count: 0, capacity: 0 } }
 }
-
-#[allow(dead_code)] // Results produced by bootstrap.function_body.
+impl Drop for StageAppends {
+    fn drop(&mut self) { unsafe { stage_appends_drop(self) }; }
+}
+impl StageAppends {
+    pub(super) fn insert(&mut self, output: usize, count: PrefixCount) {
+        unsafe { stage_appends_insert(self, output, count.binding, count.word) };
+    }
+    pub(super) fn contains(&self, binding: usize) -> bool {
+        unsafe { stage_appends_contains(self, binding) != 0 }
+    }
+    pub(super) fn admission(&self, views: bool, overlaps: bool, target: usize, count: PrefixCount) -> u32 {
+        unsafe { stage_appends_admission(u32::from(views), u32::from(overlaps), target, count.binding, count.word, self) }
+    }
+    fn rows(&self) -> Vec<StageAppendRow> {
+        let mut out = vec![StageAppendRow::default(); self.count as usize];
+        if !out.is_empty() { unsafe { stage_appends_copy(self, out.as_mut_ptr()) }; }
+        out
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct StageAppendRow { output: usize, counter: usize, word: u32 }
+#[repr(C)]
+struct StageReadRow { binding: usize, start: u32, end: u32, cross: u32 }
+#[repr(C)]
+struct StageWriteRow { binding: usize, start: u32, end: u32 }
+#[allow(dead_code)] // Results produced by bootstrap.function_body_lifecycle.
 #[repr(u32)]
 enum ParallelAccessIssue { Clear, AppendRead, CrossWrite }
-
 #[repr(C)]
 struct ParallelAccessResult { issue: ParallelAccessIssue, binding: usize }
-
-#[repr(C)]
-#[derive(Default)]
-struct ParallelAccessBinding { binding: usize, present: u32 }
-
-#[repr(C)]
-#[derive(Default)]
-struct ParallelAccessAppend { output: usize, counter: usize, present: u32 }
-
-#[repr(C)]
-#[derive(Default)]
-struct ParallelAccessRange { start: u32, end: u32, cross: u32, present: u32 }
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.function_body_parallel::impl_parallel_access"]
-    fn parallel_access(
-        context: *mut std::ffi::c_void,
-        next_append: unsafe extern "C" fn(*mut std::ffi::c_void) -> ParallelAccessAppend,
-        has_reads: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> u32,
-        next_binding: unsafe extern "C" fn(*mut std::ffi::c_void) -> ParallelAccessBinding,
-        next_region_read: unsafe extern "C" fn(*mut std::ffi::c_void) -> ParallelAccessRange,
-        next_region_write: unsafe extern "C" fn(*mut std::ffi::c_void) -> ParallelAccessRange,
-    ) -> ParallelAccessResult;
+    #[link_name = "bootstrap.function_body_lifecycle::impl_stage_appends_insert"]
+    fn stage_appends_insert(store: &mut StageAppends, output: usize, counter: usize, word: u32);
+    #[link_name = "bootstrap.function_body_lifecycle::impl_stage_appends_drop"]
+    fn stage_appends_drop(store: &mut StageAppends);
+    #[link_name = "bootstrap.function_body_lifecycle::impl_stage_appends_contains"]
+    fn stage_appends_contains(store: &StageAppends, binding: usize) -> u32;
+    #[link_name = "bootstrap.function_body_lifecycle::impl_stage_appends_admission"]
+    fn stage_appends_admission(views: u32, overlaps: u32, target: usize, counter: usize, word: u32, store: &StageAppends) -> u32;
+    #[link_name = "bootstrap.function_body_lifecycle::impl_stage_appends_copy"]
+    fn stage_appends_copy(store: &StageAppends, out: *mut StageAppendRow);
+    #[link_name = "bootstrap.function_body_lifecycle::impl_stage_parallel_access"]
+    fn stage_parallel_access(store: &StageAppends, reads: *const StageReadRow, read_count: usize,
+        writes: *const StageWriteRow, write_count: usize) -> ParallelAccessResult;
 }
-
-unsafe extern "C" fn next_access_append(context: *mut std::ffi::c_void) -> ParallelAccessAppend {
-    let cursor = unsafe { &mut *context.cast::<StageAccessCursor<'_>>() };
-    match cursor.appends.next() {
-        Some((&output, count)) => ParallelAccessAppend { output, counter: count.binding, present: 1 },
-        None => ParallelAccessAppend::default(),
-    }
-}
-
-unsafe extern "C" fn access_has_reads(context: *const std::ffi::c_void, binding: usize) -> u32 {
-    let cursor = unsafe { &*context.cast::<StageAccessCursor<'_>>() };
-    u32::from(cursor.regions.get(&binding).is_some_and(|(reads, _)| !reads.is_empty()))
-}
-
-unsafe extern "C" fn next_access_binding(context: *mut std::ffi::c_void) -> ParallelAccessBinding {
-    let cursor = unsafe { &mut *context.cast::<StageAccessCursor<'_>>() };
-    let Some((&binding, (reads, writes))) = cursor.bindings.next() else {
-        return ParallelAccessBinding::default();
-    };
-    cursor.reads = Some(reads.iter());
-    cursor.writes = Some(writes.keys());
-    ParallelAccessBinding { binding, present: 1 }
-}
-
-unsafe extern "C" fn next_access_read(context: *mut std::ffi::c_void) -> ParallelAccessRange {
-    let cursor = unsafe { &mut *context.cast::<StageAccessCursor<'_>>() };
-    match cursor.reads.as_mut().and_then(Iterator::next) {
-        Some(&(cross, start, end)) => ParallelAccessRange { start, end, cross: u32::from(cross), present: 1 },
-        None => ParallelAccessRange::default(),
-    }
-}
-
-unsafe extern "C" fn next_access_write(context: *mut std::ffi::c_void) -> ParallelAccessRange {
-    let cursor = unsafe { &mut *context.cast::<StageAccessCursor<'_>>() };
-    match cursor.writes.as_mut().and_then(Iterator::next) {
-        Some(&(start, end)) => ParallelAccessRange { start, end, cross: 0, present: 1 },
-        None => ParallelAccessRange::default(),
-    }
-}
-
-fn parallel_relations(appends: &BTreeMap<usize, PrefixCount>, scopes: &prefix::Scopes, program: &Program,
+fn parallel_relations(appends: &StageAppends, scopes: &prefix::Scopes, program: &Program,
     d: &Definition, span: Span) -> Result<Vec<PrefixRelation>> {
-    let mut entries = appends.iter();
-    let mut relations = Vec::new();
-    run_parallel_relations(appends.len() as u64, || {
-        let (&domain, &count) = entries.next().unwrap();
-        prefix::prove(scopes, program, domain, count, &d.source, span)?;
-        relations.push(PrefixRelation { domain_region: None, domain, count });
-        Ok(())
-    })?;
+    let rows = appends.rows();
+    let mut relations = Vec::with_capacity(rows.len());
+    for row in rows {
+        let count = PrefixCount { binding: row.counter, word: row.word };
+        prefix::prove(scopes, program, row.output, count, &d.source, span)?;
+        relations.push(PrefixRelation { domain_region: None, domain: row.output, count });
+    }
     Ok(relations)
 }
 fn parallel_write_regions(memory: &StageMemoryRegions) -> BTreeMap<usize, BTreeSet<(u32, u32)>> {
@@ -4461,11 +4355,11 @@ fn parallel_write_regions(memory: &StageMemoryRegions) -> BTreeMap<usize, BTreeS
 
 fn parallel_output(
     program:&Program,facts:&prefix::Facts,binding:usize,access:Access,index:Reg,prefix:bool,selection:bool,
-    appends:&BTreeMap<usize,PrefixCount>,elements:&BTreeMap<String,Binding>,memory_regions:&StageMemoryRegions,
+    appends:&StageAppends,elements:&BTreeMap<String,Binding>,memory_regions:&StageMemoryRegions,
 )->Option<bounds::Proof> {
     let ty=&program.buffers[binding].ty;
-    let mut control=ParallelOutputFacts{items:0,components:0,regions:0,binding:binding as u64,expected_index:index as u64,source_binding:0,source_index:0,append_output:0,append_count:0,access:access as u32,prefix:u32::from(prefix),selection:u32::from(selection),present:0,same_type:0,offset:0,bytes:0,start:0,end:0,stored:0};
-    let mut old=None;let mut output=None;let mut value=None;let mut regions=None;let mut stored=None;let mut appending=None;let mut entries=None;let mut element:Option<&OwnedBinding>=None;
+    let mut control=ParallelOutputFacts{items:0,components:0,regions:0,binding:binding as u64,expected_index:index as u64,source_binding:0,source_index:0,access:access as u32,prefix:u32::from(prefix),selection:u32::from(selection),appending:u32::from(appends.contains(binding)),present:0,same_type:0,offset:0,bytes:0,start:0,end:0,stored:0};
+    let mut old=None;let mut output=None;let mut value=None;let mut regions=None;let mut stored=None;let mut entries=None;let mut element:Option<&OwnedBinding>=None;
     run_produce_parallel_output(&mut control, |need, part, control| match need  {
         ParallelOutputNeed::Old=>{old=facts.elements.get(&binding);control.present=u32::from(old.is_some());},
         ParallelOutputNeed::Atomic=>{output=Some(old.unwrap().clone());control.components=ty.components.len()as u64;control.regions=memory_regions[&binding].1.len()as u64;},
@@ -4477,9 +4371,7 @@ fn parallel_output(
         ParallelOutputNeed::Join=>{value.as_mut().unwrap().join(stored.unwrap(),1,None);},
         ParallelOutputNeed::Forget=>{value.as_mut().unwrap().forget_value(&[0],1);},
         ParallelOutputNeed::Assign=>{output.as_mut().unwrap().assign_elements(&[part],ty.components.len(),value.as_ref().unwrap());value.take();regions.take();stored.take();},
-        ParallelOutputNeed::Appends=>{control.items=appends.len()as u64;appending=Some(appends.iter());},
-        ParallelOutputNeed::Append=>{let(&target,count)=appending.as_mut().unwrap().next().unwrap();control.append_output=target as u64;control.append_count=count.binding as u64;},
-        ParallelOutputNeed::Elements=>{appending.take();control.items=elements.len()as u64;entries=Some(elements.values());},
+        ParallelOutputNeed::Elements=>{control.items=elements.len()as u64;entries=Some(elements.values());},
         ParallelOutputNeed::Element=>{
             let candidate=entries.as_mut().unwrap().next().unwrap();element=match candidate {
                 Binding::Owned(owner)=>match &owner.place{Place::Element{binding,index,..}=>{control.source_binding=*binding as u64;control.source_index=*index as u64;Some(owner)},_=>None},
@@ -4493,7 +4385,7 @@ fn parallel_output(
 }
 
 fn parallel_stage_facts(
-    program:&Program,facts:&mut prefix::Facts,stage:&mut Stage,access:&BTreeMap<usize,Access>,appends:&BTreeMap<usize,PrefixCount>,
+    program:&Program,facts:&mut prefix::Facts,stage:&mut Stage,access:&BTreeMap<usize,Access>,appends:&StageAppends,
     elements:&BTreeMap<String,Binding>,memory_regions:&StageMemoryRegions,index:Reg,
 ) {
     let mut control=ParallelEffectsFacts{writes:stage.write_regions.len()as u64,regions:0,guarantees:stage.prefix_guarantees.len()as u64,output:0};
@@ -4675,42 +4567,28 @@ fn collective_root<'a>(
     };
     Ok((*binding, *access, &program.buffers[*binding].ty))
 }
-#[repr(C)]struct CollectiveFieldSyntax {member:u32,named:u32,name:crate::syntax::wire::Text}
+#[repr(C)]struct CollectiveFieldSyntax {member:u32,named:u32,name:crate::syntax::wire::Text,base:u64}
 #[repr(u32)]enum CollectivePrefixKind {Plain,Arity,Prefix,WrongName}
 #[repr(C)]struct CollectivePrefixInput {kind:CollectivePrefixKind,root:u64,count:u64,name:crate::syntax::wire::Text}
 unsafe extern "C" {
  #[link_name="bootstrap.function_body::collective_field_syntax"]fn collective_field_syntax(source:crate::syntax::wire::SignatureNode)->CollectiveFieldSyntax;
- #[link_name="bootstrap.function_body_collectives::impl_collective_project"]fn collective_project(
-  source:crate::syntax::wire::SignatureNode,context:*mut std::ffi::c_void,
-  root:unsafe extern "C" fn(*mut std::ffi::c_void,u64)->u32,
-  field:unsafe extern "C" fn(*mut std::ffi::c_void,crate::syntax::wire::Text)->u32,
- )->u32;
  #[link_name="bootstrap.function_body::collective_prefix_input"]fn collective_prefix_input(source:crate::syntax::wire::SignatureNode)->CollectivePrefixInput;
  #[link_name="bootstrap.function_body::collective_read_access"]fn collective_read_access(access:Access,components:u64,context:*const std::ffi::c_void,initialized:unsafe extern "C" fn(*const std::ffi::c_void,u64)->u32)->Access;
 }
-struct CollectiveProjection<'a,'s,R,F> {
- source:crate::syntax::SourceView<'s>,definition:&'s Definition,span:Span,
- root:Option<F>,value:Option<Result<(usize,u32,Access,&'a Ty,R)>>,
-}
-unsafe extern "C" fn collective_projection_root<'a,R,F>(context:*mut std::ffi::c_void,offset:u64)->u32
-where F:FnOnce(&Expr)->Result<(usize,u32,Access,&'a Ty,R)> {
- let context=unsafe {&mut *context.cast::<CollectiveProjection<'a,'_,R,F>>()};
- context.value=Some(context.root.take().unwrap()(&context.source.node(offset)));
- u32::from(context.value.as_ref().unwrap().is_ok())
-}
-unsafe extern "C" fn collective_projection_field<'a,R,F>(context:*mut std::ffi::c_void,field:crate::syntax::wire::Text)->u32 {
- let context=unsafe {&mut *context.cast::<CollectiveProjection<'a,'_,R,F>>()};
- context.value=Some(context.value.take().unwrap().and_then(|(binding,word,access,ty,result)| {
-  let Some((offset,ty))=ty.field(context.source.text(field))else{return Err(body_error(&context.definition.source,context.span,6,41,"",""));};
-  Ok((binding,word+offset,access,ty,result))
- }));
- u32::from(context.value.as_ref().unwrap().is_ok())
-}
 fn collective_projection<'a,R,F>(expr:&Expr,d:&Definition,span:Span,root:F)->Result<(usize,u32,Access,&'a Ty,R)>
 where F:FnOnce(&Expr)->Result<(usize,u32,Access,&'a Ty,R)> {
- let mut context:CollectiveProjection<'a,'_,R,F>=CollectiveProjection {source:expr.source_view(),definition:d,span,root:Some(root),value:None};
- unsafe {collective_project(expr.signature_node(),(&mut context as *mut CollectiveProjection<'a,'_,R,F>).cast(),collective_projection_root::<R,F>,collective_projection_field::<R,F>)};
- context.value.take().unwrap()
+ let source=expr.source_view();let mut current=expr.signature_node();let mut fields=Vec::new();
+ loop {
+  let syntax=unsafe {collective_field_syntax(current)};
+  if syntax.member==0 {break;}
+  fields.push(syntax.name);current.offset=syntax.base;
+ }
+ let (binding,mut word,access,mut ty,result)=root(&source.node(current.offset))?;
+ for field in fields.into_iter().rev() {
+  let Some((offset,next))=ty.field(source.text(field)) else {return Err(body_error(&d.source,span,6,41,"",""));};
+  word+=offset;ty=next;
+ }
+ Ok((binding,word,access,ty,result))
 }
 fn collective_value_field(program:&Program,env:&BTreeMap<String,Root>,expr:&Expr,d:&Definition)->Result<(usize,u32,Access,Ty)> {
  if unsafe {collective_field_syntax(expr.signature_node())}.member==0 {
@@ -5181,7 +5059,7 @@ struct Builder<'a> {
     binding_uses: BindingUses,
     view_uses: view_liveness::State,
     tiles: Vec<CheckedTile>,
-    appends: BTreeMap<usize, PrefixCount>,
+    appends: StageAppends,
     prefix: Option<PrefixCount>,
 }
 #[repr(C)]
@@ -5343,7 +5221,7 @@ impl<'a> Builder<'a> {
             binding_uses,
             view_uses: view_liveness::State::default(),
             tiles: Vec::new(),
-            appends: BTreeMap::new(),
+            appends: StageAppends::default(),
             prefix: None,
         }
     }
@@ -5431,16 +5309,13 @@ impl<'a> Builder<'a> {
         }
     }
     fn parallel_access(&self, span: Span) -> Result<()> {
-        let mut cursor = StageAccessCursor {
-            regions: &self.memory_regions, bindings: self.memory_regions.iter(),
-            appends: self.appends.iter(), reads: None, writes: None,
-        };
-        let result = unsafe {
-            parallel_access(
-                std::ptr::from_mut(&mut cursor).cast(),
-                next_access_append, access_has_reads, next_access_binding, next_access_read, next_access_write,
-            )
-        };
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
+        for (&binding, (input, output)) in &self.memory_regions {
+            reads.extend(input.iter().map(|&(cross, start, end)| StageReadRow { binding, start, end, cross: u32::from(cross) }));
+            writes.extend(output.keys().map(|&(start, end)| StageWriteRow { binding, start, end }));
+        }
+        let result = unsafe { stage_parallel_access(&self.appends, reads.as_ptr(), reads.len(), writes.as_ptr(), writes.len()) };
         match result.issue {
             ParallelAccessIssue::Clear => Ok(()),
             ParallelAccessIssue::AppendRead => self.body_fail(span, 0, 1, ""),
@@ -5983,7 +5858,7 @@ impl<'a> Builder<'a> {
             IndexPositionNeed::Type=>self.require_same(&Ty::scalar(Scalar::U32),&value.as_ref().unwrap().ty,index.span())?,
             IndexPositionNeed::Bounds=>{let view=view.as_ref().unwrap();let value=value.as_ref().unwrap();facts.current=u32::from(value.regs[0]==self.global_index);facts.same_domain=u32::from(view.binding==self.domain);facts.same_shape=u32::from(self.program.same_length(view.binding,self.domain));facts.bounded=u32::from(self.index_in(value,IndexDomain::Data(view.binding),self.program.buffers[view.binding].count.unwrap_or(0),None));},
             IndexPositionNeed::BadBounds=>return self.body_fail(index.span(),0,43,""),
-            IndexPositionNeed::Append=>{let mut entries=self.appends.iter();facts.appending=unsafe {position_append(view.as_ref().unwrap().binding as u64,&mut entries,next_position_append)};},
+            IndexPositionNeed::Append=>facts.appending=u32::from(self.appends.contains(view.as_ref().unwrap().binding)),
             IndexPositionNeed::BadAppend=>return self.body_fail(index.span(),0,44,""),
             IndexPositionNeed::Domain=>{self.element_domains.insert(view.as_ref().unwrap().binding);},
             IndexPositionNeed::Element=>return Ok(Some(self.dataset_element(view.as_ref().unwrap(),value.as_ref().unwrap().regs[0],step.writable!=0))),
@@ -6281,24 +6156,20 @@ unsafe extern "C"{
 #[repr(C)]struct PromoteStageFacts{roots:u64,components:u64,access:u32,initialized:u32}
 #[repr(C)]struct ParallelBuildFacts{prefix:u32,selection:u32,tiles:u32,frame:u32,used:u32,scope:u32,has_native:u32,native_frame:u32,uniform_bytes:u32}
 #[allow(dead_code)]
-#[repr(u32)]enum ParallelBuildNeed{Prefix,SetPrefix,TileInputs,Body,Access,Appends,Initialize,Tiles,BadSparseTile,Selection,Frame,FrameUse,BindFrame,Scope,Seal,BindScope,CommitFrame,Facts,Publish,Failed}
+#[repr(u32)]enum ParallelBuildNeed{Prefix,SetPrefix,TileInputs,Body,Access,Appends,Initialize,Tiles,BadSparseTile,Selection,Frame,FrameUse,BindFrame,Scope,Seal,Failed}
+#[repr(C)]struct ParallelPublishPlan{bind_scope:u32,commit_frame:u32}
 unsafe extern "C"{
-
     #[link_name = "bootstrap.function_body::advance_parallel_build"]
     fn advance_parallel_build(phase: &mut u32, facts: &mut ParallelBuildFacts, context: *mut std::ffi::c_void,
         apply: unsafe extern "C" fn(*mut std::ffi::c_void, ParallelBuildNeed, u32, &mut ParallelBuildFacts) -> u32) -> ParallelBuildNeed;
-    #[link_name = "bootstrap.function_body::publish_parallel_stage"]
-    fn publish_parallel_stage(facts: &ParallelBuildFacts, context: *mut std::ffi::c_void,
-        apply: unsafe extern "C" fn(*mut std::ffi::c_void, ParallelBuildNeed));
-
-    #[link_name = "bootstrap.function_body::produce_parallel_relations"]
-    fn produce_parallel_relations(count: u64, context: *mut std::ffi::c_void, apply: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32) -> u32;
+    #[link_name = "bootstrap.function_body_parallel::impl_parallel_publish_plan"]
+    fn parallel_publish_plan(facts: &ParallelBuildFacts) -> ParallelPublishPlan;
 }
 #[allow(dead_code)]
 #[repr(u32)]enum PromoteStageNeed{Root,Component,Promote}
-#[repr(C)]struct StageWriteInitFacts{writes:u64,appends:u64,components:u64,binding:u64,append_output:u64,append_count:u64,selected:u64,access:u32,prefix:u32,selection:u32,local:u32,known:u32}
+#[repr(C)]struct StageWriteInitFacts{writes:u64,components:u64,binding:u64,selected:u64,access:u32,prefix:u32,selection:u32,appending:u32,local:u32,known:u32}
 #[allow(dead_code)]
-#[repr(u32)]enum StageWriteInitNeed{Binding,Append,Component,Known,Word,Emit}
+#[repr(u32)]enum StageWriteInitNeed{Binding,Component,Known,Word,Emit}
 #[repr(C)]struct CollectiveInitFacts{stages:u64,components:u64,target:u64,source:u64,count:u64,kind:u32,prefix:u32,target_word:u32,count_word:u32,offset:u32}
 #[allow(dead_code)]
 #[repr(u32)]enum CollectiveInitNeed{Stage,Descriptor,Component,Word,Emit}
@@ -6317,9 +6188,9 @@ unsafe extern "C"{
     fn publish_collective_initialization(facts: &mut CollectiveInitFacts, context: *mut std::ffi::c_void,
         apply: unsafe extern "C" fn(*mut std::ffi::c_void, CollectiveInitStep, u64, &mut CollectiveInitFacts));
 }
-#[repr(C)]struct ParallelOutputFacts {items:u64,components:u64,regions:u64,binding:u64,expected_index:u64,source_binding:u64,source_index:u64,append_output:u64,append_count:u64,access:u32,prefix:u32,selection:u32,present:u32,same_type:u32,offset:u32,bytes:u32,start:u32,end:u32,stored:u32}
+#[repr(C)]struct ParallelOutputFacts {items:u64,components:u64,regions:u64,binding:u64,expected_index:u64,source_binding:u64,source_index:u64,access:u32,prefix:u32,selection:u32,appending:u32,present:u32,same_type:u32,offset:u32,bytes:u32,start:u32,end:u32,stored:u32}
 #[allow(dead_code)]
-#[repr(u32)]enum ParallelOutputNeed {Old,Atomic,Component,Region,Join,Forget,Assign,Appends,Append,Elements,Element,Type,Proof}
+#[repr(u32)]enum ParallelOutputNeed {Old,Atomic,Component,Region,Join,Forget,Assign,Elements,Element,Type,Proof}
 #[repr(C)]struct ParallelEffectsFacts {writes:u64,regions:u64,guarantees:u64,output:u32}
 #[allow(dead_code)]
 #[repr(u32)]enum ParallelEffectsNeed {Binding,Output,Written,Elements,Grant}
@@ -6372,12 +6243,6 @@ struct StageSyntax {
     body: crate::syntax::wire::Slice,
     alternate: crate::syntax::wire::Slice,
 }
-
-#[repr(C)]
-struct StageSequenceSource { present: u32, source: crate::syntax::wire::SignatureNode }
-
-#[repr(C)]
-struct StageDispatch { present: u32, syntax: StageSyntax }
 
 #[allow(dead_code)]
 #[repr(u32)]
@@ -6441,13 +6306,8 @@ enum StageRootNeed { Bound, ScopeValue, Constant, Unknown, StaticU32, Number, Ex
 struct StageRootRequest { need: StageRootNeed, spelling: crate::syntax::wire::Text, bits: u32 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.function_body_parallel::impl_advance_stage_sequence"]
-    fn advance_stage_sequence(
-        started: &mut u32, returned: u32, context: *mut std::ffi::c_void,
-        next: unsafe extern "C" fn(*mut std::ffi::c_void) -> StageSequenceSource,
-        begin: unsafe extern "C" fn(*mut std::ffi::c_void),
-        outputs: unsafe extern "C" fn(*mut std::ffi::c_void),
-    ) -> StageDispatch;
+    #[link_name = "bootstrap.function_body_parallel::impl_inspect_stage"]
+    fn inspect_stage(source: crate::syntax::wire::SignatureNode) -> StageSyntax;
     #[link_name = "bootstrap.function_body::advance_stage_control"]
     fn advance_stage_control(
         cursor: &mut StageControlCursor, syntax: StageSyntax, facts: &mut StageControlFacts, context: *mut std::ffi::c_void,
@@ -6489,21 +6349,15 @@ unsafe extern "C" {
 #[repr(C)]struct IndexPositionFacts {present:u32,bounded:u32,current:u32,same_domain:u32,same_shape:u32,access:u32,whole:u32,appending:u32}
 #[repr(u32)]enum IndexPositionNeed {Application,ApplicationIndex,TileBinding,TileIndex,Dataset,View,Index,Type,Bounds,BadBounds,Append,BadAppend,Domain,Element,Empty}
 #[repr(C)]struct IndexPositionStep {cursor:SourceValueCursor,need:IndexPositionNeed,name:crate::syntax::wire::Text,writable:u32}
-#[repr(C)]struct PositionAppend {present:u32,output:u64,count:u64,word:u32}
 #[repr(C)]struct ViewPositionFacts {placed:u32,present:u32,dataset:u32,indexed:u32,continuing:u32,kind:u32,array:u32}
 #[repr(u32)]enum ViewPositionNeed {Parent,DatasetType,IndexedType,Reference,ApplicationIndex,Read,Returned,Kind,OwnedArray,HoldDataset,HoldOwned,Ordinary,ArrayType,Materialize,ArrayPlace,View,Empty}
 #[repr(C)]struct ViewPositionStep {cursor:SourceValueCursor,need:ViewPositionNeed}
-type PositionAppendIter<'a>=std::collections::btree_map::Iter<'a,usize,PrefixCount>;
-unsafe extern "C" fn next_position_append(entries:*mut PositionAppendIter<'_>)->PositionAppend {
- match unsafe {&mut *entries}.next(){Some((output,count))=>PositionAppend {present:1,output:*output as u64,count:count.binding as u64,word:count.word},None=>PositionAppend {present:0,output:0,count:0,word:0}}
-}
 unsafe extern "C" {
  #[link_name="bootstrap.function_body::source_place_step"]fn source_place_step(cursor:SourceValueCursor,source:crate::syntax::wire::SignatureNode,present:u32)->SourcePlaceStep;
  #[link_name="bootstrap.function_body::member_position"]fn member_position(view:u32)->MemberPositionNeed;
  #[link_name="bootstrap.function_body::member_value_need"]fn member_value_need(array:u32,view:u32,bytes:*const u8,length:usize)->MemberValueNeed;
  #[link_name="bootstrap.function_body::name_position_step"]fn name_position_step(cursor:SourceValueCursor,facts:NamePositionFacts)->NamePositionStep;
  #[link_name="bootstrap.function_body::index_position_step"]fn index_position_step(cursor:SourceValueCursor,source:crate::syntax::wire::SignatureNode,facts:IndexPositionFacts)->IndexPositionStep;
- #[link_name="bootstrap.function_body::position_append"]fn position_append(binding:u64,context:*mut PositionAppendIter<'_>,next:unsafe extern "C" fn(*mut PositionAppendIter<'_>)->PositionAppend)->u32;
  #[link_name="bootstrap.function_body::view_position_step"]fn view_position_step(cursor:SourceValueCursor,facts:ViewPositionFacts)->ViewPositionStep;
 }
 
