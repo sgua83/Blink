@@ -40,17 +40,14 @@ struct Host {
 };
 struct TypeSlot { TypeResult value; u32 owned; };
 
-extern "C" void drop_bound_slots(address slots, cfn<void,address> drop_node) on cpu requires nonzero(drop_node);
-extern "C" void drop_query_slots(address slots, cfn<void,address> drop_node, cfn<void,address> drop_type) on cpu
-    requires nonzero(drop_node) requires nonzero(drop_type);
+enum ConditionMode:u32 { Bind=0; Identity=1; Type=2; };
+enum ConditionNeed:u32 { Done=0; Constant=1; Path=2; };
+struct ConditionStep { ConditionNeed need; address request; Bytes name; };
 
-enum BindingNeed:u32 { Done=0; Child=1; Constant=2; };
-enum IdentityNeed:u32 { Done=0; Child=1; Type=2; };
-enum TypeNeed:u32 { Done=0; Child=1; Path=2; };
-struct BindingCursor { address source; address request; Bytes constant_name; u32 stage; u32 is_public; };
-struct QueryCursor { address source; address request; u32 stage; u32 slot; };
-
-extern "C" BindingNeed bind_step(address state, address slots, address received, address context, Host host) on cpu
+extern "C" address condition_task_begin(ConditionMode mode, address root, u32 is_public) on cpu;
+extern "C" ConditionStep condition_task_advance(address task, address received_node, TypeSlot received_type,
+    address out_type, address context, Host host) on cpu
+    requires nonzero(host.binary_type)
     requires nonzero(host.constant)
     requires nonzero(host.copy_node)
     requires nonzero(host.copy_type)
@@ -66,38 +63,13 @@ extern "C" BindingNeed bind_step(address state, address slots, address received,
     requires nonzero(host.member)
     requires nonzero(host.node)
     requires nonzero(host.parameter)
-    requires nonzero(host.scalar_type)
-    requires nonzero(host.type_info)
-    requires nonzero(host.variant);
-
-extern "C" IdentityNeed identity_step(address state, address slots, Term received_term, TypeSlot received_type,
-    address out, address context, Host host) on cpu
-    requires nonzero(host.binary_type)
-    requires nonzero(host.constant)
-    requires nonzero(host.copy_node)
-    requires nonzero(host.copy_type)
-    requires nonzero(host.drop_node)
-    requires nonzero(host.drop_type)
-    requires nonzero(host.fail)
-    requires nonzero(host.make_binary)
-    requires nonzero(host.make_constant)
-    requires nonzero(host.make_unary)
-    requires nonzero(host.node)
-    requires nonzero(host.scalar_type)
-    requires nonzero(host.type_info)
-    requires nonzero(host.unary_type);
-
-extern "C" TypeNeed type_step(address state, address slots, TypeSlot received, address out,
-    address context, Host host) on cpu
-    requires nonzero(host.binary_type)
-    requires nonzero(host.constant)
-    requires nonzero(host.copy_type)
-    requires nonzero(host.drop_type)
-    requires nonzero(host.fail)
-    requires nonzero(host.node)
     requires nonzero(host.same_type)
     requires nonzero(host.scalar_type)
-    requires nonzero(host.unary_type);
+    requires nonzero(host.type_info)
+    requires nonzero(host.unary_type)
+    requires nonzero(host.variant);
+extern "C" void condition_task_drop(address task, cfn<void,address> drop_node, cfn<void,address> drop_type) on cpu
+    requires nonzero(drop_node) requires nonzero(drop_type);
 
 extern "C" void input_names(address condition, address context, cfn<Condition,address> inspect,
     cfn<void,address,Bytes> emit) on cpu requires nonzero(inspect) requires nonzero(emit);
@@ -122,11 +94,11 @@ struct LowerStack { address frames; u64 count; u64 capacity; };
 enum LowerOperation:u32 { Number=0; Boolean=1; U32=2; Constant=3; Negative=4; SaveLeft=5; Unary=6; Binary=7; Bound=8; };
 enum LowerNeed:u32 { End=0; Path=1; Logical=2; };
 struct LowerRequest { LowerNeed need; address value; Bytes operation; };
-extern "C" LowerRequest lower_advance(address stack, address context, address root, u32 value, address storage, u64 stride,
-    cfn<Condition,address> inspect, cfn<address,address,u64> reserve, cfn<void,address> drop_left,
+extern "C" LowerRequest lower_advance(address stack, address context, address root, u32 value, u64 stride,
+    cfn<Condition,address> inspect, cfn<void,address> drop_left,
     cfn<u32,address,address,LowerOperation,Condition> emit) on cpu
-    requires nonzero(inspect) requires nonzero(reserve) requires nonzero(drop_left)
-    requires nonzero(emit);
+    requires nonzero(inspect) requires nonzero(drop_left)
+    requires nonzero(emit) requires nonzero(stride);
 extern "C" void lower_drop(address stack, u64 stride, cfn<void,address> drop_left) on cpu
     requires nonzero(drop_left);
 

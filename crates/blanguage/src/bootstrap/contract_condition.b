@@ -384,93 +384,92 @@ TypeResult binary_condition(address context, Condition node, TypeResult a, TypeR
     return TypeResult(rule.ty, literal, 1);
 }
 
-address take_bound(address slots, u32 index) on cpu {
-    let slot = working_slot(slots, u64(index) * size_of<address>());
-    let value = unsafe_position<address>(slot);
-    unsafe_position<address>(slot) = nil();
-    return value;
-}
+enum FrameKind:u32 { Bind=0; Identity=1; Type=2; };
+struct TaskFrame {
+    address source;
+    address bound_left;
+    Term left_term;
+    Term right_term;
+    TypeSlot left_type;
+    TypeSlot right_type;
+    FrameKind kind;
+    u32 stage;
+};
+struct ConditionTaskState {
+    Rows frames;
+    address pending_node;
+    Term pending_term;
+    TypeSlot pending_type;
+    ConditionMode mode;
+    u32 is_public;
+};
 
-void put_bound(address slots, u32 index, address value, cfn<void,address> drop_node) on cpu
-    requires nonzero(drop_node)
-{
-    let slot = working_slot(slots, u64(index) * size_of<address>());
-    let previous = unsafe_position<address>(slot);
-    if (!empty(previous)) { drop_node(previous); }
-    unsafe_position<address>(slot) = value;
-}
+TypeSlot empty_type_slot() on cpu { return TypeSlot(failed_type(), 0); }
 
-extern "C" void drop_bound_slots(address slots, cfn<void,address> drop_node) on cpu requires nonzero(drop_node) {
-    put_bound(slots, 0, nil(), drop_node);
-    put_bound(slots, 1, nil(), drop_node);
-}
-
-address term_slot(address slots, u32 index) on cpu { return working_slot(slots, u64(index) * size_of<Term>()); }
-address type_slot(address slots, u32 index) on cpu {
-    return working_slot(slots, 2u64 * size_of<Term>() + u64(index) * size_of<TypeSlot>());
-}
-Term read_term(address slots, u32 index) on cpu { return unsafe_position<Term>(term_slot(slots, index)); }
-TypeResult read_type(address slots, u32 index) on cpu { return unsafe_position<TypeSlot>(type_slot(slots, index)).value; }
-address term_type(address slots, u32 index) on cpu {
-    let ty = read_term(slots, index).ty;
-    return empty(ty) ? read_type(slots, index).ty : ty;
-}
-
-Term take_term(address slots, u32 index) on cpu {
-    let slot = term_slot(slots, index);
-    let value = unsafe_position<Term>(slot);
-    unsafe_position<Term>(slot) = failed();
-    return value;
-}
-
-TypeSlot take_type(address slots, u32 index) on cpu {
-    let slot = type_slot(slots, index);
-    let value = unsafe_position<TypeSlot>(slot);
-    unsafe_position<TypeSlot>(slot) = TypeSlot(failed_type(), 0);
-    return value;
-}
-
-void put_term(address slots, u32 index, Term value, cfn<void,address> drop_node, cfn<void,address> drop_type) on cpu
-    requires nonzero(drop_node) requires nonzero(drop_type)
-{
-    let previous = take_term(slots, index);
-    if (!empty(previous.value)) { drop_node(previous.value); }
-    if (!empty(previous.ty)) { drop_type(previous.ty); }
-    unsafe_position<Term>(term_slot(slots, index)) = value;
-}
-
-void put_type(address slots, u32 index, TypeSlot value, cfn<void,address> drop_type) on cpu
+void drop_type_slot(TypeSlot slot, cfn<void,address> drop_type) on cpu
     requires nonzero(drop_type)
 {
-    let previous = take_type(slots, index);
-    if (previous.owned != 0) { drop_type(previous.value.ty); }
-    unsafe_position<TypeSlot>(type_slot(slots, index)) = value;
+    if (slot.owned != 0 && !empty(slot.value.ty)) { drop_type(slot.value.ty); }
 }
 
-extern "C" void drop_query_slots(address slots, cfn<void,address> drop_node, cfn<void,address> drop_type) on cpu
+void drop_owned_term(Term term, cfn<void,address> drop_node, cfn<void,address> drop_type) on cpu
     requires nonzero(drop_node) requires nonzero(drop_type)
 {
-    put_term(slots, 0, failed(), drop_node, drop_type);
-    put_term(slots, 1, failed(), drop_node, drop_type);
-    put_type(slots, 0, TypeSlot(failed_type(), 0), drop_type);
-    put_type(slots, 1, TypeSlot(failed_type(), 0), drop_type);
+    if (!empty(term.value)) { drop_node(term.value); }
+    if (!empty(term.ty)) { drop_type(term.ty); }
 }
 
-BindingNeed give_binding(address state, BindingCursor cursor, BindingNeed need) on cpu {
-    unsafe_position<BindingCursor>(state) = cursor;
-    return need;
+void push_task_frame(inout Rows frames, FrameKind kind, address source) on cpu {
+    if (!reserve_one(frames, size_of<TaskFrame>())) { abort_memory(); }
+    let slot = working_slot(frames.data, frames.count * size_of<TaskFrame>());
+    unsafe_position<TaskFrame>(slot) = TaskFrame(
+        source, nil(), failed(), failed(), empty_type_slot(), empty_type_slot(), kind, 0);
+    frames.count += 1u64;
 }
 
-BindingNeed finish_binding(address state, address slots, BindingCursor cursor, address value, Host host) on cpu
-    requires nonzero(host.drop_node)
+ConditionStep task_done(address task, ConditionTaskState state, address result) on cpu {
+    unsafe_position<ConditionTaskState>(task) = state;
+    return ConditionStep(ConditionNeed::Done, result, Bytes(nil(), 0u64));
+}
+
+extern "C" address condition_task_begin(ConditionMode mode, address root, u32 is_public) on cpu {
+    let ptr = alloc_bytes(size_of<ConditionTaskState>());
+    Rows frames = empty_rows();
+    FrameKind kind = FrameKind::Bind;
+    if (mode == ConditionMode::Identity) { kind = FrameKind::Identity; }
+    else if (mode == ConditionMode::Type) { kind = FrameKind::Type; }
+    push_task_frame(frames, kind, root);
+    unsafe_position<ConditionTaskState>(ptr) = ConditionTaskState(
+        frames, nil(), failed(), empty_type_slot(), mode, is_public);
+    return ptr;
+}
+
+extern "C" void condition_task_drop(address task, cfn<void,address> drop_node, cfn<void,address> drop_type) on cpu
+    requires nonzero(drop_node) requires nonzero(drop_type)
 {
-    BindingCursor done = cursor;
-    done.request = value;
-    drop_bound_slots(slots, host.drop_node);
-    return give_binding(state, done, BindingNeed::Done);
+    if (empty(task)) { return; }
+    ConditionTaskState state = unsafe_position<ConditionTaskState>(task);
+    if (!empty(state.pending_node)) { drop_node(state.pending_node); }
+    drop_owned_term(state.pending_term, drop_node, drop_type);
+    drop_type_slot(state.pending_type, drop_type);
+    u64 i = 0u64;
+    while (i < state.frames.count) {
+        let slot = working_slot(state.frames.data, i * size_of<TaskFrame>());
+        TaskFrame f = unsafe_position<TaskFrame>(slot);
+        if (!empty(f.bound_left)) { drop_node(f.bound_left); }
+        drop_owned_term(f.left_term, drop_node, drop_type);
+        drop_owned_term(f.right_term, drop_node, drop_type);
+        drop_type_slot(f.left_type, drop_type);
+        drop_type_slot(f.right_type, drop_type);
+        i += 1u64;
+    }
+    free_bytes(state.frames.data);
+    free_bytes(task);
 }
 
-extern "C" BindingNeed bind_step(address state, address slots, address received, address context, Host host) on cpu
+extern "C" ConditionStep condition_task_advance(address task, address received_node, TypeSlot received_type,
+    address out_type, address context, Host host) on cpu
+    requires nonzero(host.binary_type)
     requires nonzero(host.constant)
     requires nonzero(host.copy_node)
     requires nonzero(host.copy_type)
@@ -486,261 +485,345 @@ extern "C" BindingNeed bind_step(address state, address slots, address received,
     requires nonzero(host.member)
     requires nonzero(host.node)
     requires nonzero(host.parameter)
-    requires nonzero(host.scalar_type)
-    requires nonzero(host.type_info)
-    requires nonzero(host.variant)
-{
-    BindingCursor cursor = unsafe_position<BindingCursor>(state);
-    if (!empty(received)) { put_bound(slots, 0, received, host.drop_node); }
-    Condition node = host.node(cursor.source);
-    if (cursor.stage == 0) {
-        if (node.kind == 0 && !returned_name(node.name) && host.parameter(context, node.name) == 0) {
-            Lookup found = host.lookup(context, node.name);
-            if (found.found == 0 || found.constant == 0) {
-                host.fail(context, 1, node.name);
-                return finish_binding(state, slots, cursor, nil(), host);
-            }
-            if (cursor.is_public != 0 && found.is_public == 0) {
-                host.fail(context, 2, node.name);
-                return finish_binding(state, slots, cursor, nil(), host);
-            }
-            cursor.constant_name = found.key;
-            cursor.stage = 3;
-            return give_binding(state, cursor, BindingNeed::Constant);
-        }
-        if (node.kind == 6) {
-            Term term = scalar_term(cursor.source, 1, u64(node.literal), 0, host);
-            host.drop_type(term.ty);
-            return finish_binding(state, slots, cursor, term.value, host);
-        }
-        if (node.kind == 3 || node.kind == 4 || node.kind == 5) {
-            cursor.request = node.a;
-            cursor.stage = 1;
-            return give_binding(state, cursor, BindingNeed::Child);
-        }
-        return finish_binding(state, slots, cursor, host.copy_node(cursor.source), host);
-    }
-    if (cursor.stage == 1) {
-        if (node.kind == 3) {
-            Result result = bind_member(context, take_bound(slots, 0), node.name, host);
-            return finish_binding(state, slots, cursor, result.ok != 0 ? result.value : nil(), host);
-        }
-        if (node.kind == 4) {
-            return finish_binding(state, slots, cursor, host.make_unary(node.name, take_bound(slots, 0)), host);
-        }
-        put_bound(slots, 1, take_bound(slots, 0), host.drop_node);
-        cursor.request = node.b;
-        cursor.stage = 2;
-        return give_binding(state, cursor, BindingNeed::Child);
-    }
-    if (cursor.stage == 2) {
-        return finish_binding(state, slots, cursor,
-            host.make_binary(node.name, take_bound(slots, 1), take_bound(slots, 0)), host);
-    }
-    return finish_binding(state, slots, cursor, take_bound(slots, 0), host);
-}
-
-IdentityNeed give_identity(address state, QueryCursor cursor, IdentityNeed need) on cpu {
-    unsafe_position<QueryCursor>(state) = cursor;
-    return need;
-}
-
-IdentityNeed finish_identity(address state, address slots, address out, QueryCursor cursor, Term value, Host host) on cpu
-    requires nonzero(host.drop_node) requires nonzero(host.drop_type)
-{
-    if (value.ok != 0) { unsafe_position<Term>(out) = value; }
-    drop_query_slots(slots, host.drop_node, host.drop_type);
-    return give_identity(state, cursor, IdentityNeed::Done);
-}
-
-extern "C" IdentityNeed identity_step(address state, address slots, Term received_term, TypeSlot received_type,
-    address out, address context, Host host) on cpu
-    requires nonzero(host.binary_type)
-    requires nonzero(host.constant)
-    requires nonzero(host.copy_node)
-    requires nonzero(host.copy_type)
-    requires nonzero(host.drop_node)
-    requires nonzero(host.drop_type)
-    requires nonzero(host.fail)
-    requires nonzero(host.make_binary)
-    requires nonzero(host.make_constant)
-    requires nonzero(host.make_unary)
-    requires nonzero(host.node)
-    requires nonzero(host.scalar_type)
-    requires nonzero(host.type_info)
-    requires nonzero(host.unary_type)
-{
-    QueryCursor cursor = unsafe_position<QueryCursor>(state);
-    if (!empty(received_term.value)) {
-        put_term(slots, cursor.slot, received_term, host.drop_node, host.drop_type);
-    }
-    if (!empty(received_type.value.ty)) {
-        put_type(slots, cursor.slot, received_type, host.drop_type);
-    }
-    Condition node = host.node(cursor.source);
-    if (cursor.stage == 0) {
-        if (node.kind == 1) {
-            return finish_identity(state, slots, out, cursor, number_term(context, cursor.source, node.name, false, host), host);
-        }
-        if (node.kind == 2 || node.kind == 6) {
-            return finish_identity(state, slots, out, cursor,
-                scalar_term(cursor.source, node.kind == 2 ? 3 : 1, u64(node.literal), 0, host), host);
-        }
-        if (node.kind == 7) {
-            return finish_identity(state, slots, out, cursor,
-                Term(host.copy_node(cursor.source), cursor.source, host.copy_type(host.constant(node.constant).ty), 0, 1), host);
-        }
-        if (node.kind == 0 || node.kind == 3) {
-            return finish_identity(state, slots, out, cursor,
-                Term(host.copy_node(cursor.source), cursor.source, nil(), 0, 1), host);
-        }
-        if (node.kind == 4) {
-            Condition operand = host.node(node.a);
-            if (text_is(node.name, 45, 0, 1u64) && operand.kind == 1) {
-                return finish_identity(state, slots, out, cursor,
-                    number_term(context, cursor.source, operand.name, true, host), host);
-            }
-        }
-        cursor.request = node.a;
-        cursor.slot = 0;
-        cursor.stage = node.kind == 4 ? 1 : 2;
-        return give_identity(state, cursor, IdentityNeed::Child);
-    }
-    if (cursor.stage == 1) {
-        return finish_identity(state, slots, out, cursor,
-            unary_identity(context, cursor.source, node, take_term(slots, 0), host), host);
-    }
-    if (cursor.stage == 2) {
-        cursor.request = node.b;
-        cursor.slot = 1;
-        cursor.stage = 3;
-        return give_identity(state, cursor, IdentityNeed::Child);
-    }
-    if (cursor.stage == 3) {
-        Term left = read_term(slots, 0);
-        Term right = read_term(slots, 1);
-        if (logical(node.name) || (left.literal == 0 && right.literal == 0)) {
-            return finish_identity(state, slots, out, cursor,
-                binary_identity(context, cursor.source, node, take_term(slots, 0), take_term(slots, 1), nil(), nil(), host), host);
-        }
-        cursor.stage = 4;
-        if (empty(left.ty)) {
-            cursor.request = left.value;
-            cursor.slot = 0;
-            return give_identity(state, cursor, IdentityNeed::Type);
-        }
-    }
-    if (cursor.stage == 4) {
-        cursor.stage = 5;
-        Term right = read_term(slots, 1);
-        if (empty(right.ty)) {
-            cursor.request = right.value;
-            cursor.slot = 1;
-            return give_identity(state, cursor, IdentityNeed::Type);
-        }
-    }
-    address a = term_type(slots, 0);
-    address b = term_type(slots, 1);
-    return finish_identity(state, slots, out, cursor,
-        binary_identity(context, cursor.source, node, take_term(slots, 0), take_term(slots, 1), a, b, host), host);
-}
-
-TypeNeed give_type(address state, QueryCursor cursor, TypeNeed need) on cpu {
-    unsafe_position<QueryCursor>(state) = cursor;
-    return need;
-}
-
-TypeNeed finish_type(address state, address slots, address out, QueryCursor cursor, TypeSlot value, Host host) on cpu
-    requires nonzero(host.drop_type)
-{
-    if (value.value.ok != 0) { unsafe_position<TypeSlot>(out) = value; }
-    put_type(slots, 0, TypeSlot(failed_type(), 0), host.drop_type);
-    put_type(slots, 1, TypeSlot(failed_type(), 0), host.drop_type);
-    return give_type(state, cursor, TypeNeed::Done);
-}
-
-extern "C" TypeNeed type_step(address state, address slots, TypeSlot received, address out,
-    address context, Host host) on cpu
-    requires nonzero(host.binary_type)
-    requires nonzero(host.constant)
-    requires nonzero(host.copy_type)
-    requires nonzero(host.drop_type)
-    requires nonzero(host.fail)
-    requires nonzero(host.node)
     requires nonzero(host.same_type)
     requires nonzero(host.scalar_type)
+    requires nonzero(host.type_info)
     requires nonzero(host.unary_type)
+    requires nonzero(host.variant)
 {
-    QueryCursor cursor = unsafe_position<QueryCursor>(state);
-    if (!empty(received.value.ty)) { put_type(slots, cursor.slot, received, host.drop_type); }
-    Condition node = host.node(cursor.source);
-    if (cursor.stage == 0) {
-        if (node.kind == 0 || node.kind == 3) {
-            cursor.request = cursor.source;
-            cursor.slot = 0;
-            cursor.stage = 1;
-            return give_type(state, cursor, TypeNeed::Path);
-        }
-        if (node.kind == 1) {
-            return finish_type(state, slots, out, cursor, TypeSlot(number_type(context, node.name, false, host), 1), host);
-        }
-        if (node.kind == 2 || node.kind == 6) {
-            return finish_type(state, slots, out, cursor,
-                TypeSlot(TypeResult(host.scalar_type(u8(node.kind == 2 ? 3 : 1), 1u64), 0, 1), 1), host);
-        }
-        if (node.kind == 7) {
-            return finish_type(state, slots, out, cursor,
-                TypeSlot(TypeResult(host.copy_type(host.constant(node.constant).ty), 0, 1), 1), host);
-        }
-        if (node.kind == 4) {
-            Condition operand = host.node(node.a);
-            if (text_is(node.name, 45, 0, 1u64) && operand.kind == 1) {
-                return finish_type(state, slots, out, cursor,
-                    TypeSlot(number_type(context, operand.name, true, host), 1), host);
+    ConditionTaskState state = unsafe_position<ConditionTaskState>(task);
+    if (!empty(received_node)) {
+        if (!empty(state.pending_node)) { host.drop_node(state.pending_node); }
+        state.pending_node = received_node;
+    }
+    if (!empty(received_type.value.ty)) {
+        drop_type_slot(state.pending_type, host.drop_type);
+        state.pending_type = received_type;
+    }
+    while (state.frames.count > 0u64) {
+        u64 top = state.frames.count - 1u64;
+        address top_slot = working_slot(state.frames.data, top * size_of<TaskFrame>());
+        TaskFrame f = unsafe_position<TaskFrame>(top_slot);
+        Condition node = host.node(f.source);
+        if (f.kind == FrameKind::Bind) {
+            if (f.stage == 0) {
+                if (node.kind == 0 && !returned_name(node.name) && host.parameter(context, node.name) == 0) {
+                    Lookup found = host.lookup(context, node.name);
+                    if (found.found == 0 || found.constant == 0) {
+                        host.fail(context, 1, node.name);
+                        return task_done(task, state, nil());
+                    }
+                    if (state.is_public != 0 && found.is_public == 0) {
+                        host.fail(context, 2, node.name);
+                        return task_done(task, state, nil());
+                    }
+                    f.stage = 3;
+                    unsafe_position<TaskFrame>(top_slot) = f;
+                    unsafe_position<ConditionTaskState>(task) = state;
+                    return ConditionStep(ConditionNeed::Constant, nil(), found.key);
+                }
+                if (node.kind == 6) {
+                    Term term = scalar_term(f.source, 1, u64(node.literal), 0, host);
+                    host.drop_type(term.ty);
+                    state.pending_node = term.value;
+                    state.frames.count = top;
+                    continue;
+                }
+                if (node.kind == 3 || node.kind == 4 || node.kind == 5) {
+                    f.stage = 1;
+                    unsafe_position<TaskFrame>(top_slot) = f;
+                    push_task_frame(state.frames, FrameKind::Bind, node.a);
+                    continue;
+                }
+                state.pending_node = host.copy_node(f.source);
+                state.frames.count = top;
+                continue;
             }
+            if (f.stage == 1) {
+                address child = state.pending_node;
+                state.pending_node = nil();
+                if (node.kind == 3) {
+                    Result res = bind_member(context, child, node.name, host);
+                    if (res.ok == 0) { return task_done(task, state, nil()); }
+                    state.pending_node = res.value;
+                    state.frames.count = top;
+                    continue;
+                }
+                if (node.kind == 4) {
+                    state.pending_node = host.make_unary(node.name, child);
+                    state.frames.count = top;
+                    continue;
+                }
+                f.bound_left = child;
+                f.stage = 2;
+                unsafe_position<TaskFrame>(top_slot) = f;
+                push_task_frame(state.frames, FrameKind::Bind, node.b);
+                continue;
+            }
+            if (f.stage == 2) {
+                address right = state.pending_node;
+                state.pending_node = nil();
+                address left = f.bound_left;
+                f.bound_left = nil();
+                unsafe_position<TaskFrame>(top_slot) = f;
+                state.pending_node = host.make_binary(node.name, left, right);
+                state.frames.count = top;
+                continue;
+            }
+            state.frames.count = top;
+            continue;
         }
-        cursor.request = node.a;
-        cursor.slot = 0;
-        cursor.stage = node.kind == 4 ? 2 : 3;
-        return give_type(state, cursor, TypeNeed::Child);
+        if (f.kind == FrameKind::Type) {
+            if (f.stage == 0) {
+                if (node.kind == 0 || node.kind == 3) {
+                    f.stage = 1;
+                    unsafe_position<TaskFrame>(top_slot) = f;
+                    unsafe_position<ConditionTaskState>(task) = state;
+                    return ConditionStep(ConditionNeed::Path, f.source, Bytes(nil(), 0u64));
+                }
+                if (node.kind == 1) {
+                    TypeResult tr = number_type(context, node.name, false, host);
+                    if (tr.ok == 0) { return task_done(task, state, nil()); }
+                    state.pending_type = TypeSlot(tr, 1);
+                    state.frames.count = top;
+                    continue;
+                }
+                if (node.kind == 2 || node.kind == 6) {
+                    state.pending_type = TypeSlot(TypeResult(host.scalar_type(u8(node.kind == 2 ? 3 : 1), 1u64), 0, 1), 1);
+                    state.frames.count = top;
+                    continue;
+                }
+                if (node.kind == 7) {
+                    state.pending_type = TypeSlot(TypeResult(host.copy_type(host.constant(node.constant).ty), 0, 1), 1);
+                    state.frames.count = top;
+                    continue;
+                }
+                if (node.kind == 4) {
+                    Condition operand = host.node(node.a);
+                    if (text_is(node.name, 45, 0, 1u64) && operand.kind == 1) {
+                        TypeResult tr = number_type(context, operand.name, true, host);
+                        if (tr.ok == 0) { return task_done(task, state, nil()); }
+                        state.pending_type = TypeSlot(tr, 1);
+                        state.frames.count = top;
+                        continue;
+                    }
+                    f.stage = 2;
+                    unsafe_position<TaskFrame>(top_slot) = f;
+                    push_task_frame(state.frames, FrameKind::Type, node.a);
+                    continue;
+                }
+                f.stage = 3;
+                unsafe_position<TaskFrame>(top_slot) = f;
+                push_task_frame(state.frames, FrameKind::Type, node.a);
+                continue;
+            }
+            if (f.stage == 1) {
+                state.frames.count = top;
+                continue;
+            }
+            if (f.stage == 2) {
+                TypeSlot child_t = state.pending_type;
+                state.pending_type = empty_type_slot();
+                UnaryRule rule = host.unary_type(context, node.name, child_t.value.ty);
+                if (rule.ok == 0) {
+                    drop_type_slot(child_t, host.drop_type);
+                    return task_done(task, state, nil());
+                }
+                state.pending_type = child_t;
+                state.frames.count = top;
+                continue;
+            }
+            if (f.stage == 3) {
+                f.left_type = state.pending_type;
+                state.pending_type = empty_type_slot();
+                f.stage = 4;
+                unsafe_position<TaskFrame>(top_slot) = f;
+                push_task_frame(state.frames, FrameKind::Type, node.b);
+                continue;
+            }
+            TypeSlot right_t = state.pending_type;
+            state.pending_type = empty_type_slot();
+            TypeSlot left_t = f.left_type;
+            f.left_type = empty_type_slot();
+            unsafe_position<TaskFrame>(top_slot) = f;
+            TypeResult res = binary_condition(context, node, left_t.value, right_t.value, host);
+            drop_type_slot(left_t, host.drop_type);
+            drop_type_slot(right_t, host.drop_type);
+            if (res.ok == 0) { return task_done(task, state, nil()); }
+            state.pending_type = TypeSlot(res, 1);
+            state.frames.count = top;
+            continue;
+        }
+        if (f.stage == 0) {
+            if (node.kind == 1) {
+                Term t = number_term(context, f.source, node.name, false, host);
+                if (t.ok == 0) { return task_done(task, state, nil()); }
+                state.pending_term = t;
+                state.frames.count = top;
+                continue;
+            }
+            if (node.kind == 2 || node.kind == 6) {
+                state.pending_term = scalar_term(f.source, node.kind == 2 ? 3 : 1, u64(node.literal), 0, host);
+                state.frames.count = top;
+                continue;
+            }
+            if (node.kind == 7) {
+                state.pending_term = Term(host.copy_node(f.source), f.source, host.copy_type(host.constant(node.constant).ty), 0, 1);
+                state.frames.count = top;
+                continue;
+            }
+            if (node.kind == 0 || node.kind == 3) {
+                state.pending_term = Term(host.copy_node(f.source), f.source, nil(), 0, 1);
+                state.frames.count = top;
+                continue;
+            }
+            if (node.kind == 4) {
+                Condition operand = host.node(node.a);
+                if (text_is(node.name, 45, 0, 1u64) && operand.kind == 1) {
+                    Term t = number_term(context, f.source, operand.name, true, host);
+                    if (t.ok == 0) { return task_done(task, state, nil()); }
+                    state.pending_term = t;
+                    state.frames.count = top;
+                    continue;
+                }
+                f.stage = 1;
+                unsafe_position<TaskFrame>(top_slot) = f;
+                push_task_frame(state.frames, FrameKind::Identity, node.a);
+                continue;
+            }
+            f.stage = 2;
+            unsafe_position<TaskFrame>(top_slot) = f;
+            push_task_frame(state.frames, FrameKind::Identity, node.a);
+            continue;
+        }
+        if (f.stage == 1) {
+            Term child = state.pending_term;
+            state.pending_term = failed();
+            Term t = unary_identity(context, f.source, node, child, host);
+            if (t.ok == 0) { return task_done(task, state, nil()); }
+            state.pending_term = t;
+            state.frames.count = top;
+            continue;
+        }
+        if (f.stage == 2) {
+            f.left_term = state.pending_term;
+            state.pending_term = failed();
+            f.stage = 3;
+            unsafe_position<TaskFrame>(top_slot) = f;
+            push_task_frame(state.frames, FrameKind::Identity, node.b);
+            continue;
+        }
+        if (f.stage == 3) {
+            f.right_term = state.pending_term;
+            state.pending_term = failed();
+            if (logical(node.name) || (f.left_term.literal == 0 && f.right_term.literal == 0)) {
+                Term lt = f.left_term;
+                Term rt = f.right_term;
+                f.left_term = failed();
+                f.right_term = failed();
+                unsafe_position<TaskFrame>(top_slot) = f;
+                Term t = binary_identity(context, f.source, node, lt, rt, nil(), nil(), host);
+                if (t.ok == 0) { return task_done(task, state, nil()); }
+                state.pending_term = t;
+                state.frames.count = top;
+                continue;
+            }
+            if (empty(f.left_term.ty)) {
+                f.stage = 4;
+                unsafe_position<TaskFrame>(top_slot) = f;
+                push_task_frame(state.frames, FrameKind::Type, f.left_term.value);
+                continue;
+            }
+            if (empty(f.right_term.ty)) {
+                f.stage = 5;
+                unsafe_position<TaskFrame>(top_slot) = f;
+                push_task_frame(state.frames, FrameKind::Type, f.right_term.value);
+                continue;
+            }
+            f.stage = 6;
+            unsafe_position<TaskFrame>(top_slot) = f;
+            continue;
+        }
+        if (f.stage == 4) {
+            f.left_type = state.pending_type;
+            state.pending_type = empty_type_slot();
+            if (empty(f.right_term.ty)) {
+                f.stage = 5;
+                unsafe_position<TaskFrame>(top_slot) = f;
+                push_task_frame(state.frames, FrameKind::Type, f.right_term.value);
+                continue;
+            }
+            f.stage = 6;
+            unsafe_position<TaskFrame>(top_slot) = f;
+            continue;
+        }
+        if (f.stage == 5) {
+            f.right_type = state.pending_type;
+            state.pending_type = empty_type_slot();
+            f.stage = 6;
+            unsafe_position<TaskFrame>(top_slot) = f;
+            continue;
+        }
+        Term lt = f.left_term;
+        Term rt = f.right_term;
+        TypeSlot lt_slot = f.left_type;
+        TypeSlot rt_slot = f.right_type;
+        address a = empty(lt.ty) ? lt_slot.value.ty : lt.ty;
+        address b = empty(rt.ty) ? rt_slot.value.ty : rt.ty;
+        f.left_term = failed();
+        f.right_term = failed();
+        f.left_type = empty_type_slot();
+        f.right_type = empty_type_slot();
+        unsafe_position<TaskFrame>(top_slot) = f;
+        Term t = binary_identity(context, f.source, node, lt, rt, a, b, host);
+        drop_type_slot(lt_slot, host.drop_type);
+        drop_type_slot(rt_slot, host.drop_type);
+        if (t.ok == 0) { return task_done(task, state, nil()); }
+        state.pending_term = t;
+        state.frames.count = top;
     }
-    if (cursor.stage == 1) {
-        return finish_type(state, slots, out, cursor, take_type(slots, 0), host);
+    if (state.mode == ConditionMode::Bind) {
+        address res = state.pending_node;
+        state.pending_node = nil();
+        return task_done(task, state, res);
     }
-    if (cursor.stage == 2) {
-        UnaryRule rule = host.unary_type(context, node.name, read_type(slots, 0).ty);
-        return finish_type(state, slots, out, cursor,
-            rule.ok != 0 ? take_type(slots, 0) : TypeSlot(failed_type(), 0), host);
+    if (state.mode == ConditionMode::Identity) {
+        Term term = state.pending_term;
+        state.pending_term = failed();
+        if (!empty(term.ty)) { host.drop_type(term.ty); }
+        return task_done(task, state, term.value);
     }
-    if (cursor.stage == 3) {
-        cursor.request = node.b;
-        cursor.slot = 1;
-        cursor.stage = 4;
-        return give_type(state, cursor, TypeNeed::Child);
-    }
-    TypeResult result = binary_condition(context, node, read_type(slots, 0), read_type(slots, 1), host);
-    return finish_type(state, slots, out, cursor, TypeSlot(result, result.ok), host);
+    TypeSlot final_type = state.pending_type;
+    state.pending_type = empty_type_slot();
+    unsafe_position<TypeSlot>(out_type) = final_type;
+    return task_done(task, state, nil());
+}
+
+void push_address(inout Rows stack, address value) on cpu {
+    if (!reserve_one(stack, size_of<address>())) { abort_memory(); }
+    unsafe_position<address>(working_slot(stack.data, stack.count * size_of<address>())) = value;
+    stack.count += 1u64;
 }
 
 extern "C" void input_names(address condition, address context, cfn<Condition,address> inspect,
     cfn<void,address,Bytes> emit) on cpu requires nonzero(inspect) requires nonzero(emit)
 {
-    address current = condition;
-    while (true) {
+    Rows stack = empty_rows();
+    push_address(stack, condition);
+    while (stack.count > 0u64) {
+        stack.count -= 1u64;
+        address current = unsafe_position<address>(working_slot(stack.data, stack.count * size_of<address>()));
         Condition value = inspect(current);
         if (value.kind == 0) {
             if (!returned_name(value.name)) { emit(context, value.name); }
-            return;
-        }
-        if (value.kind == 3 || value.kind == 4) {
-            current = value.a;
+        } else if (value.kind == 3 || value.kind == 4) {
+            push_address(stack, value.a);
         } else if (value.kind == 5) {
-            input_names(value.a, context, inspect, emit);
-            current = value.b;
-        } else {
-            return;
+            push_address(stack, value.b);
+            push_address(stack, value.a);
         }
     }
+    free_bytes(stack.data);
 }
 
 extern "C" PathStart path_start(address value, cfn<Condition,address> inspect) on cpu requires nonzero(inspect) {
@@ -779,35 +862,41 @@ extern "C" PathValueRoot path_value_root(PathStart path, address returned, u32 i
     return PathValueRoot(nil(), found.key, PathValueKind::Constant);
 }
 
-u32 visit_path(address value, address stop, PathMode mode, address context, cfn<Condition,address> inspect,
-    cfn<u32,address> layout, cfn<u32,address,PathField,Bytes> field, bool terminal) on cpu
-    requires nonzero(inspect) requires nonzero(layout) requires nonzero(field)
-{
-    if (address_bits(value) == address_bits(stop)) { return 1; }
-    Condition member = inspect(value);
-    if (visit_path(member.a, stop, mode, context, inspect, layout, field, false) == 0) { return 0; }
-    PathField action = PathField::Member;
-    if (mode != PathMode::Declaration) {
-        u32 facts = layout(context);
-        bool array = (facts & 1) != 0;
-        bool dataset = (facts & 2) != 0;
-        bool variant = (facts & 4) != 0;
-        if (mode == PathMode::Type) {
-            if ((array || dataset) && length_name(member.name)) { action = PathField::Length; }
-            else if (variant) { action = PathField::Variant; }
-        } else {
-            if (terminal && variant) { action = PathField::Variant; }
-            else if (dataset && length_name(member.name)) { action = PathField::Length; }
-        }
-    }
-    return field(context, action, member.name);
-}
-
 extern "C" u32 path_fields(address value, address stop, PathMode mode, address context, cfn<Condition,address> inspect,
     cfn<u32,address> layout, cfn<u32,address,PathField,Bytes> field) on cpu
     requires nonzero(inspect) requires nonzero(layout) requires nonzero(field)
 {
-    return visit_path(value, stop, mode, context, inspect, layout, field, true);
+    Rows chain = empty_rows();
+    address current = value;
+    while (address_bits(current) != address_bits(stop)) {
+        push_address(chain, current);
+        current = inspect(current).a;
+    }
+    u32 ok = 1;
+    u64 remaining = chain.count;
+    while (remaining > 0u64) {
+        remaining -= 1u64;
+        address item = unsafe_position<address>(working_slot(chain.data, remaining * size_of<address>()));
+        Condition member = inspect(item);
+        bool terminal = remaining == 0u64;
+        PathField action = PathField::Member;
+        if (mode != PathMode::Declaration) {
+            u32 facts = layout(context);
+            bool array = (facts & 1) != 0;
+            bool dataset = (facts & 2) != 0;
+            bool variant = (facts & 4) != 0;
+            if (mode == PathMode::Type) {
+                if ((array || dataset) && length_name(member.name)) { action = PathField::Length; }
+                else if (variant) { action = PathField::Variant; }
+            } else {
+                if (terminal && variant) { action = PathField::Variant; }
+                else if (dataset && length_name(member.name)) { action = PathField::Length; }
+            }
+        }
+        if (field(context, action, member.name) == 0) { ok = 0; break; }
+    }
+    free_bytes(chain.data);
+    return ok;
 }
 
 extern "C" u32 output_root(Bytes value, Bytes name) on cpu {
@@ -820,18 +909,18 @@ extern "C" u32 output_root(Bytes value, Bytes name) on cpu {
     return u32(i == value.count || u32(unsafe_position<u8>(working_slot(value.data, i))) == 46);
 }
 
-void lower_push(address stack, address value, address storage, u64 stride, cfn<address,address,u64> reserve) on cpu
-    requires nonzero(reserve)
-{
+void lower_push(address stack, address value, u64 stride) on cpu requires nonzero(stride) {
     let frames = unsafe_position<LowerStack>(stack);
-    if (frames.count == frames.capacity) {
-        u64 capacity = frames.capacity == 0u64 ? 1u64 : frames.capacity * 2u64;
-        unsafe_position<LowerStack>(stack).frames = reserve(storage, capacity);
-        unsafe_position<LowerStack>(stack).capacity = capacity;
+    address data = frames.frames;
+    u64 capacity = frames.capacity;
+    if (frames.count == capacity) {
+        capacity = capacity == 0u64 ? 4u64 : capacity * 2u64;
+        if (capacity > 0xffffffffffffffffu64 / stride) { abort_memory(); }
+        data = realloc_bytes(data, capacity * stride);
     }
-    let slot = working_slot(unsafe_position<LowerStack>(stack).frames, frames.count * stride);
+    let slot = working_slot(data, frames.count * stride);
     unsafe_position<LowerFrame>(slot) = LowerFrame(value, LowerPhase::Enter);
-    unsafe_position<LowerStack>(stack).count = frames.count + 1u64;
+    unsafe_position<LowerStack>(stack) = LowerStack(data, frames.count + 1u64, capacity);
 }
 
 extern "C" void lower_drop(address stack, u64 stride, cfn<void,address> drop_left) on cpu
@@ -844,18 +933,19 @@ extern "C" void lower_drop(address stack, u64 stride, cfn<void,address> drop_lef
         if (unsafe_position<LowerFrame>(slot).phase == LowerPhase::Right) { drop_left(slot); }
         index += 1u64;
     }
-    unsafe_position<LowerStack>(stack).count = 0u64;
+    free_bytes(frames.frames);
+    unsafe_position<LowerStack>(stack) = LowerStack(nil(), 0u64, 0u64);
 }
 
-extern "C" LowerRequest lower_advance(address stack, address context, address root, u32 value, address storage, u64 stride,
-    cfn<Condition,address> inspect, cfn<address,address,u64> reserve, cfn<void,address> drop_left,
+extern "C" LowerRequest lower_advance(address stack, address context, address root, u32 value, u64 stride,
+    cfn<Condition,address> inspect, cfn<void,address> drop_left,
     cfn<u32,address,address,LowerOperation,Condition> emit) on cpu
-    requires nonzero(inspect) requires nonzero(reserve) requires nonzero(drop_left)
-    requires nonzero(emit)
+    requires nonzero(inspect) requires nonzero(drop_left)
+    requires nonzero(emit) requires nonzero(stride)
 {
     LowerRequest end = LowerRequest(LowerNeed::End, nil(), Bytes(nil(), 0u64));
     u32 result = value;
-    if (unsafe_position<LowerStack>(stack).count == 0u64) { lower_push(stack, root, storage, stride, reserve); }
+    if (unsafe_position<LowerStack>(stack).count == 0u64) { lower_push(stack, root, stride); }
     while (true) {
         let frames = unsafe_position<LowerStack>(stack);
         let slot = working_slot(frames.frames, (frames.count - 1u64) * stride);
@@ -863,7 +953,7 @@ extern "C" LowerRequest lower_advance(address stack, address context, address ro
         Condition node = inspect(frame.value);
         if (frame.phase == LowerPhase::Enter) {
             if (node.kind == 0 || node.kind == 3) {
-                unsafe_position<LowerFrame>(slot).phase = LowerPhase::Resume;
+                unsafe_position<LowerFrame>(slot) = LowerFrame(frame.value, LowerPhase::Resume);
                 return LowerRequest(LowerNeed::Path, frame.value, Bytes(nil(), 0u64));
             }
             if (node.kind == 4) {
@@ -871,13 +961,13 @@ extern "C" LowerRequest lower_advance(address stack, address context, address ro
                 if (text_is(node.name, 45, 0, 1u64) && child.kind == 1) {
                     result = emit(context, slot, LowerOperation::Negative, child);
                 } else {
-                    unsafe_position<LowerFrame>(slot).phase = LowerPhase::Unary;
-                    lower_push(stack, node.a, storage, stride, reserve);
+                    unsafe_position<LowerFrame>(slot) = LowerFrame(frame.value, LowerPhase::Unary);
+                    lower_push(stack, node.a, stride);
                     continue;
                 }
             } else if (node.kind == 5) {
-                unsafe_position<LowerFrame>(slot).phase = LowerPhase::Left;
-                lower_push(stack, node.a, storage, stride, reserve);
+                unsafe_position<LowerFrame>(slot) = LowerFrame(frame.value, LowerPhase::Left);
+                lower_push(stack, node.a, stride);
                 continue;
             } else if (node.kind == 1) { result = emit(context, slot, LowerOperation::Number, node); }
             else if (node.kind == 2) { result = emit(context, slot, LowerOperation::Boolean, node); }
@@ -887,22 +977,22 @@ extern "C" LowerRequest lower_advance(address stack, address context, address ro
             result = emit(context, slot, LowerOperation::Unary, node);
         } else if (frame.phase == LowerPhase::Left && result == 2) {
             if (logical(node.name)) {
-                unsafe_position<LowerFrame>(slot).phase = LowerPhase::Resume;
+                unsafe_position<LowerFrame>(slot) = LowerFrame(frame.value, LowerPhase::Resume);
                 return LowerRequest(LowerNeed::Logical, node.b, node.name);
             }
             emit(context, slot, LowerOperation::SaveLeft, node);
-            unsafe_position<LowerFrame>(slot).phase = LowerPhase::Right;
-            lower_push(stack, node.b, storage, stride, reserve);
+            unsafe_position<LowerFrame>(slot) = LowerFrame(frame.value, LowerPhase::Right);
+            lower_push(stack, node.b, stride);
             continue;
         } else if (frame.phase == LowerPhase::Right) {
-            unsafe_position<LowerFrame>(slot).phase = LowerPhase::Resume;
+            unsafe_position<LowerFrame>(slot) = LowerFrame(frame.value, LowerPhase::Resume);
             if (result == 2) { result = emit(context, slot, LowerOperation::Binary, node); }
             else { drop_left(slot); }
         }
 
         if (result == 0) { return end; }
         if (result == 2) { emit(context, slot, LowerOperation::Bound, node); }
-        unsafe_position<LowerStack>(stack).count = frames.count - 1u64;
+        unsafe_position<LowerStack>(stack) = LowerStack(frames.frames, frames.count - 1u64, frames.capacity);
         if (frames.count == 1u64) { return end; }
     }
 }
