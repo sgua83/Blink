@@ -35,12 +35,12 @@ u8 impl_project_address_write_bytes(address position, u32 width, usize position_
     cfn<WritePositionView,address,address> inspect,
     cfn<RegionWriteFacts,address,address,usize> region) on cpu
     requires nonzero(inspect) requires nonzero(region);
-enum EffectSourceKind:u32 { End=0; Position=1; External=2; Other=3; };
+enum EffectSourceKind:u32 { Position=0; External=1; Other=2; };
 struct EffectSourceView { EffectSourceKind kind; u32 writable; };
-u32 impl_collect_memory_effect_sources(CallAccess request, address context,
-    cfn<EffectSourceView,address> next,
-    cfn<u32,address,u32,u32,CallAccess,u32> step) on cpu
-    requires nonzero(next) requires nonzero(step);
+u32 impl_collect_memory_effect_sources(BorrowEdgeGroup sources, CallAccess request, address context,
+    cfn<EffectSourceView,address> inspect,
+    cfn<u32,address,address,address,u32,u32,CallAccess,u32> step) on cpu
+    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(step);
 enum MemoryIrRowKind:u32 { Local=0; Data=1; };
 enum MemoryIrOutput:u32 { Call=0; Pointer=1; };
 struct MemoryIrRow { MemoryIrRowKind kind; CallAccess access; usize base; usize length; };
@@ -48,29 +48,28 @@ struct OptionalMemoryAccess { CallAccess access; u32 present; };
 OptionalMemoryAccess impl_merge_external_memory_access(OptionalMemoryAccess left, OptionalMemoryAccess right) on cpu;
 enum MemoryAliasRoot:u32 { Other=0; Local=1; Data=2; Borrow=3; };
 struct MemoryAliasOrigin { MemoryAliasRoot kind; usize base; usize length; address borrow; };
-struct MemoryAliasCollector {
-    address keys;
-    address parent;
-    address context;
-    cfn<u32,address,MemoryIrRow> needed;
+struct BorrowAliasWalk {
+    usize stride;
+    usize condition;
+    cfn<MemoryAliasOrigin,address> inspect;
+    cfn<u32,address> possible;
 };
 struct IrMemorySourceView { EffectSourceKind kind; u32 writable; MemoryAliasOrigin origin; };
 struct ClosedMemoryOrigin { MemoryAliasOrigin origin; CallAccess access; };
-struct BorrowAliasSource { EffectSourceKind kind; MemoryAliasOrigin origin; address when; };
-OptionalMemoryAccess impl_collect_ir_memory_sources(address known, OptionalMemoryAccess external, CallAccess request,
-    address context, cfn<IrMemorySourceView,address> next, cfn<u32,address> external_check,
-    cfn<u32,address> active, cfn<void,address,MemoryAliasCollector> borrow) on cpu
-    requires nonzero(next) requires nonzero(external_check) requires nonzero(active) requires nonzero(borrow);
+OptionalMemoryAccess impl_collect_ir_memory_sources(address known, BorrowEdgeGroup sources,
+    OptionalMemoryAccess external, CallAccess request, address context,
+    cfn<IrMemorySourceView,address,address,address> inspect, cfn<u32,address> external_check,
+    cfn<u32,address> active, BorrowAliasWalk walk) on cpu
+    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(external_check)
+    requires nonzero(active) requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible);
 OptionalMemoryAccess impl_collect_closed_ir_memory(address known, address origins, usize count,
     OptionalMemoryAccess external, OptionalMemoryAccess incoming,
-    cfn<void,address,MemoryAliasCollector> borrow) on cpu requires nonzero(borrow);
-void impl_collect_memory_borrow_aliases(MemoryAliasCollector collector, address context,
-    cfn<BorrowAliasSource,address> next, cfn<u32,address> possible,
-    cfn<void,address,MemoryAliasCollector> borrow) on cpu
-    requires nonzero(collector.needed) requires nonzero(next) requires nonzero(possible) requires nonzero(borrow);
-void impl_project_memory_aliases(MemoryAliasOrigin origin, cfn<void,address,MemoryAliasCollector> borrow,
+    BorrowAliasWalk walk) on cpu
+    requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible);
+void impl_project_memory_aliases(MemoryAliasOrigin origin, BorrowAliasWalk walk,
     address context, cfn<u32,address,MemoryIrRow> needed, address output_records) on cpu
-    requires nonzero(borrow) requires nonzero(needed);
+    requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible)
+    requires nonzero(needed);
 struct MemoryIrLocal { usize end; usize length; };
 struct MemoryIrRows { address known; usize known_count; address locals_data; usize locals_count; CallAccess external; u32 external_present; };
 usize impl_materialize_ir_memory(MemoryIrRows rows, MemoryIrOutput format, address out_rows) on cpu;

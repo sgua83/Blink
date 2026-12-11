@@ -101,20 +101,24 @@ u8 impl_project_address_write_bytes(address position, u32 width, usize position_
     }
     return bytes;
 }
-u32 impl_collect_memory_effect_sources(CallAccess request, address context,
-    cfn<EffectSourceView,address> next,
-    cfn<u32,address,u32,u32,CallAccess,u32> step) on cpu
-    requires nonzero(next) requires nonzero(step) {
+u32 impl_collect_memory_effect_sources(BorrowEdgeGroup sources, CallAccess request, address context,
+    cfn<EffectSourceView,address> inspect,
+    cfn<u32,address,address,address,u32,u32,CallAccess,u32> step) on cpu
+    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(step) {
     u32 external = 0;
+    FactCursor cursor = ordered_tree_cursor(sources.tree, sources.stride);
     while (true) {
-        let source = next(context);
-        if (source.kind == EffectSourceKind::End) { return external; }
+        address edge = ordered_tree_step(sources.tree, sources.stride, address_of(cursor), 0);
+        if (edge == address()) { return external; }
+        let source = inspect(edge);
         if (source.kind != EffectSourceKind::Position &&
             (source.kind != EffectSourceKind::External || external != 0)) { continue; }
         let record = source.kind == EffectSourceKind::Position ? 1 : 0;
         let access = source.writable != 0 ? request : CallAccess::Read;
         let retain = record != 0 && writes(access) ? 1 : 0;
-        if (step(context, external == 0 ? 1 : 0, record, access, retain) != 0) { external = 1; }
+        if (step(context, edge, borrow_edge_condition(sources, edge), external == 0 ? 1 : 0, record, access, retain) != 0) {
+            external = 1;
+        }
     }
 }
 OptionalMemoryAccess impl_merge_external_memory_access(OptionalMemoryAccess left, OptionalMemoryAccess right) on cpu {
@@ -122,21 +126,25 @@ OptionalMemoryAccess impl_merge_external_memory_access(OptionalMemoryAccess left
     if (right.present != 0 && left.access != right.access) { return OptionalMemoryAccess(CallAccess::InOut, 1); }
     return left;
 }
-extern "C" u32 always_possible_alias(address context) on cpu { return 1; }
-struct MemoryAliasOriginHost {
+struct MemoryAliasCollector {
+    address keys;
+    address parent;
     address context;
-    cfn<u32,address> possible;
-    cfn<void,address,MemoryAliasCollector> borrow;
+    cfn<u32,address,MemoryIrRow> needed;
 };
-OptionalMemoryAccess impl_collect_ir_memory_sources(address known, OptionalMemoryAccess external, CallAccess request,
-    address context, cfn<IrMemorySourceView,address> next, cfn<u32,address> external_check,
-    cfn<u32,address> active, cfn<void,address,MemoryAliasCollector> borrow) on cpu
-    requires nonzero(next) requires nonzero(external_check) requires nonzero(active) requires nonzero(borrow) {
+OptionalMemoryAccess impl_collect_ir_memory_sources(address known, BorrowEdgeGroup sources,
+    OptionalMemoryAccess external, CallAccess request, address context,
+    cfn<IrMemorySourceView,address,address,address> inspect, cfn<u32,address> external_check,
+    cfn<u32,address> active, BorrowAliasWalk walk) on cpu
+    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(external_check)
+    requires nonzero(active) requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible) {
     OptionalMemoryAccess result = external;
     let incoming = OptionalMemoryAccess(request, 1);
+    FactCursor cursor = ordered_tree_cursor(sources.tree, sources.stride);
     while (true) {
-        let source = next(context);
-        if (source.kind == EffectSourceKind::End) { return result; }
+        address edge = ordered_tree_step(sources.tree, sources.stride, address_of(cursor), 0);
+        if (edge == address()) { return result; }
+        let source = inspect(context, edge, borrow_edge_condition(sources, edge));
         let merged = impl_merge_external_memory_access(result, incoming);
         let needs_external = result.present == 0 || merged.access != result.access;
         if (source.kind != EffectSourceKind::Position &&
@@ -144,18 +152,18 @@ OptionalMemoryAccess impl_collect_ir_memory_sources(address known, OptionalMemor
         if (needs_external && external_check(context) != 0) { result = merged; }
         if (source.kind == EffectSourceKind::Position) {
             append_ir_memory_origin_inner(known, source.writable != 0 ? request : CallAccess::Read,
-                source.origin, MemoryAliasOriginHost(context, active, borrow));
+                source.origin, walk, 1, context, active);
         }
     }
 }
 OptionalMemoryAccess impl_collect_closed_ir_memory(address known, address origins, usize count,
     OptionalMemoryAccess external, OptionalMemoryAccess incoming,
-    cfn<void,address,MemoryAliasCollector> borrow) on cpu requires nonzero(borrow) {
-    let host = MemoryAliasOriginHost(address(), c_function(always_possible_alias), borrow);
+    BorrowAliasWalk walk) on cpu
+    requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible) {
     usize index = 0u64;
     while (index < count) {
         let row = unsafe_position<ClosedMemoryOrigin>(unsafe_address(address_bits(origins) + index * size_of<ClosedMemoryOrigin>()));
-        append_ir_memory_origin_inner(known, row.access, row.origin, host);
+        append_ir_memory_origin_inner(known, row.access, row.origin, walk, 0, address(), walk.possible);
         index += 1u64;
     }
     return impl_merge_external_memory_access(external, incoming);
@@ -241,14 +249,16 @@ void merge_memory_aliases(address output, address incoming) on cpu {
         at = ordered_tree_next(tree, width, at);
     }
 }
-void collect_memory_origin_aliases_inner(MemoryAliasOrigin origin, MemoryAliasCollector collector, MemoryAliasOriginHost host) on cpu
-    requires nonzero(collector.needed) requires nonzero(host.possible) requires nonzero(host.borrow) {
+void collect_memory_origin_aliases_inner(MemoryAliasOrigin origin, MemoryAliasCollector collector,
+    BorrowAliasWalk walk, u32 check_possible, address possible_ctx, cfn<u32,address> possible_fn) on cpu
+    requires nonzero(collector.needed) requires nonzero(walk.stride) requires nonzero(walk.inspect)
+    requires nonzero(walk.possible) requires nonzero(possible_fn) {
     if (origin.kind == MemoryAliasRoot::Other) { return; }
     if (origin.kind != MemoryAliasRoot::Borrow) {
         let data = origin.kind == MemoryAliasRoot::Data;
         let row = MemoryIrRow(data ? MemoryIrRowKind::Data : MemoryIrRowKind::Local, CallAccess::Value, origin.base, origin.length);
         let key = array<u64,3>(data ? 1u64 : 0u64, row.base, row.length);
-        if (needed_memory_alias(collector, row, key) && host.possible(host.context) != 0) {
+        if (needed_memory_alias(collector, row, key) && (check_possible == 0 || possible_fn(possible_ctx) != 0)) {
             insert_memory_alias(collector.keys, key);
         }
         return;
@@ -256,31 +266,30 @@ void collect_memory_origin_aliases_inner(MemoryAliasOrigin origin, MemoryAliasCo
 
     OrderedTree nested = OrderedTree(address(), 0u64, 0u64, 0u64);
     let parent = MemoryAliasParent(collector.keys, collector.parent);
-    host.borrow(origin.borrow, MemoryAliasCollector(address_of(nested), address_of(parent), collector.context, collector.needed));
-    if (nested.count != 0u64 && host.possible(host.context) != 0) {
+    let child_collector = MemoryAliasCollector(address_of(nested), address_of(parent), collector.context, collector.needed);
+    let group = BorrowEdgeGroup(origin.borrow, walk.stride, walk.condition);
+    FactCursor cursor = ordered_tree_cursor(origin.borrow, walk.stride);
+    while (true) {
+        address edge = ordered_tree_step(origin.borrow, walk.stride, address_of(cursor), 0);
+        if (edge == address()) { break; }
+        let nested_origin = walk.inspect(edge);
+        if (nested_origin.kind != MemoryAliasRoot::Other) {
+            collect_memory_origin_aliases_inner(nested_origin, child_collector, walk,
+                1, borrow_edge_condition(group, edge), walk.possible);
+        }
+    }
+    if (nested.count != 0u64 && (check_possible == 0 || possible_fn(possible_ctx) != 0)) {
         merge_memory_aliases(collector.keys, address_of(nested));
     }
     fact_tree_clear(address_of(nested));
 }
-void impl_collect_memory_borrow_aliases(MemoryAliasCollector collector, address context,
-    cfn<BorrowAliasSource,address> next, cfn<u32,address> possible,
-    cfn<void,address,MemoryAliasCollector> borrow) on cpu
-    requires nonzero(collector.needed) requires nonzero(next) requires nonzero(possible) requires nonzero(borrow) {
-    while (true) {
-        let source = next(context);
-        if (source.kind == EffectSourceKind::End) { return; }
-        if (source.kind == EffectSourceKind::Position) {
-            collect_memory_origin_aliases_inner(source.origin, collector,
-                MemoryAliasOriginHost(source.when, possible, borrow));
-        }
-    }
-}
-void impl_project_memory_aliases(MemoryAliasOrigin origin, cfn<void,address,MemoryAliasCollector> borrow,
+void impl_project_memory_aliases(MemoryAliasOrigin origin, BorrowAliasWalk walk,
     address context, cfn<u32,address,MemoryIrRow> needed, address output_records) on cpu
-    requires nonzero(borrow) requires nonzero(needed) {
+    requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible)
+    requires nonzero(needed) {
     OrderedTree keys = OrderedTree(address(), 0u64, 0u64, 0u64);
-    let host = MemoryAliasOriginHost(address(), c_function(always_possible_alias), borrow);
-    collect_memory_origin_aliases_inner(origin, MemoryAliasCollector(address_of(keys), address(), context, needed), host);
+    collect_memory_origin_aliases_inner(origin,
+        MemoryAliasCollector(address_of(keys), address(), context, needed), walk, 0, address(), walk.possible);
     let width = size_of<MemoryAliasCell>();
     usize at = ordered_tree_first(keys, width);
     while (at != 0u64) {
@@ -298,13 +307,16 @@ extern "C" u32 ir_memory_alias_missing(address context, MemoryIrRow row) on cpu 
     let sought = MemoryIrRow(row.kind, filter.access, row.base, row.length);
     return contains_ir_memory_record_in(filter.known, filter.count, sought) == 0 ? 1 : 0;
 }
-void append_ir_memory_origin_inner(address known, CallAccess access, MemoryAliasOrigin origin, MemoryAliasOriginHost host) on cpu
-    requires nonzero(host.possible) requires nonzero(host.borrow) {
+void append_ir_memory_origin_inner(address known, CallAccess access, MemoryAliasOrigin origin,
+    BorrowAliasWalk walk, u32 check_possible, address possible_ctx, cfn<u32,address> possible_fn) on cpu
+    requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible)
+    requires nonzero(possible_fn) {
     let current = unsafe_position<OrderedTree>(known);
     let filter = KnownAliasFilter(current.records, current.count, access);
     OrderedTree keys = OrderedTree(address(), 0u64, 0u64, 0u64);
     collect_memory_origin_aliases_inner(origin,
-        MemoryAliasCollector(address_of(keys), address(), address_of(filter), c_function(ir_memory_alias_missing)), host);
+        MemoryAliasCollector(address_of(keys), address(), address_of(filter), c_function(ir_memory_alias_missing)),
+        walk, check_possible, possible_ctx, possible_fn);
     let width = size_of<MemoryAliasCell>();
     usize at = ordered_tree_first(keys, width);
     while (at != 0u64) {

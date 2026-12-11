@@ -1300,56 +1300,41 @@ fn merged_external_access(left: Option<Access>, right: Option<Access>) -> Option
     unsafe { b_merge_external_memory_access(left.into(), right.into()) }.option()
 }
 #[repr(u32)]
-enum EffectSourceKind { End, Position, External, Other }
+enum EffectSourceKind { Position, External, Other }
 
 #[repr(C)]
 struct EffectSourceView { kind: EffectSourceKind, writable: u32 }
 
-impl EffectSourceView {
-    fn of(source: Option<&view::Source>) -> Self {
-        let (kind, writable) = match source {
-            None => (EffectSourceKind::End, false),
-            Some(view::Source::Position(origin)) => (EffectSourceKind::Position, origin.writable),
-            Some(view::Source::External) => (EffectSourceKind::External, false),
-            _ => (EffectSourceKind::Other, false),
-        };
-        Self { kind, writable: u32::from(writable) }
-    }
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::collect_memory_effect_sources"]
-    fn b_collect_memory_effect_sources(request: Access, context: *mut std::ffi::c_void,
-        next: unsafe extern "C" fn(*mut std::ffi::c_void) -> EffectSourceView,
-        step: unsafe extern "C" fn(*mut std::ffi::c_void, u32, u32, Access, u32) -> u32) -> u32;
+    fn b_collect_memory_effect_sources(sources: view::BorrowEdgeGroup, request: Access, context: *mut std::ffi::c_void,
+        inspect: unsafe extern "C" fn(*const std::ffi::c_void) -> EffectSourceView,
+        step: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *const std::ffi::c_void, u32, u32, Access, u32) -> u32) -> u32;
 }
 
-struct EffectSources<'a, 'b, I, P, W> {
-    sources: I,
+unsafe extern "C" fn inspect_effect_source(source: *const std::ffi::c_void) -> EffectSourceView {
+    let (kind, writable) = match unsafe { &*source.cast::<view::Source>() } {
+        view::Source::Position(origin) => (EffectSourceKind::Position, origin.writable),
+        view::Source::External => (EffectSourceKind::External, false),
+        _ => (EffectSourceKind::Other, false),
+    };
+    EffectSourceView { kind, writable: u32::from(writable) }
+}
+
+struct EffectSources<'b, P, W> {
     path: std::cell::LazyCell<bounds::Clause, P>,
     written: std::cell::LazyCell<Option<&'b bounds::Proof>, W>,
-    current: Option<(&'a view::Source, bounds::Clause)>,
     records: NativeMemoryRecords<KnownMemoryEffect>,
 }
 
-impl<'a, 'b, I, P, W> EffectSources<'a, 'b, I, P, W>
-where
-    I: Iterator<Item = (&'a view::Source, bounds::Clause)>,
-    P: FnOnce() -> bounds::Clause,
-    W: FnOnce() -> Option<&'b bounds::Proof>,
-{
-    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> EffectSourceView {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        input.current = input.sources.next();
-        EffectSourceView::of(input.current.as_ref().map(|(source, _)| *source))
-    }
-
+impl<'b, P: FnOnce() -> bounds::Clause, W: FnOnce() -> Option<&'b bounds::Proof>> EffectSources<'b, P, W> {
     unsafe extern "C" fn step(
-        context: *mut std::ffi::c_void, check_external: u32, record: u32, access: Access, retain_value: u32,
+        context: *mut std::ffi::c_void, source: *const std::ffi::c_void, when: *const std::ffi::c_void,
+        check_external: u32, record: u32, access: Access, retain_value: u32,
     ) -> u32 {
         let input = unsafe { &mut *context.cast::<Self>() };
-        let (source, mut when) = input.current.take().unwrap();
-        when = bounds::Clause::both(&when, &input.path);
+        let source = unsafe { &*source.cast::<view::Source>() };
+        let when = bounds::Clause::both(unsafe { &*when.cast::<bounds::Clause>() }, &input.path);
         if !when.possible() { return 0; }
         let ext = u32::from(check_external != 0 && source_has_external_memory(source, || Some(&when)));
         if record != 0 {
@@ -1358,13 +1343,6 @@ where
             input.records.push((origin.clone(), when, access, written));
         }
         ext
-    }
-
-    fn collect(mut self, access: Access) -> MemoryEffect {
-        let external = unsafe {
-            b_collect_memory_effect_sources(access, std::ptr::from_mut(&mut self).cast(), Self::next, Self::step)
-        };
-        MemoryEffect { external: (external != 0).then_some(access), known: self.records }
     }
 }
 
@@ -1411,7 +1389,7 @@ impl AccessConflict<'_> {
             Root::Resource { index, .. } | Root::Dataset { index, .. } => *index,
             _ => None,
         };
-        let effect = MemoryEffect::from_sources(query.held.sources.entries(), || unsafe { &*active }.clone(), Access::Write, || None);
+        let effect = MemoryEffect::from_sources(&query.held.sources, || unsafe { &*active }.clone(), Access::Write, || None);
         query.current = Some((origin, active));
         query.position = Some(AccessConflictPosition { effect, owners: origin.owners(), index, regions: None });
         ConflictStep { held: KnownSlice::of(&query.position.as_ref().unwrap().effect.known), present: 1 }
@@ -1448,21 +1426,22 @@ impl AccessConflict<'_> {
 
 impl MemoryEffect {
     pub fn of(borrow: &view::Borrow, access: Access, written: Option<&bounds::Proof>) -> Self {
-        Self::from_sources(borrow.sources.entries(), bounds::Clause::default, access, || written)
+        Self::from_sources(&borrow.sources, bounds::Clause::default, access, || written)
     }
-    pub(super) fn from_sources<'a, 'b>(
-        sources: impl Iterator<Item = (&'a view::Source, bounds::Clause)>,
-        path: impl FnOnce() -> bounds::Clause,
-        access: Access,
-        written: impl FnOnce() -> Option<&'b bounds::Proof>,
-    ) -> Self {
-        EffectSources {
-            sources,
+    pub(super) fn from_sources<'b, P, W>(
+        sources: &view::Edges<view::Source>, path: P, access: Access, written: W,
+    ) -> Self
+    where P: FnOnce() -> bounds::Clause, W: FnOnce() -> Option<&'b bounds::Proof> {
+        let mut state = EffectSources {
             path: std::cell::LazyCell::new(path),
             written: std::cell::LazyCell::new(written),
-            current: None,
             records: NativeMemoryRecords::default(),
-        }.collect(access)
+        };
+        let external = unsafe {
+            b_collect_memory_effect_sources(sources.into(), access, std::ptr::from_mut(&mut state).cast(),
+                inspect_effect_source, EffectSources::<'b, P, W>::step)
+        };
+        MemoryEffect { external: (external != 0).then_some(access), known: state.records }
     }
 
     pub fn union(&mut self,other:Self) {
@@ -1561,52 +1540,71 @@ struct IrMemorySourceView { kind: EffectSourceKind, writable: u32, origin: Memor
 struct ClosedMemoryOrigin { origin: MemoryAliasOrigin, access: Access }
 
 #[repr(C)]
-struct BorrowAliasSource { kind: EffectSourceKind, origin: MemoryAliasOrigin, when: *const std::ffi::c_void }
+#[derive(Clone, Copy)]
+struct BorrowAliasWalk {
+    stride: usize,
+    condition: usize,
+    inspect: unsafe extern "C" fn(*const std::ffi::c_void) -> MemoryAliasOrigin,
+    possible: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
+}
+
+unsafe extern "C" fn inspect_borrow_alias(source: *const std::ffi::c_void) -> MemoryAliasOrigin {
+    match unsafe { &*source.cast::<view::Source>() } {
+        view::Source::Position(origin) => MemoryAliasOrigin::of(origin),
+        _ => MemoryAliasOrigin::EMPTY,
+    }
+}
+
+fn borrow_alias_walk() -> BorrowAliasWalk {
+    let empty = view::Borrow::default();
+    let group = view::BorrowEdgeGroup::from(&empty.sources);
+    BorrowAliasWalk {
+        stride: group.traversal().1, condition: group.condition_offset(),
+        inspect: inspect_borrow_alias, possible: clause_possible,
+    }
+}
 
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::collect_ir_memory_sources"]
-    fn b_collect_ir_memory_sources(known: *mut std::ffi::c_void, external: OptionalMemoryAccess, request: Access,
-        context: *mut std::ffi::c_void,
-        next: unsafe extern "C" fn(*mut std::ffi::c_void) -> IrMemorySourceView,
+    fn b_collect_ir_memory_sources(known: *mut std::ffi::c_void, sources: view::BorrowEdgeGroup,
+        external: OptionalMemoryAccess, request: Access, context: *mut std::ffi::c_void,
+        inspect: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *const std::ffi::c_void) -> IrMemorySourceView,
         external_check: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
         active: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
-        borrow: unsafe extern "C" fn(*const std::ffi::c_void, MemoryAliasCollector)) -> OptionalMemoryAccess;
+        walk: BorrowAliasWalk) -> OptionalMemoryAccess;
     #[link_name = "bootstrap.call_arguments::collect_closed_ir_memory"]
     fn b_collect_closed_ir_memory(known: *mut std::ffi::c_void, origins: *const ClosedMemoryOrigin, count: usize,
         external: OptionalMemoryAccess, incoming: OptionalMemoryAccess,
-        borrow: unsafe extern "C" fn(*const std::ffi::c_void, MemoryAliasCollector)) -> OptionalMemoryAccess;
+        walk: BorrowAliasWalk) -> OptionalMemoryAccess;
 }
 
-struct IrMemorySources<'a, I, P> {
-    sources: I,
+struct IrMemorySources<P> {
     path: std::cell::LazyCell<bounds::Clause, P>,
-    current: Option<(&'a view::Source, bounds::Clause)>,
+    current: Option<(*const view::Source, *const bounds::Clause)>,
     active: std::cell::OnceCell<Option<bounds::Clause>>,
 }
 
-impl<'a, I, P> IrMemorySources<'a, I, P>
-where
-    I: Iterator<Item = (&'a view::Source, bounds::Clause)>,
-    P: FnOnce() -> bounds::Clause,
-{
+impl<P: FnOnce() -> bounds::Clause> IrMemorySources<P> {
     fn active(&self) -> Option<&bounds::Clause> {
         self.active.get_or_init(|| {
-            let (_, when) = self.current.as_ref().unwrap();
-            let when = bounds::Clause::both(when, &self.path);
+            let (_, when) = self.current.unwrap();
+            let when = bounds::Clause::both(unsafe { &*when }, &self.path);
             when.possible().then_some(when)
         }).as_ref()
     }
 
-    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> IrMemorySourceView {
+    unsafe extern "C" fn inspect(
+        context: *mut std::ffi::c_void, source: *const std::ffi::c_void, when: *const std::ffi::c_void,
+    ) -> IrMemorySourceView {
         let input = unsafe { &mut *context.cast::<Self>() };
         input.active.take();
-        input.current = input.sources.next();
-        match input.current.as_ref().map(|(source, _)| *source) {
-            None => IrMemorySourceView { kind: EffectSourceKind::End, writable: 0, origin: MemoryAliasOrigin::EMPTY },
-            Some(view::Source::Position(origin)) => IrMemorySourceView {
+        let source = source.cast::<view::Source>();
+        input.current = Some((source, when.cast()));
+        match unsafe { &*source } {
+            view::Source::Position(origin) => IrMemorySourceView {
                 kind: EffectSourceKind::Position, writable: u32::from(origin.writable), origin: MemoryAliasOrigin::of(origin),
             },
-            Some(view::Source::External) => IrMemorySourceView {
+            view::Source::External => IrMemorySourceView {
                 kind: EffectSourceKind::External, writable: 0, origin: MemoryAliasOrigin::EMPTY,
             },
             _ => IrMemorySourceView { kind: EffectSourceKind::Other, writable: 0, origin: MemoryAliasOrigin::EMPTY },
@@ -1615,20 +1613,12 @@ where
 
     unsafe extern "C" fn external(context: *const std::ffi::c_void) -> u32 {
         let input = unsafe { &*context.cast::<Self>() };
-        let (source, _) = input.current.as_ref().unwrap();
-        u32::from(source_has_external_memory(source, || input.active()))
+        let (source, _) = input.current.unwrap();
+        u32::from(source_has_external_memory(unsafe { &*source }, || input.active()))
     }
 
     unsafe extern "C" fn active_cb(context: *const std::ffi::c_void) -> u32 {
         unsafe { &*context.cast::<Self>() }.active().is_some().into()
-    }
-
-    fn collect(mut self, output: &mut MemoryAccesses, request: Access) {
-        output.external = unsafe {
-            b_collect_ir_memory_sources(std::ptr::from_mut(&mut output.known).cast(), output.external.into(), request,
-                std::ptr::from_mut(&mut self).cast(), Self::next, Self::external, Self::active_cb,
-                collect_borrow_memory_aliases)
-        }.option();
     }
 }
 
@@ -1639,18 +1629,22 @@ impl MemoryAccesses {
             .collect();
         self.external = unsafe {
             b_collect_closed_ir_memory(std::ptr::from_mut(&mut self.known).cast(), origins.as_ptr(), origins.len(),
-                self.external.into(), effect.external.into(), collect_borrow_memory_aliases)
+                self.external.into(), effect.external.into(), borrow_alias_walk())
         }.option();
     }
 
-    pub(super) fn extend_sources<'a>(
-        &mut self,
-        sources: impl Iterator<Item = (&'a view::Source, bounds::Clause)>,
-        path: impl FnOnce() -> bounds::Clause,
-        access: Access,
+    pub(super) fn extend_sources<P: FnOnce() -> bounds::Clause>(
+        &mut self, sources: &view::Edges<view::Source>, path: P, access: Access,
     ) {
-        IrMemorySources { sources, path: std::cell::LazyCell::new(path), current: None, active: std::cell::OnceCell::new() }
-            .collect(self, access);
+        let mut state = IrMemorySources {
+            path: std::cell::LazyCell::new(path), current: None, active: std::cell::OnceCell::new(),
+        };
+        self.external = unsafe {
+            b_collect_ir_memory_sources(std::ptr::from_mut(&mut self.known).cast(), sources.into(),
+                self.external.into(), access, std::ptr::from_mut(&mut state).cast(),
+                IrMemorySources::<P>::inspect, IrMemorySources::<P>::external, IrMemorySources::<P>::active_cb,
+                borrow_alias_walk())
+        }.option();
     }
 
     fn call_effects(&self, locals: &BTreeMap<usize, Ty>) -> Vec<MemoryAccess> {
@@ -1707,30 +1701,12 @@ impl MemoryAliasOrigin {
     }
 }
 
-#[repr(C)]
-pub(super) struct MemoryAliasCollector {
-    keys: *mut std::ffi::c_void,
-    parent: *const std::ffi::c_void,
-    context: *const std::ffi::c_void,
-    needed: unsafe extern "C" fn(*const std::ffi::c_void, MemoryIrRow) -> u32,
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.call_arguments::collect_memory_borrow_aliases"]
-    fn b_collect_memory_borrow_aliases(collector: MemoryAliasCollector, context: *mut std::ffi::c_void,
-        next: unsafe extern "C" fn(*mut std::ffi::c_void) -> BorrowAliasSource,
-        possible: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
-        borrow: unsafe extern "C" fn(*const std::ffi::c_void, MemoryAliasCollector));
     #[link_name = "bootstrap.call_arguments::project_memory_aliases"]
-    fn b_project_memory_aliases(origin: MemoryAliasOrigin,
-        borrow: unsafe extern "C" fn(*const std::ffi::c_void, MemoryAliasCollector),
+    fn b_project_memory_aliases(origin: MemoryAliasOrigin, walk: BorrowAliasWalk,
         context: *const std::ffi::c_void,
         needed: unsafe extern "C" fn(*const std::ffi::c_void, MemoryIrRow) -> u32,
         output_records: *mut std::ffi::c_void);
-}
-
-unsafe extern "C" fn collect_borrow_memory_aliases(borrow: *const std::ffi::c_void, collector: MemoryAliasCollector) {
-    unsafe { &*borrow.cast::<view::Borrow>() }.collect_memory_aliases(collector);
 }
 
 unsafe extern "C" fn clause_possible(when: *const std::ffi::c_void) -> u32 {
@@ -1746,7 +1722,7 @@ fn project_memory_aliases(origin: MemoryAliasOrigin, needed: &dyn Fn(&MemoryAlia
     let mut rows = NativeMemoryRecords::<MemoryIrRow>::default();
     // B borrows each source and predicate only for this synchronous traversal.
     unsafe {
-        b_project_memory_aliases(origin, collect_borrow_memory_aliases,
+        b_project_memory_aliases(origin, borrow_alias_walk(),
             std::ptr::from_ref(&needed).cast(), is_needed, std::ptr::from_mut(&mut rows).cast());
     }
     rows.iter().map(MemoryIrRow::alias).collect()
@@ -1754,27 +1730,6 @@ fn project_memory_aliases(origin: MemoryAliasOrigin, needed: &dyn Fn(&MemoryAlia
 
 pub(super) fn memory_borrow_aliases(borrow: &view::Borrow, needed: &dyn Fn(&MemoryAlias) -> bool) -> Vec<MemoryAlias> {
     project_memory_aliases(MemoryAliasOrigin::borrow(borrow), needed)
-}
-
-pub(super) fn collect_borrow_aliases<'a, I: Iterator<Item = (&'a view::Source, &'a bounds::Clause)>>(
-    mut sources: I, collector: MemoryAliasCollector,
-) {
-    unsafe extern "C" fn next<'a, I: Iterator<Item = (&'a view::Source, &'a bounds::Clause)>>(
-        context: *mut std::ffi::c_void,
-    ) -> BorrowAliasSource {
-        match unsafe { &mut *context.cast::<I>() }.next() {
-            Some((view::Source::Position(origin), when)) => BorrowAliasSource {
-                kind: EffectSourceKind::Position, origin: MemoryAliasOrigin::of(origin),
-                when: std::ptr::from_ref(when).cast(),
-            },
-            Some(_) => BorrowAliasSource { kind: EffectSourceKind::Other, origin: MemoryAliasOrigin::EMPTY, when: std::ptr::null() },
-            None => BorrowAliasSource { kind: EffectSourceKind::End, origin: MemoryAliasOrigin::EMPTY, when: std::ptr::null() },
-        }
-    }
-    unsafe {
-        b_collect_memory_borrow_aliases(collector, std::ptr::from_mut(&mut sources).cast(),
-            next::<I>, clause_possible, collect_borrow_memory_aliases);
-    }
 }
 
 #[repr(C)]
@@ -2392,7 +2347,7 @@ impl Builder<'_> {
         mut visit: impl FnMut(&'a Arc<Origin>, &bounds::Clause) -> Option<()>,
     ) -> Option<()> {
         walk_address_sources(borrow, None, |source, origin, when| {
-            if view::Borrow::source_unresolved(source, &|| Some(when)) {
+            if view::Borrow::source_unresolved(source, when) {
                 return None;
             }
             visit(origin, when)

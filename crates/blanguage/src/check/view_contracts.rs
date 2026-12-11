@@ -2873,9 +2873,9 @@ enum MemoryConsumers<'a> {
 }
 
 impl MemoryConsumers<'_> {
-    fn from_sources<'a, 'b>(
+    fn from_sources<'b>(
         &mut self,
-        sources: impl Iterator<Item = (&'a view::Source, bounds::Clause)>,
+        sources: &view::Edges<view::Source>,
         path: impl FnOnce() -> bounds::Clause,
         access: super::Access,
         written: impl FnOnce() -> Option<&'b bounds::Proof>,
@@ -2910,7 +2910,7 @@ fn call_memory_effect(
             let borrow = Borrow::source(Origin::External).restricted(&selected);
             let borrow = borrow_at_call(&borrow, call, &call.arguments);
             let borrow = evaluation.evaluate(&borrow).substitute_values(resolved);
-            let values = address::MemoryEffect::from_sources(borrow.sources.entries(), || {
+            let values = address::MemoryEffect::from_sources(&borrow.sources, || {
                 bounds::Clause::both(&call.path, &when.projected_case(true, &call.arguments))
                     .substitute_values(resolved)
             }, access, || None);
@@ -2942,7 +2942,7 @@ fn call_memory_effect(
             written.map(|proof| proof.at_call(&call.arguments).substitute_values(resolved))
         });
         let values = consumer.from_sources(
-            borrow.sources.entries(), path, access, || written.as_ref(),
+            &borrow.sources, path, access, || written.as_ref(),
         );
         effect.union(values);
         if matches!(consumer, MemoryConsumers::Snapshot) && effect.has_external_write() {
@@ -2966,7 +2966,7 @@ fn memory_use_effect(
                 written.as_ref().map(|proof| proof.substitute_values(resolved))
             });
             effect.union(consumer.from_sources(
-                borrow.sources.entries(), path, *access, || written.as_ref(),
+                &borrow.sources, path, *access, || written.as_ref(),
             ));
         }
     }

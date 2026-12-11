@@ -271,15 +271,15 @@ extern "C" void finish_borrow_history(inout address earlier,
     requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads) { impl_finish_borrow_history(earlier, output, input, host, drop); }
-extern "C" u32 query_borrow_reachability(BorrowOutputShape shape,BorrowInquiry inquiry,BorrowReachHost host) on cpu
-    requires nonzero(host.initial) requires nonzero(host.possible)
-    requires nonzero(host.describe) requires nonzero(host.child) requires nonzero(host.leaf) { return impl_query_borrow_reachability(shape, inquiry, host); }
-extern "C" u32 query_borrow_source(address source,BorrowInquiry inquiry,BorrowReachHost host) on cpu
-    requires nonzero(host.initial) requires nonzero(host.possible)
-    requires nonzero(host.describe) requires nonzero(host.child) requires nonzero(host.leaf) { return impl_query_borrow_source(source, inquiry, host); }
-extern "C" BorrowVisibility classify_borrow_source(address source,BorrowReachHost host) on cpu
-    requires nonzero(host.initial) requires nonzero(host.possible)
-    requires nonzero(host.describe) requires nonzero(host.child) requires nonzero(host.leaf) { return impl_classify_borrow_source(source, host); }
+extern "C" u32 query_borrow_reach(
+    BorrowOutputShape shape, address source, BorrowInquiry inquiry,
+    address initial, u32 default_root, address context,
+    cfn<u32,address> query,
+    cfn<BorrowReachSource,address> describe,
+    cfn<u32,address,address,BorrowReachLeaf> leaf) on cpu
+    requires nonzero(query) requires nonzero(describe) requires nonzero(leaf) {
+    return impl_query_borrow_reach(shape, source, inquiry, initial, default_root, context, query, describe, leaf);
+}
 extern "C" void bind_borrow_output(BorrowOutputShape output, BorrowOutputShape input, u32 rename_sources,
     BorrowOutputMerge host, address context,
     cfn<void,address,address,usize,address> project,
@@ -296,18 +296,17 @@ extern "C" void bind_borrow_output(BorrowOutputShape output, BorrowOutputShape i
     requires nonzero(host.clauses.normalized)
     requires nonzero(project) requires nonzero(rename_source) { impl_bind_borrow_output(output, input, rename_sources, host, context, project, rename_source); }
 extern "C" AddressViolation validate_address_requirements(
-    BorrowEdgeGroup sources, AddressRequirements required, address layout, address call_path,
-    cfn<address,address> position_origin,
-    cfn<u32,address,address> valid_layout,
+    BorrowEdgeGroup sources, u32 req_writable, u32 req_initialized, u32 req_atomic,
+    address layout, address call_path,
+    cfn<AddressOriginInfo,address,address> inspect,
     cfn<u32,address,address> blink_storage,
-    cfn<u32,address> writable,
     cfn<u32,address> initialized,
-    cfn<u32,address> possible) on cpu
+    cfn<u32,address> query) on cpu
     requires nonzero(sources.stride)
-    requires nonzero(position_origin) requires nonzero(valid_layout)
-    requires nonzero(blink_storage) requires nonzero(writable)
-    requires nonzero(initialized) requires nonzero(possible) {
-    return impl_validate_address_requirements(sources, required, layout, call_path, position_origin, valid_layout, blink_storage, writable, initialized, possible);
+    requires nonzero(inspect) requires nonzero(blink_storage)
+    requires nonzero(initialized) requires nonzero(query) {
+    return impl_validate_address_requirements(sources, req_writable, req_initialized, req_atomic,
+        layout, call_path, inspect, blink_storage, initialized, query);
 }
 extern "C" u32 seed_memory_regions(PartSlice parts, usize limit, RegionSeedKind kind, u32 materialize, address out_bytes) on cpu { return impl_seed_memory_regions(parts, limit, kind, materialize, out_bytes); }
 extern "C" u32 project_memory_regions(RegionProjectInput input, address output,
@@ -317,25 +316,33 @@ extern "C" u8 project_address_write_bytes(address position, u32 width, usize pos
     cfn<WritePositionView,address,address> inspect,
     cfn<RegionWriteFacts,address,address,usize> region) on cpu
     requires nonzero(inspect) requires nonzero(region) { return impl_project_address_write_bytes(position, width, position_stride, context, inspect, region); }
-extern "C" u32 collect_memory_effect_sources(CallAccess request, address context,
-    cfn<EffectSourceView,address> next,
-    cfn<u32,address,u32,u32,CallAccess,u32> step) on cpu
-    requires nonzero(next) requires nonzero(step) { return impl_collect_memory_effect_sources(request, context, next, step); }
+extern "C" u32 collect_memory_effect_sources(BorrowEdgeGroup sources, CallAccess request, address context,
+    cfn<EffectSourceView,address> inspect,
+    cfn<u32,address,address,address,u32,u32,CallAccess,u32> step) on cpu
+    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(step) {
+    return impl_collect_memory_effect_sources(sources, request, context, inspect, step);
+}
 extern "C" OptionalMemoryAccess merge_external_memory_access(OptionalMemoryAccess left, OptionalMemoryAccess right) on cpu { return impl_merge_external_memory_access(left, right); }
-extern "C" OptionalMemoryAccess collect_ir_memory_sources(address known, OptionalMemoryAccess external, CallAccess request,
-    address context, cfn<IrMemorySourceView,address> next, cfn<u32,address> external_check,
-    cfn<u32,address> active, cfn<void,address,MemoryAliasCollector> borrow) on cpu
-    requires nonzero(next) requires nonzero(external_check) requires nonzero(active) requires nonzero(borrow) { return impl_collect_ir_memory_sources(known, external, request, context, next, external_check, active, borrow); }
+extern "C" OptionalMemoryAccess collect_ir_memory_sources(address known, BorrowEdgeGroup sources,
+    OptionalMemoryAccess external, CallAccess request, address context,
+    cfn<IrMemorySourceView,address,address,address> inspect, cfn<u32,address> external_check,
+    cfn<u32,address> active, BorrowAliasWalk walk) on cpu
+    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(external_check)
+    requires nonzero(active) requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible) {
+    return impl_collect_ir_memory_sources(known, sources, external, request, context, inspect, external_check, active, walk);
+}
 extern "C" OptionalMemoryAccess collect_closed_ir_memory(address known, address origins, usize count,
     OptionalMemoryAccess external, OptionalMemoryAccess incoming,
-    cfn<void,address,MemoryAliasCollector> borrow) on cpu requires nonzero(borrow) { return impl_collect_closed_ir_memory(known, origins, count, external, incoming, borrow); }
-extern "C" void collect_memory_borrow_aliases(MemoryAliasCollector collector, address context,
-    cfn<BorrowAliasSource,address> next, cfn<u32,address> possible,
-    cfn<void,address,MemoryAliasCollector> borrow) on cpu
-    requires nonzero(collector.needed) requires nonzero(next) requires nonzero(possible) requires nonzero(borrow) { impl_collect_memory_borrow_aliases(collector, context, next, possible, borrow); }
-extern "C" void project_memory_aliases(MemoryAliasOrigin origin, cfn<void,address,MemoryAliasCollector> borrow,
+    BorrowAliasWalk walk) on cpu
+    requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible) {
+    return impl_collect_closed_ir_memory(known, origins, count, external, incoming, walk);
+}
+extern "C" void project_memory_aliases(MemoryAliasOrigin origin, BorrowAliasWalk walk,
     address context, cfn<u32,address,MemoryIrRow> needed, address output_records) on cpu
-    requires nonzero(borrow) requires nonzero(needed) { impl_project_memory_aliases(origin, borrow, context, needed, output_records); }
+    requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible)
+    requires nonzero(needed) {
+    impl_project_memory_aliases(origin, walk, context, needed, output_records);
+}
 extern "C" usize materialize_ir_memory(MemoryIrRows rows, MemoryIrOutput format, address out_rows) on cpu { return impl_materialize_ir_memory(rows, format, out_rows); }
 extern "C" void publish_ir_memory(codec.ir_dataflow::Span code, address context,
     codec.ir_dataflow::Host ir,

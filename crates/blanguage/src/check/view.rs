@@ -417,16 +417,13 @@ impl Edges<Source> {
 }
 
 #[repr(u32)]
-enum BorrowInquiry { Active, Pending, PendingInPath, Content, Unresolved, Local }
+enum BorrowInquiry { Active, Pending, PendingInPath, Content, Unresolved, Local, RelationReference }
 
 #[repr(u32)]
 enum BorrowReachSourceKind { Other, Unresolved, Position, Contents, Relation, Child, Task, TaskOutput }
 
 #[repr(u32)]
 enum BorrowReachRoot { Other, Resource, Dataset, Derived, Storage }
-
-#[repr(u32)]
-enum BorrowReachChild { Single, Captures, Initialized, Output }
 
 #[repr(u32)]
 enum BorrowReachLeaf {
@@ -440,143 +437,92 @@ struct BorrowReachSource {
     root: BorrowReachRoot,
     returned: u32,
     outputs: usize,
+    child: *const Borrow,
+    initialized: *const Borrow,
+    output_items: *const Borrow,
 }
 
 type ReachSource = *const std::ffi::c_void;
-
-#[repr(C)]
-struct BorrowReachHost {
-    context: ReachSource,
-    initial: unsafe extern "C" fn(ReachSource) -> *const bounds::Clause,
-    possible: extern "C" fn(EdgeArgument) -> u32,
-    describe: unsafe extern "C" fn(ReachSource) -> BorrowReachSource,
-    child: unsafe extern "C" fn(ReachSource, BorrowReachChild, usize) -> BorrowOutputShape,
-    leaf: unsafe extern "C" fn(ReachSource, ReachSource, BorrowReachLeaf) -> u32,
-}
-
-enum BorrowReachability<'a, 'path> {
-    Path(&'a dyn Fn() -> Option<&'path bounds::Clause>),
-    Relation {
-        graph: &'a view_contracts::relation::Graph,
-        root: std::cell::LazyCell<bounds::Clause>,
-    },
-}
 
 #[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BorrowVisibility { Carried, Public, Local }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.call_arguments::query_borrow_reachability"]
-    fn query_borrow_reachability(shape: BorrowOutputShape, inquiry: BorrowInquiry, host: BorrowReachHost) -> u32;
-    #[link_name = "bootstrap.call_arguments::query_borrow_source"]
-    fn query_borrow_source(source: ReachSource, inquiry: BorrowInquiry, host: BorrowReachHost) -> u32;
-    #[link_name = "bootstrap.call_arguments::classify_borrow_source"]
-    fn classify_borrow_source(source: ReachSource, host: BorrowReachHost) -> BorrowVisibility;
+    #[link_name = "bootstrap.call_arguments::query_borrow_reach"]
+    fn query_borrow_reach(
+        shape: BorrowOutputShape, source: ReachSource, inquiry: BorrowInquiry,
+        initial: *const bounds::Clause, default_root: u32, context: ReachSource,
+        query: unsafe extern "C" fn(&bounds::Clause) -> u32,
+        describe: unsafe extern "C" fn(ReachSource) -> BorrowReachSource,
+        leaf: unsafe extern "C" fn(ReachSource, ReachSource, BorrowReachLeaf) -> u32,
+    ) -> u32;
 }
 
-impl BorrowReachability<'_, '_> {
-    fn host(&self) -> BorrowReachHost {
-        BorrowReachHost {
-            context: std::ptr::from_ref(self).cast(), initial: Self::initial,
-            possible: Self::possible, describe: Self::describe,
-            child: Self::child, leaf: Self::leaf,
-        }
-    }
-
-    fn borrow(&self, borrow: &Borrow, inquiry: BorrowInquiry) -> bool {
-        unsafe { query_borrow_reachability(borrow.into(), inquiry, self.host()) != 0 }
-    }
-
-    fn source(&self, source: &Source, inquiry: BorrowInquiry) -> bool {
-        unsafe { query_borrow_source(std::ptr::from_ref(source).cast(), inquiry, self.host()) != 0 }
-    }
-
-    unsafe extern "C" fn initial(context: ReachSource) -> *const bounds::Clause {
-        let query = unsafe { &*context.cast::<Self>() };
-        match query {
-            Self::Path(initial) => initial().map_or(std::ptr::null(), std::ptr::from_ref),
-            Self::Relation { root, .. } => std::ptr::from_ref(&**root),
-        }
-    }
-
-    extern "C" fn possible(clause: EdgeArgument) -> u32 { u32::from(clause.possible()) }
-
-    unsafe extern "C" fn describe(source: ReachSource) -> BorrowReachSource {
-        let source = unsafe { &*source.cast::<Source>() };
-        let mut result = BorrowReachSource {
-            kind: BorrowReachSourceKind::Other, root: BorrowReachRoot::Other, returned: 0, outputs: 0,
-        };
-        result.kind = match source {
-            Source::Unresolved => BorrowReachSourceKind::Unresolved,
-            Source::Position(origin) | Source::Contents { origin, .. } => {
-                result.root = match &origin.root {
-                    address::Root::Resource { .. } => BorrowReachRoot::Resource,
-                    address::Root::Dataset { .. } => BorrowReachRoot::Dataset,
-                    address::Root::Derived(_) => BorrowReachRoot::Derived,
-                    address::Root::External(address::Identity::Storage(_)) => BorrowReachRoot::Storage,
-                    _ => BorrowReachRoot::Other,
-                };
-                if matches!(source, Source::Position(_)) { BorrowReachSourceKind::Position } else { BorrowReachSourceKind::Contents }
-            }
-            Source::Relation(..) => BorrowReachSourceKind::Relation,
-            Source::Element { .. } | Source::Projection { .. } => BorrowReachSourceKind::Child,
-            Source::Task { outputs, .. } => {
-                result.outputs = outputs.len();
-                BorrowReachSourceKind::Task
-            }
-            Source::TaskOutput { projection, .. } => {
-                result.returned = u32::from(matches!(projection, TaskProjection::Returned(..)));
-                BorrowReachSourceKind::TaskOutput
-            }
-            _ => BorrowReachSourceKind::Other,
-        };
-        result
-    }
-
-    unsafe extern "C" fn child(source: ReachSource, part: BorrowReachChild, index: usize) -> BorrowOutputShape {
-        let source = unsafe { &*source.cast::<Source>() };
-        let borrow = match (source, part) {
-            (Source::Position(origin) | Source::Contents { origin, .. }, BorrowReachChild::Single) => match &origin.root {
-                address::Root::Resource { borrow, .. } | address::Root::Dataset { borrow, .. }
-                | address::Root::Derived(borrow) | address::Root::External(address::Identity::Storage(borrow)) => borrow,
-                _ => unreachable!(),
-            },
-            (Source::Element { parent, .. } | Source::Projection { parent, .. }, BorrowReachChild::Single) => parent,
-            (Source::TaskOutput { task, .. }, BorrowReachChild::Single) => task,
-            (Source::Task { captures, .. }, BorrowReachChild::Captures) => captures,
-            (Source::Task { initialized, .. }, BorrowReachChild::Initialized) => initialized,
-            (Source::Task { outputs, .. }, BorrowReachChild::Output) => &outputs[index],
-            _ => unreachable!(),
-        };
-        borrow.into()
-    }
-
-    unsafe extern "C" fn leaf(context: ReachSource, source: ReachSource, leaf: BorrowReachLeaf) -> u32 {
-        let source = unsafe { &*source.cast::<Source>() };
-        u32::from(match source {
-            Source::Position(origin) | Source::Contents { origin, .. } => match leaf {
-                BorrowReachLeaf::OriginPending => origin.pending(),
-                BorrowReachLeaf::OriginLocal => origin.has_local(),
-                BorrowReachLeaf::OriginContent => origin.resources().content_inputs(),
-                BorrowReachLeaf::OriginUnresolved => origin.resources().unresolved(),
-                _ => unreachable!(),
-            },
-            Source::Relation(graph, root) => match leaf {
-                BorrowReachLeaf::RelationPending => graph.pending(*root),
-                BorrowReachLeaf::RelationContent => graph.content_inputs(*root),
-                BorrowReachLeaf::RelationUnresolved => graph.unresolved(*root),
-                BorrowReachLeaf::RelationLocal => graph.has_local(*root),
-                BorrowReachLeaf::RelationReference => {
-                    let query = unsafe { &*context.cast::<Self>() };
-                    let Self::Relation { graph: base, .. } = query else { unreachable!() };
-                    base.extension(graph)
+unsafe extern "C" fn describe_borrow_reach(source: ReachSource) -> BorrowReachSource {
+    let source = unsafe { &*source.cast::<Source>() };
+    let mut result = BorrowReachSource {
+        kind: BorrowReachSourceKind::Other, root: BorrowReachRoot::Other, returned: 0, outputs: 0,
+        child: std::ptr::null(), initialized: std::ptr::null(), output_items: std::ptr::null(),
+    };
+    result.kind = match source {
+        Source::Unresolved => BorrowReachSourceKind::Unresolved,
+        Source::Position(origin) | Source::Contents { origin, .. } => {
+            result.root = match &origin.root {
+                address::Root::Resource { borrow, .. } => { result.child = borrow; BorrowReachRoot::Resource }
+                address::Root::Dataset { borrow, .. } => { result.child = borrow; BorrowReachRoot::Dataset }
+                address::Root::Derived(borrow) => { result.child = borrow; BorrowReachRoot::Derived }
+                address::Root::External(address::Identity::Storage(borrow)) => {
+                    result.child = borrow; BorrowReachRoot::Storage
                 }
-                _ => unreachable!(),
-            },
+                _ => BorrowReachRoot::Other,
+            };
+            if matches!(source, Source::Position(_)) { BorrowReachSourceKind::Position } else { BorrowReachSourceKind::Contents }
+        }
+        Source::Relation(..) => BorrowReachSourceKind::Relation,
+        Source::Element { parent, .. } | Source::Projection { parent, .. } => {
+            result.child = &**parent;
+            BorrowReachSourceKind::Child
+        }
+        Source::Task { captures, initialized, outputs, .. } => {
+            result.child = &**captures;
+            result.initialized = &**initialized;
+            result.output_items = outputs.as_ptr();
+            result.outputs = outputs.len();
+            BorrowReachSourceKind::Task
+        }
+        Source::TaskOutput { task, projection } => {
+            result.child = &**task;
+            result.returned = u32::from(matches!(projection, TaskProjection::Returned(..)));
+            BorrowReachSourceKind::TaskOutput
+        }
+        _ => BorrowReachSourceKind::Other,
+    };
+    result
+}
+
+unsafe extern "C" fn borrow_reach_leaf(context: ReachSource, source: ReachSource, leaf: BorrowReachLeaf) -> u32 {
+    let source = unsafe { &*source.cast::<Source>() };
+    u32::from(match source {
+        Source::Position(origin) | Source::Contents { origin, .. } => match leaf {
+            BorrowReachLeaf::OriginPending => origin.pending(),
+            BorrowReachLeaf::OriginLocal => origin.has_local(),
+            BorrowReachLeaf::OriginContent => origin.resources().content_inputs(),
+            BorrowReachLeaf::OriginUnresolved => origin.resources().unresolved(),
             _ => unreachable!(),
-        })
-    }
+        },
+        Source::Relation(graph, root) => match leaf {
+            BorrowReachLeaf::RelationPending => graph.pending(*root),
+            BorrowReachLeaf::RelationContent => graph.content_inputs(*root),
+            BorrowReachLeaf::RelationUnresolved => graph.unresolved(*root),
+            BorrowReachLeaf::RelationLocal => graph.has_local(*root),
+            BorrowReachLeaf::RelationReference => {
+                unsafe { &*context.cast::<view_contracts::relation::Graph>() }.extension(graph)
+            }
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
+    })
 }
 
 unsafe extern "C" {
@@ -965,9 +911,15 @@ impl Borrow{
         }
         result
     }
-    pub(super) fn content_inputs(&self) -> bool {
-        BorrowReachability::Path(&|| None).borrow(self, BorrowInquiry::Content)
+    fn reach(&self, inquiry: BorrowInquiry, initial: *const bounds::Clause, default_root: u32) -> bool {
+        unsafe {
+            query_borrow_reach(
+                self.into(), std::ptr::null(), inquiry, initial, default_root, std::ptr::null(),
+                bounds::condition_query, describe_borrow_reach, borrow_reach_leaf,
+            ) != 0
+        }
     }
+    pub(super) fn content_inputs(&self) -> bool { self.reach(BorrowInquiry::Content, std::ptr::null(), 0) }
     pub fn empty(&self)->bool{self.sources.is_empty()&&self.inputs.is_empty()&&self.calls.is_empty()&&self.reads.is_empty()}
     pub fn union(&mut self, other: &Self) {
         self.merge_paths(std::borrow::Cow::Borrowed(other), None, None, &mut None);
@@ -1005,17 +957,11 @@ impl Borrow{
         self.reads.0.contains_key(&view_contracts::ContentRead::Returned { memory })
     }
 
-    pub fn pending(&self) -> bool {
-        BorrowReachability::Path(&|| None).borrow(self, BorrowInquiry::Pending)
-    }
-
+    pub fn pending(&self) -> bool { self.reach(BorrowInquiry::Pending, std::ptr::null(), 0) }
     pub(in crate::check) fn pending_in_path(&self, path: &bounds::Clause) -> bool {
-        BorrowReachability::Path(&|| Some(path)).borrow(self, BorrowInquiry::PendingInPath)
+        self.reach(BorrowInquiry::PendingInPath, path, 0)
     }
-
-    pub fn active(&self) -> bool {
-        BorrowReachability::Path(&|| None).borrow(self, BorrowInquiry::Active)
-    }
+    pub fn active(&self) -> bool { self.reach(BorrowInquiry::Active, std::ptr::null(), 0) }
 
     fn restrict_to(&mut self, condition: &bounds::Clause) {
         unsafe { restrict_borrow_output(BorrowOutputShape::writable(self), condition, intersect_edge_clauses) };
@@ -1162,35 +1108,35 @@ impl Borrow{
         }
         result
     }
-    pub fn unresolved(&self) -> bool {
-        let root = std::cell::LazyCell::new(bounds::Clause::default);
-        self.unresolved_under_lazy(&|| Some(&*root))
-    }
-
+    pub fn unresolved(&self) -> bool { self.reach(BorrowInquiry::Unresolved, std::ptr::null(), 1) }
     pub(super) fn unresolved_under(&self, path: &bounds::Clause) -> bool {
-        self.unresolved_under_lazy(&|| Some(path))
+        self.reach(BorrowInquiry::Unresolved, path, 0)
     }
-
-    fn unresolved_under_lazy<'a>(&self, initial: &dyn Fn() -> Option<&'a bounds::Clause>) -> bool {
-        BorrowReachability::Path(initial).borrow(self, BorrowInquiry::Unresolved)
+    pub(super) fn source_unresolved(source: &Source, path: &bounds::Clause) -> bool {
+        let empty = Borrow::default();
+        unsafe {
+            query_borrow_reach(
+                (&empty).into(), std::ptr::from_ref(source).cast(), BorrowInquiry::Unresolved,
+                path, 0, std::ptr::null(), bounds::condition_query, describe_borrow_reach, borrow_reach_leaf,
+            ) != 0
+        }
     }
-
-    pub(super) fn source_unresolved<'a>(
-        source: &Source, initial: &dyn Fn() -> Option<&'a bounds::Clause>,
-    ) -> bool {
-        BorrowReachability::Path(initial).source(source, BorrowInquiry::Unresolved)
-    }
-
-    pub fn has_local(&self) -> bool {
-        let root = std::cell::LazyCell::new(bounds::Clause::default);
-        BorrowReachability::Path(&|| Some(&*root)).borrow(self, BorrowInquiry::Local)
-    }
-
+    pub fn has_local(&self) -> bool { self.reach(BorrowInquiry::Local, std::ptr::null(), 1) }
     pub(in crate::check) fn source_visibility(
         source: &Source, graph: &view_contracts::relation::Graph,
     ) -> BorrowVisibility {
-        let scope = BorrowReachability::Relation { graph, root: std::cell::LazyCell::new(bounds::Clause::default) };
-        unsafe { classify_borrow_source(std::ptr::from_ref(source).cast(), scope.host()) }
+        let empty = Borrow::default();
+        match unsafe {
+            query_borrow_reach(
+                (&empty).into(), std::ptr::from_ref(source).cast(), BorrowInquiry::RelationReference,
+                std::ptr::null(), 1, std::ptr::from_ref(graph).cast(),
+                bounds::condition_query, describe_borrow_reach, borrow_reach_leaf,
+            )
+        } {
+            0 => BorrowVisibility::Carried,
+            2 => BorrowVisibility::Local,
+            _ => BorrowVisibility::Public,
+        }
     }
 
     pub fn view_resources(&self) -> Self {
@@ -1236,10 +1182,6 @@ impl Borrow{
     }
     pub(super) fn aliases(&self, needed: &dyn Fn(&MemoryAlias) -> bool) -> Vec<MemoryAlias> {
         address::memory_borrow_aliases(self, needed)
-    }
-
-    pub(super) fn collect_memory_aliases(&self, collector: address::MemoryAliasCollector) {
-        address::collect_borrow_aliases(self.sources.0.iter(), collector);
     }
     pub fn at_call(&self, bindings: &BTreeMap<ValueIdentity, bounds::Proof>) -> Self {
         self.map_sources_at_call(bindings, |source, _| source.at_call(bindings))
@@ -1395,7 +1337,7 @@ pub(super) enum Requirement {
     Nonzero {value:Box<Value>,path:bounds::Clause,span:Span},
 }
 #[repr(C)]
-struct AddressRequirements { writable: u32, initialized: u32, atomic: u32 }
+struct AddressOriginInfo { origin: *const address::Origin, valid_layout: u32, writable: u32 }
 
 #[repr(u32)]
 enum AddressViolation { None, Inactive, Layout, Atomic, ReadOnly, Uninitialized }
@@ -1403,38 +1345,40 @@ enum AddressViolation { None, Inactive, Layout, Atomic, ReadOnly, Uninitialized 
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::validate_address_requirements"]
     fn b_validate_address_requirements(
-        sources: BorrowEdgeGroup, required: AddressRequirements, layout: &address::Layout,
-        call_path: *const bounds::Clause,
-        position_origin: unsafe extern "C" fn(&Source) -> *const address::Origin,
-        valid_layout: unsafe extern "C" fn(&address::Origin, &address::Layout) -> u32,
+        sources: BorrowEdgeGroup, req_writable: u32, req_initialized: u32, req_atomic: u32,
+        layout: &address::Layout, call_path: *const bounds::Clause,
+        inspect: unsafe extern "C" fn(&Source, &address::Layout) -> AddressOriginInfo,
         blink_storage: unsafe extern "C" fn(&address::Origin, &bounds::Clause) -> u32,
-        writable: unsafe extern "C" fn(&address::Origin) -> u32,
         initialized: unsafe extern "C" fn(&address::Origin) -> u32,
-        possible: extern "C" fn(EdgeArgument) -> u32,
+        query: unsafe extern "C" fn(&bounds::Clause) -> u32,
     ) -> AddressViolation;
 }
 
 fn validate_address_requirements(
-    sources: &Edges<Source>, required: AddressRequirements, layout: &address::Layout,
-    call_path: Option<&bounds::Clause>,
+    sources: &Edges<Source>, writable: bool, initialized_req: bool, atomic: bool,
+    layout: &address::Layout, call_path: Option<&bounds::Clause>,
 ) -> AddressViolation {
-    unsafe extern "C" fn position_origin(source: &Source) -> *const address::Origin {
-        match source { Source::Position(origin) => std::ptr::from_ref(origin.as_ref()), _ => std::ptr::null() }
-    }
-    unsafe extern "C" fn valid_layout(origin: &address::Origin, layout: &address::Layout) -> u32 {
-        (origin.layout == *layout && origin.layout_valid()).into()
+    unsafe extern "C" fn inspect(source: &Source, layout: &address::Layout) -> AddressOriginInfo {
+        match source {
+            Source::Position(origin) => AddressOriginInfo {
+                origin: std::ptr::from_ref(origin.as_ref()),
+                valid_layout: u32::from(origin.layout == *layout && origin.layout_valid()),
+                writable: u32::from(origin.writable),
+            },
+            _ => AddressOriginInfo { origin: std::ptr::null(), valid_layout: 0, writable: 0 },
+        }
     }
     unsafe extern "C" fn blink_storage(origin: &address::Origin, when: &bounds::Clause) -> u32 {
         origin.has_blink_storage(when).into()
     }
-    unsafe extern "C" fn writable(origin: &address::Origin) -> u32 { origin.writable.into() }
     unsafe extern "C" fn initialized(origin: &address::Origin) -> u32 {
         (origin.symbolic_input() || origin.initialized.iter().all(|ready| *ready)).into()
     }
     unsafe {
         b_validate_address_requirements(
-            sources.into(), required, layout, call_path.map_or(std::ptr::null(), std::ptr::from_ref),
-            position_origin, valid_layout, blink_storage, writable, initialized, BorrowReachability::possible,
+            sources.into(), writable.into(), initialized_req.into(), atomic.into(),
+            layout, call_path.map_or(std::ptr::null(), std::ptr::from_ref),
+            inspect, blink_storage, initialized, bounds::condition_query,
         )
     }
 }
@@ -1469,9 +1413,7 @@ impl Requirement {
             return if bounds::integer_divisors(value,path).is_some(){Ok(())}else{source.fail(*span,"B152",bounds::INTEGER_DIVISOR_MESSAGE)};
         }
         if let Self::Address{borrow,layout,writable,initialized,external_atomic,span,..}=self {
-            let required = AddressRequirements { writable: (*writable).into(), initialized: (*initialized).into(),
-                atomic: (*external_atomic).into() };
-            let diagnostic = match validate_address_requirements(&borrow.sources, required, layout, call_path) {
+            let diagnostic = match validate_address_requirements(&borrow.sources, *writable, *initialized, *external_atomic, layout, call_path) {
                 AddressViolation::None => None,
                 AddressViolation::Inactive => return Ok(()),
                 AddressViolation::Layout => Some(("B263", "地址解释的布局与原自有位置不同")),
