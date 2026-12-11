@@ -12,7 +12,170 @@ const u64 NO_CAPTURE_PROVIDER=18446744073709551615u64;
 
 extern "C" void discard_capture_value(address value) on cpu {}
 
-struct CaptureStep { NameRows imports; u32 status; };
+address ci_at(address base, u64 offset) on cpu {
+    return unsafe_address(address_bits(base) + offset);
+}
+
+void ci_ensure_arena(inout Rows buf, u64 needed) on cpu {
+    if (needed <= buf.capacity) { return; }
+    u64 cap = buf.capacity;
+    if (cap == 0u64) { cap = 256u64; }
+    while (cap < needed) {
+        if (cap > 0x7fffffffffffffffu64) { abort_memory(); }
+        cap = cap * 2u64;
+    }
+    address next = address_bits(buf.data) == 0u64 ? alloc_bytes(cap) : realloc_bytes(buf.data, cap);
+    if (next == address()) { abort_memory(); }
+    buf.data = next;
+    buf.capacity = cap;
+}
+
+u64 ci_append_bytes(inout Rows buf, NameBytes src) on cpu {
+    u64 off = buf.count;
+    if (src.length == 0u64) { return off; }
+    if (src.length > 0xffffffffffffffffu64 - off) { abort_memory(); }
+    ci_ensure_arena(buf, off + src.length);
+    copy_bytes(ci_at(buf.data, off), src.bytes, src.length);
+    buf.count = off + src.length;
+    return off;
+}
+
+NameBytes ci_slice(Rows arena, u64 off, u64 len) on cpu {
+    if (len == 0u64) { return NameBytes(address(), 0u64); }
+    return NameBytes(ci_at(arena.data, off), len);
+}
+
+struct SelectedRow { u64 name_off; u64 name_len; u64 path_off; u64 path_len; };
+struct SelectedCell { OrderedNode node; SelectedRow row; };
+
+struct FileRow { u64 path_off; u64 path_len; FileSlots slots; };
+struct FileCell { OrderedNode node; FileRow row; };
+
+struct IfaceRow { u64 name_off; u64 name_len; u64 text_off; u64 text_len; u64 slot; };
+struct IfaceCell { OrderedNode node; IfaceRow row; };
+
+struct InterfaceTable { OrderedTree tree; Rows arena; };
+
+struct CaptureStore {
+    Rows arena;
+    u64 library_off;
+    u64 library_len;
+    u32 has_library;
+    u32 reserved;
+    OrderedTree selected;
+    OrderedTree files;
+    InterfaceTable parsed;
+};
+
+OrderedPlace seek_selected(address store, NameBytes key) on cpu {
+    OrderedTree tree = unsafe_position<CaptureStore>(store).selected;
+    Rows arena = unsafe_position<CaptureStore>(store).arena;
+    u64 stride = size_of<SelectedCell>();
+    u64 current = tree.root;
+    u64 parent = 0u64;
+    i32 order = i32(0);
+    while (current != 0u64) {
+        address node_addr = ci_at(tree.records, (current - 1u64) * stride);
+        address slot = ci_at(node_addr, size_of<OrderedNode>());
+        SelectedRow row = unsafe_position<SelectedRow>(slot);
+        order = compare_name(key, ci_slice(arena, row.name_off, row.name_len));
+        if (order == i32(0)) { return OrderedPlace(slot, parent, i32(0)); }
+        parent = current;
+        OrderedNode node = unsafe_position<OrderedNode>(node_addr);
+        current = order < i32(0) ? node.left : node.right;
+    }
+    return OrderedPlace(address(), parent, order);
+}
+
+OrderedPlace seek_file(address store, NameBytes header_path) on cpu {
+    OrderedTree tree = unsafe_position<CaptureStore>(store).files;
+    Rows arena = unsafe_position<CaptureStore>(store).arena;
+    u64 stride = size_of<FileCell>();
+    u64 current = tree.root;
+    u64 parent = 0u64;
+    i32 order = i32(0);
+    while (current != 0u64) {
+        address node_addr = ci_at(tree.records, (current - 1u64) * stride);
+        address slot = ci_at(node_addr, size_of<OrderedNode>());
+        FileRow row = unsafe_position<FileRow>(slot);
+        order = compare_name(header_path, ci_slice(arena, row.path_off, row.path_len));
+        if (order == i32(0)) { return OrderedPlace(slot, parent, i32(0)); }
+        parent = current;
+        OrderedNode node = unsafe_position<OrderedNode>(node_addr);
+        current = order < i32(0) ? node.left : node.right;
+    }
+    return OrderedPlace(address(), parent, order);
+}
+
+OrderedPlace seek_iface(address table, NameBytes name, NameBytes text) on cpu {
+    OrderedTree tree = unsafe_position<InterfaceTable>(table).tree;
+    Rows arena = unsafe_position<InterfaceTable>(table).arena;
+    u64 stride = size_of<IfaceCell>();
+    u64 current = tree.root;
+    u64 parent = 0u64;
+    i32 order = i32(0);
+    while (current != 0u64) {
+        address node_addr = ci_at(tree.records, (current - 1u64) * stride);
+        address slot = ci_at(node_addr, size_of<OrderedNode>());
+        IfaceRow row = unsafe_position<IfaceRow>(slot);
+        order = compare_name(name, ci_slice(arena, row.name_off, row.name_len));
+        if (order == i32(0)) {
+            order = compare_name(text, ci_slice(arena, row.text_off, row.text_len));
+        }
+        if (order == i32(0)) { return OrderedPlace(slot, parent, i32(0)); }
+        parent = current;
+        OrderedNode node = unsafe_position<OrderedNode>(node_addr);
+        current = order < i32(0) ? node.left : node.right;
+    }
+    return OrderedPlace(address(), parent, order);
+}
+
+u64 iface_table_find(address table, NameBytes name, NameBytes text) on cpu {
+    if (table == address()) { return 0u64; }
+    OrderedPlace place = seek_iface(table, name, text);
+    if (place.entry == address()) { return 0u64; }
+    return unsafe_position<IfaceRow>(place.entry).slot;
+}
+
+void iface_table_put(address table, NameBytes name, NameBytes text, u64 value) on cpu {
+    OrderedPlace place = seek_iface(table, name, text);
+    if (place.entry != address()) {
+        unsafe_position<IfaceRow>(place.entry).slot = value;
+        return;
+    }
+    Rows arena = unsafe_position<InterfaceTable>(table).arena;
+    u64 name_off = ci_append_bytes(arena, name);
+    u64 text_off = ci_append_bytes(arena, text);
+    unsafe_position<InterfaceTable>(table).arena = arena;
+    address slot = ordered_tree_insert_slot(
+        address_of(unsafe_position<InterfaceTable>(table).tree), size_of<IfaceCell>(), place.parent, place.order
+    );
+    unsafe_position<IfaceRow>(slot) = IfaceRow(name_off, name.length, text_off, text.length, value);
+}
+
+extern "C" address capture_store_create(NameBytes library) on cpu {
+    address mem = alloc_zeroed(size_of<CaptureStore>());
+    if (mem == address()) { abort_memory(); }
+    if (library.bytes != address()) {
+        Rows arena = empty_rows();
+        u64 off = ci_append_bytes(arena, library);
+        unsafe_position<CaptureStore>(mem).arena = arena;
+        unsafe_position<CaptureStore>(mem).library_off = off;
+        unsafe_position<CaptureStore>(mem).library_len = library.length;
+        unsafe_position<CaptureStore>(mem).has_library = 1;
+    }
+    return mem;
+}
+
+extern "C" void capture_store_release(address store) on cpu {
+    if (store == address()) { return; }
+    fact_tree_clear(address_of(unsafe_position<CaptureStore>(store).selected));
+    fact_tree_clear(address_of(unsafe_position<CaptureStore>(store).files));
+    fact_tree_clear(address_of(unsafe_position<CaptureStore>(store).parsed.tree));
+    free_bytes(unsafe_position<CaptureStore>(store).parsed.arena.data);
+    free_bytes(unsafe_position<CaptureStore>(store).arena.data);
+    free_bytes(store);
+}
 
 bool capture_library_namespace(NameBytes name) on cpu {
     array<u8,6> prefix = "blink.";
@@ -20,26 +183,89 @@ bool capture_library_namespace(NameBytes name) on cpu {
         NameBytes(address_of(prefix[0]),6u64)) == i32(0);
 }
 
-extern "C" address select_capture_source(address sources,NameBytes name,address path,
-    cfn<u32,address,address> same,cfn<address,address> retain) on cpu
-    requires nonzero(same) requires nonzero(retain) {
-    let row=find(sources,name);
-    if (row!=address()) {
-        let prior=entry(row).value;
-        return same(prior,path)==0 ? prior : address();
+extern "C" NameBytes capture_store_select(address store, NameBytes name, NameBytes path) on cpu {
+    OrderedPlace place = seek_selected(store, name);
+    if (place.entry != address()) {
+        SelectedRow existing = unsafe_position<SelectedRow>(place.entry);
+        NameBytes prior = ci_slice(unsafe_position<CaptureStore>(store).arena, existing.path_off, existing.path_len);
+        return compare_name(prior, path) == i32(0) ? NameBytes(address(), 0u64) : prior;
     }
-    let stored=insert(sources,name,retain(path));
-    if (stored.success==0) { abort_memory(); }
-    return address();
+    Rows arena = unsafe_position<CaptureStore>(store).arena;
+    u64 name_off = ci_append_bytes(arena, name);
+    u64 path_off = ci_append_bytes(arena, path);
+    unsafe_position<CaptureStore>(store).arena = arena;
+    address slot = ordered_tree_insert_slot(
+        address_of(unsafe_position<CaptureStore>(store).selected), size_of<SelectedCell>(), place.parent, place.order
+    );
+    unsafe_position<SelectedRow>(slot) = SelectedRow(name_off, name.length, path_off, path.length);
+    return NameBytes(address(), 0u64);
 }
 
-extern "C" CapturePath capture_import_path(address sources,address root,address library,NameBytes name) on cpu {
-    let row=find(sources,name);
-    if (row!=address()) { return CapturePath(entry(row).value,1); }
-    let base=library!=address() && capture_library_namespace(name) ? library : root;
-    return CapturePath(base,0);
+extern "C" CapturePath capture_store_import_path(address store, NameBytes root, NameBytes name) on cpu {
+    OrderedPlace place = seek_selected(store, name);
+    if (place.entry != address()) {
+        SelectedRow row = unsafe_position<SelectedRow>(place.entry);
+        return CapturePath(ci_slice(unsafe_position<CaptureStore>(store).arena, row.path_off, row.path_len), 1);
+    }
+    if (unsafe_position<CaptureStore>(store).has_library != 0 && capture_library_namespace(name)) {
+        u64 loff = unsafe_position<CaptureStore>(store).library_off;
+        u64 llen = unsafe_position<CaptureStore>(store).library_len;
+        return CapturePath(ci_slice(unsafe_position<CaptureStore>(store).arena, loff, llen), 0);
+    }
+    return CapturePath(root, 0);
 }
 
+extern "C" FileSlots capture_store_file_slots(address store, NameBytes header_path) on cpu {
+    OrderedPlace place = seek_file(store, header_path);
+    if (place.entry == address()) { return FileSlots(0u64, 0u64, 0u64); }
+    return unsafe_position<FileRow>(place.entry).slots;
+}
+
+extern "C" void capture_store_set_file_slot(address store, NameBytes header_path, u32 field, u64 slot) on cpu {
+    OrderedPlace place = seek_file(store, header_path);
+    address entry = place.entry;
+    if (entry == address()) {
+        Rows arena = unsafe_position<CaptureStore>(store).arena;
+        u64 path_off = ci_append_bytes(arena, header_path);
+        unsafe_position<CaptureStore>(store).arena = arena;
+        entry = ordered_tree_insert_slot(
+            address_of(unsafe_position<CaptureStore>(store).files), size_of<FileCell>(), place.parent, place.order
+        );
+        unsafe_position<FileRow>(entry) = FileRow(path_off, header_path.length, FileSlots(0u64, 0u64, 0u64));
+    }
+    if (field == 0) { unsafe_position<FileRow>(entry).slots.header = slot; }
+    else if (field == 1) { unsafe_position<FileRow>(entry).slots.body = slot; }
+    else { unsafe_position<FileRow>(entry).slots.provider = slot; }
+}
+
+extern "C" u64 capture_store_find_parsed(address store, NameBytes name, NameBytes text) on cpu {
+    return iface_table_find(address_of(unsafe_position<CaptureStore>(store).parsed), name, text);
+}
+
+extern "C" void capture_store_put_parsed(address store, NameBytes name, NameBytes text, u64 slot) on cpu {
+    iface_table_put(address_of(unsafe_position<CaptureStore>(store).parsed), name, text, slot);
+}
+
+extern "C" u64 unit_interfaces_find(address table, NameBytes name, NameBytes text) on cpu {
+    return iface_table_find(table, name, text);
+}
+
+extern "C" void unit_interfaces_put(inout address table, NameBytes name, NameBytes text, u64 slot) on cpu {
+    if (table == address()) {
+        table = alloc_zeroed(size_of<InterfaceTable>());
+        if (table == address()) { abort_memory(); }
+    }
+    iface_table_put(table, name, text, slot);
+}
+
+extern "C" void unit_interfaces_release(address table) on cpu {
+    if (table == address()) { return; }
+    fact_tree_clear(address_of(unsafe_position<InterfaceTable>(table).tree));
+    free_bytes(unsafe_position<InterfaceTable>(table).arena.data);
+    free_bytes(table);
+}
+
+struct CaptureStep { NameRows imports; u32 status; };
 struct CaptureProviderRow { NameBytes name; u64 input; };
 
 u64 lookup_provider(CaptureProviders providers,NameBytes name) on cpu {
@@ -73,7 +299,7 @@ CaptureStep open_capture(CaptureHost host, address visited, NameBytes name) on c
     } else {
         u64 provider=lookup_provider(host.providers,name);
         opened=provider==NO_CAPTURE_PROVIDER ?
-            host.source(host.context,name,capture_import_path(host.sources,host.root,host.library,name)) :
+            host.source(host.context,name,capture_store_import_path(host.store,host.root,name)) :
             host.open_provider(host.context,name,provider);
     }
     NameRows empty=NameRows(address(),0u64);
@@ -181,9 +407,9 @@ extern "C" CaptureResult capture_build_inputs(CaptureHost host, usize requests) 
     // The export ABI borrows the catalog only for synchronous re-entry.
     address names=unsafe_address(address_bits(address_of(visited)));
     u32 complete=capture_branch(host,names,NameBytes(address(),0u64));
-    bool exports=host.providers.count!=0u64 && requests!=0u64;
+    u32 exports=host.providers.count!=0u64 && requests!=0u64 ? 1 : 0;
     usize index = 0u64;
-    while (exports && index<requests && complete==1) {
+    while (exports!=0 && index<requests && complete==1) {
         complete=capture_export(host,names,index);
         index += 1u64;
     }
@@ -203,60 +429,6 @@ CaptureSlot reserve_capture_row(address owner, address key, u32 bytes, cfn<i32,a
     return CaptureSlot(record, 0);
 }
 
-extern "C" address capture_row(address owner, address key, address data, u32 bytes,
-    cfn<i32,address,address> compare, cfn<void,address,address> construct) on cpu
-    requires nonzero(compare) requires nonzero(construct) {
-    let slot = reserve_capture_row(owner, key, bytes, compare);
-    if (slot.occupied == 0) { construct(slot.record, data); }
-    return slot.record;
-}
-
-extern "C" void store_capture_row(address owner, address key, address data, u32 bytes,
-    cfn<i32,address,address> compare, cfn<void,address,address,u32> store) on cpu
-    requires nonzero(compare) requires nonzero(store) {
-    let slot = reserve_capture_row(owner, key, bytes, compare);
-    store(slot.record, data, slot.occupied);
-}
-
-extern "C" address find_capture_row(address owner, address key, u32 bytes,
-    cfn<i32,address,address> compare) on cpu requires nonzero(compare) {
-    return ordered_tree_seek(owner, size_of<OrderedNode>() + u64(bytes), key, compare).entry;
-}
-
-extern "C" void release_capture_rows(address owner, u32 bytes, cfn<void,address> destroy) on cpu
-    requires nonzero(destroy) {
-    let stride = size_of<OrderedNode>() + u64(bytes);
-    FactCursor cursor = ordered_tree_cursor(owner, stride);
-    address slot = ordered_tree_step(owner, stride, address_of(cursor), 0);
-    while (slot != address()) {
-        destroy(slot);
-        slot = ordered_tree_step(owner, stride, address_of(cursor), 0);
-    }
-    fact_tree_clear(owner);
-}
-
-extern "C" address open_capture_member(inout u32 present,SourceMembers members,SourceMember member,address context,
-    cfn<void,address,address> publish) on cpu requires nonzero(publish) {
-    let destination=member==SourceMember::Body ? members.body : members.provider;
-    let bit=u32(member);
-    if ((present & bit)==0) {
-        publish(context,destination);
-        present=present | bit;
-    }
-    return destination;
-}
-
-extern "C" address captured_body(u32 present,address body) on cpu {
-    return (present & u32(SourceMember::Body))!=0 ? body : address();
-}
-
-extern "C" void release_captured_members(u32 present,SourceMembers members,
-    cfn<void,address> drop_body,cfn<void,address> drop_provider) on cpu
-    requires nonzero(drop_body) requires nonzero(drop_provider) {
-    if ((present & u32(SourceMember::Body))!=0) { drop_body(members.body); }
-    if ((present & u32(SourceMember::Provider))!=0) { drop_provider(members.provider); }
-}
-
 // The ordered key table may move. A job's address and lock stay fixed while workers share it.
 struct EntryCheckTable { u64 lock; OrderedTree rows; };
 struct EntryCheckRow { EntryCheckKey key; address job; };
@@ -265,8 +437,8 @@ extern "C" i32 order_entry_check(address left, address right) on cpu {
     let a = unsafe_position<EntryCheckKey>(left);
     let b = unsafe_position<EntryCheckKey>(right);
     let name = compare_name(a.name, b.name);
-    if (name != 0) { return name; }
-    if (a.route < b.route) { return -1; }
+    if (name != i32(0)) { return name; }
+    if (a.route < b.route) { return i32(-1); }
     if (a.route > b.route) { return i32(1); }
     return i32(a.cpu_signature) - i32(b.cpu_signature);
 }
