@@ -1,10 +1,8 @@
 module bootstrap.spirv_collective;
+import blink.windows.native_rows;
 import bootstrap.ir_dataflow;
 import bootstrap.spirv_ops;
 import codec.type_layout;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
 
 u32 stage_group_remaining(inout StageCursor out, u32 uint_type, u32 index, u32 lane, u32 count) on cpu {
     u32 begin = stage_op(out, 130, uint_type, index, lane);
@@ -1029,7 +1027,7 @@ SegmentMerge segment_merge(SegmentLayout layout, u32 value_words, ScalarHost hos
 }
 
 owned<address,release_emit_memory> allocate_collective_words(usize words) on cpu {
-    address data = words == 0u64 ? address() : HeapAlloc(GetProcessHeap(), EMIT_HEAP_EXCEPTIONS, words * 4u64);
+    address data = words == 0u64 ? address() : alloc_bytes(words * 4u64);
     return own(data,release_emit_memory);
 }
 

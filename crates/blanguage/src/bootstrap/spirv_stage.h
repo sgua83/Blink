@@ -27,7 +27,6 @@ struct StageFinishName { address data; usize length; };
 struct StageDestination { StageSlot slot; StageFinishName name; u32 ranks; };
 struct StageEntrySink {
     address context;
-    cfn<ShaderPass,EntryPass,usize,u32> pass;
     cfn<void,address,ShaderPass,StageKernelSlot> prepare;
     cfn<StageShaderResult,address,StageEntryRequest,StageKernelSlot,TextureSampling,StageDestination> emit;
     cfn<void,address,usize> texture;
@@ -56,7 +55,7 @@ struct StageDescriptor {
     StageTextureBindings textures;
 };
 extern "C" u64 emit_stage_product(StageDescriptor stage, StageEntrySink sink) on cpu
-    requires nonzero(sink.pass) requires nonzero(sink.prepare) requires nonzero(sink.emit)
+    requires nonzero(sink.prepare) requires nonzero(sink.emit)
     requires nonzero(sink.texture)
     requires nonzero(stage.textures.declaration);
 
@@ -90,9 +89,8 @@ struct ShaderStageInput {
     u32 position_fetch;
 };
 extern "C" ShaderAssemblyResult assemble_entry_shader(ShaderStageInput input, read ShaderCodeRequirements facts,
-    ShaderAssemblySource source, ShaderOutput output,
-    cfn<ShaderAssemblyResult,ShaderAssemblyInput,address,ShaderAssemblySource,ShaderOutput> assemble) on cpu
-    requires nonzero(assemble) requires nonzero(source.locals.ir.inspect) requires nonzero(source.locals.local_type)
+    ShaderAssemblySource source, ShaderOutput output) on cpu
+    requires nonzero(source.locals.ir.inspect) requires nonzero(source.locals.local_type)
     requires nonzero(source.locals.next_local) requires nonzero(source.phases.load) requires nonzero(source.phases.phase)
     requires nonzero(source.textures.declaration) requires nonzero(source.scalar) requires nonzero(source.binary)
     requires nonzero(source.component) requires nonzero(output.reserve);

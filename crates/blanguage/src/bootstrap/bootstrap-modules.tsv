@@ -178,12 +178,12 @@ c	s	spirv_words	bootstrap/spirv_words.b	native_rows
 c	s	spirv_memory	bootstrap/spirv_memory.b	spirv_words	
 c	s	spirv_ops	bootstrap/spirv_ops.b	spirv_words;spirv_memory	
 c	s	spirv_sort	bootstrap/spirv_sort.b	spirv_words;spirv_memory	
-c	s	spirv_collective	bootstrap/spirv_collective.b	spirv_words;spirv_memory;spirv_ops	
+c	s	spirv_collective	bootstrap/spirv_collective.b	native_rows;spirv_words;spirv_memory;spirv_ops	
 c	s	spirv_tile	bootstrap/spirv_tile.b	spirv_words;spirv_memory;spirv_ops;spirv_collective	
 c	s	spirv_control	bootstrap/spirv_control.b	private_slots;spirv_words;spirv_memory;spirv_ops;spirv_tile	
 c	s	spirv_custom_collective	bootstrap/spirv_custom_collective.b	spirv_words;spirv_memory;spirv_ops;spirv_collective;spirv_control	
 c	s	spirv_envelope	bootstrap/spirv_envelope.b	spirv_words;spirv_memory;spirv_ops;spirv_sort;spirv_collective;spirv_tile;spirv_control;spirv_custom_collective;scan_roles	
-c	s	spirv_stage	bootstrap/spirv_stage.b	spirv_envelope;scan_roles	
+c	s	spirv_stage	bootstrap/spirv_stage.b	native_rows;spirv_envelope;scan_roles	
 c	s	spirv_observation_catalog	bootstrap/spirv_observation_catalog.b		
 c	s	spirv_observation_format	bootstrap/spirv_observation_format.b	spirv_observation_catalog;bindings	
 c	s	spirv_observation_decode	bootstrap/spirv_observation_decode.b	spirv_observation_catalog;spirv_observation_format;bindings;native_rows	

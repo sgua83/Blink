@@ -109,7 +109,7 @@ pub mod spirv {
         pub(super) struct ShaderWords { data: *const u32, count: usize }
 
         impl ShaderWords {
-            const ABSENT: Self = Self { data: ptr::null(), count: 0 };
+            pub(super) const ABSENT: Self = Self { data: ptr::null(), count: 0 };
         }
 
         impl From<&[u32]> for ShaderWords {
@@ -739,17 +739,10 @@ pub mod spirv {
             shared_bytes: u64,
         }
 
-        // B constructs the indirect Win64 assembly argument and calls this native B entry.
-        type StageAssembler = unsafe extern "C" fn(*const c_void, *const dataflow::ShaderCodeRequirements,
-            ShaderAssemblySource, ShaderOutput) -> ShaderAssemblyResult;
-
         unsafe extern "C" {
-            #[link_name = "bootstrap.spirv_envelope::assemble_shader_stage"]
-            fn assemble_shader_stage(input: *const c_void, code: *const dataflow::ShaderCodeRequirements,
-                source: ShaderAssemblySource, output: ShaderOutput) -> ShaderAssemblyResult;
             #[link_name = "bootstrap.spirv_stage::assemble_entry_shader"]
             fn assemble_entry_shader(input: ShaderStageInput, code: &dataflow::ShaderCodeRequirements,
-                source: ShaderAssemblySource, output: ShaderOutput, assemble: StageAssembler) -> ShaderAssemblyResult;
+                source: ShaderAssemblySource, output: ShaderOutput) -> ShaderAssemblyResult;
         }
 
         unsafe extern "C" fn reserve_shader_output(context: *mut std::ffi::c_void, capacity: usize) -> *mut u32 {
@@ -857,7 +850,7 @@ pub mod spirv {
                 context: std::ptr::from_mut(&mut words).cast(),
                 reserve: reserve_shader_output,
             };
-            let result = unsafe { assemble_entry_shader(input, &facts.code, source, output, assemble_shader_stage) };
+            let result = unsafe { assemble_entry_shader(input, &facts.code, source, output) };
             if let Some(error) = result.failure.message() { return Err(error); }
             unsafe { words.set_len(result.words as usize); }
             Ok((words, result.shared_bytes))
@@ -923,20 +916,16 @@ pub mod spirv {
             emitted: u32,
         }
 
-        #[repr(C)]
-        struct StageFinishName { data: *const u8, length: usize }
-
         #[repr(u32)]
         #[allow(dead_code, reason = "The B stage emitter selects the shader slot.")]
         enum StageSlot { Main, Tail, ScanAdd, Finish, Dispatch, Selector, Additional }
 
         #[repr(C)]
-        struct StageDestination { slot: StageSlot, name: StageFinishName, ranks: u32 }
+        struct StageDestination { slot: StageSlot, name: crate::object::BindingBytes, ranks: u32 }
 
         #[repr(C)]
         struct StageEntrySink {
             context: *mut c_void,
-            pass: unsafe extern "C" fn(EntryPass, usize, u32) -> ShaderPass,
             prepare: unsafe extern "C" fn(*mut c_void, ShaderPass, u32),
             emit: unsafe extern "C" fn(*mut c_void, StageEntryRequest, u32, TextureSampling, StageDestination) -> StageShaderResult,
             texture: unsafe extern "C" fn(*mut c_void, usize),
@@ -983,10 +972,7 @@ pub mod spirv {
                         StageSlot::Tail => product.tail = Some(words),
                         StageSlot::ScanAdd => product.scan_add = Some(words),
                         StageSlot::Finish => {
-                            let name = unsafe {
-                                std::str::from_utf8_unchecked(std::slice::from_raw_parts(destination.name.data, destination.name.length))
-                            };
-                            product.finish = Some((name.into(), words));
+                            product.finish = Some((unsafe { destination.name.as_str() }.into(), words));
                         }
                         StageSlot::Dispatch => product.dispatch = Some(words),
                         StageSlot::Selector => product.selector = Some(words),
@@ -1033,7 +1019,7 @@ pub mod spirv {
                 kernels: [None, None, None, None], original_facts: None, product: <StageCode as crate::codec::contracts::Native>::empty(), error: None,
             };
             let host = StageEntrySink {
-                context: ptr::from_mut(&mut emission).cast(), pass: shader_pass, prepare, emit: emit_entry, texture,
+                context: ptr::from_mut(&mut emission).cast(), prepare, emit: emit_entry, texture,
             };
             emission.layout.shared_bytes = unsafe { emit_stage_product(input, host) };
             match emission.error {
@@ -1047,9 +1033,9 @@ pub mod spirv {
 
     #[cfg(feature = "compiler")]
     mod report {
-        use super::{ProgramImage, ShaderCode, StageCode, image::{ShaderWords, StageShaders}};
+        use super::{ProgramImage, ShaderCode, image::{ShaderWords, StageShaders}};
         use std::{ffi::c_void, ptr};
-        use crate::{file_bytes::{self, HostReadError}};
+        use crate::{file_bytes::{self, HostReadError}, object::BindingBytes};
         use std::{error::Error, fmt, io, path::Path};
 
         #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1068,21 +1054,6 @@ pub mod spirv {
             }
         }
         impl Error for DecodeError {}
-
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        pub(super) struct Text {
-            bytes: *const u8,
-            count: u64,
-        }
-
-        impl Text {
-            pub(super) const ABSENT: Self = Self { bytes: std::ptr::null(), count: 0 };
-
-            pub(super) fn new(value: &str) -> Self {
-                Self { bytes: value.as_ptr(), count: value.len() as u64 }
-            }
-        }
 
         #[repr(u32)]
         #[allow(dead_code)] // Produced by the Blink encoder.
@@ -1135,7 +1106,7 @@ pub mod spirv {
             #[link_name = "bootstrap.spirv_reports::encode_shader"]
             fn encode_shader(shader: ShaderView) -> Encoding;
             #[link_name = "bootstrap.spirv_reports::encode_spirv_image"]
-            fn encode_spirv_image(name: Text, stages: u64, plan: u64, source: ImageSource) -> Encoding;
+            fn encode_spirv_image(name: BindingBytes, stages: u64, plan: u64, source: ImageSource) -> Encoding;
 
         }
 
@@ -1173,25 +1144,14 @@ pub mod spirv {
         }
 
         #[repr(C)]
-        struct WordSpan { data: *const u32, count: u64 }
-
-        impl WordSpan {
-            const ABSENT: Self = Self { data: ptr::null(), count: 0 };
-
-            fn new(words: &[u32]) -> Self {
-                Self { data: words.as_ptr(), count: words.len() as u64 }
-            }
-        }
-
-        #[repr(C)]
         struct ShaderView {
-            words: WordSpan,
+            words: ShaderWords,
             ranks: u64,
         }
 
         impl From<&ShaderCode> for ShaderView {
             fn from(shader: &ShaderCode) -> Self {
-                Self { words: WordSpan::new(&shader.words), ranks: u64::from(shader.ranks) }
+                Self { words: shader.words.as_slice().into(), ranks: u64::from(shader.ranks) }
             }
         }
 
@@ -1199,10 +1159,10 @@ pub mod spirv {
         struct StageView {
             shaders: StageShaders,
             additional: *const ShaderCode,
-            scan_add: WordSpan,
-            finish_words: WordSpan,
-            finish_name: Text,
-            dispatch: WordSpan,
+            scan_add: ShaderWords,
+            finish_words: ShaderWords,
+            finish_name: BindingBytes,
+            dispatch: ShaderWords,
             shared_bytes: u64,
         }
 
@@ -1228,9 +1188,9 @@ pub mod spirv {
             let plan = image.program();
             let execution = &plan.stages()[index];
             let (shaders, additional) = stage.additional_input(plan, execution);
-            let optional = |words: &Option<Vec<u32>>| words.as_deref().map_or(WordSpan::ABSENT, WordSpan::new);
+            let optional = |words: &Option<Vec<u32>>| words.as_deref().map_or(ShaderWords::ABSENT, ShaderWords::from);
             let (finish_words, finish_name) = stage.finish.as_ref().map_or(
-                (WordSpan::ABSENT, Text::ABSENT), |(name, words)| (WordSpan::new(words), Text::new(name)));
+                (ShaderWords::ABSENT, BindingBytes::EMPTY), |(name, words)| (words.as_slice().into(), BindingBytes::from_str(name)));
             StageView {
                 shaders, additional: additional.as_ptr(), scan_add: optional(&stage.scan_add),
                 finish_words, finish_name, dispatch: optional(&stage.dispatch),
@@ -1258,7 +1218,7 @@ pub mod spirv {
             pub fn code_json(&self) -> Result<String, DecodeError> {
                 let source = ImageSource { context: ptr::from_ref(self).cast(), ..ImageSource::for_program::<P>() };
                 unsafe {
-                    encode_spirv_image(Text::new(self.program().name()), self.stages().len() as u64,
+                    encode_spirv_image(BindingBytes::from_str(self.program().name()), self.stages().len() as u64,
                         self.program().stages().len() as u64, source)
                 }.into_result()
             }

@@ -1,19 +1,16 @@
 module bootstrap.spirv_stage;
+import blink.windows.native_rows;
 import bootstrap.spirv_sort;
 
 const u32 N_EXECUTION_BUFFER = 20;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, usize size) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
-
 void release_stage_memory(address data) on cpu {
-    if (data != address()) { HeapFree(GetProcessHeap(), 0, data); }
+    free_bytes(data);
 }
 
 owned<address,release_stage_memory> stage_memory(usize size) on cpu {
     // Vulkan stage products use zeroed storage and the same native allocation failure semantics as shader emission.
-    address data = size == 0u64 ? address() : HeapAlloc(GetProcessHeap(), 12, size);
+    address data = size == 0u64 ? address() : alloc_zeroed(size);
     return own(data,release_stage_memory);
 }
 
@@ -125,14 +122,13 @@ bool record_stage_shader(inout u64 shared_bytes, StageEntrySink sink,
 bool emit_stage_entry(inout u64 shared_bytes, StageEntrySink sink, EntryPass pass,
     EntryOutput output, EntryKernel kernel, TextureSampling textures,
     u32 flags, usize parameter, u32 word) on cpu
-    requires nonzero(sink.pass) requires nonzero(sink.emit) requires nonzero(sink.prepare) {
-    ShaderPass pass_shape = sink.pass(pass, parameter, word);
+    requires nonzero(sink.emit) requires nonzero(sink.prepare) {
+    ShaderPass pass_shape = shader_pass(pass, parameter, word);
     if (kernel.prepare) { sink.prepare(sink.context, pass_shape, kernel.slot); }
     return record_stage_shader(shared_bytes, sink, StageEntryRequest(pass_shape, flags), output, kernel.slot, textures);
 }
 
-StageEntryRequest sort_stage_entry(usize index, ScanRoles roles, u32 shared, cfn<ShaderPass,EntryPass,usize,u32> shader_pass) on cpu
-    requires nonzero(shader_pass) {
+StageEntryRequest sort_stage_entry(usize index, ScanRoles roles, u32 shared) on cpu {
     EntryPass pass = EntryPass::SortGather;
     u32 flags = shared | ENTRY_SUMMARY;
     usize parameter = 0u64;
@@ -160,7 +156,7 @@ StageEntryRequest sort_stage_entry(usize index, ScanRoles roles, u32 shared, cfn
 
 bool emit_planned_stage(inout u64 shared_bytes, StageEntryInput input, StageEntries entries,
     ScanRoles roles, bool single_group, StageEntrySink sink, TextureSampling textures) on cpu
-    requires nonzero(sink.pass) requires nonzero(sink.emit) requires nonzero(sink.prepare) {
+    requires nonzero(sink.emit) requires nonzero(sink.prepare) {
     bool custom = entries.original_main == 0;
     u32 shared = custom ? 0 : ENTRY_SHARED_FACTS;
     u32 summary = shared | ENTRY_SUMMARY;
@@ -168,7 +164,7 @@ bool emit_planned_stage(inout u64 shared_bytes, StageEntryInput input, StageEntr
     bool selected = entries.dispatch == 2;
     usize index = 0u64;
     while (index < entries.sort_passes) {
-        StageEntryRequest request = sort_stage_entry(index, roles, shared, sink.pass);
+        StageEntryRequest request = sort_stage_entry(index, roles, shared);
         if (!record_stage_shader(shared_bytes, sink, request, EntryOutput::Additional, StageKernelSlot::Original, textures)) { return false; }
         index += 1u64;
     }
@@ -231,7 +227,7 @@ bool emit_planned_stage(inout u64 shared_bytes, StageEntryInput input, StageEntr
 }
 
 extern "C" u64 emit_stage_product(StageDescriptor stage, StageEntrySink sink) on cpu
-    requires nonzero(sink.pass) requires nonzero(sink.prepare) requires nonzero(sink.emit)
+    requires nonzero(sink.prepare) requires nonzero(sink.emit)
     requires nonzero(sink.texture)
     requires nonzero(stage.textures.declaration) {
     ScanShape shape = ScanShape(stage.route.operation, stage.selection.present, stage.capacity.word, stage.capacity.present, SHADER_SCAN_WIDTH);
@@ -304,9 +300,8 @@ extern "C" GpuStageStatus gpu_stage_status(Span buffers, usize stages, u32 page_
 }
 
 extern "C" ShaderAssemblyResult assemble_entry_shader(ShaderStageInput input, read ShaderCodeRequirements facts,
-    ShaderAssemblySource source, ShaderOutput output,
-    cfn<ShaderAssemblyResult,ShaderAssemblyInput,address,ShaderAssemblySource,ShaderOutput> assemble) on cpu
-    requires nonzero(assemble) requires nonzero(source.locals.ir.inspect) requires nonzero(source.locals.local_type)
+    ShaderAssemblySource source, ShaderOutput output) on cpu
+    requires nonzero(source.locals.ir.inspect) requires nonzero(source.locals.local_type)
     requires nonzero(source.locals.next_local) requires nonzero(source.phases.load) requires nonzero(source.phases.phase)
     requires nonzero(source.textures.declaration) requires nonzero(source.scalar) requires nonzero(source.binary)
     requires nonzero(source.component) requires nonzero(output.reserve) {
@@ -327,5 +322,5 @@ extern "C" ShaderAssemblyResult assemble_entry_shader(ShaderStageInput input, re
     ShaderAssemblyInput shader = ShaderAssemblyInput(request, input.pass, domain, tile, input.paging,
         input.storage, input.operation, input.custom_kernel, input.buffers, input.textures, input.accelerations,
         input.uniform_bytes, input.publishes_summary);
-    return assemble(shader, address_of(facts), source, output);
+    return assemble_shader_stage(shader, facts, source, output);
 }

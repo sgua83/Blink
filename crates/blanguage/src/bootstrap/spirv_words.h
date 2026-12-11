@@ -196,8 +196,6 @@ struct ResourceCursor {
     u32 next;
 };
 
-const u32 EMIT_HEAP_EXCEPTIONS = 4;
-
 struct ConstantSlot { u64 bits; BuiltinScalar scalar; u32 id; };
 
 struct LoopLabels { u32 header; u32 check; u32 run; u32 next; u32 end; };
