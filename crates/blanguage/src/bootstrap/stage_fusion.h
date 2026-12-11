@@ -21,8 +21,8 @@ extern "C" TileUsageResult collect_tile_usage(TileUsageInput input) on cpu
     requires nonzero(input.source.fields.inspect);
 extern "C" void release_tile_uses(address uses) on cpu;
 
-extern "C" TileLayoutResult place_tile(TileLayoutInput input, Host ir) on cpu
-    requires nonzero(ir.inspect);
+extern "C" StageTileLayoutResult place_stage_tile_layout(Span code, StorageHost source, u32 wide, u32 publish) on cpu
+    requires nonzero(source.fields.inspect);
 extern "C" void release_placed_words(address words) on cpu;
 
 struct WriteEnd { u32 end; u32 present; };

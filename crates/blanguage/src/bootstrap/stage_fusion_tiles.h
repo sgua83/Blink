@@ -12,20 +12,18 @@ struct TileUsageInput {
 };
 struct TileUsageResult { StorageFacts storage; address uses; usize count; };
 struct TileExtents { u64 narrow; u64 wide; };
-struct TileLayoutResult { TileExtents extents; address words; u64 count; };
-struct TileLayoutInput {
-    Span tiles;
-    Span groups;
-    Span publication_phases;
+struct StageTileLayoutResult {
+    TileExtents extents;
+    address words;
+    u64 count;
+    TileInputFragments inputs;
     address uses;
     u64 use_count;
-    u32 wide;
-    u32 publish;
 };
 
 TileUsageResult impl_collect_tile_usage(TileUsageInput input) on cpu
     requires nonzero(input.source.fields.inspect);
 void impl_release_tile_uses(address uses) on cpu;
-TileLayoutResult impl_place_tile(TileLayoutInput input, Host ir) on cpu
-    requires nonzero(ir.inspect);
+StageTileLayoutResult impl_place_stage_tile_layout(Span code, StorageHost source, u32 wide, u32 publish) on cpu
+    requires nonzero(source.fields.inspect);
 void impl_release_placed_words(address words) on cpu;

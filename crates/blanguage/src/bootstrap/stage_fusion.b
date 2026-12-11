@@ -93,9 +93,9 @@ extern "C" void release_tile_uses(address uses) on cpu {
     impl_release_tile_uses(uses);
 }
 
-extern "C" TileLayoutResult place_tile(TileLayoutInput input, Host ir) on cpu
-    requires nonzero(ir.inspect) {
-    return impl_place_tile(input, ir);
+extern "C" StageTileLayoutResult place_stage_tile_layout(Span code, StorageHost source, u32 wide, u32 publish) on cpu
+    requires nonzero(source.fields.inspect) {
+    return impl_place_stage_tile_layout(code, source, wide, publish);
 }
 
 extern "C" void release_placed_words(address words) on cpu {

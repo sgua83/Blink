@@ -50,8 +50,10 @@ extern "C" void visit_fields(address value, FieldHost host, FieldSelection selec
     requires nonzero(host.types.inspect) requires nonzero(host.types.child)
     requires nonzero(host.part) requires nonzero(emit);
 
-extern "C" void select_snapshot_columns(address columns, usize count, PackedValueLayout words,
-    address range_data, usize range_count, usize range_stride, usize start_offset, usize end_offset, u32 write) on cpu;
+extern "C" void select_snapshot_columns(address value, FieldHost host, address columns, usize count,
+    PackedValueLayout words, address range_data, usize range_count, usize range_stride,
+    usize start_offset, usize end_offset, u32 write) on cpu
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child) requires nonzero(host.part);
 
 extern "C" u32 zero_valid(address value, TypeHost host,
     cfn<PathEntry,address,Child,usize> ensures memory(read) entry) on cpu

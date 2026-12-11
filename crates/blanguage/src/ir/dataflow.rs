@@ -679,15 +679,8 @@ mod compiler {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.ir_tiles::tile_input_words"]
-        fn b_tile_input_words(tiles: Span, host: Host, uses: Span) -> InputFragments;
         #[link_name = "bootstrap.ir_tiles::release_tile_input_fragments"]
         fn b_release_tile_input_fragments(data: *const c_void);
-    }
-
-    pub(in crate::ir) fn input_fragments(stage: &Stage, uses: &[TileUse]) -> InputFragments {
-        if uses.is_empty() { return InputFragments::default(); }
-        unsafe { b_tile_input_words(Span::slice(&stage.tiles), HOST, Span::slice(uses)) }
     }
 
     #[derive(Clone, Copy)]

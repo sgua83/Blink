@@ -539,7 +539,7 @@ pub(crate) mod layout {
     #[derive(Clone, Copy)]
     pub(crate) struct Text {
         pub(crate) bytes: *const u8,
-        length: usize,
+        pub(super) length: usize,
     }
 
     impl Text {
@@ -559,12 +559,24 @@ pub(crate) mod layout {
     }
 
     #[repr(C)]
-    struct LayoutComponents {
+    pub(super) struct LayoutComponents {
         data: *const c_void,
         count: usize,
         stride: usize,
         scalar_offset: usize,
         offset_offset: usize,
+    }
+
+    impl LayoutComponents {
+        pub(super) fn new(fields: &[(Scalar, u32)]) -> Self {
+            Self {
+                data: fields.as_ptr().cast(),
+                count: fields.len(),
+                stride: std::mem::size_of::<(Scalar, u32)>(),
+                scalar_offset: std::mem::offset_of!((Scalar, u32), 0),
+                offset_offset: std::mem::offset_of!((Scalar, u32), 1),
+            }
+        }
     }
 
     #[repr(C)]
@@ -825,13 +837,7 @@ pub(crate) mod layout {
             arguments_data: ty.arguments.as_ptr().cast(),
             argument_stride: std::mem::size_of::<Ty>(),
             arguments: ty.arguments.len(), values: ty.values.len(),
-            components: LayoutComponents {
-                data: ty.components.as_ptr().cast(),
-                count: ty.components.len(),
-                stride: std::mem::size_of::<(Scalar, u32)>(),
-                scalar_offset: std::mem::offset_of!((Scalar, u32), 0),
-                offset_offset: std::mem::offset_of!((Scalar, u32), 1),
-            },
+            components: LayoutComponents::new(&ty.components),
             fields: ty.fields.len(), variants: ty.variants.len(),
         }
     }
@@ -1159,34 +1165,12 @@ pub use properties::{PathHost, path_host};
 
 pub(crate) mod properties {
     //! Synchronously borrow the original Ty containers for B layout queries.
+    use super::layout::{LayoutComponents as PackedValueLayout, Text};
     use super::{Scalar, TaskBuffers, TaskInputAccess, TaskPacket, TaskPayloadElements, TaskPayloadError, Ty};
     use super::{TaskResultAccess, TaskResultAction, TaskResultPosition, TaskResultPositions};
     use std::{ffi::c_void, ptr};
 
     fn address(value: &Ty) -> *const c_void { ptr::from_ref(value).cast() }
-
-    #[repr(C)]
-    struct Text { bytes: *const u8, length: usize }
-    #[repr(C)]
-    struct PackedValueLayout {
-        fields: *const c_void,
-        count: usize,
-        stride: usize,
-        scalar_offset: usize,
-        offset_offset: usize,
-    }
-
-    impl PackedValueLayout {
-        fn new(fields: &[(Scalar, u32)]) -> Self {
-            Self {
-                fields: fields.as_ptr().cast(),
-                count: fields.len(),
-                stride: std::mem::size_of::<(Scalar, u32)>(),
-                scalar_offset: std::mem::offset_of!((Scalar, u32), 0),
-                offset_offset: std::mem::offset_of!((Scalar, u32), 1),
-            }
-        }
-    }
 
     #[derive(Clone, Copy)]
     #[repr(u32)]
@@ -1432,7 +1416,8 @@ pub(crate) mod properties {
             emit: unsafe extern "C" fn(*mut c_void, u32, *const c_void));
         #[cfg(feature = "compiler")]
         #[link_name = "bootstrap.type_layout::select_snapshot_columns"]
-        fn b_select_snapshot_columns(columns: *mut SnapshotColumn, count: usize, words: PackedValueLayout,
+        fn b_select_snapshot_columns(value: *const c_void, host: FieldHost,
+            columns: *mut SnapshotColumn, count: usize, words: PackedValueLayout,
             range_data: *const c_void, range_count: usize, range_stride: usize,
             start_offset: usize, end_offset: usize, write: u32);
         #[link_name = "codec.type_layout::task_output_owners"]
@@ -1570,23 +1555,11 @@ pub(crate) mod properties {
         pub(crate) fn snapshot_columns(
             &self, count: usize, write: bool, ranges: &[std::ops::Range<u32>],
         ) -> Vec<SnapshotColumn> {
-            struct Marks<'a> { ty: &'a Ty, columns: &'a mut [SnapshotColumn] }
-
-            unsafe extern "C" fn mark(context: *mut c_void, word: u32, _: *const c_void) {
-                let source = unsafe { &mut *context.cast::<Marks<'_>>() };
-                let component = source.ty.components.iter().position(|(_, offset)| *offset == word).unwrap();
-                if let Some(mark) = source.columns.get_mut(component) {
-                    *mark = SnapshotColumn::Address;
-                }
-            }
-
             let mut columns = vec![SnapshotColumn::Skip; count];
             unsafe {
-                let mut marks = Marks { ty: self, columns: &mut columns };
-                b_visit_fields(address(self), FieldHost { types: Host { inspect, child }, part },
-                    FieldSelection::Address, ptr::from_mut(&mut marks).cast(), mark);
-                b_select_snapshot_columns(columns.as_mut_ptr(), count, PackedValueLayout::new(&self.components),
-                    ranges.as_ptr().cast(), ranges.len(), std::mem::size_of::<std::ops::Range<u32>>(),
+                b_select_snapshot_columns(address(self), FIELD_HOST, columns.as_mut_ptr(), count,
+                    PackedValueLayout::new(&self.components), ranges.as_ptr().cast(), ranges.len(),
+                    std::mem::size_of::<std::ops::Range<u32>>(),
                     std::mem::offset_of!(std::ops::Range<u32>, start),
                     std::mem::offset_of!(std::ops::Range<u32>, end), u32::from(write));
             }
@@ -4591,7 +4564,6 @@ pub use tile::SharedWord;
 #[cfg(feature = "compiler")]
 pub(crate) use tile::{PrivateSlots, TilePhase, TilePhases};
 #[cfg(feature = "compiler")]
-#[cfg(feature = "compiler")]
 pub(crate) use tile::{PlacedTiles, PrivateSlot, TileKey};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -5542,24 +5514,19 @@ mod tile {
 
     #[cfg(feature = "compiler")]
     #[repr(C)]
-    struct TileLayoutResult { extents: TileExtents, words: *mut dataflow::TilePlacedWord, count: usize }
-
-    #[cfg(feature = "compiler")]
-    #[repr(C)]
-    struct TileLayoutInput {
-        tiles: dataflow::Span,
-        groups: dataflow::Span,
-        publication_phases: dataflow::Span,
+    struct TileLayoutResult {
+        extents: TileExtents,
+        words: *mut dataflow::TilePlacedWord,
+        count: usize,
+        inputs: dataflow::InputFragments,
         uses: *mut dataflow::TileUse,
         use_count: usize,
-        wide: u32,
-        publish: u32,
     }
 
     #[cfg(feature = "compiler")]
     unsafe extern "C" {
-        #[link_name = "bootstrap.stage_fusion::place_tile"]
-        fn place_tile(input: TileLayoutInput, ir: dataflow::Host) -> TileLayoutResult;
+        #[link_name = "bootstrap.stage_fusion::place_stage_tile_layout"]
+        fn place_stage_tile_layout(code: dataflow::Span, source: StorageHost, wide: u32, publish: u32) -> TileLayoutResult;
         #[link_name = "bootstrap.stage_fusion::release_placed_words"]
         fn release_placed_words(words: *mut c_void);
     }
@@ -5677,15 +5644,6 @@ mod tile {
         fields: dataflow::Host,
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub(super) struct TileGroup {
-        storage: u64,
-        owner: usize,
-        first: u32,
-        end: u32,
-    }
-
     type StorageRead = unsafe extern "C" fn(*mut c_void, u64, usize, u32, i64);
 
     #[repr(C)]
@@ -5695,31 +5653,12 @@ mod tile {
         publication_phases: *mut i64,
     }
 
-    #[cfg(feature = "compiler")]
     #[repr(C)]
-    struct TileUsageInput {
-        code: dataflow::Span,
-        source: StorageHost,
-        publication_phases: *mut i64,
-        first_phase: i64,
-    }
-
-    #[cfg(feature = "compiler")]
-    #[repr(C)]
-    struct TileUsageResult { storage: StorageFacts, uses: *mut dataflow::TileUse, count: usize }
-
-    #[repr(C)]
-    struct StorageFacts { _preserve: u32, groups: *const TileGroup, group_count: usize }
+    struct StorageFacts { _preserve: u32, _groups: *const c_void, _group_count: usize }
 
     unsafe extern "C" {
         #[link_name = "codec.type_layout::storage_facts"]
         fn b_storage_facts(code: dataflow::Span, host: StorageHost, phase: i64, output: StorageOutput) -> StorageFacts;
-        #[cfg(feature = "compiler")]
-        #[link_name = "codec.type_layout::release_tile_groups"]
-        fn release_tile_groups(groups: *const c_void);
-        #[cfg(feature = "compiler")]
-        #[link_name = "bootstrap.stage_fusion::collect_tile_usage"]
-        fn b_collect_tile_usage(input: TileUsageInput) -> TileUsageResult;
         #[cfg(feature = "compiler")]
         #[link_name = "bootstrap.stage_fusion::release_tile_uses"]
         fn release_tile_uses(uses: *mut c_void);
@@ -5731,16 +5670,6 @@ mod tile {
             registers: dataflow::Span::slice(&stage.registers),
             fields: dataflow::HOST,
         }
-    }
-
-    #[cfg(feature = "compiler")]
-    fn storage_usage(stage: &Stage, phases: &mut [i64]) -> (TileUses, *const TileGroup, usize) {
-        let input = TileUsageInput {
-            code: dataflow::Span::slice(&stage.code), source: storage_host(stage),
-            publication_phases: phases.as_mut_ptr(), first_phase: 0,
-        };
-        let result = unsafe { b_collect_tile_usage(input) };
-        (TileUses { data: result.uses, count: result.count }, result.storage.groups, result.storage.group_count)
     }
 
     impl Tile {
@@ -5800,19 +5729,12 @@ mod tile {
             if self.tiles.is_empty() {
                 return (PlacedTiles::default(), dataflow::InputFragments::default(), dataflow::TileUses::default());
             }
-            let mut publication_phases = vec![-1i64; self.tiles.len()];
-            let (mut uses, group_ptr, group_count) = storage_usage(self, &mut publication_phases);
-            let groups = if group_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(group_ptr, group_count) } };
-            // Vulkan normalizes the layout input to cells after the exact reads are consumed.
-            let inputs = if publish { dataflow::input_fragments(self, &uses) } else { dataflow::InputFragments::default() };
-            let input = TileLayoutInput {
-                tiles: dataflow::Span::slice(&self.tiles), groups: dataflow::Span::slice(groups),
-                publication_phases: dataflow::Span::slice(&publication_phases),
-                uses: uses.as_mut_ptr(), use_count: uses.len(), wide: u32::from(wide), publish: u32::from(publish),
+            let result = unsafe {
+                place_stage_tile_layout(dataflow::Span::slice(&self.code), storage_host(self),
+                    u32::from(wide), u32::from(publish))
             };
-            let result = unsafe { place_tile(input, dataflow::HOST) };
-            unsafe { release_tile_groups(group_ptr.cast()); }
-            (PlacedTiles { words: TileLayout { data: result.words, count: result.count }, extents: result.extents }, inputs, uses)
+            (PlacedTiles { words: TileLayout { data: result.words, count: result.count }, extents: result.extents },
+                result.inputs, TileUses { data: result.uses, count: result.use_count })
         }
 
 

@@ -16,6 +16,16 @@ struct TilePlacement { i64 begin; i64 end; u64 first; u64 count; u64 width; u32 
 struct TileCell { u32 byte; u32 bytes; };
 struct TileCellRow { TileKey key; TileCell cell; u64 ordinal; };
 struct TilePlan { ReadList rows; ReadList members; Span cells; Span publication_phases; };
+struct TileLayoutResult { TileExtents extents; address words; u64 count; };
+struct TileLayoutInput {
+    Span tiles;
+    Span groups;
+    Span publication_phases;
+    address uses;
+    u64 use_count;
+    u32 wide;
+    u32 publish;
+};
 
 address tile_piece<T>(address data, u64 index) on cpu {
     return unsafe_address(address_bits(data) + index * size_of<T>());
@@ -389,6 +399,30 @@ TileLayoutResult impl_place_tile(TileLayoutInput input, Host ir) on cpu
     release_reads(plan.members.storage);
     release_reads(cell_rows.storage);
     return result;
+}
+
+StageTileLayoutResult impl_place_stage_tile_layout(Span code, StorageHost source, u32 wide, u32 publish) on cpu
+    requires nonzero(source.fields.inspect) {
+    ReadStorage phases = ReadStorage(address(), 0u64);
+    reserve_reads(phases, source.tiles.count, size_of<i64>(), 0);
+    usize index = 0u64;
+    while (index < source.tiles.count) {
+        unsafe_position<i64>(tile_piece<i64>(phases.data, index)) = i64(-1);
+        index += 1u64;
+    }
+    TileUsageResult usage = impl_collect_tile_usage(TileUsageInput(code, source, phases.data, i64(0)));
+    TileInputFragments inputs = (publish != 0 && usage.count != 0u64)
+        ? tile_input_words(source.tiles, source.fields, Span(usage.uses, usage.count, size_of<TileUse>()))
+        : TileInputFragments(address(), 0u64);
+    TileLayoutResult layout = impl_place_tile(TileLayoutInput(
+        source.tiles,
+        Span(usage.storage.groups, usage.storage.group_count, size_of<TileGroup>()),
+        Span(phases.data, source.tiles.count, size_of<i64>()),
+        usage.uses, usage.count, wide, publish
+    ), source.fields);
+    release_tile_groups(usage.storage.groups);
+    release_reads(phases);
+    return StageTileLayoutResult(layout.extents, layout.words, layout.count, inputs, usage.uses, usage.count);
 }
 
 void impl_release_placed_words(address words) on cpu { free_bytes(words); }

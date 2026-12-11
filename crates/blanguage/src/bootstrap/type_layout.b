@@ -268,8 +268,35 @@ void walk_fields(address value, u32 base, FieldHost host, FieldSelection selecti
         index+=1u64;
     }
 }
-extern "C" void select_snapshot_columns(address columns, usize count, PackedValueLayout words,
-    address range_data, usize range_count, usize range_stride, usize start_offset, usize end_offset, u32 write) on cpu {
+void mark_snapshot_addresses(address value, u32 base, FieldHost host, address columns, usize count, PackedValueLayout words) on cpu
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child) requires nonzero(host.part) {
+    let shape = field_shape(value, host, FieldSelection::Address);
+    if (shape.branch == FieldBranch::Leaf) {
+        usize at = 0u64;
+        while (at < words.count) {
+            if (packed_value_field(words, at).offset == base) {
+                if (at < count) {
+                    unsafe_position<u8>(unsafe_address(address_bits(columns) + at)) = u8(2);
+                }
+                return;
+            }
+            at += 1u64;
+        }
+        return;
+    }
+    usize index = 0u64;
+    while (index < shape.count) {
+        let part = field_part(value, shape, index, host);
+        mark_snapshot_addresses(part.value, base + part.offset, host, columns, count, words);
+        index += 1u64;
+    }
+}
+
+extern "C" void select_snapshot_columns(address value, FieldHost host, address columns, usize count,
+    PackedValueLayout words, address range_data, usize range_count, usize range_stride,
+    usize start_offset, usize end_offset, u32 write) on cpu
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child) requires nonzero(host.part) {
+    mark_snapshot_addresses(value, 0, host, columns, count, words);
     usize at=0u64;
     while (at<count) {
         address slot=unsafe_address(address_bits(columns)+at);
