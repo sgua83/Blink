@@ -47,7 +47,6 @@ impl<T> OriginList<T> {
     }
     pub(crate) fn clear(&mut self) { self.truncate(0); }
     pub(crate) fn as_slice(&self) -> &[T] { self }
-    #[cfg(feature = "compiler")]
     pub(crate) fn append(&mut self, other: &mut Self) {
         unsafe { origin_rows_append(std::ptr::from_mut(self).cast(), std::ptr::from_mut(other).cast(), size_of::<T>()); }
     }
@@ -1830,10 +1829,6 @@ pub(crate) mod properties {
             host: PathHost, sink: TaskResultSink, storage: TaskResultStorage) -> u32;
         #[link_name = "codec.type_layout::record_task_results"]
         fn b_record_task_results(input: TaskResultInput, host: PathHost, positions: &mut TaskResultPositions) -> u32;
-        #[link_name = "codec.type_layout::merge_task_result_positions"]
-        fn b_merge_task_result_positions(parent: &mut TaskResultPositions, nested: &mut TaskResultPositions);
-        #[link_name = "codec.type_layout::release_task_result_positions"]
-        fn b_release_task_result_positions(positions: &mut TaskResultPositions);
         #[link_name = "codec.type_layout::matches_task_completion"]
         fn b_matches_task_completion(layout: *const c_void, output: *const u8, completion: *const u8,
             host: PathHost) -> u32;
@@ -1960,7 +1955,7 @@ pub(crate) mod properties {
         let sink = TaskResultSink { context: ptr::from_mut(&mut capture).cast(), visit: TaskCapture::<A>::visit };
         let storage = TaskResultStorage { check: TaskCapture::<A>::check, writable_base: TaskCapture::<A>::writable_base };
         let result = address(&packet.types[packet.input_type + 1]);
-        let (positions,count) = nested.map_or((ptr::null(),0), |nested| (nested.rows.cast_const(),nested.count));
+        let (positions,count) = nested.map_or((ptr::null(),0), |nested| (nested.rows.as_ptr(),nested.rows.len()));
         let status = unsafe {
             b_capture_task_results(input, result, u32::from(success), positions, count,
                 path_host(), sink, storage)
@@ -1978,14 +1973,6 @@ pub(crate) mod properties {
         let input = task_packet_input(packet.types,packet.input_type,task_bytes(packet.input),task_bytes(output));
         let status = unsafe { b_record_task_results(input,path_host(),positions) };
         assert_eq!(status, 1, "task result descriptors must match the generated output");
-    }
-
-    pub(super) unsafe fn merge_task_result_positions(parent: &mut TaskResultPositions, nested: &mut TaskResultPositions) {
-        unsafe { b_merge_task_result_positions(parent,nested); }
-    }
-
-    pub(super) unsafe fn release_task_result_positions(positions: &mut TaskResultPositions) {
-        unsafe { b_release_task_result_positions(positions); }
     }
 
     pub(super) fn matches_task_completion(value: &Ty, output: *const u8, completion: *const u8) -> bool {
@@ -3359,9 +3346,9 @@ impl Scalar {
 #[repr(C)]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Variant {
-    pub name: String,
-    pub discriminant: u32,
     pub ty: Box<Ty>,
+    pub discriminant: u32,
+    pub name: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CFunctionType {
@@ -3401,20 +3388,21 @@ unsafe extern "C" {
     fn tagged_variant_layout(payload_size: u32, payload_alignment: u32) -> VariantLayout;
 }
 
+#[repr(C)]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Ty {
-    pub name: String,
-    pub arguments: OriginList<Ty>,
-    pub values: OriginList<u32>,
     pub size: u32,
     pub align: u32,
     pub components: OriginList<(Scalar, u32)>,
+    pub values: OriginList<u32>,
     pub fields: OriginList<(String, u32, Box<Ty>)>,
+    pub variants: OriginList<Variant>,
     pub view: Option<Box<Ty>>,
     pub array: Option<Box<Ty>>,
+    pub name: String,
+    pub arguments: OriginList<Ty>,
     pub enumeration: bool,
     pub result: bool,
-    pub variants: OriginList<Variant>,
     pub dataset: Option<Box<crate::ast::TypeName>>,
     pub cleanup: Option<String>,
     pub function: Option<Box<CFunctionType>>,
@@ -3749,12 +3737,13 @@ impl Ty {
         properties::field(self, path, words)
     }
 }
+#[repr(C)]
 #[derive(Clone, Debug)]
 pub struct Buffer {
+    pub stride: u32,
+    pub ty: Ty,
     pub name: String,
     pub access: Access,
-    pub ty: Ty,
-    pub stride: u32,
     pub count: Option<u32>,
 }
 #[derive(Clone, Debug)]
@@ -4958,14 +4947,12 @@ impl TaskResultPosition {
 #[repr(C)]
 #[derive(Default)]
 pub struct TaskResultPositions {
-    rows: *mut TaskResultPosition,
-    count: usize,
-    capacity: usize,
+    rows: OriginList<TaskResultPosition>,
 }
 
 impl TaskResultPositions {
     pub fn merge(&mut self, nested: &mut Self) {
-        unsafe { properties::merge_task_result_positions(self,nested); }
+        self.rows.append(&mut nested.rows);
     }
 
     /// # Safety
@@ -4973,10 +4960,6 @@ impl TaskResultPositions {
     pub unsafe fn consume(&self, consumed: impl FnMut(&Ty,*mut u8)) {
         unsafe { properties::consume_task_result_positions(self,consumed); }
     }
-}
-
-impl Drop for TaskResultPositions {
-    fn drop(&mut self) { unsafe { properties::release_task_result_positions(self); } }
 }
 
 #[doc(hidden)]

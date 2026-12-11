@@ -806,7 +806,7 @@ pub mod spirv {
                 placed: Span::slice(&tile_layout.words),
                 tiles: Span::slice(&stage.tiles),
                 fragments: Span::slice(inputs),
-                rays: facts.ray_queries.rows,
+                rays: Span::slice(&facts.ray_queries.rows),
                 local_slots: locals.last_key_value().map_or(0, |(end, _)| *end),
             };
             let kernel = reduction.map(PreparedReduction::borrow);

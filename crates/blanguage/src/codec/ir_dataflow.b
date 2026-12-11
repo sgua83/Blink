@@ -554,6 +554,107 @@ extern "C" View inspect_c_storage_node(Node node) on cpu {
     return empty_view(0);
 }
 
+struct NativeTyHead {
+    u32 size;
+    u32 align;
+    NativeList components;
+    NativeList values;
+    NativeList fields;
+    NativeList variants;
+    address view_ty;
+    address array_ty;
+};
+struct NativeBufferHead { u32 stride; NativeTyHead ty; };
+struct NativeTileSource { u32 tag; usize binding; u32 word; };
+struct NativeReduction { usize source; u32 source_word; usize target; u32 target_word; };
+struct NativePrefixCount { usize binding; u32 word; };
+
+View inspect_compaction(address data) on cpu {
+    let value = unsafe_position<NativeCompaction>(data);
+    View view = empty_view(7);
+    view.a = value.source;
+    view.b = value.target;
+    view.c = value.flags;
+    view.d = usize(value.flag_word);
+    view.first = Span(address_of(unsafe_position<NativeCompaction>(data).count), 1u64, size_of<usize>());
+    view.second = Span(address_of(unsafe_position<NativeCompaction>(data).count_word), 1u64, size_of<u32>());
+    return view;
+}
+
+View inspect_tile(address data, DataflowLayout layout) on cpu {
+    let source = unsafe_position<NativeTileSource>(data);
+    View view = empty_view(source.tag);
+    if (source.tag == 0) {
+        view.a = source.binding;
+        view.b = usize(source.word);
+    }
+    let ty = unsafe_position<NativeTyHead>(unsafe_address(address_bits(data) + layout.tile_ty_offset));
+    view.first = Span(ty.components.data, ty.components.count, layout.component_size);
+    view.c = usize(ty.size);
+    return view;
+}
+
+View inspect_numeric_range(u32 tag, address fields_ptr, address ty_ptr, address op_ptr,
+    Span head, DataflowLayout layout) on cpu {
+    let fields = unsafe_position<NativeReduction>(fields_ptr);
+    let ty = unsafe_position<NativeTyHead>(ty_ptr);
+    View view = empty_view(tag);
+    view.a = fields.source;
+    view.b = fields.target;
+    view.c = usize(fields.source_word);
+    view.d = usize(fields.target_word);
+    view.first = Span(ty.components.data, ty.components.count, layout.component_size);
+    view.second = head;
+    view.left = Node(ty_ptr, 27);
+    view.right = Node(op_ptr, 37);
+    return view;
+}
+
+View inspect_segmented(address data, DataflowLayout layout) on cpu {
+    address ty_ptr = unsafe_address(address_bits(data) + layout.reduce_ty_offset);
+    address op_ptr = unsafe_address(address_bits(data) + layout.reduce_op_offset);
+    address head_ptr = unsafe_address(address_bits(data) + layout.seg_reduce_head);
+    return inspect_numeric_range(5, data, ty_ptr, op_ptr, Span(head_ptr, 1u64, size_of<u32>()), layout);
+}
+
+View inspect_operation(address data, u32 is_runtime, DataflowLayout layout) on cpu {
+    u32 tag = unsafe_position<u32>(data);
+    if (tag == 0) { return empty_view(0); }
+    address payload = unsafe_address(address_bits(data) + layout.op_payload);
+    if (tag == 1) {
+        address ty_ptr = unsafe_address(address_bits(payload) + layout.reduce_ty_offset);
+        address op_ptr = unsafe_address(address_bits(payload) + layout.reduce_op_offset);
+        return inspect_numeric_range(1, payload, ty_ptr, op_ptr, Span(address(), 0u64, 0u64), layout);
+    }
+    if (tag == 2) {
+        let fields = unsafe_position<NativeReduction>(payload);
+        View view = empty_view(2);
+        view.a = fields.source;
+        view.b = fields.target;
+        if (is_runtime == 0) { view.left = Node(payload, 23); }
+        return view;
+    }
+    if (tag == 4) {
+        let fields = unsafe_position<NativeReduction>(payload);
+        View view = empty_view(4);
+        view.a = fields.source;
+        view.b = fields.target;
+        usize head_off = is_runtime != 0 ? layout.rt_seg_head : layout.custom_seg_head;
+        usize count_off = is_runtime != 0 ? layout.rt_seg_count : layout.custom_seg_count;
+        let count = unsafe_position<NativePrefixCount>(unsafe_address(address_bits(payload) + count_off));
+        view.c = count.binding;
+        view.d = usize(count.word);
+        if (is_runtime == 0) {
+            view.left = Node(payload, 23);
+            view.second = Span(unsafe_address(address_bits(payload) + head_off), 1u64, size_of<u32>());
+        }
+        return view;
+    }
+    if (tag == 5) { return inspect_segmented(payload, layout); }
+    if (tag == 7) { return inspect_compaction(payload); }
+    return empty_view(0);
+}
+
 extern "C" View inspect_c_node(Node node) on cpu {
     if (node.kind == N_ATOMIC_OP) { return inspect_atomic_operation(node.data); }
     if (node.kind == N_MEMORY_ALIAS) {
@@ -619,15 +720,104 @@ extern "C" View inspect_c_node(Node node) on cpu {
         return empty_view(u32(unsafe_position<u8>(item)));
     }
     if (node.kind == 40) {
-        let value = unsafe_position<NativeCompaction>(node.data);
-        View view = empty_view(7);
-        view.a = value.source;
-        view.b = value.target;
-        view.c = value.flags;
-        view.d = usize(value.flag_word);
-        view.first = Span(address_of(unsafe_position<NativeCompaction>(node.data).count), 1u64, size_of<usize>());
-        view.second = Span(address_of(unsafe_position<NativeCompaction>(node.data).count_word), 1u64, size_of<u32>());
+        return inspect_compaction(node.data);
+    }
+    return empty_view(0);
+}
+
+extern "C" View inspect_c_layout_node(Node node, address layout_ptr) on cpu {
+    let layout = unsafe_position<DataflowLayout>(layout_ptr);
+    if (node.kind == N_COMPONENT) {
+        u8 scalar = unsafe_position<u8>(unsafe_address(address_bits(node.data) + layout.component_scalar));
+        u32 byte = unsafe_position<u32>(unsafe_address(address_bits(node.data) + layout.component_byte));
+        View view = empty_view(0);
+        view.a = usize(byte);
+        view.b = scalar_byte_size(scalar);
+        view.c = usize(scalar);
         return view;
+    }
+    if (node.kind == 27) {
+        let ty = unsafe_position<NativeTyHead>(node.data);
+        u8 scalar = unsafe_position<u8>(unsafe_address(address_bits(ty.components.data) + layout.component_scalar));
+        View view = empty_view(u32(scalar));
+        view.a = usize(ty.size);
+        view.b = scalar_byte_size(scalar) * 8u64;
+        view.c = scalar_is_signed(scalar);
+        return view;
+    }
+    if (node.kind == 20) {
+        let buf = unsafe_position<NativeBufferHead>(node.data);
+        View view = empty_view(0);
+        view.first = Span(buf.ty.components.data, buf.ty.components.count, layout.component_size);
+        view.a = usize(buf.stride);
+        view.b = usize(buf.ty.align);
+        return view;
+    }
+    if (node.kind == 28) {
+        let buf = unsafe_position<NativeBufferHead>(node.data);
+        View view = empty_view(0);
+        view.a = usize(buf.stride);
+        view.left = Node(address_of(unsafe_position<NativeBufferHead>(node.data).ty), 29);
+        return view;
+    }
+    if (node.kind == 29) {
+        let ty = unsafe_position<NativeTyHead>(node.data);
+        View view = empty_view(0);
+        view.first = Span(ty.variants.data, ty.variants.count, layout.variant_size);
+        view.second = Span(ty.fields.data, ty.fields.count, layout.field_size);
+        if (ty.view_ty != address()) {
+            view.tag = 1;
+            view.a = usize(unsafe_position<NativeTyHead>(ty.view_ty).size);
+        } else if (ty.array_ty != address()) {
+            view.tag = 2;
+            view.b = usize(unsafe_position<u32>(ty.values.data));
+            view.left = Node(ty.array_ty, 29);
+        }
+        return view;
+    }
+    if (node.kind == 30) {
+        View view = empty_view(0);
+        view.left = Node(unsafe_position<address>(node.data), 29);
+        return view;
+    }
+    if (node.kind == 31) {
+        View view = empty_view(0);
+        view.left = Node(unsafe_position<address>(unsafe_address(address_bits(node.data) + layout.field_ty_offset)), 29);
+        return view;
+    }
+    if (node.kind == N_TILE) {
+        return inspect_tile(node.data, layout);
+    }
+    if (node.kind == N_TILE_AT) {
+        let selected = unsafe_position<SpanIndex>(node.data);
+        let item = unsafe_address(address_bits(selected.values.data) + selected.index * selected.values.stride);
+        return inspect_tile(item, layout);
+    }
+    if (node.kind == N_LENGTH_RELATION) {
+        View view = empty_view(0);
+        view.a = unsafe_position<usize>(unsafe_address(address_bits(node.data) + layout.pair_first));
+        view.b = unsafe_position<usize>(unsafe_address(address_bits(node.data) + layout.pair_second));
+        return view;
+    }
+    if (node.kind == 42) {
+        u32 word = unsafe_position<u32>(unsafe_address(address_bits(node.data) + layout.sort_word));
+        u8 scalar = unsafe_position<u8>(unsafe_address(address_bits(node.data) + layout.sort_scalar));
+        u32 order = unsafe_position<u32>(unsafe_address(address_bits(node.data) + layout.sort_order));
+        View view = empty_view(u32(scalar));
+        view.a = usize(word);
+        view.b = scalar_byte_size(scalar) * 8u64;
+        view.c = scalar_is_signed(scalar);
+        view.d = order == 1 ? 1u64 : 0u64;
+        return view;
+    }
+    if (node.kind == 39) {
+        return inspect_segmented(node.data, layout);
+    }
+    if (node.kind == 19) {
+        return inspect_operation(node.data, 0, layout);
+    }
+    if (node.kind == 48) {
+        return inspect_operation(node.data, 1, layout);
     }
     return empty_view(0);
 }

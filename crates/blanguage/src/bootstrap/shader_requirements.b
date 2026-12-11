@@ -30,10 +30,6 @@ extern "C" ShaderCodeRequirements shader_code_requirements(
 }
 const u32 RAY_QUERY_WORDS=u32(size_of<RayQuery>()/size_of<u64>());
 
-extern "C" void release_ray_queries(address rows) on cpu {
- free_bytes(rows);
-}
-
 extern "C" bool ray_query_before(address left,address right,address context) on cpu {
  RayQuery a=unsafe_position<RayQuery>(left);
  RayQuery b=unsafe_position<RayQuery>(right);
@@ -44,7 +40,7 @@ extern "C" ShaderRayQueries shader_ray_queries(RayCode code,Host source) on cpu
  requires nonzero(source.inspect) {
  let usage=shader_ray_usage(code,source);
  sort_rows<array<u64,RAY_QUERY_WORDS>>(usage.rows.data,usage.rows.count,address(),c_function(ray_query_before));
- return ShaderRayQueries(Span(usage.rows.data,usage.rows.count,usage.rows.stride),usage.position_fetch);
+ return ShaderRayQueries(NativeList(usage.rows.data,usage.rows.count,usage.rows.count),usage.position_fetch);
 }
 
 struct NumericRequirements { u32 float64; u32 integer8; u32 integer16; };

@@ -535,8 +535,6 @@ extern "C" u32 capture_task_results(TaskResultPacket packet, address result, u32
 extern "C" u32 record_task_results(TaskResultPacket packet, PathHost host, address positions) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
     requires nonzero(host.fields.part) requires nonzero(host.entry);
-extern "C" void merge_task_result_positions(address parent, address nested) on cpu;
-extern "C" void release_task_result_positions(address positions) on cpu;
 extern "C" u32 matches_task_completion(address layout, address output, address completion, PathHost host) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.entry);
 

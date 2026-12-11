@@ -17,10 +17,9 @@ extern "C" ShaderCodeRequirements shader_code_requirements(
  Node operation,ShaderInstructions code,Span registers,u32 requested,bool subgroups,Host host) on cpu
  requires nonzero(host.inspect);
 
-struct ShaderRayQueries { Span rows; u32 position_fetch; };
+struct ShaderRayQueries { NativeList rows; u32 position_fetch; };
 extern "C" ShaderRayQueries shader_ray_queries(RayCode code,Host source) on cpu
  requires nonzero(source.inspect);
-extern "C" void release_ray_queries(address rows) on cpu;
 
 extern "C" ExecutionBuffers program_requirements(
  Span stages,Span buffers,Span uniforms,u32 requested,u32 query,

@@ -3,8 +3,9 @@
 //! results nor own, copy, retain, or rewrite the IR containers.
 use super::*;
 use crate::ir::layout::ScalarCode;
-use std::{ffi::c_void, mem::size_of, ptr, slice};
+use std::{ffi::c_void, mem::{align_of, offset_of, size_of}, ptr};
 
+#[allow(dead_code)] // Constructed by shared B inspection using fixed u32 discriminants.
 #[derive(Clone, Copy)]
 #[repr(u32)]
 enum Kind {
@@ -142,11 +143,74 @@ pub(crate) fn result_origins<F: FnMut(Reg, ResultRole)>(value: &Inst, mut visit:
         ptr::from_mut(&mut visit).cast(), emit::<F>); }
 }
 
+#[repr(C)]
+struct DataflowLayout {
+    variant_size: usize,
+    field_size: usize,
+    field_ty_offset: usize,
+    component_size: usize,
+    component_scalar: usize,
+    component_byte: usize,
+    sort_word: usize,
+    sort_scalar: usize,
+    sort_order: usize,
+    pair_first: usize,
+    pair_second: usize,
+    tile_ty_offset: usize,
+    op_payload: usize,
+    reduce_ty_offset: usize,
+    reduce_op_offset: usize,
+    seg_reduce_head: usize,
+    custom_seg_head: usize,
+    custom_seg_count: usize,
+    rt_seg_head: usize,
+    rt_seg_count: usize,
+}
+
+const DATAFLOW_LAYOUT: DataflowLayout = DataflowLayout {
+    variant_size: size_of::<Variant>(),
+    field_size: size_of::<(String, u32, Box<Ty>)>(),
+    field_ty_offset: offset_of!((String, u32, Box<Ty>), 2),
+    component_size: size_of::<(Scalar, u32)>(),
+    component_scalar: offset_of!((Scalar, u32), 0),
+    component_byte: offset_of!((Scalar, u32), 1),
+    sort_word: offset_of!((u32, Scalar, SortOrder), 0),
+    sort_scalar: offset_of!((u32, Scalar, SortOrder), 1),
+    sort_order: offset_of!((u32, Scalar, SortOrder), 2),
+    pair_first: offset_of!((usize, usize), 0),
+    pair_second: offset_of!((usize, usize), 1),
+    tile_ty_offset: offset_of!(Tile, ty),
+    op_payload: align_of::<Operation>(),
+    reduce_ty_offset: offset_of!(ReductionSpec, ty),
+    reduce_op_offset: offset_of!(ReductionSpec, operator),
+    seg_reduce_head: offset_of!(SegmentedReduction, head_word),
+    custom_seg_head: offset_of!(CustomSegmentedReduction<CustomReduction>, head_word),
+    custom_seg_count: offset_of!(CustomSegmentedReduction<CustomReduction>, count),
+    rt_seg_head: offset_of!(CustomSegmentedReduction<ReductionLayout>, head_word),
+    rt_seg_count: offset_of!(CustomSegmentedReduction<ReductionLayout>, count),
+};
+
+const _: () = {
+    assert!(offset_of!(Ty, size) == 0 && offset_of!(Ty, align) == 4 && offset_of!(Ty, components) == 8);
+    assert!(offset_of!(Ty, values) == 32 && offset_of!(Ty, fields) == 56 && offset_of!(Ty, variants) == 80);
+    assert!(offset_of!(Ty, view) == 104 && offset_of!(Ty, array) == 112);
+    assert!(offset_of!(Variant, ty) == 0 && offset_of!(Buffer, stride) == 0 && offset_of!(Buffer, ty) == 8);
+    assert!(offset_of!(Tile, source) == 0 && size_of::<TileSource>() == 24);
+    assert!(align_of::<Operation>() == align_of::<Operation<ReductionLayout>>());
+    assert!(offset_of!(ReductionSpec, fields) == 0 && offset_of!(SegmentedReduction, values) == 0);
+    assert!(offset_of!(CustomReduction, fields) == 0 && offset_of!(ReductionLayout, fields) == 0);
+    assert!(offset_of!(CustomSegmentedReduction<CustomReduction>, values) == 0);
+    assert!(offset_of!(CustomSegmentedReduction<ReductionLayout>, values) == 0);
+    assert!(size_of::<Option<Box<Ty>>>() == size_of::<*const c_void>());
+};
+
 unsafe extern "C" {
     #[link_name = "codec.ir_dataflow::inspect_c_instruction"]
     fn inspect_c_instruction(kind: *const c_void, float_preserve: u8, inst_stride: usize) -> View;
     #[link_name = "codec.ir_dataflow::inspect_c_node"]
     fn inspect_c_node(node: Node) -> View;
+    #[link_name = "codec.ir_dataflow::inspect_c_layout_node"]
+    fn inspect_c_layout_node(node: Node, layout: *const DataflowLayout) -> View;
     #[link_name = "codec.ir_dataflow::inspect_c_storage_node"]
     fn inspect_c_storage_node(node: Node) -> View;
 }
@@ -207,13 +271,11 @@ unsafe extern "C" fn inspect(node: Node) -> View {
         | Kind::Stride | Kind::Texture => unsafe { inspect_c_storage_node(node) },
         Kind::AtomicOp | Kind::Alias | Kind::Effect | Kind::Division | Kind::Divisor | Kind::Words3
         | Kind::Register | Kind::Comparison | Kind::BinaryOperation | Kind::TilePublication
-        | Kind::TileCollective | Kind::CollectiveOperator
-        | Kind::Scalar | Kind::ScalarAt | Kind::Compaction => unsafe { inspect_c_node(node) },
-        Kind::Component => {
-            let (scalar, byte) = unsafe { &*node.data.cast::<(Scalar, u32)>() };
-            let mut view = View::tag(0); view.a = *byte as usize; view.b = scalar.size() as usize;
-            view.c = crate::ir::layout::ScalarCode::from(*scalar) as usize; view
-        }
+        | Kind::TileCollective | Kind::CollectiveOperator | Kind::Scalar | Kind::ScalarAt
+        | Kind::Compaction => unsafe { inspect_c_node(node) },
+        Kind::Component | Kind::FirstComponentScalar | Kind::Buffer | Kind::PageBuffer | Kind::PageType
+        | Kind::PageVariant | Kind::PageField | Kind::Tile | Kind::TileAt | Kind::LengthRelation
+        | Kind::SortKey | Kind::SegmentedReduction => unsafe { inspect_c_layout_node(node, &DATAFLOW_LAYOUT) },
         Kind::Stage => {
             let stage = unsafe { &*node.data.cast::<Stage>() };
             let mut view = View::tag(0); view.first = Span::slice(&stage.code);
@@ -221,68 +283,24 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             view.left = Node::of(&stage.operation, Kind::Operation);
             view.second = Span::slice(&stage.registers); view.c = ptr::from_ref(&stage.locals).addr(); view
         }
-        Kind::Operation => operation_view(unsafe { &*node.data.cast::<Operation>() }, custom_range),
-        Kind::RuntimeOperation => operation_view(
-            unsafe { &*node.data.cast::<Operation<ReductionLayout>>() },
-            |tag, value, _| range_bindings(tag, value.fields.source, value.fields.target),
-        ),
+        Kind::Operation => match unsafe { &*node.data.cast::<Operation>() } {
+            Operation::CustomScan(v) => custom_scan(v, true),
+            Operation::ScanExclusive(v) => scan_range(v),
+            Operation::StableSort(v) => sort_range(v),
+            _ => unsafe { inspect_c_layout_node(node, &DATAFLOW_LAYOUT) },
+        },
+        Kind::RuntimeOperation => match unsafe { &*node.data.cast::<Operation<ReductionLayout>>() } {
+            Operation::CustomScan(v) => custom_scan(v, false),
+            Operation::ScanExclusive(v) => scan_range(v),
+            Operation::StableSort(v) => sort_range(v),
+            _ => unsafe { inspect_c_layout_node(node, &DATAFLOW_LAYOUT) },
+        },
         Kind::Scan => scan_range(unsafe { &*node.data.cast::<Scan>() }),
-        Kind::SegmentedReduction => segmented_range(unsafe { &*node.data.cast::<SegmentedReduction>() }),
         Kind::Sorting => sort_range(unsafe { &*node.data.cast::<Sorting>() }),
-        Kind::SortKey => {
-            let &(word, scalar, order) = unsafe { &*node.data.cast::<(u32, Scalar, SortOrder)>() };
-            let mut view = View::tag(ScalarCode::from(scalar) as u32);
-            view.a = word as usize;
-            view.b = scalar.bit_width() as usize;
-            view.c = usize::from(scalar.is_signed());
-            view.d = usize::from(order == SortOrder::Descending);
-            view
-        }
         Kind::TextureBinding => {
             let texture = unsafe { &*node.data.cast::<TextureBinding>() };
             let mut view = View::tag(u32::from(texture.count.is_some()));
             view.a = texture.count.unwrap_or(0) as usize;
-            view
-        }
-        Kind::Buffer => {
-            let value = unsafe { &*node.data.cast::<Buffer>() };
-            let mut view = View::tag(0); view.first = Span::slice(&value.ty.components);
-            view.a = value.stride as usize;
-            view.b = value.ty.align as usize;
-            view
-        }
-        Kind::PageBuffer => {
-            let buffer = unsafe { &*node.data.cast::<Buffer>() };
-            let mut view = View::tag(0);
-            view.a = buffer.stride as usize;
-            view.left = Node::of(&buffer.ty, Kind::PageType);
-            view
-        }
-        Kind::PageType => {
-            let ty = unsafe { &*node.data.cast::<Ty>() };
-            let mut view = View::tag(0);
-            view.first = Span::slice(&ty.variants);
-            view.second = Span::slice(&ty.fields);
-            if let Some(element) = &ty.view {
-                view.tag = 1;
-                view.a = element.size as usize;
-            } else if let Some(element) = &ty.array {
-                view.tag = 2;
-                view.b = ty.values[0] as usize;
-                view.left = Node::of(element.as_ref(), Kind::PageType);
-            }
-            view
-        }
-        Kind::PageVariant => {
-            let variant = unsafe { &*node.data.cast::<Variant>() };
-            let mut view = View::tag(0);
-            view.left = Node::of(variant.ty.as_ref(), Kind::PageType);
-            view
-        }
-        Kind::PageField => {
-            let field = unsafe { &*node.data.cast::<(String, u32, Box<Ty>)>() };
-            let mut view = View::tag(0);
-            view.left = Node::of(field.2.as_ref(), Kind::PageType);
             view
         }
         Kind::Uniform => {
@@ -310,16 +328,6 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             let values = unsafe { &*node.data.cast::<Vec<Reg>>() };
             let mut view = View::tag(0); view.first = Span::slice(values); view
         }
-        Kind::FirstComponentScalar => {
-            let ty = unsafe { &*node.data.cast::<Ty>() };
-            let scalar = ty.components[0].0;
-            let mut view = View::tag(ScalarCode::from(scalar) as u32);
-            view.a = ty.size as usize;
-            view.b = scalar.bit_width() as usize;
-            view.c = usize::from(scalar.is_signed());
-            view
-        }
-        Kind::Tile => tile_view(unsafe { &*node.data.cast::<Tile>() }),
         Kind::LengthBuffer => {
             let selected = unsafe { &*node.data.cast::<SpanIndex>() };
             let buffers = unsafe { selected.values.as_slice::<Buffer>() };
@@ -329,93 +337,38 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             view.left = Node::ty(&buffer.ty);
             view
         }
-        Kind::LengthRelation => {
-            let (left, right) = unsafe { *node.data.cast::<(usize, usize)>() };
-            range_bindings(0, left, right)
-        }
-        Kind::TileAt => {
-            let selected = unsafe { &*node.data.cast::<SpanIndex>() };
-            let tiles = unsafe { selected.values.as_slice::<Tile>() };
-            tile_view(&tiles[selected.index])
-        }
     }
-}
-
-fn operation_view<R>(operation: &Operation<R>, custom: fn(u32, &R, &[u32]) -> View) -> View {
-    match operation {
-        Operation::Map => View::tag(0),
-        Operation::Reduce(v) => numeric_range(1, &v.fields, &v.ty, &v.operator, &[]),
-        Operation::CustomReduce(v) => custom(2, v, &[]),
-        Operation::CustomScan(v) => custom(3, &v.values, v.head_word.as_slice()),
-        Operation::CustomSegmentedReduce(v) => {
-            let mut view = custom(4, &v.values, slice::from_ref(&v.head_word));
-            view.c = v.count.binding;
-            view.d = v.count.word as usize;
-            view
-        }
-        Operation::SegmentedReduce(v) => segmented_range(v),
-        Operation::ScanExclusive(v) => scan_range(v),
-        Operation::Compact(v) => unsafe { inspect_c_node(Node::compaction(v)) },
-        Operation::StableSort(v) => sort_range(v),
-    }
-}
-
-fn range_bindings(tag: u32, source: usize, target: usize) -> View {
-    let mut view = View::tag(tag);
-    view.a = source;
-    view.b = target;
-    view
-}
-
-fn numeric_range(tag: u32, fields: &Reduction, ty: &Ty, operator: &CollectiveOperator, head: &[u32]) -> View {
-    let mut view = range_bindings(tag, fields.source, fields.target);
-    view.c = fields.source_word as usize;
-    view.d = fields.target_word as usize;
-    view.first = Span::slice(&ty.components);
-    view.second = Span::slice(head);
-    view.left = Node::of(ty, Kind::FirstComponentScalar);
-    view.right = Node::of(operator, Kind::CollectiveOperator);
-    view
 }
 
 fn scan_range(value: &Scan) -> View {
-    numeric_range(6, &value.values, &value.ty, &value.operator, value.head_word.as_slice())
-}
-
-fn segmented_range(value: &SegmentedReduction) -> View {
-    let values = &value.values;
-    numeric_range(5, &values.fields, &values.ty, &values.operator, slice::from_ref(&value.head_word))
-}
-
-fn custom_range(tag: u32, value: &CustomReduction, head: &[u32]) -> View {
-    let mut view = range_bindings(tag, value.fields.source, value.fields.target);
-    view.left = Node::of(value, Kind::CustomReduction);
-    view.second = Span::slice(head);
+    let mut view = View::tag(6);
+    view.a = value.values.source; view.b = value.values.target;
+    view.c = value.values.source_word as usize; view.d = value.values.target_word as usize;
+    view.first = Span::slice(&value.ty.components); view.second = Span::slice(value.head_word.as_slice());
+    view.left = Node::of(&value.ty, Kind::FirstComponentScalar);
+    view.right = Node::of(&value.operator, Kind::CollectiveOperator);
     view
 }
 
+fn custom_scan<R: ReductionShape>(value: &CustomScan<R>, with_node: bool) -> View {
+    let mut view = View::tag(3);
+    view.a = value.values.fields().source; view.b = value.values.fields().target;
+    if with_node {
+        view.left = Node::of(&value.values, Kind::CustomReduction);
+        view.second = Span::slice(value.head_word.as_slice());
+    }
+    view
+}
 
 fn sort_range(value: &Sorting) -> View {
-    let mut view = range_bindings(8, value.source, value.target);
+    let mut view = View::tag(8);
+    view.a = value.source; view.b = value.target;
     view.second = Span::slice(&value.keys);
     view
 }
 
-
 #[repr(C)]
 struct SpanIndex { values: Span, index: usize }
-
-fn tile_view(tile: &Tile) -> View {
-    let mut view = match tile.source {
-        TileSource::Input { binding, word } => {
-            let mut view = View::tag(0); view.a = binding; view.b = word as usize; view
-        }
-        TileSource::Published => View::tag(1),
-    };
-    view.first = Span::slice(&tile.ty.components);
-    view.c = tile.ty.size as usize;
-    view
-}
 
 fn instruction(value: &Inst) -> View {
     match &value.kind {
@@ -584,22 +537,18 @@ mod compiler {
         }
     }
     #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct RayQueryRow { _fields: Span, _result: usize, _ordinal: u32, _used: u32 }
+
+    #[repr(C)]
     pub(crate) struct ShaderRayQueries {
-        pub(crate) rows: Span,
+        pub(crate) rows: crate::ir::OriginList<RayQueryRow>,
         pub(crate) position_fetch: u32,
     }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.shader_requirements::shader_ray_queries"]
         fn b_shader_ray_queries(code: ShaderInstructions, source: Host) -> ShaderRayQueries;
-        #[link_name = "bootstrap.shader_requirements::release_ray_queries"]
-        fn b_release_ray_queries(rows: *const c_void);
-    }
-
-    impl Drop for ShaderRayQueries {
-        fn drop(&mut self) {
-            unsafe { b_release_ray_queries(self.rows.data); }
-        }
     }
 
     pub(crate) fn shader_ray_queries(code: ShaderInstructions) -> ShaderRayQueries {

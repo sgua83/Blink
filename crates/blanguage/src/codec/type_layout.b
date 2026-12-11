@@ -2948,28 +2948,6 @@ extern "C" u32 record_task_results(TaskResultPacket packet, PathHost host, addre
     return task_result_positions(packet,1,true,host,sink);
 }
 
-extern "C" void merge_task_result_positions(address parent, address nested) on cpu {
-    let incoming = unsafe_position<TaskResultPositions>(nested);
-    if (incoming.count == 0u64) { return; }
-    TaskResultPositions retained = unsafe_position<TaskResultPositions>(parent);
-    if (retained.count == 0u64) {
-        free_bytes(retained.rows);
-        retained = incoming;
-    } else {
-        reserve_task_result_positions(retained,incoming.count);
-        let begin = task_payload_at(retained.rows,retained.count*size_of<TaskResultPosition>());
-        copy_bytes(begin,incoming.rows,incoming.count*size_of<TaskResultPosition>());
-        retained.count += incoming.count;
-        free_bytes(incoming.rows);
-    }
-    unsafe_position<TaskResultPositions>(parent) = retained;
-    unsafe_position<TaskResultPositions>(nested) = TaskResultPositions(address(),0u64,0u64);
-}
-
-extern "C" void release_task_result_positions(address positions) on cpu {
-    free_bytes(unsafe_position<TaskResultPositions>(positions).rows);
-}
-
 extern "C" u32 matches_task_completion(address layout, address output, address completion, PathHost host) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.entry) {
     let fields = host.fields.types.inspect(layout).fields;
