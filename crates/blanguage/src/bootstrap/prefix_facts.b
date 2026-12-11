@@ -50,10 +50,7 @@ extern "C" u32 prove_application_element(address requirements,usize at,address p
     cfn<ElementContractFact,address,usize> requirement,cfn<BitRange,address,usize> range,
     address context,cfn<u32,address,usize> index) on cpu
     requires nonzero(requirement) requires nonzero(range) requires nonzero(index) { return impl_prove_application_element(requirements, at, proof, requirement, range, context, index); }
-extern "C" void proof_element_ranges(address proof,usize component,address scalar,address output) on cpu { impl_proof_element_ranges(proof, component, scalar, output); }
 extern "C" BitRange proof_element_hull(address proof,usize component,address scalar) on cpu { return impl_proof_element_hull(proof, component, scalar); }
-extern "C" void project_element_domains(address proof,usize component,address original,
-    ElementProjectionHost host) on cpu requires nonzero(host.target) { impl_project_element_domains(proof, component, original, host); }
 extern "C" void project_element_facts(address output,address source_proof,address components,
     usize count,usize width,ElementProjectionHost host) on cpu requires nonzero(host.target) { impl_project_element_facts(output, source_proof, components, count, width, host); }
 extern "C" void assign_proof_fields(address proof,address fresh,address components,usize count,usize width) on cpu { impl_assign_proof_fields(proof, fresh, components, count, width); }

@@ -18,8 +18,6 @@ extern "C" ComparisonCases apply_index_comparison(u32 equality, u32 reverse, u32
     read IndexConditionInput left, read IndexConditionInput right) on cpu;
 extern "C" ComparisonCases compare_index_equal(address left, address right) on cpu;
 extern "C" ComparisonCases compare_index_below(IndexConditionInput left, IndexConditionInput right, u32 original_strict) on cpu;
-extern "C" ComparisonCases compare_index_below_proof(address left_operand, address left_proof,
-    address right_operand, address right_proof, u32 original_strict) on cpu;
 extern "C" u32 proof_length_relation(IdentityRecords index_origins, address index_domains,
     IdentityRecords length_origins, address length_domains, u32 strict) on cpu;
 extern "C" void index_domains_below(address domains, address output, u32 strict) on cpu;

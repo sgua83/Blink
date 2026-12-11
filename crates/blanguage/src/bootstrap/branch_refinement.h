@@ -28,3 +28,6 @@ extern "C" void refine_branch_targets(
     address path, address environment, address cache,
     address targets, usize target_count
 ) on cpu;
+
+struct AliasCondition { address no; address yes; };
+extern "C" void condition_with_aliases(address cache, address condition, address aliases, address output) on cpu;

@@ -1,11 +1,6 @@
 use super::Fact;
 pub(crate) use crate::compiled_facts::clear_tree;
-use std::{
-    cmp::Ordering,
-    ffi::c_void,
-    iter::FusedIterator,
-    ptr,
-};
+use std::{ffi::c_void, ptr};
 
 type Borrowed = *const c_void;
 type Slot = *mut c_void;
@@ -26,39 +21,9 @@ pub(crate) struct Facts {
 unsafe impl Send for Facts {}
 unsafe impl Sync for Facts {}
 
-#[derive(Clone, Copy, Default)]
-#[repr(C)]
-struct Cursor {
-    front: usize,
-    back: usize,
-}
-
-#[derive(Clone, Copy)]
-#[repr(u32)]
-enum MergeOperation {
-    Union,
-    Difference = 2,
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.proof_facts::fact_tree_copy"]
-    fn copy(original: &Facts, output: &mut Facts);
     #[link_name = "bootstrap.proof_facts::fact_tree_insert"]
     fn insert(tree: &mut Facts, key: Borrowed) -> u32;
-    #[link_name = "bootstrap.proof_facts::fact_tree_cursor"]
-    fn cursor(tree: &Facts) -> Cursor;
-    #[link_name = "bootstrap.proof_facts::fact_tree_next"]
-    fn next(tree: &Facts, cursor: &mut Cursor, reverse: u32) -> Borrowed;
-    #[link_name = "bootstrap.proof_facts::fact_tree_merge"]
-    fn merge(left: &Facts, right: &Facts, cursors: &mut [Cursor; 2],
-        operation: MergeOperation) -> Borrowed;
-    #[link_name = "bootstrap.proof_facts::fact_tree_collect_merge"]
-    fn collect_merge(left: &Facts, right: &Facts, cursors: &mut [Cursor; 2],
-        operation: MergeOperation, output: &mut Facts);
-    #[link_name = "bootstrap.proof_facts::fact_tree_compare"]
-    fn ordered(left: &Facts, right: &Facts) -> i32;
-    #[link_name = "bootstrap.proof_facts::fact_tree_relation"]
-    fn related(left: &Facts, right: &Facts, subset: u32) -> u32;
 }
 
 impl Facts {
@@ -66,40 +31,12 @@ impl Facts {
         Self { records: ptr::null_mut(), root: 0, count: 0, capacity: 0 }
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.count
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.count == 0
     }
 
-    pub(crate) fn clear(&mut self) {
-        unsafe { clear_tree(ptr::from_mut(self).cast()) }
-    }
-
     pub(crate) fn insert(&mut self, key: Fact) -> bool {
         unsafe { insert(self, ptr::from_ref(&key).cast()) != 0 }
-    }
-
-    pub(crate) fn iter(&self) -> Iter<'_> {
-        Iter { tree: Some(self), cursor: unsafe { cursor(self) } }
-    }
-
-    pub(crate) fn union<'a>(&'a self, other: &'a Self) -> Merge<'a> {
-        Merge::new(self, other, MergeOperation::Union)
-    }
-
-    pub(crate) fn difference<'a>(&'a self, other: &'a Self) -> Merge<'a> {
-        Merge::new(self, other, MergeOperation::Difference)
-    }
-
-    pub(crate) fn is_subset(&self, other: &Self) -> bool {
-        unsafe { related(self, other, 1) != 0 }
-    }
-
-    pub(crate) fn is_disjoint(&self, other: &Self) -> bool {
-        unsafe { related(self, other, 0) != 0 }
     }
 }
 
@@ -111,35 +48,7 @@ impl Default for Facts {
 
 impl Drop for Facts {
     fn drop(&mut self) {
-        self.clear();
-    }
-}
-
-impl Clone for Facts {
-    fn clone(&self) -> Self {
-        let mut result = Self::new();
-        unsafe { copy(self, &mut result) }
-        result
-    }
-}
-
-impl PartialEq for Facts {
-    fn eq(&self, other: &Self) -> bool {
-        self.count == other.count && self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for Facts {}
-
-impl PartialOrd for Facts {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Facts {
-    fn cmp(&self, other: &Self) -> Ordering {
-        unsafe { ordered(self, other).cmp(&0) }
+        unsafe { clear_tree(ptr::from_mut(self).cast()) }
     }
 }
 
@@ -162,91 +71,5 @@ impl FromIterator<Fact> for Facts {
 impl<const N: usize> From<[Fact; N]> for Facts {
     fn from(keys: [Fact; N]) -> Self {
         keys.into_iter().collect()
-    }
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct Iter<'a> {
-    tree: Option<&'a Facts>,
-    cursor: Cursor,
-}
-
-impl<'a> Iter<'a> {
-    fn step(&mut self, reverse: bool) -> Option<&'a Fact> {
-        let tree = self.tree?;
-        // The borrow prevents relocation while a cursor or yielded fact lives.
-        unsafe { next(tree, &mut self.cursor, u32::from(reverse)).cast::<Fact>().as_ref() }
-    }
-}
-
-impl<'a> Iterator for Iter<'a> {
-    type Item = &'a Fact;
-    fn next(&mut self) -> Option<Self::Item> {
-        self.step(false)
-    }
-}
-
-impl DoubleEndedIterator for Iter<'_> {
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.step(true)
-    }
-}
-
-impl FusedIterator for Iter<'_> {}
-
-impl<'a> IntoIterator for &'a Facts {
-    type Item = &'a Fact;
-    type IntoIter = Iter<'a>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
-pub(crate) struct IntoIter {
-    tree: Facts,
-    cursor: Cursor,
-}
-
-impl Iterator for IntoIter {
-    type Item = Fact;
-    fn next(&mut self) -> Option<Self::Item> {
-        unsafe { next(&self.tree, &mut self.cursor, 0).cast::<Fact>().as_ref().copied() }
-    }
-}
-
-impl IntoIterator for Facts {
-    type Item = Fact;
-    type IntoIter = IntoIter;
-    fn into_iter(self) -> Self::IntoIter {
-        let cursor = unsafe { cursor(&self) };
-        IntoIter { tree: self, cursor }
-    }
-}
-
-pub(crate) struct Merge<'a> {
-    left: &'a Facts,
-    right: &'a Facts,
-    positions: [Cursor; 2],
-    operation: MergeOperation,
-}
-
-impl<'a> Merge<'a> {
-    fn new(left: &'a Facts, right: &'a Facts, operation: MergeOperation) -> Self {
-        let positions = unsafe { [cursor(left), cursor(right)] };
-        Self { left, right, positions, operation }
-    }
-
-    pub(crate) fn into_facts(mut self) -> Facts {
-        let mut output = Facts::new();
-        unsafe { collect_merge(self.left, self.right, &mut self.positions, self.operation, &mut output) };
-        output
-    }
-}
-
-impl<'a> Iterator for Merge<'a> {
-    type Item = &'a Fact;
-    fn next(&mut self) -> Option<Self::Item> {
-        unsafe { merge(self.left, self.right, &mut self.positions, self.operation)
-            .cast::<Fact>().as_ref() }
     }
 }

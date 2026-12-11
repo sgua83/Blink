@@ -736,14 +736,6 @@ unsafe extern "C" {
         required: crate::ir::scalar_ranges::RangeInput) -> u32;
     #[link_name = "bootstrap.prefix_facts::restrict_element_proof"]
     fn restrict_element_proof(proof: &mut bounds::Proof, component: usize, required: crate::ir::scalar_ranges::RangeInput);
-    #[link_name = "bootstrap.prefix_facts::proof_element_ranges"]
-    pub(super) fn proof_element_ranges(proof: &bounds::Proof, component: usize, scalar: &Scalar, output: *mut c_void);
-    #[link_name = "bootstrap.prefix_facts::proof_element_hull"]
-    fn proof_element_hull(proof: &bounds::Proof, component: usize, scalar: &Scalar) -> crate::ir::scalar_ranges::BitRange;
-    #[link_name = "bootstrap.prefix_facts::project_element_domains"]
-    pub(super) fn project_element_domains(proof: *mut bounds::Proof, component: usize,
-        original: *const bounds::Domains,
-        host: ElementProjectionHost);
     #[link_name = "bootstrap.prefix_facts::project_element_facts"]
     pub(super) fn project_element_facts(proof: *mut bounds::Proof, original: &bounds::Proof,
         components: *const usize, count: usize, width: usize, host: ElementProjectionHost);
@@ -896,10 +888,6 @@ pub(super) fn element_range_covers(
 
 pub(super) fn constrain_element_range(proof: &mut bounds::Proof, component: usize, intervals: &[(Bits, Bits)]) {
     unsafe { restrict_element_proof(proof, component, crate::ir::scalar_ranges::RangeInput::borrowed(&intervals)) };
-}
-
-pub(super) fn element_hull(proof: &bounds::Proof, component: usize, scalar: Scalar) -> (Bits, Bits) {
-    unsafe { proof_element_hull(proof, component, &scalar) }.into()
 }
 
 #[repr(C)]

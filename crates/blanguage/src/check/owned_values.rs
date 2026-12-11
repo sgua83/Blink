@@ -1091,7 +1091,7 @@ pub(super) mod places {
     use returns::Returned;
     use owned_presence::Presence;
     use super::application::Ownership;
-    use std::{borrow::Cow, ffi::c_void, ptr};
+    use std::{ffi::c_void, ptr};
     pub(in crate::check) use ownership::position::owned_leaves as positions;
     pub(in crate::check) use super::model::each_data;
 
@@ -1806,7 +1806,6 @@ mod model {
         #[link_name="bootstrap.ownership_payload::available"] fn source_available(value:Address,host:Host,fields:ir::properties::FieldHost)->u32;
         #[link_name="bootstrap.ownership_payload::all_available"] fn source_all_available(value:Address,host:Host,fields:ir::properties::FieldHost)->u32;
         #[link_name="bootstrap.ownership_payload::borrow"] fn source_borrow(value:Address,host:Host,presence:PresenceHost);
-        #[link_name="bootstrap.ownership_payload::incomplete"] fn source_incomplete(value:Address,host:Host,fields:ir::properties::FieldHost)->u32;
         #[link_name="bootstrap.ownership_payload::loop_start"] fn source_loop_start(state:*mut LoopCursor,a:Address,b:Address,inputs:Address,context:Address,path:Address,host:Host,compatible:unsafe extern "C" fn(Address,Address,Address,Address,PresenceHost)->u32,active_path:unsafe extern "C" fn(Address,Address,Address)->u32,presence:PresenceHost)->LoopNeed;
         #[link_name="bootstrap.ownership_payload::loop_step"] fn source_loop_step(state:*mut LoopCursor,compatible:u32,host:Host)->LoopNeed;
         #[link_name = "bootstrap.ownership_payload::loop_dataset_start"]
@@ -1818,7 +1817,6 @@ mod model {
         ) -> LoopDatasetNeed;
         #[link_name = "bootstrap.ownership_payload::loop_dataset_child"]
         fn source_loop_dataset_child(before: Item, after: Item) -> LoopNeed;
-        #[link_name="bootstrap.ownership_payload::invalidate"] fn source_invalidate(value:Address,host:Host);
         #[link_name="bootstrap.ownership_payload::invalidate_components"] fn source_components(value:Address,components:Indices,borrowed:Address,host:Host,fields:ir::properties::FieldHost);
         #[link_name="bootstrap.ownership_payload::mark_moved"] fn source_moved(value:Address,host:Host,types:ir::properties::NumericHost,presence:PresenceHost);
         #[link_name="bootstrap.ownership_payload::handles"] fn source_handles(value:Address,context:Address,visit:unsafe extern "C" fn(Address,Address)->u32,host:Host);
@@ -1853,7 +1851,6 @@ mod model {
         pub(in crate::check) fn available(&self) -> bool { unsafe { source_available(pointer(self), HOST, ir::properties::FIELD_HOST) != 0 } }
         pub(in crate::check) fn all_available(&self) -> bool { unsafe { source_all_available(pointer(self), HOST, ir::properties::FIELD_HOST) != 0 } }
         pub(in crate::check) fn borrow(&mut self) { unsafe { source_borrow(pointer_mut(self), MUT_HOST, PRESENCE_HOST) }; }
-        pub(in crate::check) fn incomplete(&self) -> bool { unsafe { source_incomplete(pointer(self), HOST, ir::properties::FIELD_HOST) != 0 } }
         pub(in crate::check) async fn loop_compatible(&self, other: &Self, builder: &mut Builder<'_>, span: Span, path: &bounds::Clause, inputs: &BTreeMap<ValueIdentity, bounds::Proof>) -> Result<bool> {
             let mut active = None::<bounds::Clause>;
             let mut cursor = std::mem::MaybeUninit::<LoopCursor>::uninit();
@@ -1865,7 +1862,6 @@ mod model {
             }
             Ok(need.value != 0)
         }
-        pub(in crate::check) fn invalidate(&mut self) { unsafe { source_invalidate(pointer_mut(self), MUT_HOST) }; }
         pub(in crate::check) fn invalidate_components(&mut self, components: &[usize], borrowed: Option<ValueIdentity>) {
             unsafe { source_components(pointer_mut(self), indices(components), borrowed.as_ref().map_or(std::ptr::null_mut(), pointer), MUT_HOST, ir::properties::FIELD_HOST) };
         }

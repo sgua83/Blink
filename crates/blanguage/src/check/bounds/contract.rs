@@ -18,13 +18,6 @@ struct StorageTable {
     capacity: usize,
 }
 
-#[cfg(feature = "compiler")]
-impl StorageTable {
-    fn entries_storage(&self) -> crate::compiler::AnalysisStorage {
-        crate::compiler::AnalysisStorage::entries::<usize, usize>(self.count, Some(self.capacity))
-    }
-}
-
 #[repr(C)]
 struct Descriptions {
     scalars: StorageTree,
@@ -74,28 +67,6 @@ impl Normalizer {
         unsafe {
             start_normalizer(storage.as_mut_ptr());
             storage.assume_init()
-        }
-    }
-
-    #[cfg(feature = "compiler")]
-    pub(crate) fn storage(&self) -> crate::compiler::ConditionStorage {
-        use crate::compiler::{AnalysisStorage, ConditionStorage};
-        ConditionStorage {
-            decisions: AnalysisStorage {
-                len: self.decisions.count,
-                capacity: Some(self.decisions.capacity),
-                element_bytes: std::mem::size_of::<[usize; 5]>(),
-            },
-            // Numbered records also form the index, so there is no separate allocation.
-            unique: AnalysisStorage::entries::<(), ()>(0, None),
-            operations: AnalysisStorage {
-                len: self.operations.count,
-                capacity: Some(self.operations.capacity),
-                element_bytes: std::mem::size_of::<[usize; 4]>(),
-            },
-            negatives: self.memo.negatives.entries_storage(),
-            imported: self.memo.imported.entries_storage(),
-            emitted: self.memo.emitted.entries_storage(),
         }
     }
 

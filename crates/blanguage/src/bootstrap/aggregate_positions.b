@@ -32,6 +32,43 @@ extern "C" address aggregate_index_clause(PositionIndex index, usize element) on
     return checked_clause_facts(owner);
 }
 
+address bound_u32_clause(address identity, u32 value, u32 minimum) on cpu {
+    OrderedTree facts = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let owner = unsafe_address(address_bits(address_of(facts)));
+    u8 scalar = u8(u32(BuiltinScalar::U32));
+    FactKey key;
+    let fact = unsafe_address(address_bits(address_of(key)));
+    materialize_fact(fact_bound(identity, address_of(scalar), u64(value), minimum), fact);
+    fact_tree_insert(owner, fact);
+    return checked_clause_facts(owner);
+}
+
+extern "C" AggregateCondition aggregate_index_condition(PositionIndex index, usize element) on cpu {
+    if (index.kind != 2) {
+        if (index.kind == 1 && usize(index.value) == element) {
+            return AggregateCondition(clause_impossible(), empty_choice_clause());
+        }
+        return AggregateCondition(empty_choice_clause(), clause_impossible());
+    }
+    u32 n = u32(element);
+    address no = clause_impossible();
+    if (n != 0) {
+        address below = bound_u32_clause(index.identity, n - 1, 0);
+        address next = combine_clause_either(no, below);
+        clause_release(no);
+        clause_release(below);
+        no = next;
+    }
+    if (n != 4294967295) {
+        address above = bound_u32_clause(index.identity, n + 1, 1);
+        address next = combine_clause_either(no, above);
+        clause_release(no);
+        clause_release(above);
+        no = next;
+    }
+    return AggregateCondition(no, aggregate_index_clause(index, element));
+}
+
 usize find_owner_component(OwnedSelection input, address target, cfn<u32,address,address> equal) on cpu
     requires nonzero(equal) {
     usize component = 0u64;

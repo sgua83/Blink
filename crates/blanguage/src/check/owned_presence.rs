@@ -185,8 +185,6 @@ unsafe extern "C" {
     pub(in crate::check) fn source_same_presence(a: Address, b: Address, layout: &PresenceView) -> u32;
     #[link_name = "bootstrap.ownership_presence::uses_index_direct"]
     pub(in crate::check) fn source_uses_index_direct(value: Address, wanted: PositionIndex, layout: &PresenceView) -> u32;
-    #[link_name = "bootstrap.ownership_presence::uses_index"]
-    fn source_uses_index(value: Address, wanted: PositionIndex, host: PresenceHost) -> u32;
     #[link_name = "bootstrap.ownership_presence::from_value"]
     fn source_from_value(output: Address, value: Address, constant: u32, layout: &PresenceView,
         capture: unsafe extern "C" fn(Address, Address), drop_payload: unsafe extern "C" fn(Address, SharedNodeKind));
@@ -206,8 +204,6 @@ unsafe extern "C" {
     fn source_available(value: Address, host: PresenceHost) -> u32;
     #[link_name = "bootstrap.ownership_presence::ownership_presence"]
     pub(in crate::check) fn source_presence(output: Address, value: Address, host: PresenceHost);
-    #[link_name = "bootstrap.ownership_presence::ownership_from_presence"]
-    pub(in crate::check) fn source_from_presence(output: Address, value: Address, host: PresenceHost);
     #[link_name = "bootstrap.ownership_presence::ownership_either"]
     pub(in crate::check) fn source_either(output: Address, a: Address, b: Address, choice: Address, has_choice: u32, host: PresenceHost);
     #[link_name = "bootstrap.ownership_presence::ownership_restricted"]
@@ -523,9 +519,6 @@ impl Ord for Presence {
     }
 }
 impl Presence {
-    pub(super) fn uses_index(&self, index: ownership::ApplicationIndex) -> bool {
-        unsafe { source_uses_index(pointer(self), position_index(Some(&index)), PRESENCE_HOST) != 0 }
-    }
     pub(super) fn indices(operator: Comparison, a: ownership::ApplicationIndex, b: ownership::ApplicationIndex) -> Self {
         let mut out = Self::None;
         let sel = PresenceSelection { operation: operator as u32, a: position_index(Some(&a)), b: position_index(Some(&b)) };
@@ -557,20 +550,6 @@ impl Ownership {
     pub(super) fn presence(&self) -> Presence {
         let mut out = Presence::None;
         unsafe { source_presence(pointer(&mut out), pointer(self), PRESENCE_HOST); }
-        out
-    }
-    pub(super) fn from_presence(mut value: Presence) -> Self {
-        let mut out = Self::Moved;
-        unsafe { source_from_presence(pointer(&mut out), pointer(&mut value), PRESENCE_HOST); }
-        out
-    }
-    pub(super) fn loop_compatible(&self, other: &Self, inputs: &BTreeMap<ValueIdentity, bounds::Proof>, path: &bounds::Clause) -> bool {
-        unsafe { source_compatible(pointer(self), pointer(other), pointer(inputs), pointer(path), PRESENCE_HOST) != 0 }
-    }
-    pub(super) fn either(a: &Self, b: &Self, choice: Option<&Presence>) -> Self {
-        let mut out = Self::Moved;
-        let selected = choice.map_or(std::ptr::null_mut(), pointer);
-        unsafe { source_either(pointer(&mut out), pointer(a), pointer(b), selected, u32::from(choice.is_some()), PRESENCE_HOST); }
         out
     }
     pub(super) fn restricted(&self, when: &Presence) -> Self {

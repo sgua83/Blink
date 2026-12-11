@@ -264,10 +264,6 @@ Node node=read_presence(value, layout);
     return 0;
 }
 
-extern "C" u32 uses_index(address value,PositionIndex wanted,Host host) on cpu {
-    return uses_index_direct(value, wanted, host.layout);
-}
-
 extern "C" void from_value(address output, address value, u32 constant, address layout,
     cfn<void,address,address> capture, cfn<void,address,SharedNodeKind> drop_payload) on cpu
     requires nonzero(capture)

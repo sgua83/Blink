@@ -7,7 +7,7 @@ use crate::codec::{
 use std::{ffi::c_void, mem::{ManuallyDrop, MaybeUninit}, ptr::NonNull};
 
 mod slots {
-    use super::{Condition, SharedCondition};
+    use super::SharedCondition;
     use std::{ffi::c_void, ops::Deref, slice};
 
     /// The B buffer owns the strong reference in each present slot.
@@ -274,18 +274,6 @@ pub(crate) struct StoredClause {
     truth: u32,
 }
 
-#[repr(C)]
-struct ClausePair {
-    first: Clause,
-    second: Clause,
-}
-
-#[repr(C)]
-struct StoredBranch {
-    parent: Clause,
-    condition: SharedCondition,
-}
-
 // B holds the initialized immutable payload until the last atomic strong release.
 unsafe impl Send for Clause {}
 unsafe impl Sync for Clause {}
@@ -304,10 +292,6 @@ impl SharedCondition {
 
     pub(crate) fn into_raw(self) -> *mut std::ffi::c_void {
         ManuallyDrop::new(self).raw()
-    }
-
-    pub(crate) fn key(&self) -> usize {
-        self.raw() as usize
     }
 
 }
@@ -379,9 +363,7 @@ impl Default for Clause {
 pub(crate) enum ClauseNode<'a> {
     Impossible,
     Facts(&'a Facts),
-    Both(&'a Clause, &'a Clause),
-    Either(&'a Clause, &'a Clause),
-    Branch(&'a Clause, &'a SharedCondition, bool),
+    Compound,
 }
 
 impl Drop for Clause {
@@ -493,22 +475,10 @@ impl Clause {
 
     pub(crate) fn view(&self) -> ClauseNode<'_> {
         let header = unsafe { self.0.as_ref() };
-        let fields = unsafe { self.0.as_ptr().add(1) };
         match header.kind {
             StoredClauseKind::Impossible => ClauseNode::Impossible,
-            StoredClauseKind::Facts => ClauseNode::Facts(unsafe { &*fields.cast::<Facts>() }),
-            StoredClauseKind::Branch => {
-                let branch = unsafe { &*fields.cast::<StoredBranch>() };
-                ClauseNode::Branch(&branch.parent, &branch.condition, header.truth != 0)
-            }
-            StoredClauseKind::Both | StoredClauseKind::Either => {
-                let pair = unsafe { &*fields.cast::<ClausePair>() };
-                if matches!(header.kind, StoredClauseKind::Both) {
-                    ClauseNode::Both(&pair.first, &pair.second)
-                } else {
-                    ClauseNode::Either(&pair.first, &pair.second)
-                }
-            }
+            StoredClauseKind::Facts => ClauseNode::Facts(unsafe { &*self.0.as_ptr().add(1).cast::<Facts>() }),
+            StoredClauseKind::Both | StoredClauseKind::Either | StoredClauseKind::Branch => ClauseNode::Compound,
             StoredClauseKind::Condition => unreachable!("a condition handle is not a clause"),
         }
     }

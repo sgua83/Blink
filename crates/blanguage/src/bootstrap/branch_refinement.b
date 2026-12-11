@@ -155,3 +155,40 @@ extern "C" void refine_branch_targets(
     fact_tree_clear(address_of(required.facts));
     fact_tree_clear(address_of(required.roots));
 }
+
+extern "C" void condition_with_aliases(address cache, address condition, address aliases, address output) on cpu {
+    OrderedTree empty = OrderedTree(address(), 0u64, 0u64, 0u64);
+    RequiredResult common = RequiredResult(empty, empty);
+    let common_ok = clause_required_result(cache, aliases, address_of(empty), address_of(common));
+    AliasCondition source = unsafe_position<AliasCondition>(condition);
+    address alias_payload = unsafe_position<address>(aliases);
+    usize side = 0u64;
+    while (side < 2u64) {
+        address case_payload = side == 0u64 ? source.no : source.yes;
+        address out_slot = side == 0u64 ? output : unsafe_address(address_bits(output) + size_of<address>());
+        address combined = combine_clause_both(case_payload, alias_payload);
+        unsafe_position<address>(out_slot) = combined;
+        RequiredResult req = RequiredResult(empty, empty);
+        let ok = clause_required_result(cache, out_slot, address_of(empty), address_of(req));
+        clause_release(combined);
+        if (ok == RequiredAnswer::Possible && common_ok == RequiredAnswer::Possible) {
+            array<FactCursor, 2> cursors = array<FactCursor, 2>(
+                fact_tree_cursor(address_of(req.facts)),
+                fact_tree_cursor(address_of(common.facts))
+            );
+            OrderedTree diff = OrderedTree(address(), 0u64, 0u64, 0u64);
+            fact_tree_collect_merge(address_of(req.facts), address_of(common.facts),
+                unsafe_address(address_bits(address_of(cursors))), 2, address_of(diff));
+            address diff_clause = checked_clause_facts(address_of(diff));
+            unsafe_position<address>(out_slot) = combine_clause_both(case_payload, diff_clause);
+            clause_release(diff_clause);
+        } else {
+            unsafe_position<address>(out_slot) = clause_impossible();
+        }
+        fact_tree_clear(address_of(req.facts));
+        fact_tree_clear(address_of(req.roots));
+        side += 1u64;
+    }
+    fact_tree_clear(address_of(common.facts));
+    fact_tree_clear(address_of(common.roots));
+}

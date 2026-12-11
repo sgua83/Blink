@@ -61,5 +61,4 @@ u32 impl_prove_application_element(address requirements,usize at,address proof,
     cfn<ElementContractFact,address,usize> requirement,cfn<BitRange,address,usize> range,
     address context,cfn<u32,address,usize> index) on cpu
     requires nonzero(requirement) requires nonzero(range) requires nonzero(index);
-void impl_proof_element_ranges(address proof,usize component,address scalar,address output) on cpu;
 BitRange impl_proof_element_hull(address proof,usize component,address scalar) on cpu;

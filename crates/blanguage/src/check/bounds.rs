@@ -10,16 +10,15 @@ pub(super) use output_bindings::{Entries as OutputBindingEntries, OutputBindings
 use crate::compiled_facts::tree as facts;
 pub(crate) use crate::compiled_facts::clear_tree as clear_ordered_tree;
 pub(in crate::check) use crate::compiled_facts::domains::Domains;
-use crate::compiled_facts::ranges::{ProofRanges, RangeStorage};
+use crate::compiled_facts::ranges::RangeStorage;
 pub(super) use crate::compiled_facts::ranges::ScalarRanges;
-use crate::compiled_facts::columns::{ProofColumn, ProofColumnElement, ProofDomains, ProofNonzero, ProofView};
+use crate::compiled_facts::columns::{ProofColumn, ProofColumnElement, ProofView};
 unsafe impl ProofColumnElement for view::Borrow {}
 
 impl ProofView for view::Borrow {
     fn has_compiled_sources(&self) -> bool { !self.sources.is_empty() }
 }
 
-pub(super) type ProofViews = ProofColumn<view::Borrow>;
 pub(in crate::check) type ProofAddresses = ProofColumn<Option<address::Identity>>;
 use super::*;
 use crate::compiled_facts::{Fact, IndexSelection};
@@ -141,6 +140,10 @@ unsafe extern "C" {
     fn b_proof_index_in_scoped(path: *mut std::ffi::c_void, environment: *mut Facts, identity: &ValueIdentity, target: &IndexDomain, limit: u32, value_proof: &Proof, selected_length: *const Proof, sources: *const ValueProofSource, source_count: usize) -> u32;
     #[link_name = "bootstrap.aggregate_positions::aggregate_index_clause"]
     fn b_aggregate_index_clause(index: ownership::PositionIndex, element: usize) -> NonNull<std::ffi::c_void>;
+    #[link_name = "bootstrap.aggregate_positions::aggregate_index_condition"]
+    fn b_aggregate_index_condition(index: ownership::PositionIndex, element: usize) -> Condition;
+    #[link_name = "bootstrap.branch_refinement::condition_with_aliases"]
+    fn b_condition_with_aliases(cache: *mut std::ffi::c_void, condition: &Condition, aliases: &Clause, output: *mut Condition);
     #[link_name = "bootstrap.aggregate_proof::collect_owned_choices"]
     fn b_collect_owned_choices(targets: *const Position, target_count: usize, owner: *const Position, owner_count: usize, positions: ownership::PositionView, equal: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> u32) -> *mut std::ffi::c_void;
     #[link_name = "bootstrap.aggregate_proof::drop_owned_choices"]
@@ -955,7 +958,7 @@ impl Proof {
     }
     pub(super) fn common(a: &Value, b: &Value, choice: Option<&Condition>, outputs: Option<&[Reg]>) -> Self {
         let mut proof = Self::capture(a);
-        let mut other = Self::capture(b);
+        let other = Self::capture(b);
         unsafe { b_proof_bind_common_value(ValueProofSource::proof(&proof, &a.ty), ValueProofSource::proof(&other, &b.ty), outputs.map_or(ptr::null(), <[Reg]>::as_ptr)); }
         proof.join_condition(&other, a.regs.len(), choice);
         proof
@@ -975,13 +978,15 @@ impl Proof {
             (*scalar == Scalar::Bool || scalar.is_integer()).then_some(component)
         })
     }
-    fn facts(&self,ty:&Ty)->Facts {let mut f=Facts::new();unsafe{b_proof_project_facts(&mut f,ValueProofSource::proof(self,ty),0,ty.components.len(),ptr::null(),0,0);}f}
+    fn project_facts(&self, ty: &Ty, facts: &mut Facts) {
+        unsafe { b_proof_project_facts(facts, ValueProofSource::proof(self, ty), 0, ty.components.len(), ptr::null(), 0, 0); }
+    }
     pub(super) fn returning(
         value: &Value,
         environment: &BTreeMap<String, Binding>,
         path: &Clause,
     ) -> Self {
-        let mut proof = Self::capture_record(value, CaptureKind::Returned, &[], 0, 0);
+        let proof = Self::capture_record(value, CaptureKind::Returned, &[], 0, 0);
         unsafe { b_proof_bind_path(ValueProofSource::proof(&proof, &value.ty), path.raw(), ptr::from_ref(environment).cast(), capture_path_environment); }
         proof
     }
@@ -1259,9 +1264,6 @@ unsafe extern "C" {
         left: ValueProofSource, left_numeric: u32, right: ValueProofSource, right_numeric: u32);
     #[link_name = "bootstrap.predicate_cases::compare_index_equal"]
     fn compare_index_equal(left: &Operand, right: &Operand) -> Condition;
-    #[link_name = "bootstrap.predicate_cases::compare_index_below_proof"]
-    fn compare_index_below_proof(left_operand: *const Operand, left_proof: *const Proof,
-        right_operand: *const Operand, right_proof: *const Proof, strict: u32) -> Condition;
     #[link_name = "bootstrap.predicate_cases::proof_length_relation"]
     fn b_length_relation(index_origins: IdentityRecords, index_domains: &Domains, length_origins: IdentityRecords, length_domains: &Domains, strict: u32) -> u32;
     #[link_name = "bootstrap.predicate_cases::index_domains_below"]
@@ -1388,7 +1390,7 @@ impl<'a> PublicGuards<'a> {
 
     pub(super) fn possible(&self, source: &Clause) -> bool {
         let Some(results) = &self.results else { return source.possible(); };
-        if !matches!(source.view(), ClauseNode::Both(..) | ClauseNode::Either(..) | ClauseNode::Branch(..)) {
+        if !matches!(source.view(), ClauseNode::Compound) {
             return source.possible();
         }
         let mut results = results.borrow_mut();
@@ -1645,12 +1647,6 @@ impl Condition {
     pub(super) fn index_equal(a: Operand, b: Operand) -> Self {
         unsafe { compare_index_equal(&a, &b) }
     }
-    pub(super) fn index_below((a,a_proof):(impl Into<Option<Operand>>,&Proof),(b,b_proof):(impl Into<Option<Operand>>,&Proof),strict:bool)->Self {
-        let operands = [a.into(), b.into()];
-        let lo = operands[0].as_ref().map_or(ptr::null(), ptr::from_ref);
-        let ro = operands[1].as_ref().map_or(ptr::null(), ptr::from_ref);
-        unsafe { compare_index_below_proof(lo, a_proof, ro, b_proof, u32::from(strict)) }
-    }
     pub(super) fn projected_case(&self, truth: bool, bindings: &BTreeMap<ValueIdentity, Proof>) -> Clause {
         let index = usize::from(truth);
         project_call_clauses(None, &[&self.cases[index]], bindings, true, 2, &self.cases[1 - index], 0, ptr::null()).pop().unwrap()
@@ -1665,12 +1661,12 @@ impl Condition {
         Self::guard(self.projected_case(true, bindings))
     }
     pub(super) fn active(&self)->bool{self.cases[1].possible()}
-    pub(super) fn with_aliases(&self,aliases:&Clause)->Self{
-        let common=aliases.required();
-        Self{cases:self.cases.each_ref().map(|case|match Clause::both(case,aliases).required(){
-            Some(facts)=>Clause::both(case,&Clause::facts(facts.difference(common.as_ref().unwrap()).into_facts())),
-            None=>Clause::impossible(),
-        })}
+    pub(super) fn with_aliases(&self, aliases: &Clause) -> Self {
+        let mut out = MaybeUninit::<Self>::uninit();
+        condition_graph::with_required_cache(|cache| unsafe {
+            b_condition_with_aliases(cache, self, aliases, out.as_mut_ptr());
+            out.assume_init()
+        })
     }
     pub(super) fn unconstrained(&self)->bool{self.cases.iter().all(|case|matches!(case.view(),ClauseNode::Facts(facts)if facts.is_empty()))}
     pub(super) fn at_call(&self,bindings:&impl CallBindings)->Self{
@@ -1689,10 +1685,6 @@ impl Condition {
             _ => None,
         }
     }
-    pub(super) fn mentions(&self, identity: ValueIdentity) -> bool {
-        condition_graph::condition_inputs(&self.cases, |input| *input == identity)
-    }
-
     pub(super) fn input_identities(&self) -> BTreeSet<ValueIdentity> {
         let mut inputs = BTreeSet::new();
         condition_graph::condition_inputs(&self.cases, |input| {
@@ -1702,12 +1694,8 @@ impl Condition {
         inputs
     }
 
-    pub(super) fn selected(index:ownership::ApplicationIndex,element:usize)->Self{
-        let ownership::ApplicationIndex::Value(id,_)=index else{return Self::constant(matches!(index,ownership::ApplicationIndex::Constant(i)if i as usize==element))};
-        let n=element as u32;let mut no=Clause::impossible();
-        if n!=0{no=Clause::either(&no,&Clause::facts([Fact::Maximum(id, Scalar::U32, Bits::from(n-1))].into()));}
-        if n!=u32::MAX{no=Clause::either(&no,&Clause::facts([Fact::Minimum(id, Scalar::U32, Bits::from(n+1))].into()));}
-        Self{cases:[no,Clause::selection(index,element)]}
+    pub(super) fn selected(index: ownership::ApplicationIndex, element: usize) -> Self {
+        unsafe { b_aggregate_index_condition(ownership::position_index(Some(&index)), element) }
     }
     pub(super) fn logical(self,other:Self,any:bool)->Self{if any{Self{cases:[Clause::both(&self.cases[0],&other.cases[0]),Clause::either(&self.cases[1],&other.cases[1])]}}else{Self{cases:[Clause::either(&self.cases[0],&other.cases[0]),Clause::both(&self.cases[1],&other.cases[1])]}}}
     pub(super) fn boolean_constant(&self) -> Option<bool> {
@@ -1869,8 +1857,8 @@ impl Builder<'_> {
             let s = unsafe { &mut *ctx.cast::<Ctx<'_, '_>>() };
             let ty = Ty::scalar(Scalar::U32);
             let mut env = environment_facts(&s.builder.env);
-            env.extend(s.a.facts(&ty));
-            env.extend(s.b.facts(&ty));
+            s.a.project_facts(&ty, &mut env);
+            s.b.project_facts(&ty, &mut env);
             s.path = s.builder.path.required_in(&env);
             s.path.as_ref().map_or(LengthProofPath { facts: ptr::null(), roots: ptr::null() },
                 |p| LengthProofPath { facts: &p.facts, roots: &p.roots })
@@ -2021,7 +2009,9 @@ impl Builder<'_> {
         }
     }
     pub(super) fn normalized_element_index(&self, value: &Value) -> Option<IntegerExpression> {
-        let input = Clause::facts(Proof::capture(value).facts(&value.ty));
+        let mut input_facts = Facts::new();
+        Proof::capture(value).project_facts(&value.ty, &mut input_facts);
+        let input = Clause::facts(input_facts);
         let path = Clause::both(&self.path, &input);
         let required = path.required_in(&Facts::new())?;
         let id = value.identity();
@@ -2068,7 +2058,7 @@ impl Builder<'_> {
         ) } != 0 { return true; }
         let proof = Proof::capture(value);
         let mut env = environment_facts(&self.env);
-        env.extend(proof.facts(&value.ty));
+        proof.project_facts(&value.ty, &mut env);
         let mut env = ManuallyDrop::new(env);
         let identity = value.identity();
         unsafe { b_proof_index_in_scoped(

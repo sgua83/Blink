@@ -301,11 +301,6 @@ u32 impl_prove_application_element(address requirements,usize at,address proof,
     if(fact.index!=0){return index(context,fact.target);}
     return impl_proof_element_covers(proof,0u64,fact.scalar,fact.known,RangeInput(fact.ranges,fact.count,range));
 }
-void impl_proof_element_ranges(address proof,usize component,address scalar,address output) on cpu {
-    let full=BitRange(0u64,18446744073709551615u64);
-    let value=impl_proof_record_element(proof,component,address_of(full));
-    project_element_view_ranges(value,scalar,output);
-}
 void project_element_view_ranges(ElementProofView value,address scalar,address output) on cpu {
     let records=value.ranges;
     range_set_project(address_of(records),value.count,c_function(proof_range_side),output,c_function(proof_range_push),

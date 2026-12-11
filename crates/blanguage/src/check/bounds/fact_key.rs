@@ -1202,7 +1202,7 @@ numeric_codec!(
 pub(crate) mod domains {
     use super::{IndexDomain, clear_tree};
     use crate::codec::{ReadStatus, contracts::{self, Native, Slot}};
-    use std::{cmp::Ordering, iter::FusedIterator, ptr};
+    use std::{cmp::Ordering, ptr};
 
     // B allocates the rows and owns their order. Keys have the original
     // IndexDomain layout, and a borrowed cursor keeps the allocation stable.
@@ -1244,13 +1244,7 @@ pub(crate) mod domains {
             Self { records: ptr::null_mut(), root: 0, count: 0, capacity: 0 }
         }
 
-        pub(crate) fn len(&self) -> usize { self.count }
-
         pub(crate) fn is_empty(&self) -> bool { self.count == 0 }
-
-        pub(crate) fn clear(&mut self) {
-            unsafe { clear_tree(contracts::slot(self)) }
-        }
 
         pub(crate) fn insert(&mut self, domain: IndexDomain) -> bool {
             unsafe { insert(self, &domain) != 0 }
@@ -1271,7 +1265,7 @@ pub(crate) mod domains {
     }
 
     impl Drop for Domains {
-        fn drop(&mut self) { self.clear(); }
+        fn drop(&mut self) { unsafe { clear_tree(contracts::slot(self)) } }
     }
 
     impl Clone for Domains {
@@ -1323,7 +1317,7 @@ pub(crate) mod domains {
         fn empty() -> Self { Self::new() }
 
         unsafe fn write(&self, output: Slot) {
-            unsafe { contracts::write_iter(self.iter(), self.len(), output) }
+            unsafe { contracts::write_iter(self.iter(), self.count, output) }
         }
 
         unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
@@ -1342,35 +1336,10 @@ pub(crate) mod domains {
             unsafe { next(self.tree?, &mut self.position, 0).as_ref() }
         }
     }
-    impl DoubleEndedIterator for Iter<'_> {
-        fn next_back(&mut self) -> Option<Self::Item> {
-            unsafe { next(self.tree?, &mut self.position, 1).as_ref() }
-        }
-    }
-    impl FusedIterator for Iter<'_> {}
 
     impl<'a> IntoIterator for &'a Domains {
         type Item = &'a IndexDomain;
         type IntoIter = Iter<'a>;
         fn into_iter(self) -> Self::IntoIter { self.iter() }
-    }
-
-    pub(crate) struct IntoIter {
-        tree: Domains,
-        position: Cursor,
-    }
-    impl Iterator for IntoIter {
-        type Item = IndexDomain;
-        fn next(&mut self) -> Option<Self::Item> {
-            unsafe { next(&self.tree, &mut self.position, 0).as_ref().copied() }
-        }
-    }
-    impl IntoIterator for Domains {
-        type Item = IndexDomain;
-        type IntoIter = IntoIter;
-        fn into_iter(self) -> Self::IntoIter {
-            let position = unsafe { cursor(&self) };
-            IntoIter { tree: self, position }
-        }
     }
 }

@@ -35,8 +35,6 @@ extern "C" void relation(address output,Selection value,Host host) on cpu
 
 extern "C" i32 compare(address a,address b,Host host) on cpu;
 
-extern "C" u32 uses_index(address value,PositionIndex wanted,Host host) on cpu;
-
 extern "C" void from_value(address output, address value, u32 constant, address layout,
     cfn<void,address,address> capture, cfn<void,address,SharedNodeKind> drop_payload) on cpu
     requires nonzero(capture)
