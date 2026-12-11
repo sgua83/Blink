@@ -26,7 +26,7 @@ struct SavedSourcesHost {
     IrHost ir;
     cfn<void,address,ArtifactSink> span;
 };
-extern "C" address saved_sources_begin(u32 has_abi,address definition,EncodedBytes instance,
+extern "C" address saved_sources_begin(u32 retain,u32 has_abi,address definition,EncodedBytes instance,
     u32 has_instance,SavedSourcesHost host) on cpu
     requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw);
 extern "C" void saved_sources_record_abi(address handle,AbiEvent row,SavedSourcesHost host) on cpu

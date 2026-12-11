@@ -67,9 +67,10 @@ void capture_parameter(AbiParameter parameter,IrHost ir,ArtifactSink sink) on cp
     if(parameter.site!=address()){write_source_fact(SourceFactKind::Site,parameter.site,ir,sink);}
 }
 
-extern "C" address saved_sources_begin(u32 has_abi,address definition,EncodedBytes instance,
+extern "C" address saved_sources_begin(u32 retain,u32 has_abi,address definition,EncodedBytes instance,
     u32 has_instance,SavedSourcesHost host) on cpu
     requires nonzero(host.ir.project) requires nonzero(host.ir.visit) requires nonzero(host.ir.raw) {
+    if (retain == 0) { return address(); }
     address handle = alloc_zeroed(size_of<SavedSources>());
     if (address_bits(handle) == 0u64) { abort_memory(); }
     unsafe_position<SavedSources>(handle).has_abi = has_abi;

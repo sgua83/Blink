@@ -940,29 +940,32 @@ mod x64 {
             crate::Compiler::available().map_err(|error| error.to_string())?.native(program)
         }
         fn compile_stages(
-            worker: &crate::compiler::Worker, program: &Program,
+            worker: &crate::compiler::Worker, program: &Program, retain_observations: bool,
         ) -> Result<Vec<(ExecutionStage, StageCode)>, String> {
             if program.target() == crate::ast::Target::Gpu {
                 return Err("GPU 专属程序不能提交给 CPU".into());
             }
             crate::parallel::try_map(worker, 0..program.stages().len(), |_| (),
-                |_, index| compile_stage(program, index)).map_err(|error| error.to_string())
+                |_, index| compile_stage(program, index, retain_observations)).map_err(|error| error.to_string())
         }
-        fn compile_functions(worker: &crate::compiler::Worker, program: &Program) -> Result<Vec<(String, NativeCode)>, String> {
+        fn compile_functions(
+            worker: &crate::compiler::Worker, program: &Program, retain_observations: bool,
+        ) -> Result<Vec<(String, NativeCode)>, String> {
             crate::parallel::try_map(worker, program.functions.iter(), |_| (), |_, function| {
-                super::emit_function(function).map(|code| (function.name.clone(), code))
+                super::emit_function(function, retain_observations).map(|code| (function.name.clone(), code))
             }).map_err(|error| error.to_string())
         }
         /// The object's code entries are assigned as the root image is assembled.
         pub(crate) fn compile_linked(
             worker: &crate::compiler::Worker,
             program: &crate::ExecutableProgram,
+            retain_observations: bool,
             mut entry: impl FnMut(Option<&str>, NativeCode) -> usize,
         ) -> Result<ProgramImage<crate::ExecutableProgram, usize>, String> {
-            let (layout, stages) = compile_stages(worker, program)?.into_iter()
+            let (layout, stages) = compile_stages(worker, program, retain_observations)?.into_iter()
                 .map(|(layout, stage)| (layout, stage.map_code(|code| entry(None, code))))
                 .unzip();
-            let functions = compile_functions(worker, program)?.into_iter().map(|(name, code)| {
+            let functions = compile_functions(worker, program, retain_observations)?.into_iter().map(|(name, code)| {
                 let index = entry(Some(&name), code);
                 (name, index)
             }).collect();
@@ -972,12 +975,12 @@ mod x64 {
         }
 
         pub(crate) fn compile_in<P: Deref<Target = Program>>(
-            worker: &crate::compiler::Worker, program: P,
+            worker: &crate::compiler::Worker, program: P, retain_observations: bool,
         ) -> Result<ProgramImage<P>, String> {
-            let (layout, stages) = compile_stages(worker, &program)?.into_iter().unzip();
-            let functions = compile_functions(worker, &program)?;
+            let (layout, stages) = compile_stages(worker, &program, retain_observations)?.into_iter().unzip();
+            let functions = compile_functions(worker, &program, retain_observations)?;
             let resources=program.resources.as_ref().map(|resources|
-                crate::resource::compile_image(resources,worker).map_err(|error|error.to_string())).transpose()?;
+                crate::resource::compile_image(resources,worker,retain_observations).map_err(|error|error.to_string())).transpose()?;
             let (requirements, buffers) = dataflow::image_requirements(&program);
             let plan = ExecutionPlan::from_program(&program, layout, requirements, buffers);
             Ok(unsafe { ProgramImage::from_compiler_output(plan, stages, functions,resources) })
@@ -986,7 +989,7 @@ mod x64 {
             /// Generates CPU code for inspection or for a later link step.
             #[doc(hidden)]
             pub fn compile_native<'source>(&self, program: &'source Program) -> Result<ProgramImage<&'source Program>, String> {
-                self.execute(|worker| compile_in(worker, program)).map_err(|error| error.to_string())
+                self.execute(|worker| compile_in(worker, program, true)).map_err(|error| error.to_string())
             }
 
             pub fn native<P: Deref<Target = Program>>(&self, program: P) -> Result<ProgramImage<P>, String> {
@@ -1072,6 +1075,7 @@ mod x64 {
         struct RangeEmission<'a> {
             program: &'a Program,
             index: usize,
+            retain_observations: bool,
             inputs: crate::ir::dataflow::InputFragments,
             reads: crate::ir::dataflow::TileUses,
             tile_layout: crate::ir::dataflow::TileLayout,
@@ -1079,10 +1083,10 @@ mod x64 {
         }
 
         impl<'a> RangeEmission<'a> {
-            fn new(program: &'a Program, index: usize) -> Self {
+            fn new(program: &'a Program, index: usize, retain_observations: bool) -> Self {
                 let (layout, inputs, reads) = program.stages()[index].tile_layout(false);
                 Self {
-                    program, index, inputs, reads, tile_layout: layout.words,
+                    program, index, retain_observations, inputs, reads, tile_layout: layout.words,
                     error: None,
                 }
             }
@@ -1131,17 +1135,17 @@ mod x64 {
         unsafe extern "C" fn emit_range_map(context: *mut c_void, destination: *mut Option<NativeCode>) -> u32 {
             let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
             let code = emit_map(emission.program, emission.index, &emission.inputs, &emission.reads,
-                std::mem::take(&mut emission.tile_layout));
+                std::mem::take(&mut emission.tile_layout), emission.retain_observations);
             emission.generated(unsafe { &mut *destination }, code)
         }
 
         impl CustomSource {
             // B selects the actual stage-owned values and optional head field for this synchronous emission.
-            unsafe fn emit(self, program: &Program, index: usize, pass: structure::Pass) -> Result<NativeCode, &'static str> {
+            unsafe fn emit(self, program: &Program, index: usize, pass: structure::Pass, retain_observations: bool) -> Result<NativeCode, &'static str> {
                 let values = unsafe { &*self.values };
                 let head = unsafe { self.head.as_ref().copied() };
                 let count = (self.counted != 0).then_some(PrefixCount { binding: self.count_binding, word: self.count_word });
-                structure::emit_custom(program, index, values, pass, head, count)
+                structure::emit_custom(program, index, values, pass, head, count, retain_observations)
             }
         }
 
@@ -1149,7 +1153,7 @@ mod x64 {
             context: *mut c_void, source: CustomSource, pass: structure::Pass, destination: *mut Option<NativeCode>,
         ) -> u32 {
             let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
-            let code = unsafe { source.emit(emission.program, emission.index, pass) };
+            let code = unsafe { source.emit(emission.program, emission.index, pass, emission.retain_observations) };
             emission.generated(unsafe { &mut *destination }, code)
         }
 
@@ -1162,7 +1166,7 @@ mod x64 {
             if custom.values.is_null() {
                 return Err(wrong_operation);
             }
-            unsafe { custom.emit(program, index, pass) }
+            unsafe { custom.emit(program, index, pass, true) }
         }
 
         fn standalone_leaf(program: &Program, operation: Node, entry: LeafEntry, key: usize) -> NativeCode {
@@ -1200,15 +1204,17 @@ mod x64 {
         }
 
         pub fn emit(program: &Program, index: usize) -> Result<NativeCode, &'static str> {
-            let mut emission = RangeEmission::new(program, index);
+            let mut emission = RangeEmission::new(program, index, true);
             let mut code = Default::default();
             emission.generate(std::ptr::null_mut(), &mut code)?;
             let [main, _, _] = code;
             Ok(main.unwrap())
         }
 
-        pub(crate) fn compile_stage(program: &Program, index: usize) -> Result<(ExecutionStage, StageCode), &'static str> {
-            let mut emission = RangeEmission::new(program, index);
+        pub(crate) fn compile_stage(
+            program: &Program, index: usize, retain_observations: bool,
+        ) -> Result<(ExecutionStage, StageCode), &'static str> {
+            let mut emission = RangeEmission::new(program, index, retain_observations);
             let mut code = Default::default();
             let mut stage = std::mem::MaybeUninit::uninit();
             emission.generate(stage.as_mut_ptr(), &mut code)?;
@@ -1663,12 +1669,12 @@ mod x64 {
     }
     impl<'a> Emitter<'a> {
         fn entry(
-            has_abi: bool, definition: Option<&SourceOrigin>, instance: Option<&str>,
+            retain_observations: bool, has_abi: bool, definition: Option<&SourceOrigin>, instance: Option<&str>,
             textures: &'a [TextureBinding], buffer_count: usize,
         ) -> Self {
             Self {
                 native: NativeCode::for_emission(),
-                saved: SavedSources::begin(has_abi, definition, instance),
+                saved: SavedSources::begin(retain_observations, has_abi, definition, instance),
                 tile_reads: Span::EMPTY, range_origin: OperationOrigin::default(), buffer_count, textures,
             }
         }
@@ -1737,6 +1743,7 @@ mod x64 {
     fn emit_map(
         program: &Program, index: usize, inputs: &crate::ir::dataflow::InputFragments,
         reads: &[crate::ir::dataflow::TileUse], mut layout: crate::ir::dataflow::TileLayout,
+        retain_observations: bool,
     ) -> Result<NativeCode, &'static str> {
         let stage = &program.stages[index];
         let (code, registers) = reads::place(&stage.code, &stage.registers, &stage.writes);
@@ -1746,7 +1753,7 @@ mod x64 {
         let phases = if tile_scope { TilePhases::from_code(&code) } else { TilePhases::empty() };
         let mut live = PrivateSlots::default();
         let facts = TileFacts { registers: &registers, locals: &stage.locals, phases: &phases };
-        let mut e = Emitter::entry(true, None, None, &program.textures, program.buffers.len());
+        let mut e = Emitter::entry(retain_observations, true, None, None, &program.textures, program.buffers.len());
         e.tile_reads = Span::slice(reads);
         e.range_origin = OperationOrigin {
             source_site: stage.operation_source.clone(),
@@ -1833,10 +1840,10 @@ mod x64 {
         publish_operation(slot, range, OperationOrigin::default());
     }
 
-    pub(crate) fn emit_application(body: &ValueCode) -> Result<NativeCode, &'static str> {
-        emit_value(body, &[], Some(&Ty::scalar(Scalar::U32)), false, None, None)
+    pub(crate) fn emit_application(body: &ValueCode, retain_observations: bool) -> Result<NativeCode, &'static str> {
+        emit_value(body, &[], Some(&Ty::scalar(Scalar::U32)), false, None, None, retain_observations)
     }
-    pub(crate) fn emit_function(function: &FunctionBody) -> Result<NativeCode, &'static str> {
+    pub(crate) fn emit_function(function: &FunctionBody, retain_observations: bool) -> Result<NativeCode, &'static str> {
         emit_value(
             &function.body,
             &function.parameters,
@@ -1844,6 +1851,7 @@ mod x64 {
             function.fallible,
             function.source_origin.as_ref(),
             Some(&function.name),
+            retain_observations,
         )
     }
 
@@ -1876,6 +1884,7 @@ mod x64 {
         fallible: bool,
         definition: Option<&SourceOrigin>,
         instance: Option<&str>,
+        retain_observations: bool,
     ) -> Result<NativeCode, &'static str> {
         let (code, registers) = reads::place(&body.code, &body.registers, &[]);
         let source = ValueSource { code: Span::slice(&code), registers: Span::slice(&registers),
@@ -1885,7 +1894,7 @@ mod x64 {
             CallParameterKind::Value(ty) => Node::ty(ty),
             CallParameterKind::Reference { .. } => Node::EMPTY,
         }).collect();
-        emit_value_source(source, &param_nodes, Some(parameters), result, fallible, definition, instance)
+        emit_value_source(source, &param_nodes, Some(parameters), result, fallible, definition, instance, retain_observations)
     }
 
     #[repr(C)]
@@ -1906,9 +1915,9 @@ mod x64 {
     pub(crate) struct TaskEntry(pub(crate) usize);
 
     impl TaskEntry {
-        pub(crate) fn emit(&self, name: &str) -> Result<NativeCode, &'static str> {
+        pub(crate) fn emit(&self, name: &str, retain_observations: bool) -> Result<NativeCode, &'static str> {
             let product = unsafe { view_task_entry(self.0) };
-            unsafe { emit_task_entry(name, product.code, product.registers, product.inputs, product.parameter) }
+            unsafe { emit_task_entry(name, product.code, product.registers, product.inputs, product.parameter, retain_observations) }
         }
     }
 
@@ -1920,12 +1929,12 @@ mod x64 {
 
     // These spans borrow the live B entry product until emission returns.
     unsafe fn emit_task_entry(name: &str, code: Span, registers: Span, inputs: Span,
-        parameter: Node) -> Result<NativeCode, &'static str> {
+        parameter: Node, retain_observations: bool) -> Result<NativeCode, &'static str> {
         let locals = std::collections::BTreeMap::new();
         let source = ValueSource { code, registers, locals: &locals, inputs, outputs: Span::EMPTY,
             ir: dataflow::ENTRY_HOST, publish: publish_entry, component_offsets: (4, 0) };
         let param_nodes = [parameter; 3];
-        emit_value_source(source, &param_nodes, None, None, true, None, Some(name))
+        emit_value_source(source, &param_nodes, None, None, true, None, Some(name), retain_observations)
     }
 
     struct ValueSource<'a> {
@@ -1941,9 +1950,9 @@ mod x64 {
 
     fn emit_value_source(
         source: ValueSource<'_>, param_nodes: &[Node], parameters: Option<&[CallParameter]>, result: Option<&Ty>,
-        fallible: bool, definition: Option<&SourceOrigin>, instance: Option<&str>,
+        fallible: bool, definition: Option<&SourceOrigin>, instance: Option<&str>, retain_observations: bool,
     ) -> Result<NativeCode, &'static str> {
-        let mut e = Emitter::entry(true, definition, instance, &[], 0);
+        let mut e = Emitter::entry(retain_observations, true, definition, instance, &[], 0);
         let input = FunctionEntryInput {
             result: result.map_or(Node::EMPTY, Node::ty),
             fallible: u32::from(fallible),
@@ -2103,6 +2112,7 @@ mod x64 {
         pass: Pass,
         head_word: Option<u32>,
         count: Option<PrefixCount>,
+        retain_observations: bool,
     ) -> Result<NativeCode, &'static str> {
         let private = program.buffers.len();
         let counted = count.is_some();
@@ -2150,7 +2160,7 @@ mod x64 {
             prepare_collective_body(collective.0.state, input, std::ptr::from_mut(&mut writer).cast(),
                 host, &mut live, place_collective_reads);
         }
-        let mut e = Emitter::entry(false, None, None, &program.textures, collective.0.buffer_count);
+        let mut e = Emitter::entry(retain_observations, false, None, None, &program.textures, collective.0.buffer_count);
         let host = e.host(dataflow::HOST, publish_scalar, TUPLE_OFFSETS);
         let emitted = with_scalar_frame(Span::slice(&lowered.code), Span::slice(&lowered.registers),
             &lowered.locals, &mut live, |frame| unsafe {

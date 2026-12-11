@@ -837,6 +837,7 @@ mod compilation {
     struct ResourceCompiler<'a, F, C> {
         programs: &'a [(Target, Program)],
         worker: &'a crate::compiler::Worker,
+        retain_observations: bool,
         body: Option<&'a ValueCode>,
         functions: Vec<NativeFunction<'a>>,
         cpu_stage: F,
@@ -873,6 +874,7 @@ mod compilation {
             let programs = state.programs;
             let gpu_programs = &state.gpu_programs;
             let errors = &state.gpu_errors;
+            let retain_observations = state.retain_observations;
             let body = state.body;
             let function_count = state.functions.len();
             let mut functions = std::mem::take(&mut state.functions).into_iter();
@@ -887,9 +889,9 @@ mod compilation {
             });
             let compiled = crate::parallel::try_map(state.worker, jobs, |_| (), |_, (job, function)| {
                 match job.work {
-                    ResourceWork::Root => native::emit_application(body.unwrap()).map(Emitted::Root),
-                    ResourceWork::Function => function.unwrap().emit().map(Emitted::Function),
-                    ResourceWork::Cpu => native::program::compile_stage(&programs[job.slot].1, job.stage).map(Emitted::Cpu),
+                    ResourceWork::Root => native::emit_application(body.unwrap(), retain_observations).map(Emitted::Root),
+                    ResourceWork::Function => function.unwrap().emit(retain_observations).map(Emitted::Function),
+                    ResourceWork::Cpu => native::program::compile_stage(&programs[job.slot].1, job.stage, retain_observations).map(Emitted::Cpu),
                     ResourceWork::Gpu => {
                         let actual = &gpu_programs[job.slot];
                         spirv::program::compile_stage(&programs[actual.index].1, job.stage, actual.requirements, actual.buffers)
@@ -951,6 +953,7 @@ mod compilation {
         body: Option<&'a ValueCode>,
         functions: Vec<NativeFunction<'a>>,
         worker: &'a crate::compiler::Worker,
+        retain_observations: bool,
         cpu_stage: F,
     ) -> codec::Result<Emission<C>>
     where F: FnMut(native::StageCode) -> native::StageCode<C> {
@@ -963,7 +966,7 @@ mod compilation {
             functions: functions.len(), root: u32::from(body.is_some()),
         };
         let mut state = ResourceCompiler {
-            programs, worker, body, functions, cpu_stage,
+            programs, worker, retain_observations, body, functions, cpu_stage,
             gpu_programs: Vec::new(), gpu_errors: Vec::new(), cpu: Vec::new().into_iter(), gpu: Vec::new().into_iter(),
             result: Emission { root: None, functions: Vec::new(), images: Vec::with_capacity(programs.len()) },
             error: None,
@@ -984,8 +987,9 @@ pub(crate) type FunctionCode = (String, native::NativeCode);
 pub(crate) fn compile_image(
     resources: &crate::application::Resources,
     worker: &crate::compiler::Worker,
+    retain_observations: bool,
 ) -> codec::Result<Module> {
-    let emission = compile_images(&resources.programs, None, Vec::new(), worker, std::convert::identity)?;
+    let emission = compile_images(&resources.programs, None, Vec::new(), worker, retain_observations, std::convert::identity)?;
     Ok(Module { types: resources.types.clone(), images: emission.images })
 }
 
@@ -994,9 +998,10 @@ pub(crate) fn compile_linked(
     resources: &crate::application::Resources,
     task_types: &[Ty],
     worker: &crate::compiler::Worker,
+    retain_observations: bool,
     mut entry: impl FnMut(native::NativeCode) -> usize,
 ) -> codec::Result<Vec<u8>> {
-    let emission = compile_images(&resources.programs, None, Vec::new(), worker, |stage| stage.map_code(&mut entry))?;
+    let emission = compile_images(&resources.programs, None, Vec::new(), worker, retain_observations, |stage| stage.map_code(&mut entry))?;
     Ok(image_codec::linked_module_bytes([&resources.types, task_types], &emission.images))
 }
 
@@ -1014,10 +1019,11 @@ pub(crate) fn compile_unit<'a, 'r: 'a>(
     body: Option<&'a ValueCode>,
     functions: Vec<crate::application::NativeFunction<'a>>,
     worker: &'a crate::compiler::Worker,
+    retain_observations: bool,
     mut entry: impl FnMut(native::NativeCode) -> usize,
 ) -> codec::Result<UnitCode<'r>> {
     let programs = resources.map_or(&[][..], |resources| resources.programs.as_slice());
-    let emission = compile_images(programs, body, functions, worker, |stage| stage.map_code(&mut entry))?;
+    let emission = compile_images(programs, body, functions, worker, retain_observations, |stage| stage.map_code(&mut entry))?;
     let resources = resources.map(|resources| {
         (resources, image_codec::linked_module_bytes([&resources.types, task_types], &emission.images))
     });

@@ -98,7 +98,7 @@ unsafe extern "C" {
     fn write_saved_source_error(error: SavedSourceError, memory: EncodedSource, output: ArtifactSink) -> u32;
     #[link_name = "bootstrap.abi_observation::saved_sources_begin"]
     fn saved_sources_begin(
-        has_abi: u32, definition: *const c_void, instance: EncodedSource, has_instance: u32,
+        retain: u32, has_abi: u32, definition: *const c_void, instance: EncodedSource, has_instance: u32,
         host: SavedSourcesHost,
     ) -> *mut c_void;
     #[link_name = "bootstrap.abi_observation::saved_sources_record_abi"]
@@ -117,9 +117,10 @@ unsafe extern "C" {
 pub(crate) struct SavedSources(*mut c_void);
 
 impl SavedSources {
-    pub(crate) fn begin(has_abi: bool, definition: Option<&ir::SourceOrigin>, instance: Option<&str>) -> Self {
+    pub(crate) fn begin(retain: bool, has_abi: bool, definition: Option<&ir::SourceOrigin>, instance: Option<&str>) -> Self {
         let handle = unsafe {
             saved_sources_begin(
+                u32::from(retain),
                 u32::from(has_abi),
                 definition.map_or(ptr::null(), |d| ptr::from_ref(d).cast()),
                 EncodedSource::from_slice(instance.unwrap_or("").as_bytes()),

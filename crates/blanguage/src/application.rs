@@ -40,11 +40,11 @@ impl Application {
         &self.name
     }
     pub fn compile(&self) -> Result<Object, Box<dyn std::error::Error>> {
-        self.compiler.execute(|worker| self.compile_in(worker).map_err(|error| error.to_string()))
+        self.compiler.execute(|worker| self.compile_in(worker, true).map_err(|error| error.to_string()))
             .map_err(|error| std::io::Error::other(error.to_string()).into())
     }
     pub(crate) fn compile_in(
-        &self, worker: &crate::compiler::Worker,
+        &self, worker: &crate::compiler::Worker, retain_observations: bool,
     ) -> object::Result<Object> {
         Unit {
             name: &self.name,
@@ -52,7 +52,7 @@ impl Application {
             functions: &self.functions,
             imports: Cow::Borrowed(&self.imports),
             resources: self.resources.as_ref(),
-        }.compile(worker)
+        }.compile(worker, retain_observations)
     }
     pub fn write_object(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         self.compile()?.write(path)
@@ -78,7 +78,7 @@ pub(crate) struct Unit<'a> {
 
 impl Unit<'_> {
     pub(crate) fn compile(
-        self, worker: &crate::compiler::Worker,
+        self, worker: &crate::compiler::Worker, retain_observations: bool,
     ) -> object::Result<Object> {
         let root = match &self.kind {
             UnitKind::Application(body) => Some(*body),
@@ -90,7 +90,7 @@ impl Unit<'_> {
         ).map_err(std::io::Error::other)?;
         let mut resource_code = Vec::new();
         let crate::resource::UnitCode { root: main, mut functions, resources } = crate::resource::compile_unit(
-            self.resources, &task_types, body.as_deref(), ordinary, worker, |entry| {
+            self.resources, &task_types, body.as_deref(), ordinary, worker, retain_observations, |entry| {
                 let index = resource_code.len();
                 resource_code.push((factory::range_name(&prefix, index), entry));
                 index
@@ -235,11 +235,11 @@ pub(crate) enum NativeFunction<'a> {
  Task(String, crate::native::TaskEntry),
 }
 impl NativeFunction<'_> {
- pub(crate) fn emit(self) -> Result<(String, crate::native::NativeCode), &'static str> {
+ pub(crate) fn emit(self, retain_observations: bool) -> Result<(String, crate::native::NativeCode), &'static str> {
   match self {
-   Self::Borrowed(function) => crate::native::emit_function(function).map(|code| (function.name.clone(), code)),
-   Self::Owned(function) => crate::native::emit_function(&function).map(|code| (function.name, code)),
-   Self::Task(name, entry) => entry.emit(&name).map(|code| (name, code)),
+   Self::Borrowed(function) => crate::native::emit_function(function, retain_observations).map(|code| (function.name.clone(), code)),
+   Self::Owned(function) => crate::native::emit_function(&function, retain_observations).map(|code| (function.name, code)),
+   Self::Task(name, entry) => entry.emit(&name, retain_observations).map(|code| (name, code)),
   }
  }
 }
@@ -781,6 +781,7 @@ pub(crate) mod dll {
         worker: &'a crate::compiler::Worker,
         program: &'a ExecutableProgram,
         prefix: &'a str,
+        retain_observations: bool,
         functions: Vec<(String, NativeCode)>,
         resources: Option<ResourceFactory>,
         cpu: Vec<u8>,
@@ -799,7 +800,7 @@ pub(crate) mod dll {
 
         unsafe extern "C" fn cpu(context: *mut c_void) -> CpuProduct {
             let outputs = unsafe { &mut *context.cast::<Self>() };
-            let root = crate::native::program::compile_linked(outputs.worker, outputs.program,
+            let root = crate::native::program::compile_linked(outputs.worker, outputs.program, outputs.retain_observations,
                 |name, code| outputs.enter_function(name, code));
             let complete = match root {
                 Ok(image) => { outputs.cpu = crate::resource::compiler_output(&image); true }
@@ -809,7 +810,7 @@ pub(crate) mod dll {
         }
 
         fn resource_image(&mut self, resources: &Resources) -> Result<ResourceFactory> {
-            let image = crate::resource::compile_linked(resources, &[], self.worker,
+            let image = crate::resource::compile_linked(resources, &[], self.worker, self.retain_observations,
                 |code| self.enter_function(None, code))
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
             Ok(ResourceFactory::new(&super::resource_prefix(self.program.name()),
@@ -858,11 +859,11 @@ pub(crate) mod dll {
     }
     impl crate::Compiler {
         pub fn compile_dll(&self, program: &ExecutableProgram, prefix: &str) -> Result<crate::object::Object> {
-            self.execute(|worker| compile_in(worker, program, prefix).map_err(|error| error.to_string()))
+            self.execute(|worker| compile_in(worker, program, prefix, true).map_err(|error| error.to_string()))
                 .map_err(|error| std::io::Error::other(error.to_string()).into())
         }
     }
-    pub(crate) fn compile_in(worker: &crate::compiler::Worker, program: &ExecutableProgram, prefix: &str)
+    pub(crate) fn compile_in(worker: &crate::compiler::Worker, program: &ExecutableProgram, prefix: &str, retain_observations: bool)
         -> Result<object::Object> {
         let input = InterfaceInput {
             prefix: prefix.into(), c_template: include_str!("dll/header.h.in").into(),
@@ -874,7 +875,7 @@ pub(crate) mod dll {
         let mut binding = ArtifactBuffer::default();
         let mut dataset_flags = vec![0; input.datasets];
         let ir: &crate::ir::Program = program;
-        let mut outputs = Outputs { worker, program, prefix, functions: Vec::new(), resources: None,
+        let mut outputs = Outputs { worker, program, prefix, retain_observations, functions: Vec::new(), resources: None,
             cpu: Vec::new(), gpu: Vec::new(), exports: Vec::new(), error: None };
         let product = unsafe { compile_product(input, program.target(), Host {
             interface: InterfaceHost { layout: DllLayoutHost::new(&mut header, &mut binding),

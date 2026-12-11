@@ -43,14 +43,14 @@ mod object {
         pub fn build_object(
             &self, path: &Path, root: &Path, dependencies: &[Object], kind: ObjectKind<'_>, output: &Path,
         ) -> Result<ObjectCompilation> {
-            self.build_object_graph(path, root, kind, output, Imports::new(dependencies))
+            self.build_object_graph(path, root, kind, output, Imports::new(dependencies), true)
         }
 
         /// Builds an object using the declared interfaces of compiled providers.
         pub fn build_object_with_interfaces(
             &self, path: &Path, root: &Path, interfaces: Vec<CompiledInterface>, kind: ObjectKind<'_>, output: &Path,
         ) -> Result<ObjectCompilation> {
-            self.build_object_graph(path, root, kind, output, Imports::interfaces(interfaces))
+            self.build_object_graph(path, root, kind, output, Imports::interfaces(interfaces), false)
         }
     }
     pub(super) struct ModuleEmission {
@@ -61,10 +61,10 @@ mod object {
         replace_existing: bool,
     }
     impl ModuleEmission {
-        pub(super) fn emit(self, worker: &crate::compiler::Worker) -> Result<ObjectCompilation> {
+        pub(super) fn emit(self, worker: &crate::compiler::Worker, retain_observations: bool) -> Result<ObjectCompilation> {
             let Self { contracts, code, manifest, artifact, replace_existing } = self;
             let code = code.assemble();
-            let object = contracts.contract.emit(&code, worker).map_err(error)?;
+            let object = contracts.contract.emit(&code, worker, retain_observations).map_err(error)?;
             drop(code);
             let bytes = object.build_bytes(&manifest).map_err(error)?;
             publish(&artifact, replace_existing, &bytes, None, ArtifactPublication::Generation)?;
@@ -76,9 +76,10 @@ mod object {
         worker: &crate::compiler::Worker, path: &Path, root: &Path,
         kind: ObjectKind<'_>, output: super::Artifact<'_>, inputs: &super::Inputs,
         load: impl FnOnce() -> crate::codec::Result<Imports>,
+        retain_observations: bool,
     ) -> Result<ObjectCompilation> {
         let source = declare_importing(worker, path, root, kind, output, inputs, load, None)?;
-        build_declared(worker, kind, source)
+        build_declared(worker, kind, source, retain_observations)
     }
 
     pub(super) struct DeclaredObject {
@@ -356,7 +357,7 @@ mod object {
     }
 
     fn build_declared(
-        worker: &crate::compiler::Worker, kind: ObjectKind<'_>, source: DeclaredObject,
+        worker: &crate::compiler::Worker, kind: ObjectKind<'_>, source: DeclaredObject, retain_observations: bool,
     ) -> Result<ObjectCompilation> {
         let selection = match kind {
             ObjectKind::Module(_) => unreachable!("B plans module objects through their published contracts"),
@@ -379,13 +380,13 @@ mod object {
                 let object = match kind {
                     ObjectKind::Application(entry) => {
                         crate::compile_world(&world, module, false, Some((crate::EntryKind::Application, entry)), None)?
-                            .applications.remove(0).compile_in(worker).map_err(error)?
+                            .applications.remove(0).compile_in(worker, retain_observations).map_err(error)?
                     }
                     ObjectKind::Library { entry, prefix } => {
                         let compilation = crate::compile_world(&world, module, true, Some((crate::EntryKind::Domain, entry)), None)?;
                         let program = compilation.programs.first()
                             .ok_or_else(|| Error::other("DLL 编译需要无前置条件的具体 program"))?;
-                        crate::dll::compile_in(worker, program, prefix).map_err(error)?
+                        crate::dll::compile_in(worker, program, prefix, retain_observations).map_err(error)?
                     }
                     ObjectKind::Module(_) => unreachable!(),
                 };
@@ -445,7 +446,9 @@ mod object {
     }
 
     impl ModuleContract {
-        pub(crate) fn emit(&self, code: &ModuleCode, worker: &crate::compiler::Worker) -> codec::Result<Object> {
+        pub(crate) fn emit(
+            &self, code: &ModuleCode, worker: &crate::compiler::Worker, retain_observations: bool,
+        ) -> codec::Result<Object> {
             NativeUnit {
                 name: &self.name,
                 kind: NativeUnitKind::Module {
@@ -455,7 +458,7 @@ mod object {
                 imports: Cow::Owned(self.definitions.imports.iter()
                     .map(|(name, contract)| (name.to_owned(), contract.get().unwrap().clone())).collect()),
                 resources: code.resources.as_ref(),
-            }.compile(worker)
+            }.compile(worker, retain_observations)
         }
     }
 
@@ -464,7 +467,7 @@ mod object {
             &self.contract.name
         }
         pub fn compile(&self) -> codec::Result<Object> {
-            self.compiler.execute(|worker| self.contract.emit(&self.code, worker).map_err(|error| error.to_string()))
+            self.compiler.execute(|worker| self.contract.emit(&self.code, worker, true).map_err(|error| error.to_string()))
                 .map_err(|error| std::io::Error::other(error.to_string()).into())
         }
     }
@@ -1658,7 +1661,7 @@ impl crate::Compiler {
         self.execute(|worker| {
             let prepared = prepare_entry(worker, path, root, entry, target,
                 EntryOutput::Object(Artifact { path: &output, replace_existing: true }),
-                || crate::module::Imports::interfaces(interfaces).map(Some), None, None)?;
+                || crate::module::Imports::interfaces(interfaces).map(Some), None, None, false)?;
             prepared.publish(false).map(drop)
         }).map_err(|error| match error {
             crate::parallel::Error::Work(error) => error,
@@ -1675,7 +1678,7 @@ impl crate::Compiler {
                 EntryOutput::Directory(output), || {
                     if dependencies.is_empty() { return Ok(None); }
                     crate::module::Imports::inputs(&dependencies).map(Some)
-                }, None, None)?;
+                }, None, None, true)?;
             Ok((prepared, dependencies))
         }).map_err(|error| match error {
             crate::parallel::Error::Work(error) => error,
@@ -1862,6 +1865,7 @@ fn prepare_entry(
     target: Target, output: EntryOutput<'_>,
     imports: impl FnOnce() -> crate::codec::Result<Option<crate::module::Imports>>,
     inputs: Option<&Inputs>, entry_checks: Option<&crate::frontend::EntryChecks>,
+    retain_observations: bool,
 ) -> Result<PreparedEntry> {
     let target_name = entry_backend(target)?;
     let path = if inputs.is_some() { path.into() } else { crate::source_path::canonicalize(path)? };
@@ -1909,7 +1913,7 @@ fn prepare_entry(
                 .chain(compilation.templates)
                 .map(|p| {
                     if target == Target::Cpu {
-                        crate::native::program::compile_in(worker, p).map(resource::Image::Cpu)
+                        crate::native::program::compile_in(worker, p, retain_observations).map(resource::Image::Cpu)
                     } else {
                         crate::spirv::program::compile_in(worker, &p).map(resource::Image::Gpu)
                     }
@@ -2497,6 +2501,7 @@ struct GraphExecution<'graph, 'source> {
     inputs: &'graph [Inputs],
     interfaces: Option<&'source crate::module::Imports>,
     plan: GraphPlan<'source>,
+    retain_observations: bool,
     semaphore: *mut c_void,
     device_views: std::sync::Mutex<std::collections::BTreeMap<
         usize, std::sync::Arc<std::sync::Mutex<DeviceViewJob>>,
@@ -2699,7 +2704,7 @@ impl<'source> GraphExecution<'_, 'source> {
                     GraphValue::ModuleContracts => {
                         let module = published.module(self.plan.interface(index));
                         let emission = unsafe { (&mut *module.emission.get()).take().unwrap() };
-                        Arc::new(emission.emit(worker)?)
+                        Arc::new(emission.emit(worker, self.retain_observations)?)
                     }
                     GraphValue::Output(Output::Object(value)) => value.clone(),
                     _ => unreachable!(),
@@ -2708,7 +2713,7 @@ impl<'source> GraphExecution<'_, 'source> {
             }
             (BuildWork::Object, UnitKind::Object(kind)) => {
                 let value = object::prepare_importing(worker, &source.path, &source.root, kind, artifact,
-                    inputs, import)?;
+                    inputs, import, self.retain_observations)?;
                 Ok(GraphValue::Output(Output::Object(Arc::new(value))))
             }
             (BuildWork::EntryCode, UnitKind::Entry { entry, target }) => {
@@ -2717,7 +2722,7 @@ impl<'source> GraphExecution<'_, 'source> {
                     import().map(Some)
                 };
                 let prepared = prepare_entry(worker, &source.path, &source.root, entry, target,
-                    EntryOutput::Artifact(artifact), imports, Some(inputs), inputs.entry_checks())?;
+                    EntryOutput::Artifact(artifact), imports, Some(inputs), inputs.entry_checks(), self.retain_observations)?;
                 if job != index {
                     return Ok(GraphValue::Entry(std::cell::UnsafeCell::new(Some(Box::new(prepared)))));
                 }
@@ -2953,18 +2958,18 @@ pub fn compile_graph(units: &[Unit<'_>]) -> Result<Vec<Output>> {
 
 impl Compiler {
     pub fn build_graph(&self, units: &[Unit<'_>]) -> Result<Vec<Output>> {
-        let outputs = self.build_graph_requests(GraphRequests { units, library: None, interfaces: None })?;
+        let outputs = self.build_graph_requests(GraphRequests { units, library: None, interfaces: None }, true)?;
         Ok(outputs.into_iter().map(GraphValue::into_output).collect())
     }
 
     #[doc(hidden)]
     pub fn build_bootstrap(&self, units: &[Unit<'_>], library: &Path) -> Result<()> {
-        self.build_graph_requests(GraphRequests { units, library: Some(library), interfaces: None }).map(drop)
+        self.build_graph_requests(GraphRequests { units, library: Some(library), interfaces: None }, false).map(drop)
     }
 
     fn build_object_graph(
         &self, path: &Path, root: &Path, kind: ObjectKind<'_>, output: &Path,
-        imports: crate::codec::Result<crate::module::Imports>,
+        imports: crate::codec::Result<crate::module::Imports>, retain_observations: bool,
     ) -> Result<ObjectCompilation> {
         let imports = imports.map_err(|error| crate::ast::Diagnostic {
             source: crate::ast::Source { path: path.to_path_buf(), text: "".into() },
@@ -2973,12 +2978,12 @@ impl Compiler {
         let unit = Unit { path, root, kind: UnitKind::Object(kind), dependencies: &[], output };
         let mut outputs = self.build_graph_requests(GraphRequests {
             units: std::slice::from_ref(&unit), library: None, interfaces: Some(&imports),
-        })?;
+        }, retain_observations)?;
         let GraphValue::Output(Output::Object(built)) = outputs.swap_remove(0) else { unreachable!() };
         Ok(Arc::into_inner(built).expect("the graph released all internal object references"))
     }
 
-    fn build_graph_requests(&self, requests: GraphRequests<'_, '_>) -> Result<Vec<GraphValue>> {
+    fn build_graph_requests(&self, requests: GraphRequests<'_, '_>, retain_observations: bool) -> Result<Vec<GraphValue>> {
         let count = requests.units.len();
         if count == 0 { return Ok(Vec::new()); }
         let (prepared, inputs, plan) = self.execute(|_| {
@@ -3080,7 +3085,7 @@ impl Compiler {
             None => (self.workers(), ptr::null_mut(), ptr::null_mut()),
         };
         let graph = GraphExecution { compiler: self, prepared: &prepared, inputs: &inputs,
-            interfaces: requests.interfaces, plan, semaphore, device_views: Default::default() };
+            interfaces: requests.interfaces, plan, retain_observations, semaphore, device_views: Default::default() };
         let output = GraphOutput {
             slots: outputs.as_mut_ptr().cast(), stride: size_of::<GraphValue>(), error: error.as_mut_ptr().cast(),
         };
