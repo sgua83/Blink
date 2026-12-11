@@ -762,24 +762,25 @@ bool batch_has_work(address context,cfn<BatchBounds,address> bounds) on cpu requ
     return remaining.claimed<remaining.limit;
 }
 
-extern "C" u32 launch_batch(BatchScope scope,address context,BatchLaunchHost host) on cpu
- requires nonzero(host.bounds) requires nonzero(host.spawn) {
+extern "C" u32 launch_batch(BatchScope scope,address context,
+ cfn<BatchBounds,address> bounds,cfn<u32,address,handle> spawn) on cpu
+ requires nonzero(bounds) requires nonzero(spawn) {
     bool inherited=scope.done!=unsafe_handle(0u64);
     u64 started=0u64;
     while(inherited||started<scope.local){
-        if(!batch_has_work(context,host.bounds)){break;}
+        if(!batch_has_work(context,bounds)){break;}
         if(inherited){
             let permit=wait_jobserver_batch(scope.done,scope.semaphore);
             if(permit.status!=0){return permit.status;}
             if(permit.acquired==0){break;}
-            if(!batch_has_work(context,host.bounds)){
+            if(!batch_has_work(context,bounds)){
                 release_jobserver_permit(scope.semaphore);
                 break;
             }
         }
         // A successful wait gives the original Worker ownership of this permit.
         // The spawn receiver consumes the permit even when thread creation fails.
-        if(host.spawn(context,scope.semaphore)==0){break;}
+        if(spawn(context,scope.semaphore)==0){break;}
         started+=1u64;
     }
     return 0;

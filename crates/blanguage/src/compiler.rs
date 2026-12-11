@@ -437,10 +437,6 @@ unsafe extern "C" {
     fn close_jobserver_handle(object: *mut c_void);
     #[link_name = "bootstrap.build_schedule::create_jobserver_event"]
     fn create_jobserver_event() -> JobserverEvent;
-    #[link_name = "bootstrap.build_schedule::acquire_jobserver_permit"]
-    fn acquire_jobserver_permit(semaphore: *mut c_void) -> u32;
-    #[link_name = "bootstrap.build_schedule::release_jobserver_permit"]
-    fn release_jobserver_permit(semaphore: *mut c_void);
 }
 
 #[cfg(feature = "compiler")]
@@ -566,9 +562,9 @@ unsafe extern "C" {
     #[link_name = "bootstrap.compiler_slots::compiler_lease_processor"]
     fn compiler_lease_processor(lease: *mut CompilerLease) -> AssignedProcessor;
     #[link_name = "bootstrap.compiler_slots::return_compiler_lease"]
-    fn return_compiler_lease(lease: *mut CompilerLease, release_shared: unsafe extern "C" fn(*mut c_void)) -> u32;
+    fn return_compiler_lease(lease: *mut CompilerLease) -> u32;
     #[link_name = "bootstrap.compiler_slots::resume_compiler_lease"]
-    fn resume_compiler_lease(lease: *mut CompilerLease, acquire_shared: unsafe extern "C" fn(*mut c_void) -> u32) -> u32;
+    fn resume_compiler_lease(lease: *mut CompilerLease) -> u32;
 }
 
 struct Permit {
@@ -583,7 +579,7 @@ unsafe impl Sync for Permit {}
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        unsafe { return_compiler_lease(self.lease.get(), release_jobserver_permit); }
+        unsafe { return_compiler_lease(self.lease.get()); }
     }
 }
 /// 一份正在执行的工作。共享引用不产生新的执行许可。
@@ -708,9 +704,9 @@ impl Worker {
     #[cfg(feature = "compiler")]
     pub(crate) fn wait_for_work<T>(&self, wait: impl FnOnce() -> T) -> io::Result<T> {
         let lease = self.permit.lease.get();
-        assert_ne!(unsafe { return_compiler_lease(lease, release_jobserver_permit) }, 0);
+        assert_ne!(unsafe { return_compiler_lease(lease) }, 0);
         let result = wait();
-        let status = unsafe { resume_compiler_lease(lease, acquire_jobserver_permit) };
+        let status = unsafe { resume_compiler_lease(lease) };
         if status != 0 { return Err(io::Error::from_raw_os_error(status as i32)); }
         self.bind()?;
         Ok(result)
@@ -804,15 +800,11 @@ pub(crate) mod parallel {
     #[repr(C)]
     struct BatchBounds { claimed: usize, limit: usize }
 
-    #[repr(C)]
-    struct BatchLaunchHost {
-        bounds: unsafe extern "C" fn(*const c_void) -> BatchBounds,
-        spawn: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.build_schedule::launch_batch"]
-        fn launch_batch(scope: BatchScope, context: *mut c_void, host: BatchLaunchHost) -> u32;
+        fn launch_batch(scope: BatchScope, context: *mut c_void,
+            bounds: unsafe extern "C" fn(*const c_void) -> BatchBounds,
+            spawn: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32) -> u32;
     }
 
     // The callback only receives permits and starts scoped threads. User iterator,
@@ -844,8 +836,7 @@ pub(crate) mod parallel {
         }
 
         fn run(mut self, scope: BatchScope) -> io::Result<()> {
-            let host = BatchLaunchHost { bounds: Self::bounds, spawn: Self::spawn };
-            let status = unsafe { launch_batch(scope, ptr::from_mut(&mut self).cast(), host) };
+            let status = unsafe { launch_batch(scope, ptr::from_mut(&mut self).cast(), Self::bounds, Self::spawn) };
             if status != 0 { return Err(io::Error::from_raw_os_error(status as i32)); }
             self.error.map_or(Ok(()), Err)
         }

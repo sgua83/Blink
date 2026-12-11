@@ -3,7 +3,7 @@ module blink.windows.cpu_sort;
 import blink.windows.work;
 import blink.windows.time;
 import blink.windows.memory;
-extern "C" void abort() on cpu from "ucrtbase.dll";
+import blink.windows.native_rows;
 
 struct Histogram { u32 shift; array<u32,16> bins; };
 struct SortRecord { u32 key; u32 index; };
@@ -46,8 +46,7 @@ RangeRunResult execute_pass(SortPass pass, RangeErrorOwner owner, SortObservatio
     let entry = pass.entry;
     if (entry == cfn<address,address,address,u64,u64,address>()) {
         // The image installer supplies the original non-null native entries.
-        abort();
-        return RangeRunResult(address(), 0, 1);
+        abort_memory();
     }
     address slots = address();
     bool observed = observation.context != address();

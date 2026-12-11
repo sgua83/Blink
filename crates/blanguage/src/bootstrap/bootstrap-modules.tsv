@@ -17,9 +17,9 @@ s	l	native_rows	blink/windows/native_rows.b
 s	l	owned_words	blink/windows/owned_words.b	native_rows	
 s	l	cpu_image	blink/windows/cpu_image.b	native_rows;module_code_store	
 s	l	gpu_dependencies	blink/windows/gpu_dependencies.b	native_rows;vulkan_fence	
-s	l	cpu_sort	blink/windows/cpu_sort.b	cpu_work	
+s	l	cpu_sort	blink/windows/cpu_sort.b	cpu_work;native_rows	
 s	l	cpu_work	blink/windows/work.b	cpu_time	
-s	l	native_error	blink/windows/native_error.b		
+s	l	native_error	blink/windows/native_error.b	native_rows	
 s	l	cpu_time	blink/windows/time.b		
 s	l	vulkan_query	blink/windows/vulkan_query.b		
 s	l	vulkan_fence	blink/windows/vulkan_fence.b		
@@ -200,7 +200,7 @@ c	s	operation_observation_read	bootstrap/operation_observation_read.b	operation_
 c	s	abi_observation_read	bootstrap/abi_observation_read.b	abi_observation;operation_observation_read;operation_observation;source_observation_read;source_observation;artifact_encoding	
 c	s	spirv_file	bootstrap/spirv_file.b	spirv_reports;host_file	
 c	s	static_uses	bootstrap/static_uses.b		
-c	s	compiler_slots	bootstrap/compiler_slots.b	names	
+c	s	compiler_slots	bootstrap/compiler_slots.b	names;build_schedule	
 c	s	artifact_publish	bootstrap/artifact_publish.b	path_core;host_file;metadata;names	
 c	s	module_load	bootstrap/module_load.b	native_rows	
 c	s	ir_dataflow	bootstrap/ir_dataflow.b	shared_ir_dataflow;native_rows	

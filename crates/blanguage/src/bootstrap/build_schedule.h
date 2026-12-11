@@ -104,9 +104,6 @@ extern "C" void release_jobserver_permit(handle semaphore) on cpu;
 
 struct BatchScope { u64 local; handle done; handle semaphore; };
 struct BatchBounds { u64 claimed; u64 limit; };
-struct BatchLaunchHost {
- cfn<BatchBounds,address> bounds;
- cfn<u32,address,handle> spawn;
-};
-extern "C" u32 launch_batch(BatchScope scope,address context,BatchLaunchHost host) on cpu
- requires nonzero(host.bounds) requires nonzero(host.spawn);
+extern "C" u32 launch_batch(BatchScope scope,address context,
+ cfn<BatchBounds,address> bounds,cfn<u32,address,handle> spawn) on cpu
+ requires nonzero(bounds) requires nonzero(spawn);

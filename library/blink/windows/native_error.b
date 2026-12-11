@@ -1,7 +1,6 @@
 module blink.windows.native_error;
 
-import blink.windows.memory;
-extern "C" never abort() on cpu from "ucrtbase.dll";
+import blink.windows.native_rows;
 
 struct ErrorBuffer { address bytes; usize length; usize capacity; };
 struct ConsumedPosition { usize base; usize extent; };
@@ -14,11 +13,7 @@ address byte_at(address bytes,usize offset) on cpu {
 void reserve_error_buffer(inout ErrorBuffer buffer,usize required) on cpu {
     if(required<=buffer.capacity) { return; }
     let capacity=max(required,max(16u64,buffer.capacity*2u64));
-    let heap=GetProcessHeap();
-    let bytes=buffer.bytes==address() ? HeapAlloc(heap,0,capacity)
-        : HeapReAlloc(heap,0,buffer.bytes,capacity);
-    if(bytes==address()) { abort(); }
-    buffer.bytes=bytes;
+    buffer.bytes=realloc_bytes(buffer.bytes,capacity);
     buffer.capacity=capacity;
 }
 
@@ -27,13 +22,12 @@ void append_error_buffer(inout ErrorBuffer buffer,address bytes,usize count) on 
     let start=buffer.length;
     let length=start+count;
     reserve_error_buffer(buffer,length);
-    RtlMoveMemory(byte_at(buffer.bytes,start),bytes,count);
+    copy_bytes(byte_at(buffer.bytes,start),bytes,count);
     buffer.length=length;
 }
 
 extern "C" address new_native_error(address text,usize length) on cpu {
-    let owner=HeapAlloc(GetProcessHeap(),0,size_of<NativeError>());
-    if(owner==address()) { abort(); }
+    let owner=alloc_bytes(size_of<NativeError>());
     let empty=ErrorBuffer(address(),0u64,0u64);
     unsafe_position<NativeError>(owner)=NativeError(empty,empty);
     append_error_buffer(unsafe_position<NativeError>(owner).text,text,length);
@@ -47,11 +41,10 @@ extern "C" address native_error_text(address owner,address length) on cpu {
 }
 
 extern "C" void drop_native_error(address owner) on cpu {
-    let heap=GetProcessHeap();
     let error=unsafe_position<NativeError>(owner);
-    if(error.positions.bytes!=address()) { HeapFree(heap,0,error.positions.bytes); }
-    if(error.text.bytes!=address()) { HeapFree(heap,0,error.text.bytes); }
-    HeapFree(heap,0,owner);
+    free_bytes(error.positions.bytes);
+    free_bytes(error.text.bytes);
+    free_bytes(owner);
 }
 
 extern "C" address join_native_errors(address primary,address secondary) on cpu {

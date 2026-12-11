@@ -8,7 +8,6 @@ bool same(Bytes a,Bytes b) on cpu {
     while(i<a.length){if(unsafe_position<u8>(at(a.data,i))!=unsafe_position<u8>(at(b.data,i))){return false;}i+=1u64;}
     return true;
 }
-extern "C" i32 memcmp(address first,address second,u64 bytes) on cpu ensures memory(read) from "ucrtbase.dll";
 
 struct PathHeader { u64 references; u64 length; u64 capacity; };
 struct Location { Bytes name; address path; };
@@ -39,9 +38,12 @@ i32 order_integer(u64 left,u64 right) on cpu {
 }
 i32 order_bytes(Bytes left,Bytes right) on cpu {
     let length=min(left.length,right.length);
-    if(length!=0u64){
-        let order=memcmp(left.data,right.data,length);
-        if(order!=i32(0)){return order;}
+    u64 index=0u64;
+    while(index<length){
+        let a=unsafe_position<u8>(at(left.data,index));
+        let b=unsafe_position<u8>(at(right.data,index));
+        if(a!=b){return a<b ? i32(-1) : i32(1);}
+        index+=1u64;
     }
     return order_integer(left.length,right.length);
 }

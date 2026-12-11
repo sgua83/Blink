@@ -31,8 +31,6 @@ struct ResourceModuleWriter {cfn<void,address,address> types;cfn<void,address,ad
 
 struct ResourceModuleReader {cfn<ReadStatus,address,address> types;cfn<ReadStatus,address,address> images;};
 
-struct ResourceImageVariants {cfn<ReadStatus,address,address> cpu;cfn<ReadStatus,address,address> gpu;};
-
 struct ContinuationLayout {
     usize payload;
     usize code_bytes;
@@ -103,7 +101,7 @@ extern "C" ReadStatus resource_read_module(address context,ResourceModuleFields 
 
 extern "C" void resource_write_tagged(u32 tag,address value,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append);
 
-extern "C" ReadStatus resource_read_image(Bytes input,inout u64 position,u32 linked,address context,address output,ResourceImageVariants host) on cpu requires nonzero(host.cpu) requires nonzero(host.gpu);
+extern "C" ReadStatus resource_read_image(Bytes input,inout u64 position,u32 linked,address context,address output,cfn<ReadStatus,address,address> cpu,cfn<ReadStatus,address,address> gpu) on cpu requires nonzero(cpu) requires nonzero(gpu);
 
 extern "C" void resource_write_continuation_code(address value,address output,ContinuationLayout layout,cfn<void,address,address> write_code,cfn<void,address,address,u64> append) on cpu requires nonzero(write_code) requires nonzero(append);
 

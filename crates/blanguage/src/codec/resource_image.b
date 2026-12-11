@@ -97,13 +97,14 @@ extern "C" ReadStatus resource_read_image(
     u32 linked,
     address context,
     address output,
-    ResourceImageVariants host
-) on cpu requires nonzero(host.cpu) requires nonzero(host.gpu) {
+    cfn<ReadStatus,address,address> cpu,
+    cfn<ReadStatus,address,address> gpu
+) on cpu requires nonzero(cpu) requires nonzero(gpu) {
     ReadValue tag=fixed_value(input,position,4);
     if(tag.status!=ReadStatus::Success){return tag.status;}
     u64 cpu_tag=linked!=0 ? 2u64 : 0u64;
-    if(tag.value==cpu_tag){return host.cpu(context,output);}
-    if(tag.value==1u64){return host.gpu(context,output);}
+    if(tag.value==cpu_tag){return cpu(context,output);}
+    if(tag.value==1u64){return gpu(context,output);}
     return linked!=0 ? ReadStatus::ResourceLinkedImage : ReadStatus::ResourceImage;
 }
 

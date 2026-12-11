@@ -3,6 +3,7 @@ import blink.windows.memory;
 import blink.windows.error;
 import blink.windows.system;
 import blink.windows.thread;
+import bootstrap.build_schedule;
 import bootstrap.names;
 
 
@@ -149,9 +150,7 @@ extern "C" AssignedProcessor compiler_lease_processor(address lease) on cpu {
     return processor;
 }
 
-extern "C" u32 return_compiler_lease(address lease,cfn<void,handle> release_shared) on cpu
-    requires nonzero(release_shared)
-{
+extern "C" u32 return_compiler_lease(address lease) on cpu {
     address lock=address_of(unsafe_position<CompilerLease>(lease).lock);
     AcquireSRWLockExclusive(lock);
     let active=unsafe_position<CompilerLease>(lease).active;
@@ -161,14 +160,12 @@ extern "C" u32 return_compiler_lease(address lease,cfn<void,handle> release_shar
     if(active!=0) {
         let semaphore=unsafe_position<CompilerLease>(lease).semaphore;
         if(semaphore==handle()){release_compiler_slot(unsafe_position<CompilerLease>(lease).pool,slot);}
-        else{release_shared(semaphore);}
+        else{release_jobserver_permit(semaphore);}
     }
     return active;
 }
 
-extern "C" u32 resume_compiler_lease(address lease,cfn<u32,handle> acquire_shared) on cpu
-    requires nonzero(acquire_shared)
-{
+extern "C" u32 resume_compiler_lease(address lease) on cpu {
     let semaphore=unsafe_position<CompilerLease>(lease).semaphore;
     usize slot=NO_COMPILER_SLOT;
     if(semaphore==handle()) {
@@ -176,7 +173,7 @@ extern "C" u32 resume_compiler_lease(address lease,cfn<u32,handle> acquire_share
         if(acquired.status!=0){return acquired.status;}
         slot=acquired.index;
     } else {
-        let status=acquire_shared(semaphore);
+        let status=acquire_jobserver_permit(semaphore);
         if(status!=0){return status;}
     }
     address lock=address_of(unsafe_position<CompilerLease>(lease).lock);
