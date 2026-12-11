@@ -80,8 +80,6 @@ extern "C" void move_proof_fields(address proof,address fresh,address components
     requires nonzero(host.addresses.stride) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop) { impl_move_proof_fields(proof, fresh, components, count, width, same_indices, host); }
 extern "C" void conjoin_proof_fields(address proof,address source,usize width) on cpu { impl_conjoin_proof_fields(proof, source, width); }
 extern "C" void share_proof_length(address proof,address source) on cpu { impl_share_proof_length(proof, source); }
-extern "C" void collect_captured_lengths(address context, usize count, CapturedLengthHost host) on cpu
-    requires nonzero(host.same) requires nonzero(host.emit) { impl_collect_captured_lengths(context, count, host); }
 extern "C" u32 capture_elements_from(CallAccess access) on cpu { return impl_capture_elements_from(access); }
 extern "C" void collect_captured_elements(CapturedElementLayout layout, address model, address context,
     address output, cfn<ElementContractField,address,usize> field,

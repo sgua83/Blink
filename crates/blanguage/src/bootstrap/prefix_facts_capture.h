@@ -12,12 +12,9 @@ import bootstrap.element_proofs;
 import bootstrap.prefix_facts_types;
 
 struct CapturedLengthPair { usize first; usize second; };
-struct CapturedLengthHost {
-    cfn<u32,address,usize,usize> same;
-    cfn<void,address,CapturedLengthPair> emit;
-};
-void impl_collect_captured_lengths(address context, usize count, CapturedLengthHost host) on cpu
-    requires nonzero(host.same) requires nonzero(host.emit);
+extern "C" void collect_captured_lengths(address context, usize count,
+    cfn<u32,address,usize,usize> same, cfn<void,address,CapturedLengthPair> emit) on cpu
+    requires nonzero(same) requires nonzero(emit);
 u32 impl_capture_elements_from(CallAccess access) on cpu;
 struct CapturedElementLayout {
     address root;

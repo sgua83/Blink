@@ -34,20 +34,14 @@ struct ApplicationInputCounts {
     usize uniforms;
 };
 
-struct ApplicationInputsHost {
-    address context;
-    cfn<u32,address,usize> same_length;
-    cfn<ApplicationBufferInput,address,usize> buffer;
-    cfn<address,address,usize> actual_uniform;
-    cfn<address,address,usize> required_uniform;
-    cfn<u32,address,address,address> same_type;
-};
-
 enum ApplicationInputCheck:u32 { Complete=0; Length=1; Type=2; Shape=3; };
 
 extern "C" ApplicationInputCheck check_application_inputs(ApplicationInputCounts counts,
-    ApplicationInputsHost host) on cpu requires nonzero(host.same_length) requires nonzero(host.buffer)
-    requires nonzero(host.actual_uniform) requires nonzero(host.required_uniform) requires nonzero(host.same_type);
+    address context, cfn<u32,address,usize> same_length,
+    cfn<ApplicationBufferInput,address,usize> buffer,
+    cfn<address,address,usize> actual_uniform, cfn<address,address,usize> required_uniform,
+    cfn<u32,address,address,address> same_type) on cpu requires nonzero(same_length) requires nonzero(buffer)
+    requires nonzero(actual_uniform) requires nonzero(required_uniform) requires nonzero(same_type);
 
 extern "C" u32 uniform_bytes(u32 buffers) on cpu;
 

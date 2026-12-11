@@ -207,19 +207,15 @@ mod task_packets {
     struct LaunchGuard { parameter: usize, applicable: u32 }
 
     #[repr(C)]
-    struct PacketHost {
-        ir: dataflow::Host,
-        next: unsafe extern "C" fn(*mut c_void) -> PacketArgument,
-        append: unsafe extern "C" fn(*mut c_void, PacketField),
-    }
-
-    #[repr(C)]
     struct PackedArguments { extent: WaitExtent, completions: PlanCounts }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.task_parameters::pack_task_arguments"]
         fn pack_task_arguments(context: *mut c_void, guards: *const LaunchGuard, guard_count: usize,
-            names: PacketNames, host: PacketHost, output: *mut c_void, layout: PlanLayout, planning: PlanHost) -> PackedArguments;
+            names: PacketNames, ir: dataflow::Host,
+            next: unsafe extern "C" fn(*mut c_void) -> PacketArgument,
+            append: unsafe extern "C" fn(*mut c_void, PacketField),
+            output: *mut c_void, layout: PlanLayout, planning: PlanHost) -> PackedArguments;
     }
 
     pub(in crate::check) fn task_argument_packet<'a>(builder: &mut Builder<'_>, arguments: Vec<CallArgument>,
@@ -309,7 +305,7 @@ mod task_packets {
         let mut rows = Vec::new();
         let packed = unsafe {
             pack_task_arguments(ptr::from_mut(&mut packet).cast(), launch_guards.as_ptr(), launch_guards.len(),
-                names, PacketHost { ir: dataflow::HOST, next, append },
+                names, dataflow::HOST, next, append,
                 ptr::from_mut(&mut rows).cast(), PLAN_LAYOUT, PLAN_HOST)
         };
         unsafe { rows.set_len(packed.completions.rows) };
@@ -581,8 +577,10 @@ impl Builder<'_> {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::collect_captured_lengths"]
-    fn collect_captured_lengths(context: *mut c_void, count: usize, host: CapturedLengthHost);
+    #[link_name = "bootstrap.prefix_facts_capture::collect_captured_lengths"]
+    fn collect_captured_lengths(context: *mut c_void, count: usize,
+        same: unsafe extern "C" fn(*const c_void, usize, usize) -> u32,
+        emit: unsafe extern "C" fn(*mut c_void, CapturedLengthPair));
     #[link_name = "bootstrap.prefix_facts::capture_elements_from"]
     fn capture_elements_from(access: Access) -> u32;
 }#[repr(C)]
@@ -629,12 +627,6 @@ fn captured_uniform_ranges(value: &Value, path: &bounds::Clause) -> Vec<(usize, 
 
 #[repr(C)]
 struct CapturedLengthPair { first: usize, second: usize }
-
-#[repr(C)]
-struct CapturedLengthHost {
-    same: unsafe extern "C" fn(*const c_void, usize, usize) -> u32,
-    emit: unsafe extern "C" fn(*mut c_void, CapturedLengthPair),
-}
 
 struct CapturedLengths<'a, 'world> {
     builder: &'a Builder<'world>,
@@ -1071,14 +1063,14 @@ struct DatasetMemoryInput {
 struct DatasetMemoryAddress { registers: [Reg; 2], index: Reg, stride: u32, valid: u32 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.operator_types::generate_dataset_root"]
+    #[link_name = "bootstrap.operator_types_dataset::generate_dataset_root"]
     fn generate_dataset_root(root: Reg, direct: u32, host: DatasetAddressHost) -> DatasetAddressPair;
 
-    #[link_name = "bootstrap.operator_types::generate_dataset_offset"]
+    #[link_name = "bootstrap.operator_types_dataset::generate_dataset_offset"]
     fn generate_dataset_offset(base: DatasetAddressRegisters, index: Reg, stride: Reg,
         field: Reg, ir: DatasetAddressIr) -> DatasetAddressRegisters;
 
-    #[link_name = "bootstrap.operator_types::generate_dataset_memory"]
+    #[link_name = "bootstrap.operator_types_dataset::generate_dataset_memory"]
     fn generate_dataset_memory(input: DatasetMemoryInput, host: DatasetAddressHost,
         component: unsafe extern "C" fn(*mut c_void) -> DatasetWriteComponent) -> DatasetMemoryAddress;
 }
@@ -1210,7 +1202,7 @@ struct DomainWriteRegion {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.operator_types::project_domain_write"]
+    #[link_name = "bootstrap.operator_types_dataset::project_domain_write"]
     fn project_domain_write(fields: *const DomainWriteField, field_count: usize,
         regions: *const DomainWriteRegion, region_count: usize, root_offset: u32,
         context: *mut c_void, selected: unsafe extern "C" fn(*mut c_void, usize, u32));
@@ -1254,28 +1246,18 @@ impl DomainWriteProjection {
 #[repr(C)]
 struct DatasetIoExtent { fields: usize, words: usize, values: usize }
 
-#[repr(C)]
-struct DatasetLoadHost {
-    address_host: DatasetAddressHost,
-    load: unsafe extern "C" fn(*mut c_void, DatasetMemoryAddress, usize, u32),
-}
-
-#[repr(C)]
-struct DatasetStoreHost {
-    address_host: DatasetAddressHost,
-    field_width: unsafe extern "C" fn(*const c_void, usize) -> u32,
-    zero: unsafe extern "C" fn(*mut c_void) -> Reg,
-    store: unsafe extern "C" fn(*mut c_void, DatasetMemoryAddress, usize, Reg, u32),
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.operator_types::generate_application_loads"]
+    #[link_name = "bootstrap.operator_types_dataset::generate_application_loads"]
     fn generate_application_loads(input: DatasetMemoryInput, words: *const u32,
-        extent: DatasetIoExtent, host: DatasetLoadHost);
+        extent: DatasetIoExtent, memory: DatasetAddressHost,
+        load: unsafe extern "C" fn(*mut c_void, DatasetMemoryAddress, usize, u32));
 
-    #[link_name = "bootstrap.operator_types::generate_application_stores"]
+    #[link_name = "bootstrap.operator_types_dataset::generate_application_stores"]
     fn generate_application_stores(input: DatasetMemoryInput, words: *const u32,
-        extent: DatasetIoExtent, host: DatasetStoreHost) -> u32;
+        extent: DatasetIoExtent, memory: DatasetAddressHost,
+        field_width: unsafe extern "C" fn(*const c_void, usize) -> u32,
+        zero: unsafe extern "C" fn(*mut c_void) -> Reg,
+        store: unsafe extern "C" fn(*mut c_void, DatasetMemoryAddress, usize, Reg, u32)) -> u32;
 }
 
 type DatasetElementAddress<'a, 'w> = DatasetAccessEmission<'a, 'w, std::iter::Empty<(Scalar, u32)>>;
@@ -1372,10 +1354,6 @@ impl<'a, 'w> DatasetElementEmission<'a, 'w> {
     }
 }
 
-#[allow(dead_code)]
-#[repr(u32)]
-enum DatasetDescriptorKind { Domain, Handle, Address }
-
 #[repr(C)]
 struct DatasetDescriptorAbi {
     widths: [u32; 4],
@@ -1383,16 +1361,16 @@ struct DatasetDescriptorAbi {
     size: u32,
     alignment: u32,
     count: u32,
-    kind: DatasetDescriptorKind,
+    kind: u32,
 }
 
 impl DatasetDescriptorAbi {
     fn ty(self) -> Ty {
         let mut ty = Ty::unit();
         ty.name = match self.kind {
-            DatasetDescriptorKind::Domain => "__blink_domain_dataset",
-            DatasetDescriptorKind::Handle => "__blink_borrowed_dataset",
-            DatasetDescriptorKind::Address => "__blink_address_dataset",
+            0 => "__blink_domain_dataset",
+            1 => "__blink_borrowed_dataset",
+            _ => "__blink_address_dataset",
         }.into();
         ty.size = self.size;
         ty.align = self.alignment;
@@ -1402,19 +1380,15 @@ impl DatasetDescriptorAbi {
     }
 }
 
-#[allow(dead_code)]
-#[repr(u32)]
-enum DatasetLayoutValueKind { Existing, Constant, Field }
-
 #[repr(C)]
-struct DatasetLayoutValue { reg: Reg, bits: u32, kind: DatasetLayoutValueKind }
+struct DatasetLayoutValue { reg: Reg, bits: u32, kind: u32 }
 
 impl DatasetLayoutValue {
     fn value(self, previous: Option<&Value>) -> Value {
         let (uniform, constant) = match self.kind {
-            DatasetLayoutValueKind::Existing => return previous.unwrap().clone(),
-            DatasetLayoutValueKind::Constant => (true, Some(vec![Bits::from(self.bits)])),
-            DatasetLayoutValueKind::Field => (previous.is_none_or(|value| value.uniform), None),
+            0 => return previous.unwrap().clone(),
+            1 => (true, Some(vec![Bits::from(self.bits)])),
+            _ => (previous.is_none_or(|value| value.uniform), None),
         };
         Value { ty: Ty::scalar(Scalar::U32), regs: vec![self.reg], proof: bounds::Proof::default(),
             literal: false, uniform, constant }
@@ -1454,20 +1428,20 @@ struct DatasetStorageRoot { reg: Reg, valid: u32 }
 struct DatasetDescriptor { registers: [Reg; 4], valid: u32 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.operator_types::dataset_descriptor_abi"]
+    #[link_name = "bootstrap.operator_types_dataset::dataset_descriptor_abi"]
     fn dataset_descriptor_abi(access: u32, invocation: u32, domain_argument: u32) -> DatasetDescriptorAbi;
 
-    #[link_name = "bootstrap.operator_types::generate_dataset_fields"]
+    #[link_name = "bootstrap.operator_types_dataset::generate_dataset_fields"]
     fn generate_dataset_fields(input: DatasetFieldInput, ir: DatasetAddressIr) -> DatasetFields;
 
-    #[link_name = "bootstrap.operator_types::generate_dataset_descriptor"]
+    #[link_name = "bootstrap.operator_types_dataset::generate_dataset_descriptor"]
     fn generate_dataset_descriptor(input: DatasetDescriptorInput, ir: DatasetAddressIr,
         storage_root: unsafe extern "C" fn(*mut c_void) -> DatasetStorageRoot) -> DatasetDescriptor;
 
-    #[link_name = "bootstrap.operator_types::generate_dataset_domain"]
+    #[link_name = "bootstrap.operator_types_dataset::generate_dataset_domain"]
     fn generate_dataset_domain(root: Reg, field: Reg) -> DatasetAddressRegisters;
 
-    #[link_name = "bootstrap.operator_types::generate_dataset_stride_words"]
+    #[link_name = "bootstrap.operator_types_dataset::generate_dataset_stride_words"]
     fn generate_dataset_stride_words(stride: Reg, ir: DatasetAddressIr) -> DatasetAddressRegisters;
 }
 
@@ -1666,16 +1640,6 @@ struct ApplicationBufferInput {
 #[repr(C)]
 struct ApplicationInputCounts { lengths: usize, buffers: usize, arguments: usize, uniforms: usize }
 
-#[repr(C)]
-struct ApplicationInputsHost {
-    context: *mut c_void,
-    same_length: unsafe extern "C" fn(*const c_void, usize) -> u32,
-    buffer: unsafe extern "C" fn(*const c_void, usize) -> ApplicationBufferInput,
-    actual_uniform: unsafe extern "C" fn(*const c_void, usize) -> *const Ty,
-    required_uniform: unsafe extern "C" fn(*const c_void, usize) -> *const Ty,
-    same_type: unsafe extern "C" fn(*mut c_void, *const Ty, *const Ty) -> u32,
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.function_inputs::application_dataset_permits"]
     fn application_dataset_permits(actual: Access, required: Access) -> bool;
@@ -1684,7 +1648,12 @@ unsafe extern "C" {
         resident: unsafe extern "C" fn(*mut c_void) -> u32,
         initialized: unsafe extern "C" fn(*mut c_void) -> u32) -> u32;
     #[link_name = "bootstrap.function_inputs::check_application_inputs"]
-    fn check_application_inputs(counts: ApplicationInputCounts, host: ApplicationInputsHost) -> u32;
+    fn check_application_inputs(counts: ApplicationInputCounts, context: *mut c_void,
+        same_length: unsafe extern "C" fn(*const c_void, usize) -> u32,
+        buffer: unsafe extern "C" fn(*const c_void, usize) -> ApplicationBufferInput,
+        actual_uniform: unsafe extern "C" fn(*const c_void, usize) -> *const Ty,
+        required_uniform: unsafe extern "C" fn(*const c_void, usize) -> *const Ty,
+        same_type: unsafe extern "C" fn(*mut c_void, *const Ty, *const Ty) -> u32) -> u32;
 }
 
 pub(super) type DataLayout = crate::codec::contracts::results::DataLayout<bounds::Proof>;
@@ -1746,14 +1715,14 @@ struct ApplicationIndexFacts { present: u32, owns: u32, expression: u32 }
 struct ApplicationElementStride { stride: Reg, offset: Reg, declared: u32, parameter: u32 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.operator_types::application_index_step"]
+    #[link_name = "bootstrap.operator_types_dataset::application_index_step"]
     fn application_index_step(previous: ApplicationIndexStep, facts: ApplicationIndexFacts) -> ApplicationIndexStep;
 
-    #[link_name = "bootstrap.operator_types::application_element_stride"]
+    #[link_name = "bootstrap.operator_types_dataset::application_element_stride"]
     fn application_element_stride(root_size: u32, alignment: u32, parameter: u32,
         stride: Reg, offset: Reg) -> ApplicationElementStride;
 
-    #[link_name = "bootstrap.operator_types::application_field_words"]
+    #[link_name = "bootstrap.operator_types_dataset::application_field_words"]
     fn application_field_words(field: u32, count: usize, layout: *const c_void, output: *mut u32,
         word: unsafe extern "C" fn(*const c_void, usize) -> u32);
 }
@@ -1934,7 +1903,7 @@ impl ApplicationLoads<'_, '_> {
         unsafe {
             source_stored_position(
                 dataflow::Span::slice(code), dataflow::Span::slice(&self.0.registers), word, scalar,
-                ptr::from_ref(&query).cast(), STORED_POSITION_HOST,
+                ptr::from_ref(&query).cast(), dataflow::HOST, stored_zero_offset, stored_matches_position,
             ).as_ref()
         }
     }
@@ -2524,22 +2493,13 @@ struct StoredPositionQuery<'a, 'w> {
     writes: &'a effects::LoopWrites,
 }
 
-#[repr(C)]
-struct StoredPositionHost {
-    ir: dataflow::Host,
-    zero_offset: unsafe extern "C" fn(*const c_void, Reg) -> u32,
-    matches_position: unsafe extern "C" fn(*const c_void, *const IndexedSource) -> u32,
-}
-
-const STORED_POSITION_HOST: StoredPositionHost = StoredPositionHost {
-    ir: dataflow::HOST, zero_offset: stored_zero_offset, matches_position: stored_matches_position,
-};
-
 unsafe extern "C" {
     #[link_name = "bootstrap.ir_control::stored_position"]
     fn source_stored_position(
         code: dataflow::Span, registers: dataflow::Span, word: u32, scalar: u32,
-        context: *const c_void, host: StoredPositionHost,
+        context: *const c_void, ir: dataflow::Host,
+        zero_offset: unsafe extern "C" fn(*const c_void, Reg) -> u32,
+        matches_position: unsafe extern "C" fn(*const c_void, *const IndexedSource) -> u32,
     ) -> *const IndexedSource;
 }
 
@@ -2609,21 +2569,19 @@ impl StoredWriteQuery<'_, '_> {
         let mut run = StoredWriteRun { query: self, path, paths: StoredWritePaths {
             next: Some(initial), ..StoredWritePaths::default()
         }};
-        unsafe { source_stored_write_paths(dataflow::Span::slice(code), ptr::from_mut(&mut run).cast(), STORED_WRITE_HOST); }
+        unsafe {
+            source_stored_write_paths(
+                dataflow::Span::slice(code), ptr::from_mut(&mut run).cast(), dataflow::HOST,
+                stored_write_transfer, stored_write_branch, stored_write_scope, stored_write_instruction,
+            );
+        }
         run.paths
     }
 }
 
-#[repr(u32)]
-#[allow(dead_code)] // These instruction routes are supplied by B.
-enum StoredTransfer { Continue, Exit, Break }
-
-#[repr(u32)]
-enum StoredTruth { Both, Yes, No }
-
 fn stored_branch(
     controls: &BTreeMap<Reg, Value>, reg: Reg, path: &bounds::Clause,
-) -> (bounds::Condition, StoredTruth) {
+) -> (bounds::Condition, u32) {
     let condition = controls.get(&reg).map_or_else(
         || bounds::Condition::of(&Value {
             ty: Ty::scalar(Scalar::Bool), regs: vec![reg], proof: bounds::Proof::default(),
@@ -2632,44 +2590,36 @@ fn stored_branch(
         bounds::Condition::of,
     );
     let truth = match condition.truth_in(path) {
-        None => StoredTruth::Both,
-        Some(true) => StoredTruth::Yes,
-        Some(false) => StoredTruth::No,
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
     };
     (condition, truth)
 }
 
-#[repr(C)]
-struct StoredWriteHost {
-    ir: dataflow::Host,
-    transfer: unsafe extern "C" fn(*mut c_void, StoredTransfer),
-    branch: unsafe extern "C" fn(*mut c_void, Reg, dataflow::Span, dataflow::Span) -> u32,
-    scope: unsafe extern "C" fn(*mut c_void, dataflow::Span) -> u32,
-    write: unsafe extern "C" fn(*mut c_void, *const Inst),
-}
-
-const STORED_WRITE_HOST: StoredWriteHost = StoredWriteHost {
-    ir: dataflow::HOST, transfer: stored_write_transfer,
-    branch: stored_write_branch, scope: stored_write_scope, write: stored_write_instruction,
-};
-
 unsafe extern "C" {
     #[link_name = "bootstrap.ir_control::stored_write_paths"]
-    fn source_stored_write_paths(code: dataflow::Span, context: *mut c_void, host: StoredWriteHost);
+    fn source_stored_write_paths(
+        code: dataflow::Span, context: *mut c_void, ir: dataflow::Host,
+        transfer: unsafe extern "C" fn(*mut c_void, u32),
+        branch: unsafe extern "C" fn(*mut c_void, Reg, dataflow::Span, dataflow::Span) -> u32,
+        scope: unsafe extern "C" fn(*mut c_void, dataflow::Span) -> u32,
+        write: unsafe extern "C" fn(*mut c_void, *const Inst),
+    );
     #[link_name = "bootstrap.ir_control::stored_arms"]
     fn source_stored_arms(
-        context: *mut c_void, truth: StoredTruth, yes: dataflow::Span, no: dataflow::Span,
+        context: *mut c_void, truth: u32, yes: dataflow::Span, no: dataflow::Span,
         arm: unsafe extern "C" fn(*mut c_void, dataflow::Span, u32, u32),
     );
 }
 
-unsafe extern "C" fn stored_write_transfer(context: *mut c_void, transfer: StoredTransfer) {
+unsafe extern "C" fn stored_write_transfer(context: *mut c_void, transfer: u32) {
     let run = unsafe { &mut *context.cast::<StoredWriteRun<'_, '_, '_>>() };
     let next = run.paths.next.take();
     let target = match transfer {
-        StoredTransfer::Continue => &mut run.paths.continued,
-        StoredTransfer::Exit => &mut run.paths.exited,
-        StoredTransfer::Break => &mut run.paths.broken,
+        0 => &mut run.paths.continued,
+        1 => &mut run.paths.exited,
+        _ => &mut run.paths.broken,
     };
     *target = join_stored(target.take(), next, None);
 }
@@ -2742,7 +2692,12 @@ struct InterferenceRun<'a, 'input, 'w> {
 impl InterferenceQuery<'_, '_> {
     fn walk(&self, code: &[Inst], path: &bounds::Clause) -> Option<bounds::Proof> {
         let mut run = InterferenceRun { query: self, path, result: None };
-        unsafe { source_iteration_interference(dataflow::Span::slice(code), ptr::from_mut(&mut run).cast(), INTERFERENCE_HOST); }
+        unsafe {
+            source_iteration_interference(
+                dataflow::Span::slice(code), ptr::from_mut(&mut run).cast(), dataflow::HOST,
+                interference_branch, interference_write,
+            );
+        }
         run.result
     }
 
@@ -2766,20 +2721,13 @@ impl InterferenceQuery<'_, '_> {
     }
 }
 
-#[repr(C)]
-struct InterferenceHost {
-    ir: dataflow::Host,
-    branch: unsafe extern "C" fn(*mut c_void, Reg, dataflow::Span, dataflow::Span),
-    write: unsafe extern "C" fn(*mut c_void, *const Inst),
-}
-
-const INTERFERENCE_HOST: InterferenceHost = InterferenceHost {
-    ir: dataflow::HOST, branch: interference_branch, write: interference_write,
-};
-
 unsafe extern "C" {
     #[link_name = "bootstrap.ir_control::iteration_interference"]
-    fn source_iteration_interference(code: dataflow::Span, context: *mut c_void, host: InterferenceHost);
+    fn source_iteration_interference(
+        code: dataflow::Span, context: *mut c_void, ir: dataflow::Host,
+        branch: unsafe extern "C" fn(*mut c_void, Reg, dataflow::Span, dataflow::Span),
+        write: unsafe extern "C" fn(*mut c_void, *const Inst),
+    );
 }
 
 struct InterferenceBranch<'a, 'input, 'w> {
@@ -5010,8 +4958,8 @@ impl Builder<'_> {
         let extent = DatasetIoExtent { fields: ty.components.len(), words: words.len(), values: 0 };
         let values = DatasetElementValues::Load(ty, Vec::with_capacity(extent.fields.min(extent.words)));
         let mut state = DatasetElementEmission::new(self, handle, identity, span, values, element_read_origin);
-        let host = DatasetLoadHost { address_host: state.host(), load: DatasetElementEmission::load };
-        unsafe { generate_application_loads(input, words.as_ptr(), extent, host); }
+        let memory = state.host();
+        unsafe { generate_application_loads(input, words.as_ptr(), extent, memory, DatasetElementEmission::load); }
         state.access.status?;
         let DatasetElementValues::Load(_, regs) = state.values else { unreachable!() };
         Ok(Value { proof: bounds::Proof::default(), literal: false, ty: ty.clone(), regs, uniform: false, constant: None })
@@ -5024,11 +4972,13 @@ impl Builder<'_> {
         let extent = DatasetIoExtent { fields: value.ty.components.len(), words: words.len(), values: value.regs.len() };
         let values = DatasetElementValues::Store(&value);
         let mut state = DatasetElementEmission::new(self, handle, identity, span, values, generation);
-        let host = DatasetStoreHost {
-            address_host: state.host(), field_width: DatasetElementEmission::field_width,
-            zero: DatasetElementEmission::zero, store: DatasetElementEmission::store,
+        let memory = state.host();
+        let result = unsafe {
+            generate_application_stores(
+                input, words.as_ptr(), extent, memory,
+                DatasetElementEmission::field_width, DatasetElementEmission::zero, DatasetElementEmission::store,
+            )
         };
-        let result = unsafe { generate_application_stores(input, words.as_ptr(), extent, host) };
         state.access.status?;
         match result {
             0 => Ok(()),
@@ -5122,9 +5072,12 @@ impl Builder<'_> {
             uniforms: interface.uniforms.len(),
         };
         let mut state = Check { builder: self, interface, data, arguments, span, types: Ok(()) };
-        let host = ApplicationInputsHost { context: ptr::from_mut(&mut state).cast(),
-            same_length, buffer, actual_uniform, required_uniform, same_type };
-        match unsafe { check_application_inputs(counts, host) } {
+        match unsafe {
+            check_application_inputs(
+                counts, ptr::from_mut(&mut state).cast(),
+                same_length, buffer, actual_uniform, required_uniform, same_type,
+            )
+        } {
             0 => Ok(()),
             1 => Err(app_error(self.scope.source(), span, 4, 3, "")),
             2 => state.types,
@@ -5349,8 +5302,12 @@ impl Builder<'_> {
         let prefix_requirements = prefix::captured_requirements(&captured, &self.path);
 
         let mut lengths = CapturedLengths { builder: self, datasets: &captured, output: Vec::new() };
-        let length_host = CapturedLengthHost { same: CapturedLengths::same, emit: CapturedLengths::emit };
-        unsafe { collect_captured_lengths(ptr::from_mut(&mut lengths).cast(), captured.len(), length_host) };
+        unsafe {
+            collect_captured_lengths(
+                ptr::from_mut(&mut lengths).cast(), captured.len(),
+                CapturedLengths::same, CapturedLengths::emit,
+            );
+        }
         let length_requirements = lengths.output;
         let mut element_inputs = Vec::new();
         for (binding, (access, source)) in captured.iter().enumerate() {

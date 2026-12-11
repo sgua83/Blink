@@ -85,51 +85,42 @@ struct DatasetMemoryInput {
     u32 declared_stride; u32 direct; u32 write; u32 projected; u32 indexed;
 };
 struct DatasetMemoryAddress { array<usize,2> registers; usize index; u32 stride; u32 valid; };
-DatasetAddressPair impl_generate_dataset_root(usize root, u32 direct, DatasetAddressHost host) on cpu
+extern "C" DatasetAddressPair generate_dataset_root(usize root, u32 direct, DatasetAddressHost host) on cpu
     requires nonzero(host.ir.emit) requires nonzero(host.cpu_source) requires nonzero(host.acquire);
-SelectedComponents impl_generate_dataset_offset(SelectedComponents base, usize index, usize stride,
+extern "C" SelectedComponents generate_dataset_offset(SelectedComponents base, usize index, usize stride,
     usize field, DatasetAddressIr ir) on cpu requires nonzero(ir.emit);
-DatasetMemoryAddress impl_generate_dataset_memory(DatasetMemoryInput input, DatasetAddressHost host,
+extern "C" DatasetMemoryAddress generate_dataset_memory(DatasetMemoryInput input, DatasetAddressHost host,
     cfn<DatasetWriteComponent,address> component) on cpu
     requires nonzero(host.ir.emit) requires nonzero(host.cpu_source)
     requires nonzero(host.acquire) requires nonzero(component);
-struct DatasetLoadHost {
-    DatasetAddressHost address_host;
-    cfn<void,address,DatasetMemoryAddress,usize,u32> load;
-};
-struct DatasetStoreHost {
-    DatasetAddressHost address_host;
-    cfn<u32,address,usize> field_width;
-    cfn<usize,address> zero;
-    cfn<void,address,DatasetMemoryAddress,usize,usize,u32> store;
-};
 enum DatasetStoreResult:u32 { Complete=0; Duplicate=1; Access=2; };
 struct DomainWriteField { u32 word; u32 bytes; };
 struct DomainWriteRegion { u32 start; u32 end; };
-void impl_project_domain_write(address fields, usize field_count, address regions, usize region_count,
+extern "C" void project_domain_write(address fields, usize field_count, address regions, usize region_count,
     u32 root_offset, address context, cfn<void,address,usize,u32> selected) on cpu requires nonzero(selected);
 struct DatasetIoExtent { usize fields; usize words; usize values; };
-void impl_generate_application_loads(DatasetMemoryInput input, address words, DatasetIoExtent extent,
-    DatasetLoadHost host) on cpu
-    requires nonzero(host.address_host.ir.emit) requires nonzero(host.address_host.cpu_source)
-    requires nonzero(host.address_host.acquire) requires nonzero(host.load);
-DatasetStoreResult impl_generate_application_stores(DatasetMemoryInput input, address words,
-    DatasetIoExtent extent, DatasetStoreHost host) on cpu
-    requires nonzero(host.address_host.ir.emit) requires nonzero(host.address_host.cpu_source)
-    requires nonzero(host.address_host.acquire) requires nonzero(host.field_width)
-    requires nonzero(host.zero) requires nonzero(host.store);
+extern "C" void generate_application_loads(DatasetMemoryInput input, address words, DatasetIoExtent extent,
+    DatasetAddressHost memory, cfn<void,address,DatasetMemoryAddress,usize,u32> load) on cpu
+    requires nonzero(memory.ir.emit) requires nonzero(memory.cpu_source)
+    requires nonzero(memory.acquire) requires nonzero(load);
+extern "C" DatasetStoreResult generate_application_stores(DatasetMemoryInput input, address words,
+    DatasetIoExtent extent, DatasetAddressHost memory, cfn<u32,address,usize> field_width,
+    cfn<usize,address> zero, cfn<void,address,DatasetMemoryAddress,usize,usize,u32> store) on cpu
+    requires nonzero(memory.ir.emit) requires nonzero(memory.cpu_source)
+    requires nonzero(memory.acquire) requires nonzero(field_width)
+    requires nonzero(zero) requires nonzero(store);
 enum DatasetDescriptorKind:u32 { Domain=0; Handle=1; Address=2; };
 struct DatasetDescriptorAbi {
     array<u32,4> widths; array<u32,4> offsets; u32 size; u32 alignment; u32 count; DatasetDescriptorKind kind;
 };
-DatasetDescriptorAbi impl_dataset_descriptor_abi(u32 access, u32 invocation, u32 domain_argument) on cpu;
+extern "C" DatasetDescriptorAbi dataset_descriptor_abi(u32 access, u32 invocation, u32 domain_argument) on cpu;
 enum DatasetLayoutValueKind:u32 { Existing=0; Constant=1; Field=2; };
 struct DatasetLayoutValue { usize reg; u32 bits; DatasetLayoutValueKind kind; };
 struct DatasetFieldInput {
     usize stride; usize offset; u32 size; u32 alignment; u32 field; u32 projected; u32 with_stride;
 };
 struct DatasetFields { DatasetLayoutValue stride; DatasetLayoutValue offset; };
-DatasetFields impl_generate_dataset_fields(DatasetFieldInput input, DatasetAddressIr ir) on cpu
+extern "C" DatasetFields generate_dataset_fields(DatasetFieldInput input, DatasetAddressIr ir) on cpu
     requires nonzero(input.alignment) requires nonzero(ir.emit);
 struct DatasetDescriptorInput {
     usize root; usize length; usize stride; usize offset;
@@ -137,19 +128,19 @@ struct DatasetDescriptorInput {
 };
 struct DatasetStorageRoot { usize reg; u32 valid; };
 struct DatasetDescriptor { array<usize,4> registers; u32 valid; };
-DatasetDescriptor impl_generate_dataset_descriptor(DatasetDescriptorInput input, DatasetAddressIr ir,
+extern "C" DatasetDescriptor generate_dataset_descriptor(DatasetDescriptorInput input, DatasetAddressIr ir,
     cfn<DatasetStorageRoot,address> storage_root) on cpu requires nonzero(ir.emit) requires nonzero(storage_root);
-SelectedComponents impl_generate_dataset_domain(usize root, usize field) on cpu;
-SelectedComponents impl_generate_dataset_stride_words(usize stride, DatasetAddressIr ir) on cpu
+extern "C" SelectedComponents generate_dataset_domain(usize root, usize field) on cpu;
+extern "C" SelectedComponents generate_dataset_stride_words(usize stride, DatasetAddressIr ir) on cpu
     requires nonzero(ir.emit);
 enum ApplicationIndexStep:u32 {
     Start=0; Cpu=1; Hold=2; Evaluate=3; Release=4; Validate=5; Bounds=6; ElementKind=7;
     Observe=8; Expression=9; Normalize=10; Place=11; End=12;
 };
 struct ApplicationIndexFacts { u32 present; u32 owns; u32 expression; };
-ApplicationIndexStep impl_application_index_step(ApplicationIndexStep previous, ApplicationIndexFacts facts) on cpu;
+extern "C" ApplicationIndexStep application_index_step(ApplicationIndexStep previous, ApplicationIndexFacts facts) on cpu;
 struct ApplicationElementStride { usize stride; usize offset; u32 declared; u32 parameter; };
-ApplicationElementStride impl_application_element_stride(u32 root_size, u32 alignment, u32 parameter,
+extern "C" ApplicationElementStride application_element_stride(u32 root_size, u32 alignment, u32 parameter,
     usize stride, usize offset) on cpu requires nonzero(alignment);
-void impl_application_field_words(u32 field, usize count, address layout, address output,
+extern "C" void application_field_words(u32 field, usize count, address layout, address output,
     cfn<u32,address,usize> ensures memory(read) word) on cpu requires nonzero(word);

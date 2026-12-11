@@ -1,36 +1,23 @@
 module bootstrap.ir_control;
 import codec.ir_dataflow;
 
-struct StoredPositionHost {
- Host ir;
- cfn<u32,address,usize> zero_offset;
- cfn<u32,address,address> matches_position;
-};
-extern "C" address stored_position(Span code,Span registers,u32 word,u32 scalar,address context,StoredPositionHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.zero_offset) requires nonzero(host.matches_position);
+extern "C" address stored_position(Span code,Span registers,u32 word,u32 scalar,address context,
+ Host ir,cfn<u32,address,usize> zero_offset,cfn<u32,address,address> matches_position) on cpu
+ requires nonzero(ir.inspect) requires nonzero(zero_offset) requires nonzero(matches_position);
 
 enum StoredTransfer:u32 { Continue=0; Exit=1; Break=2; };
 enum StoredTruth:u32 { Both=0; Yes=1; No=2; };
-struct StoredWriteHost {
- Host ir;
- cfn<void,address,StoredTransfer> transfer;
- cfn<u32,address,usize,Span,Span> branch;
- cfn<u32,address,Span> scope;
- cfn<void,address,address> write;
-};
-extern "C" void stored_write_paths(Span code,address context,StoredWriteHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.transfer)
- requires nonzero(host.branch) requires nonzero(host.scope) requires nonzero(host.write);
+extern "C" void stored_write_paths(Span code,address context,Host ir,
+ cfn<void,address,StoredTransfer> transfer,cfn<u32,address,usize,Span,Span> branch,
+ cfn<u32,address,Span> scope,cfn<void,address,address> write) on cpu
+ requires nonzero(ir.inspect) requires nonzero(transfer)
+ requires nonzero(branch) requires nonzero(scope) requires nonzero(write);
 extern "C" void stored_arms(address context,StoredTruth truth,Span yes,Span no,
  cfn<void,address,Span,u32,u32> arm) on cpu requires nonzero(arm);
 
-struct InterferenceHost {
- Host ir;
- cfn<void,address,usize,Span,Span> branch;
- cfn<void,address,address> write;
-};
-extern "C" void iteration_interference(Span code,address context,InterferenceHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.branch) requires nonzero(host.write);
+extern "C" void iteration_interference(Span code,address context,Host ir,
+ cfn<void,address,usize,Span,Span> branch,cfn<void,address,address> write) on cpu
+ requires nonzero(ir.inspect) requires nonzero(branch) requires nonzero(write);
 
 struct LoopPaths { address live; address exited; };
 enum LoopPathOp:u32 { RecordBreak=0; Clear=1; Union=2; };

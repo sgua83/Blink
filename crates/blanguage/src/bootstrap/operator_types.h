@@ -38,38 +38,6 @@ extern "C" u32 indexed_local_byte(usize first_slot, usize storage_start, u32 byt
     requires nonzero(component_word);
 extern "C" void project_component_selection(PlaceComponents components,address context,cfn<void,address,usize> emit) on cpu
     requires nonzero(emit);
-extern "C" DatasetAddressPair generate_dataset_root(usize root, u32 direct, DatasetAddressHost host) on cpu
-    requires nonzero(host.ir.emit) requires nonzero(host.cpu_source) requires nonzero(host.acquire);
-extern "C" SelectedComponents generate_dataset_offset(SelectedComponents base, usize index, usize stride,
-    usize field, DatasetAddressIr ir) on cpu requires nonzero(ir.emit);
-extern "C" DatasetMemoryAddress generate_dataset_memory(DatasetMemoryInput input, DatasetAddressHost host,
-    cfn<DatasetWriteComponent,address> component) on cpu
-    requires nonzero(host.ir.emit) requires nonzero(host.cpu_source)
-    requires nonzero(host.acquire) requires nonzero(component);
-extern "C" void project_domain_write(address fields, usize field_count, address regions, usize region_count,
-    u32 root_offset, address context, cfn<void,address,usize,u32> selected) on cpu requires nonzero(selected);
-extern "C" void generate_application_loads(DatasetMemoryInput input, address words, DatasetIoExtent extent,
-    DatasetLoadHost host) on cpu
-    requires nonzero(host.address_host.ir.emit) requires nonzero(host.address_host.cpu_source)
-    requires nonzero(host.address_host.acquire) requires nonzero(host.load);
-extern "C" DatasetStoreResult generate_application_stores(DatasetMemoryInput input, address words,
-    DatasetIoExtent extent, DatasetStoreHost host) on cpu
-    requires nonzero(host.address_host.ir.emit) requires nonzero(host.address_host.cpu_source)
-    requires nonzero(host.address_host.acquire) requires nonzero(host.field_width)
-    requires nonzero(host.zero) requires nonzero(host.store);
-extern "C" DatasetDescriptorAbi dataset_descriptor_abi(u32 access, u32 invocation, u32 domain_argument) on cpu;
-extern "C" DatasetFields generate_dataset_fields(DatasetFieldInput input, DatasetAddressIr ir) on cpu
-    requires nonzero(input.alignment) requires nonzero(ir.emit);
-extern "C" DatasetDescriptor generate_dataset_descriptor(DatasetDescriptorInput input, DatasetAddressIr ir,
-    cfn<DatasetStorageRoot,address> storage_root) on cpu requires nonzero(ir.emit) requires nonzero(storage_root);
-extern "C" SelectedComponents generate_dataset_domain(usize root, usize field) on cpu;
-extern "C" SelectedComponents generate_dataset_stride_words(usize stride, DatasetAddressIr ir) on cpu
-    requires nonzero(ir.emit);
-extern "C" ApplicationIndexStep application_index_step(ApplicationIndexStep previous, ApplicationIndexFacts facts) on cpu;
-extern "C" ApplicationElementStride application_element_stride(u32 root_size, u32 alignment, u32 parameter,
-    usize stride, usize offset) on cpu requires nonzero(alignment);
-extern "C" void application_field_words(u32 field, usize count, address layout, address output,
-    cfn<u32,address,usize> ensures memory(read) word) on cpu requires nonzero(word);
 extern "C" MatrixBuiltin source_matrix_intrinsic(address bytes,usize length) on cpu;
 extern "C" AtomicBuiltin source_atomic_name(address bytes, usize length, bool statement) on cpu;
 extern "C" u32 source_custom_reduce(address bytes, usize length) on cpu;

@@ -20,21 +20,24 @@ extern "C" ApplicationDatasetCheck check_application_dataset(CallAccess actual, 
 }
 
 extern "C" ApplicationInputCheck check_application_inputs(ApplicationInputCounts counts,
-    ApplicationInputsHost host) on cpu requires nonzero(host.same_length) requires nonzero(host.buffer)
-    requires nonzero(host.actual_uniform) requires nonzero(host.required_uniform) requires nonzero(host.same_type) {
+    address context, cfn<u32,address,usize> same_length,
+    cfn<ApplicationBufferInput,address,usize> buffer,
+    cfn<address,address,usize> actual_uniform, cfn<address,address,usize> required_uniform,
+    cfn<u32,address,address,address> same_type) on cpu requires nonzero(same_length) requires nonzero(buffer)
+    requires nonzero(actual_uniform) requires nonzero(required_uniform) requires nonzero(same_type) {
     usize index = 0u64;
     while (index < counts.lengths) {
-        if (host.same_length(host.context, index) == 0) { return ApplicationInputCheck::Length; }
+        if (same_length(context, index) == 0) { return ApplicationInputCheck::Length; }
         index += 1u64;
     }
 
     index = 0u64;
     while (index < counts.buffers) {
-        let buffer = host.buffer(host.context, index);
-        if (host.same_type(host.context, buffer.required_type, buffer.actual_type) == 0) {
+        let entry = buffer(context, index);
+        if (same_type(context, entry.required_type, entry.actual_type) == 0) {
             return ApplicationInputCheck::Type;
         }
-        if (buffer.required_count != ~0u64 && buffer.actual_count != buffer.required_count) {
+        if (entry.required_count != ~0u64 && entry.actual_count != entry.required_count) {
             return ApplicationInputCheck::Shape;
         }
         index += 1u64;
@@ -43,11 +46,11 @@ extern "C" ApplicationInputCheck check_application_inputs(ApplicationInputCounts
     index = 0u64;
     usize uniform = 0u64;
     while (index < counts.arguments && uniform < counts.uniforms) {
-        let actual = host.actual_uniform(host.context, index);
+        let actual = actual_uniform(context, index);
         index += 1u64;
         if (actual == address()) { continue; }
-        let required = host.required_uniform(host.context, uniform);
-        if (host.same_type(host.context, required, actual) == 0) { return ApplicationInputCheck::Type; }
+        let required = required_uniform(context, uniform);
+        if (same_type(context, required, actual) == 0) { return ApplicationInputCheck::Type; }
         uniform += 1u64;
     }
     return ApplicationInputCheck::Complete;

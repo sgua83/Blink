@@ -64,23 +64,24 @@ extern "C" InitialLoopStep initial_loop_step(InitialLoopCursor cursor,u32 produc
  }
  return InitialLoopStep(c,InitialLoopNeed::Complete);
 }
-address stored_call_position(Span arguments,u32 word,u32 scalar,address context,StoredPositionHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.zero_offset) requires nonzero(host.matches_position) {
+address stored_call_position(Span arguments,u32 word,u32 scalar,address context,
+ Host ir,cfn<u32,address,usize> zero_offset,cfn<u32,address,address> matches_position) on cpu
+ requires nonzero(ir.inspect) requires nonzero(zero_offset) requires nonzero(matches_position) {
  usize index=0u64;
  while(index<arguments.count){
-  View argument=host.ir.inspect(node_at(arguments,index,N_ARGUMENT));
+  View argument=ir.inspect(node_at(arguments,index,N_ARGUMENT));
   index+=1u64;
   if(argument.tag!=ARGUMENT_REFERENCE||!accessed(argument.a,1)){continue;}
-  View reference=host.ir.inspect(argument.left);
-  if(reference.first.count!=0u64&&host.zero_offset(context,word_at(reference.first,0u64))==0){continue;}
-  View storage=host.ir.inspect(reference.left);
+  View reference=ir.inspect(argument.left);
+  if(reference.first.count!=0u64&&zero_offset(context,word_at(reference.first,0u64))==0){continue;}
+  View storage=ir.inspect(reference.left);
   if(storage.tag!=STORAGE_INDEXED){continue;}
   usize part=0u64;
   while(part<argument.second.count){
-   View field=host.ir.inspect(node_at(argument.second,part,N_COMPONENT));
+   View field=ir.inspect(node_at(argument.second,part,N_COMPONENT));
    part+=1u64;
    if(field.c==u64(scalar)&&u32(reference.a)+u32(field.a)==word){
-    if(host.matches_position(context,storage.left.data)!=0){return storage.left.data;}
+    if(matches_position(context,storage.left.data)!=0){return storage.left.data;}
     break;
    }
   }
@@ -88,29 +89,30 @@ address stored_call_position(Span arguments,u32 word,u32 scalar,address context,
  return unsafe_address(0u64);
 }
 
-extern "C" address stored_position(Span code,Span registers,u32 word,u32 scalar,address context,StoredPositionHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.zero_offset) requires nonzero(host.matches_position) {
+extern "C" address stored_position(Span code,Span registers,u32 word,u32 scalar,address context,
+ Host ir,cfn<u32,address,usize> zero_offset,cfn<u32,address,address> matches_position) on cpu
+ requires nonzero(ir.inspect) requires nonzero(zero_offset) requires nonzero(matches_position) {
  usize index=0u64;
  while(index<code.count){
-  View instruction=host.ir.inspect(node_at(code,index,N_INSTRUCTION));
+  View instruction=ir.inspect(node_at(code,index,N_INSTRUCTION));
   index+=1u64;
   u32 kind=instruction.tag;
   if(kind==OP_STORE_INDEXED){
    if(instruction.c==u64(word)
-      &&host.ir.inspect(node_at(registers,instruction.b,N_SCALAR)).tag==scalar
-      &&host.zero_offset(context,instruction.a)!=0
-      &&host.matches_position(context,instruction.left.data)!=0){
+      &&ir.inspect(node_at(registers,instruction.b,N_SCALAR)).tag==scalar
+      &&zero_offset(context,instruction.a)!=0
+      &&matches_position(context,instruction.left.data)!=0){
     return instruction.left.data;
    }
   }else if(kind==OP_INVOKE){
-   View call=host.ir.inspect(instruction.left);
-   address found=stored_call_position(call.first,word,scalar,context,host);
+   View call=ir.inspect(instruction.left);
+   address found=stored_call_position(call.first,word,scalar,context,ir,zero_offset,matches_position);
    if(found!=unsafe_address(0u64)){return found;}
   }else if(kind==OP_BRANCH||kind==OP_LOOP_VALUE||kind==OP_SCOPE){
-   address found=stored_position(instruction.first,registers,word,scalar,context,host);
+   address found=stored_position(instruction.first,registers,word,scalar,context,ir,zero_offset,matches_position);
    if(found!=unsafe_address(0u64)){return found;}
    if(kind!=OP_SCOPE){
-    found=stored_position(instruction.second,registers,word,scalar,context,host);
+    found=stored_position(instruction.second,registers,word,scalar,context,ir,zero_offset,matches_position);
     if(found!=unsafe_address(0u64)){return found;}
    }
   }
@@ -118,20 +120,22 @@ extern "C" address stored_position(Span code,Span registers,u32 word,u32 scalar,
  return unsafe_address(0u64);
 }
 
-extern "C" void stored_write_paths(Span code,address context,StoredWriteHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.transfer)
- requires nonzero(host.branch) requires nonzero(host.scope) requires nonzero(host.write) {
+extern "C" void stored_write_paths(Span code,address context,Host ir,
+ cfn<void,address,StoredTransfer> transfer,cfn<u32,address,usize,Span,Span> branch,
+ cfn<u32,address,Span> scope,cfn<void,address,address> write) on cpu
+ requires nonzero(ir.inspect) requires nonzero(transfer)
+ requires nonzero(branch) requires nonzero(scope) requires nonzero(write) {
  usize index=0u64;
  while(index<code.count){
   Node current=node_at(code,index,N_INSTRUCTION);
-  View instruction=host.ir.inspect(current);
+  View instruction=ir.inspect(current);
   u32 kind=instruction.tag;
-  if(kind==OP_CONTINUE_VALUE){host.transfer(context,StoredTransfer::Continue);return;}
-  if(kind==OP_EXIT_VALUE){host.transfer(context,StoredTransfer::Exit);return;}
-  if(kind==OP_BREAK_VALUE){host.transfer(context,StoredTransfer::Break);return;}
-  if(kind==OP_BRANCH){if(host.branch(context,instruction.a,instruction.first,instruction.second)==0){return;}}
-  else if(kind==OP_SCOPE){if(host.scope(context,instruction.first)==0){return;}}
-  else{host.write(context,current.data);}
+  if(kind==OP_CONTINUE_VALUE){transfer(context,StoredTransfer::Continue);return;}
+  if(kind==OP_EXIT_VALUE){transfer(context,StoredTransfer::Exit);return;}
+  if(kind==OP_BREAK_VALUE){transfer(context,StoredTransfer::Break);return;}
+  if(kind==OP_BRANCH){if(branch(context,instruction.a,instruction.first,instruction.second)==0){return;}}
+  else if(kind==OP_SCOPE){if(scope(context,instruction.first)==0){return;}}
+  else{write(context,current.data);}
   index+=1u64;
  }
 }
@@ -142,20 +146,21 @@ extern "C" void stored_arms(address context,StoredTruth truth,Span yes,Span no,
  if(truth!=StoredTruth::Yes){arm(context,no,0,0);}
 }
 
-extern "C" void iteration_interference(Span code,address context,InterferenceHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.branch) requires nonzero(host.write) {
+extern "C" void iteration_interference(Span code,address context,Host ir,
+ cfn<void,address,usize,Span,Span> branch,cfn<void,address,address> write) on cpu
+ requires nonzero(ir.inspect) requires nonzero(branch) requires nonzero(write) {
  usize index=0u64;
  while(index<code.count){
   Node current=node_at(code,index,N_INSTRUCTION);
-  View instruction=host.ir.inspect(current);
+  View instruction=ir.inspect(current);
   u32 kind=instruction.tag;
-  if(kind==OP_BRANCH){host.branch(context,instruction.a,instruction.first,instruction.second);}
+  if(kind==OP_BRANCH){branch(context,instruction.a,instruction.first,instruction.second);}
   else if(kind==OP_SCOPE||kind==OP_LOOP_VALUE){
-   iteration_interference(instruction.first,context,host);
-   if(instruction.second.count!=0u64){iteration_interference(instruction.second,context,host);}
+   iteration_interference(instruction.first,context,ir,branch,write);
+   if(instruction.second.count!=0u64){iteration_interference(instruction.second,context,ir,branch,write);}
   }
   else if(kind==OP_STORE||kind==OP_STORE_INDEXED||kind==OP_INVOKE||kind==OP_ATOMIC||kind==OP_APPEND){
-   host.write(context,current.data);
+   write(context,current.data);
   }
   index+=1u64;
  }

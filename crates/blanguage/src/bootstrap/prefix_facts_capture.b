@@ -27,8 +27,9 @@ struct CapturedLengthRow { usize member; usize tail; usize next_group; };
 address captured_length_row(address rows, usize index) on cpu {
     return unsafe_address(address_bits(rows) + index * size_of<CapturedLengthRow>());
 }
-void impl_collect_captured_lengths(address context, usize count, CapturedLengthHost host) on cpu
-    requires nonzero(host.same) requires nonzero(host.emit) {
+extern "C" void collect_captured_lengths(address context, usize count,
+    cfn<u32,address,usize,usize> same, cfn<void,address,CapturedLengthPair> emit) on cpu
+    requires nonzero(same) requires nonzero(emit) {
     if (count < 2u64) { return; }
     let rows = alloc_bytes(count * size_of<CapturedLengthRow>());
     if (rows == address()) { abort_memory(); }
@@ -38,7 +39,7 @@ void impl_collect_captured_lengths(address context, usize count, CapturedLengthH
     while (binding < count) {
         unsafe_position<CapturedLengthRow>(captured_length_row(rows, binding)) = CapturedLengthRow(count, binding, count);
         usize group = first;
-        while (group != count && host.same(context, binding, group) == 0) {
+        while (group != count && same(context, binding, group) == 0) {
             group = unsafe_position<CapturedLengthRow>(captured_length_row(rows, group)).next_group;
         }
         if (group == count) {
@@ -57,7 +58,7 @@ void impl_collect_captured_lengths(address context, usize count, CapturedLengthH
         let row = unsafe_position<CapturedLengthRow>(captured_length_row(rows, group));
         usize binding_index = row.member;
         while (binding_index != count) {
-            host.emit(context, CapturedLengthPair(group, binding_index));
+            emit(context, CapturedLengthPair(group, binding_index));
             binding_index = unsafe_position<CapturedLengthRow>(captured_length_row(rows, binding_index)).member;
         }
         group = row.next_group;
