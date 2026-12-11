@@ -91,7 +91,7 @@ extern "C" u32 visit_span(Span values,address context,cfn<u32,address,usize> vis
 }
 u32 visit_stride(Node source,Host host,address context,cfn<u32,address,usize> visit) on cpu
  requires nonzero(host.inspect) requires nonzero(visit) {
- View value=inspect_c_storage_node(source);
+ View value=host.inspect(source);
  return value.tag==1 ? visit_span(value.first,context,visit) : 1;
 }
 u32 visit_indexed(Node source,Host host,address context,cfn<u32,address,usize> visit) on cpu
@@ -106,7 +106,7 @@ extern "C" u32 visit_reference(Node source,Host host,address context,cfn<u32,add
  requires nonzero(host.inspect) requires nonzero(visit) {
  View value=host.inspect(source);
  if(visit_span(value.first,context,visit)==0){return 0;}
- View storage=inspect_c_storage_node(value.left);
+ View storage=host.inspect(value.left);
  return storage.tag==1 ? visit_indexed(storage.left,host,context,visit) : 1;
 }
 u32 visit_call(Node source,Host host,address context,cfn<u32,address,usize> visit) on cpu
@@ -119,7 +119,7 @@ u32 visit_call(Node source,Host host,address context,cfn<u32,address,usize> visi
   if(argument.tag==0){
    if(visit_span(argument.first,context,visit)==0){return 0;}
    if(address_bits(argument.left.data)!=0u64){
-    View borrow=inspect_c_storage_node(argument.left);
+    View borrow=host.inspect(argument.left);
     if(visit_span(borrow.first,context,visit)==0){return 0;}
     if(visit_span(borrow.second,context,visit)==0){return 0;}
    }
