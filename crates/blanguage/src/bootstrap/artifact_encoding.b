@@ -602,14 +602,12 @@ extern "C" ObservationReference cpu_observation_references(EncodedBytes code,add
     return ObservationReference::Ready;
 }
 
-bool write_query_images(ObservationOutput output,u64 count,u32 conditional,bool selected) on cpu
-    requires nonzero(output.image) requires nonzero(output.sink.append) {
-    let sink = output.sink;
+void write_query_images(address images,u64 count,bool selected,ArtifactSink sink) on cpu
+    requires nonzero(sink.append) {
     ascii(sink,"[");
     u64 index = 0u64;
     while (index < count) {
-        let image = output.image(output.context,index,conditional);
-        if (image.kind == ObservationImageKind::Failed) { return false; }
+        let image = unsafe_position<ObservationImage>(unsafe_address(address_bits(images)+index*size_of<ObservationImage>()));
         if (index != 0u64) { ascii(sink,","); }
         ascii(sink,"{\"index\":");
         decimal(sink,index);
@@ -621,13 +619,11 @@ bool write_query_images(ObservationOutput output,u64 count,u32 conditional,bool 
         index += 1u64;
     }
     ascii(sink,"]");
-    return true;
 }
 
-extern "C" ObservationQueryStatus write_observation_query(ObservationQuery input,ObservationOutput output) on cpu
-    requires nonzero(output.image) requires nonzero(output.sink.append) {
+extern "C" ObservationQueryStatus write_observation_query(ObservationQuery input,address programs,address templates,
+    ArtifactSink sink) on cpu requires nonzero(sink.append) {
     if (input.selected != 0 && input.start > input.end) { return ObservationQueryStatus::Reversed; }
-    let sink = output.sink;
     if (input.execution_image != 0) {
         if (input.selected != 0) { ascii(sink,"{\"kind\":\"execution_image_source_ranges\""); }
         else { ascii(sink,"{\"kind\":\"execution_image_code\""); }
@@ -649,10 +645,10 @@ extern "C" ObservationQueryStatus write_observation_query(ObservationQuery input
     } else {
         ascii(sink,",\"programs\":");
     }
-    if (!write_query_images(output,input.programs,0,input.selected != 0)) { return ObservationQueryStatus::Failed; }
+    write_query_images(programs,input.programs,input.selected != 0,sink);
     if (input.execution_image == 0) {
         ascii(sink,",\"templates\":");
-        if (!write_query_images(output,input.templates,1,input.selected != 0)) { return ObservationQueryStatus::Failed; }
+        write_query_images(templates,input.templates,input.selected != 0,sink);
     }
     ascii(sink,"}");
     return ObservationQueryStatus::Ready;

@@ -4,15 +4,15 @@ import bootstrap.build_schedule;
 
 struct GraphRange { u64 start; u64 count; };
 enum GraphUnitKind : u64 { Entry=0u64; Object=1u64; Module=2u64; LinkedEntry=4u64; };
-struct GraphRow { address dependencies; u64 count; GraphUnitKind kind; };
+struct GraphRow { u64 edge_start; u64 edge_count; GraphUnitKind kind; };
 // An external edge's input index is the identity of its borrowed Object.
 struct GraphEdge { u64 index; u64 external; };
 
 struct GraphSource {
-    address units;
-    u64 count;
-    cfn<GraphRow,address,u64> row;
-    cfn<GraphEdge,address,u64> edge;
+    address rows;
+    u64 row_count;
+    address edges;
+    u64 edge_count;
 };
 struct GraphStorage {
     address providers;
@@ -26,7 +26,7 @@ struct GraphStorage {
 // the unit count name units, and the remaining IDs index that prefix.
 struct GraphPlan {
     address ids; u64 count; GraphStorage storage;
-    u64 units; u64 jobs; u64 entries; u64 status; u64 unit; u64 detail;
+    u64 units; u64 jobs; u64 entries; u64 externals; u64 status; u64 unit; u64 detail;
 };
 extern "C" void release_plan(address ids,GraphStorage storage) on cpu;
 
@@ -38,30 +38,18 @@ struct DestinationRegistration {
     u32 exists;
 };
 
-// The host only lends the canonical paths for the current entry.
+struct DestinationPath { address data; u64 units; };
+struct PreparationStatus { u64 kind; u64 unit; u64 detail; };
+
+// The host lends canonical paths for entry units while planning captures.
 struct CapturePath { NameBytes path; NameBytes root; };
-// Borrowed only while the original unit capture callback is running.
-struct ProviderNames { address rows; u64 count; address ids; };
-struct CaptureSource {
-    address context;
-    cfn<bool,address,u64,address> key;
-    cfn<NameBytes,address,address,u64> ensures memory(read) provider;
-    cfn<i32,address,address,u64,bool,ProviderNames> capture;
-};
+struct CaptureTask { u64 unit; u64 provider_start; u64 provider_count; u32 shared; };
+struct CapturePlan { address tasks; u64 task_count; address providers; u64 provider_count; i32 status; };
 
-struct PreparedPath { address data; u64 units; address replace; };
-struct GraphPreparation {
-    CaptureSource capture;
-    cfn<PreparedPath,address,u64,bool> prepare;
-    cfn<bool,address,u64> header;
-    u32 device;
-};
-
-// Preparation owns destination registration and assigns the final capture indices.
-extern "C" GraphPlan prepare_graph(GraphSource source,GraphPreparation host) on cpu
-    requires nonzero(source.row) requires nonzero(source.edge)
-    requires nonzero(host.capture.key) requires nonzero(host.capture.provider) requires nonzero(host.capture.capture)
-    requires nonzero(host.prepare) requires nonzero(host.header);
+extern "C" GraphPlan plan_graph(GraphSource source,u32 device) on cpu;
+extern "C" PreparationStatus register_destinations(address paths,u64 count,address replace_out) on cpu;
+extern "C" CapturePlan plan_captures(address owner,address entry_keys,address provider_names) on cpu;
+extern "C" void release_capture_plan(CapturePlan plan) on cpu;
 
 enum ArtifactReuse : u32 { Missing = 0; Retain = 1; Failed = 2; };
 enum BuiltArtifact : u32 { Fresh = 0; Reused = 1; Failed = 2; };

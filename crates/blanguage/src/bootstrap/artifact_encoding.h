@@ -166,16 +166,11 @@ struct ObservationQuery {
     u32 execution_image;
     u32 selected;
 };
-enum ObservationImageKind:u32 { Cpu=0; Gpu=1; Failed=2; };
+enum ObservationImageKind:u32 { Cpu=0; Gpu=1; };
 struct ObservationImage { EncodedBytes code; ObservationImageKind kind; };
-enum ObservationQueryStatus:u32 { Ready=0; Reversed=1; Failed=2; };
-struct ObservationOutput {
-    address context;
-    cfn<ObservationImage,address,u64,u32> image;
-    ArtifactSink sink;
-};
-extern "C" ObservationQueryStatus write_observation_query(ObservationQuery input,ObservationOutput output) on cpu
-    requires nonzero(output.image) requires nonzero(output.sink.append);
+enum ObservationQueryStatus:u32 { Ready=0; Reversed=1; };
+extern "C" ObservationQueryStatus write_observation_query(ObservationQuery input,address programs,address templates,
+    ArtifactSink sink) on cpu requires nonzero(sink.append);
 
 struct ImageRange {usize start;usize end;u32 selected;};
 struct ImageRegionView {usize total;usize main;EncodedBytes tails;u32 retained;};
