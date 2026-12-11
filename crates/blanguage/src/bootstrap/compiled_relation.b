@@ -1194,17 +1194,17 @@ usize map_sel_frame(address frame_indices, usize offset, usize prefix, usize id)
 }
 
 extern "C" usize relation_store_select(address view, address dst_store, usize root,
-    RelationLayout layout, address bindings, address inputs_ctx, u32 transform_when,
+    RelationLayout layout, address bindings, u32 transform_when,
     u32 copy_inputs, RelationSelectOps ops) on cpu
     requires nonzero(ops.edge) requires nonzero(ops.copy_seed) requires nonzero(ops.copy_edge)
-    requires nonzero(ops.map_when) requires nonzero(ops.remap_inputs)
+    requires nonzero(ops.map_when)
 {
     RelationStoreView v = unsafe_position<RelationStoreView>(view);
     RelationStore base = unsafe_position<RelationStore>(v.base);
     WalkLimits limits = WalkLimits(base.node_count + v.tail_count, base.frame_count);
     RelationSelection sel = select_reachable(view, limits, root, 1, ops.edge, 1);
 
-    unsafe_position<RelationStore>(dst_store) = RelationStore(address(), address(), 0u64, 0u64, 0u64, address(), 0u64, 0u64);
+    unsafe_position<RelationStore>(dst_store) = relation_store_empty();
     if (sel.nodes.count > 0u64) {
         relation_store_reserve_nodes(dst_store, sel.nodes.count, layout.seed_stride);
         unsafe_position<RelationStore>(dst_store).node_count = sel.nodes.count;
@@ -1268,18 +1268,59 @@ extern "C" usize relation_store_select(address view, address dst_store, usize ro
     }
 
     if (copy_inputs != 0) {
-        ops.remap_inputs(inputs_ctx, sel.node_indices.data, sel.node_indices.count, 0u64);
+        relation_store_remap_inputs(v.base, dst_store, sel.node_indices.data, sel.node_indices.count, 0u64);
     }
     usize new_root = compact_index(sel, sel.root);
     release_reachable(sel);
     return new_root;
 }
 
+extern "C" usize relation_store_project(address src_store, address dst_store, usize root,
+    u32 op_tag, address edge_ptr, RelationLayout layout, address bindings,
+    cfn<u32,address,address> same_edge, RelationSelectOps ops, inout u32 reused) on cpu
+    requires nonzero(same_edge) requires nonzero(ops.edge) requires nonzero(ops.copy_seed)
+    requires nonzero(ops.copy_edge) requires nonzero(ops.map_when)
+{
+    if (op_tag == 5 || op_tag == 6) {
+        WalkSlice root_edges = relation_store_edges_slice(src_store, root);
+        if (root_edges.count == 1u64
+            && relation_store_borrow_empty(relation_store_seed_slot(src_store, root, layout.seed_stride))
+            && unsafe_position<u32>(unsafe_address(address_bits(root_edges.data) + u64(layout.edge_op))) == op_tag
+            && relation_path_is_constant_true(root_edges.data, layout.edge_when))
+        {
+            reused = 1;
+            return root;
+        }
+    }
+
+    usize count = unsafe_position<RelationStore>(src_store).node_count;
+    usize id = 0u64;
+    while (id < count) {
+        WalkSlice edges = relation_store_edges_slice(src_store, id);
+        if (edges.count == 1u64
+            && relation_store_borrow_empty(relation_store_seed_slot(src_store, id, layout.seed_stride))
+            && same_edge(edges.data, edge_ptr) != 0)
+        {
+            reused = 1;
+            return id;
+        }
+        id += 1u64;
+    }
+
+    address tail_seed = alloc_zeroed(u64(layout.seed_stride));
+    RelationNode tail_node = RelationNode(edge_ptr, 1u64, 1u64, 0, 0);
+    RelationStoreView view = RelationStoreView(src_store, tail_seed, address_of(tail_node), 1u64, address());
+    usize new_root = relation_store_select(address_of(view), dst_store, count, layout, bindings, 0, 1, ops);
+    free_bytes(tail_seed);
+    reused = 0;
+    return new_root;
+}
+
 extern "C" usize relation_store_import(address src_store, address dst_store, usize root,
-    usize prefix, RelationLayout layout, address builder, address entry, address inputs_ctx,
+    usize prefix, RelationLayout layout, address builder, address entry,
     RelationImportOps ops) on cpu
     requires nonzero(ops.edge) requires nonzero(ops.init_seed) requires nonzero(ops.fill_seed)
-    requires nonzero(ops.copy_edge) requires nonzero(ops.remap_inputs)
+    requires nonzero(ops.copy_edge)
 {
     usize node_offset = unsafe_position<RelationStore>(dst_store).node_count;
     usize frame_offset = unsafe_position<RelationStore>(dst_store).frame_count;
@@ -1287,7 +1328,7 @@ extern "C" usize relation_store_import(address src_store, address dst_store, usi
 
     relation_store_alloc_nodes(dst_store, sel.nodes.count, layout.seed_stride, ops.init_seed);
     if (entry == address()) {
-        ops.remap_inputs(inputs_ctx, sel.node_indices.data, sel.node_indices.count, node_offset);
+        relation_store_remap_inputs(src_store, dst_store, sel.node_indices.data, sel.node_indices.count, node_offset);
     }
 
     if (sel.frames.count > 0u64) {

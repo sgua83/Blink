@@ -47,6 +47,12 @@ struct RelationNode {
     u32 pad;
 };
 
+struct RelationInput {
+    usize level;
+    usize index;
+    usize node;
+};
+
 struct RelationStore {
     address seeds;
     address nodes;
@@ -56,6 +62,9 @@ struct RelationStore {
     address frames;
     usize frame_count;
     usize frame_cap;
+    address inputs;
+    usize input_count;
+    usize input_cap;
 };
 
 struct RelationLayout {
@@ -99,29 +108,22 @@ struct RelationCompareOps {
     usize edge_stride;
     cfn<i32,address,address> seed;
     cfn<i32,address,address> edge;
-    address left_inputs;
-    address right_inputs;
-    cfn<i32,address,address> inputs;
 };
 
 struct RelationWriteOps {
-    usize seed_stride;
-    usize edge_stride;
+    RelationLayout layout;
     cfn<void,address,address> write_seed;
-    cfn<void,address,address> write_edge;
+    cfn<void,address,address> write_op;
     cfn<void,address,address,u64> append;
 };
 
 struct RelationReadOps {
-    usize seed_stride;
-    usize edge_stride;
+    RelationLayout layout;
     cfn<void,address> init_seed;
     cfn<ReadStatus,address,address> read_seed;
     cfn<void,address> drop_seed;
-    cfn<void,address> init_edge;
-    cfn<ReadStatus,address,address> read_edge;
-    cfn<void,address> drop_edge;
-    cfn<ReadStatus,address,address> read_condition;
+    cfn<ReadStatus,address,address> read_op;
+    cfn<void,address> drop_op;
 };
 
 struct RelationSelectOps {
@@ -129,7 +131,6 @@ struct RelationSelectOps {
     cfn<void,address,address,address> copy_seed;
     cfn<void,address,address,usize,usize,address,CaptureRemap> copy_edge;
     cfn<void,address,address,address> map_when;
-    cfn<void,address,address,usize,usize> remap_inputs;
 };
 
 struct RelationImportOps {
@@ -137,9 +138,9 @@ struct RelationImportOps {
     cfn<void,address> init_seed;
     cfn<void,address,usize,address> fill_seed;
     cfn<void,address,address,usize,usize,address,CaptureRemap> copy_edge;
-    cfn<void,address,address,usize,usize> remap_inputs;
 };
 
+RelationStore relation_store_empty() on cpu;
 i32 compare_relation_write_shape(address left_write, address right_write) on cpu;
 address relation_store_node_slot(address store, usize id) on cpu;
 address relation_store_seed_slot(address store, usize id, usize seed_stride) on cpu;
@@ -154,11 +155,17 @@ WalkSlice relation_view_edges_slice(address view_ptr, usize id) on cpu;
 address relation_view_seed_slot(address view_ptr, usize id, usize seed_stride) on cpu;
 WalkFrame relation_view_frame_walk(address view_ptr, usize id) on cpu;
 bool relation_store_borrow_empty(address borrow) on cpu;
+bool relation_path_is_constant_true(address edge_ptr, usize edge_when) on cpu;
+void relation_init_identity_edge(address dst, RelationLayout layout, usize from,
+    address when_false, address when_true) on cpu;
+void relation_store_remap_inputs(address src_store, address dst_store, address node_indices,
+    usize count, usize offset) on cpu;
 void relation_store_reserve_nodes(address store, usize need, usize seed_stride) on cpu;
 void relation_store_reserve_frames(address store, usize need) on cpu;
 void relation_store_reserve_edges(address node_ptr, usize need, usize edge_stride) on cpu;
 address relation_store_alloc_write_copy(address dst_store, usize dst_frame, address src_write,
     usize new_target, address node_map, usize node_offset, u32 remap_mode) on cpu;
+usize relation_store_clone_frame(address store, usize parent, usize source_frame) on cpu;
 
 extern "C" void relation_store_drop(address store, usize seed_stride, cfn<void,address> drop_seed,
     usize edge_stride, cfn<void,address> drop_edge) on cpu
@@ -166,19 +173,19 @@ extern "C" void relation_store_drop(address store, usize seed_stride, cfn<void,a
 extern "C" void relation_store_clone(address src, address dst, usize seed_stride,
     cfn<void,address,address> clone_seed, usize edge_stride, cfn<void,address,address> clone_edge) on cpu
     requires nonzero(clone_seed) requires nonzero(clone_edge);
-extern "C" void relation_store_normalize(address store, address normal, usize seed_stride, usize edge_stride,
-    cfn<void,address,address> norm_seed, cfn<void,address,address> norm_edge,
-    cfn<void,address,address> norm_when) on cpu
-    requires nonzero(norm_seed) requires nonzero(norm_edge) requires nonzero(norm_when);
+extern "C" void relation_store_normalize(address store, address normal, RelationLayout layout,
+    cfn<void,address,address> norm_seed, cfn<void,address,address> norm_edge) on cpu
+    requires nonzero(norm_seed) requires nonzero(norm_edge);
 extern "C" usize relation_store_alloc_nodes(address store, usize count, usize seed_stride,
     cfn<void,address> init_seed) on cpu requires nonzero(init_seed);
 extern "C" void relation_store_set_variable(address store, usize id) on cpu;
+extern "C" void relation_store_insert_input(address store, usize level, usize index, usize node) on cpu;
+extern "C" usize relation_store_find_input(address store, usize level, usize index) on cpu;
 extern "C" address relation_store_push_edge(address store, usize node, usize edge_stride) on cpu;
 extern "C" usize relation_store_push_frame(address store, usize parent, usize reserve_writes) on cpu;
 extern "C" usize relation_store_pop_empty_frame(address store, usize frame) on cpu;
 extern "C" void relation_store_push_write_fields(address store, usize frame, usize target,
     u32 has_fields, address fields_ptr, usize field_count, address when_false, address when_true) on cpu;
-extern "C" usize relation_store_clone_frame(address store, usize parent, usize source_frame) on cpu;
 ResidualWrites relation_residual_writes_build(address src_store, WalkSlice spans) on cpu;
 void relation_residual_writes_drop(address rw_ptr) on cpu;
 extern "C" void relation_residual_drop(address res_ptr, usize edge_stride,
@@ -187,12 +194,11 @@ extern "C" void relation_residual_drop(address res_ptr, usize edge_stride,
 
 extern "C" i32 relation_store_compare(address left, address right, u32 mode,
     RelationCompareOps ops) on cpu
-    requires nonzero(ops.seed) requires nonzero(ops.edge) requires nonzero(ops.inputs);
+    requires nonzero(ops.seed) requires nonzero(ops.edge);
 
 extern "C" void relation_store_write(address store, address output, RelationWriteOps ops) on cpu
-    requires nonzero(ops.write_seed) requires nonzero(ops.write_edge) requires nonzero(ops.append);
+    requires nonzero(ops.write_seed) requires nonzero(ops.write_op) requires nonzero(ops.append);
 extern "C" ReadStatus relation_store_read(Bytes input, inout u64 position, address context,
     address store, inout u32 invalid_variable, RelationReadOps ops) on cpu
     requires nonzero(ops.init_seed) requires nonzero(ops.read_seed) requires nonzero(ops.drop_seed)
-    requires nonzero(ops.init_edge) requires nonzero(ops.read_edge) requires nonzero(ops.drop_edge)
-    requires nonzero(ops.read_condition);
+    requires nonzero(ops.read_op) requires nonzero(ops.drop_op);

@@ -707,7 +707,7 @@ void min_emit_nodes(address src_store, address dst_store, RelationLayout layout,
     RelationMinimizeHost host) on cpu
     requires nonzero(host.copy_seed) requires nonzero(host.copy_edge)
 {
-    unsafe_position<RelationStore>(dst_store) = RelationStore(address(), address(), 0u64, 0u64, 0u64, address(), 0u64, 0u64);
+    unsafe_position<RelationStore>(dst_store) = relation_store_empty();
     if (n_classes == 0u64) { return; }
     relation_store_reserve_nodes(dst_store, n_classes, layout.seed_stride);
     unsafe_position<RelationStore>(dst_store).node_count = n_classes;
@@ -845,11 +845,10 @@ void min_compress_forward(address forward, usize count, bool allow_end, address 
     }
 }
 
-extern "C" usize minimize_relation(address src_store, address dst_store, address inputs_ctx,
+extern "C" usize minimize_relation(address src_store, address dst_store,
     usize root, RelationLayout layout, RelationMinimizeHost host) on cpu
     requires nonzero(host.edge) requires nonzero(host.compare)
     requires nonzero(host.copy_seed) requires nonzero(host.copy_edge)
-    requires nonzero(host.remap_inputs)
 {
     RelationStore src = unsafe_position<RelationStore>(src_store);
     if (src.node_count == 0u64) { return WALK_END; }
@@ -1164,7 +1163,7 @@ extern "C" usize minimize_relation(address src_store, address dst_store, address
             node_class, frame_class, node_indices, edge_words, edge_spans, edge_scratch, keep_buf, host);
         min_emit_frames(src_store, dst_store, f_classes, frame_rep, frames_meta, writes.data,
             node_class, frame_class, node_indices);
-        host.remap_inputs(inputs_ctx, node_indices, n, 0u64);
+        relation_store_remap_inputs(src_store, dst_store, node_indices, n, 0u64);
         result_root = unsafe_position<usize>(relation_cell(node_class, cur_root, size_of<usize>()));
 
         free_bytes(keep_buf.data);

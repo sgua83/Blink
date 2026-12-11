@@ -77,12 +77,17 @@ ResidualPlan relation_store_plan_project_return(address store, address context,
 void drop_residual_plan(ResidualPlan plan) on cpu;
 
 extern "C" usize relation_store_select(address view, address dst_store, usize root,
-    RelationLayout layout, address bindings, address inputs_ctx, u32 transform_when,
+    RelationLayout layout, address bindings, u32 transform_when,
     u32 copy_inputs, RelationSelectOps ops) on cpu
     requires nonzero(ops.edge) requires nonzero(ops.copy_seed) requires nonzero(ops.copy_edge)
-    requires nonzero(ops.map_when) requires nonzero(ops.remap_inputs);
+    requires nonzero(ops.map_when);
+extern "C" usize relation_store_project(address src_store, address dst_store, usize root,
+    u32 op_tag, address edge_ptr, RelationLayout layout, address bindings,
+    cfn<u32,address,address> same_edge, RelationSelectOps ops, inout u32 reused) on cpu
+    requires nonzero(same_edge) requires nonzero(ops.edge) requires nonzero(ops.copy_seed)
+    requires nonzero(ops.copy_edge) requires nonzero(ops.map_when);
 extern "C" usize relation_store_import(address src_store, address dst_store, usize root,
-    usize prefix, RelationLayout layout, address builder, address entry, address inputs_ctx,
+    usize prefix, RelationLayout layout, address builder, address entry,
     RelationImportOps ops) on cpu
     requires nonzero(ops.edge) requires nonzero(ops.init_seed) requires nonzero(ops.fill_seed)
-    requires nonzero(ops.copy_edge) requires nonzero(ops.remap_inputs);
+    requires nonzero(ops.copy_edge);

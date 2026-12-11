@@ -3,6 +3,7 @@ import blink.windows.native_rows;
 import bootstrap.ordered_tree;
 import bootstrap.clause_storage;
 import bootstrap.condition_evaluation;
+import bootstrap.condition_slots;
 import bootstrap.borrow_storage;
 import bootstrap.relation_graph;
 import bootstrap.compiled_relation;
@@ -162,8 +163,7 @@ void flush_initial_emits(address emits_data, usize emit_count, u32 mode,
     usize src_cond = unsafe_position<RelationQueryHost>(host_ptr).source_condition;
     BorrowEdgeMerge clone_merge = unsafe_position<RelationQueryHost>(host_ptr).source_clone_merge;
     address ext_origin = unsafe_position<RelationQueryHost>(host_ptr).external_origin;
-    usize edge_stride = unsafe_position<RelationQueryHost>(host_ptr).layout.edge_stride;
-    cfn<void,address,usize,address,address> init_fn = unsafe_position<RelationQueryHost>(host_ptr).init_identity_edge;
+    RelationLayout layout = unsafe_position<RelationQueryHost>(host_ptr).layout;
     usize i = 0u64;
     while (i < emit_count) {
         address item_ptr = relation_cell(emits_data, i, size_of<InitialValue>());
@@ -185,13 +185,8 @@ void flush_initial_emits(address emits_data, usize emit_count, u32 mode,
             clause_release(vis_no);
             address final_yes = combine_clause_both(vis_yes, exec_yes);
             clause_release(vis_yes);
-            address slot = push_residual_edge_slot(out_rn, edge_stride);
-            if (init_fn != cfn<void,address,usize,address,address>()) {
-                init_fn(slot, item.from, final_no, final_yes);
-            } else {
-                clause_release(final_no);
-                clause_release(final_yes);
-            }
+            address slot = push_residual_edge_slot(out_rn, layout.edge_stride);
+            relation_init_identity_edge(slot, layout, item.from, final_no, final_yes);
         } else {
             address when = combine_clause_both(earlier_yes, item.path);
             push_initial_value(out_vals, item.from, when);
@@ -488,18 +483,11 @@ void flush_initial_batches(InitialBatches batches, usize edge_from, address path
     if (batches.data != address()) { free_bytes(batches.data); }
 
     if (mode == 1) {
+        RelationLayout layout = unsafe_position<RelationQueryHost>(host_ptr).layout;
         address final_no = combine_clause_either(batches.earlier_no, exec_no);
         address final_yes = combine_clause_both(batches.earlier_yes, exec_yes);
-        address slot = push_residual_edge_slot(out_rn,
-            unsafe_position<RelationQueryHost>(host_ptr).layout.edge_stride);
-        cfn<void,address,usize,address,address> init_fn =
-            unsafe_position<RelationQueryHost>(host_ptr).init_identity_edge;
-        if (init_fn != cfn<void,address,usize,address,address>()) {
-            init_fn(slot, edge_from, final_no, final_yes);
-        } else {
-            clause_release(final_no);
-            clause_release(final_yes);
-        }
+        address slot = push_residual_edge_slot(out_rn, layout.edge_stride);
+        relation_init_identity_edge(slot, layout, edge_from, final_no, final_yes);
         clause_release(exec_no);
         clause_release(exec_yes);
     } else {
@@ -589,4 +577,84 @@ extern "C" void relation_drop_initial_expansion(InitialExpansion expansion) on c
     }
     if (expansion.values.data != address()) { free_bytes(expansion.values.data); }
     if (expansion.spans.data != address()) { free_bytes(expansion.spans.data); }
+}
+
+extern "C" usize relation_store_apply_frame(address store, address path_clause,
+    usize parent, usize source_frame, u32 restrict) on cpu
+{
+    usize frame = relation_store_clone_frame(store, parent, source_frame);
+    if (restrict == 0) { return frame; }
+    address path = unsafe_position<address>(path_clause);
+    RelationFrame fr = unsafe_position<RelationFrame>(relation_store_frame_slot(store, frame));
+    usize w = 0u64;
+    while (w < fr.write_count) {
+        address wp = relation_cell(fr.writes, w, size_of<RelationWrite>());
+        RelationWrite sw = unsafe_position<RelationWrite>(wp);
+        address nf = combine_clause_both(path, sw.when_false);
+        address nt = combine_clause_both(path, sw.when_true);
+        clause_release(sw.when_false);
+        clause_release(sw.when_true);
+        sw.when_false = nf;
+        sw.when_true = nt;
+        unsafe_position<RelationWrite>(wp) = sw;
+        w += 1u64;
+    }
+    return frame;
+}
+
+extern "C" void relation_store_bind_frame_writes(address store, usize frame,
+    address backedge, address use_clause, address names_ptr) on cpu
+{
+    RelationFrame fr = unsafe_position<RelationFrame>(relation_store_frame_slot(store, frame));
+    if (fr.write_count == 0u64) { return; }
+    bool has_names = unsafe_position<OrderedTree>(names_ptr).count != 0u64;
+    if (backedge != address()) {
+        address prior = address();
+        if (has_names) {
+            rename_output_clauses(address_of(prior),
+                OutputClauseSpan(backedge, 1u64, OutputClauseLayout::Contiguous), names_ptr);
+        } else {
+            prior = unsafe_position<address>(backedge);
+            clause_retain(prior);
+        }
+        usize w = 0u64;
+        while (w < fr.write_count) {
+            address wp = relation_cell(fr.writes, w, size_of<RelationWrite>());
+            RelationWrite sw = unsafe_position<RelationWrite>(wp);
+            address nt = combine_clause_both(prior, sw.when_true);
+            address nf = clause_always_handle();
+            clause_release(sw.when_false);
+            clause_release(sw.when_true);
+            sw.when_false = nf;
+            sw.when_true = nt;
+            unsafe_position<RelationWrite>(wp) = sw;
+            w += 1u64;
+        }
+        clause_release(prior);
+        return;
+    }
+    EvaluatedCondition exec = execution_condition(use_clause);
+    if (has_names) {
+        EvaluatedCondition bound = EvaluatedCondition(address(), address());
+        rename_output_clauses(address_of(bound),
+            OutputClauseSpan(address_of(exec), 2u64, OutputClauseLayout::Contiguous), names_ptr);
+        clause_release(exec.no);
+        clause_release(exec.yes);
+        exec = bound;
+    }
+    usize w = 0u64;
+    while (w < fr.write_count) {
+        address wp = relation_cell(fr.writes, w, size_of<RelationWrite>());
+        RelationWrite sw = unsafe_position<RelationWrite>(wp);
+        address nf = combine_clause_either(sw.when_false, exec.no);
+        address nt = combine_clause_both(sw.when_true, exec.yes);
+        clause_release(sw.when_false);
+        clause_release(sw.when_true);
+        sw.when_false = nf;
+        sw.when_true = nt;
+        unsafe_position<RelationWrite>(wp) = sw;
+        w += 1u64;
+    }
+    clause_release(exec.no);
+    clause_release(exec.yes);
 }

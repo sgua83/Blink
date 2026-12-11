@@ -16,7 +16,6 @@ struct RelationQueryHost {
     cfn<void,address,address> clone_seed;
     cfn<void,address,address> clone_edge;
     cfn<void,address> drop_edge;
-    cfn<void,address,usize,address,address> init_identity_edge;
     cfn<address,address,address> edge_origin;
     cfn<u32,address,address> same_seed;
     cfn<u32,address,address> same_edge;
@@ -67,3 +66,7 @@ extern "C" InitialExpansion relation_expand_initial_edges(address store, address
     usize id, address out_sources, address host_ptr) on cpu;
 
 extern "C" void relation_drop_initial_expansion(InitialExpansion expansion) on cpu;
+extern "C" usize relation_store_apply_frame(address store, address path_clause,
+    usize parent, usize source_frame, u32 restrict) on cpu;
+extern "C" void relation_store_bind_frame_writes(address store, usize frame,
+    address backedge, address use_clause, address names_ptr) on cpu;

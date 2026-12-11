@@ -5,9 +5,16 @@ import bootstrap.ordered_tree;
 import bootstrap.clause_storage;
 import bootstrap.condition_order;
 import bootstrap.condition_codec;
+import bootstrap.condition_evaluation;
+import bootstrap.condition_contract;
 
 const u64 WRITE_WHEN_OFFSET = 40u64;
 const u64 WRITE_TRUE_OFFSET = 48u64;
+
+RelationStore relation_store_empty() on cpu {
+    return RelationStore(address(), address(), 0u64, 0u64, 0u64,
+        address(), 0u64, 0u64, address(), 0u64, 0u64);
+}
 
 address relation_cell(address data, usize index, u64 stride) on cpu {
     return unsafe_address(address_bits(data) + u64(index) * stride);
@@ -144,7 +151,8 @@ extern "C" void relation_store_drop(address store, usize seed_stride, cfn<void,a
         f += 1u64;
     }
     if (s.frames != address()) { free_bytes(s.frames); }
-    unsafe_position<RelationStore>(store) = RelationStore(address(), address(), 0u64, 0u64, 0u64, address(), 0u64, 0u64);
+    if (s.inputs != address()) { free_bytes(s.inputs); }
+    unsafe_position<RelationStore>(store) = relation_store_empty();
 }
 
 address relation_store_alloc_write_copy(address dst_store, usize dst_frame, address src_write,
@@ -188,7 +196,7 @@ extern "C" void relation_store_clone(address src, address dst, usize seed_stride
     requires nonzero(clone_seed) requires nonzero(clone_edge)
 {
     RelationStore s = unsafe_position<RelationStore>(src);
-    unsafe_position<RelationStore>(dst) = RelationStore(address(), address(), 0u64, 0u64, 0u64, address(), 0u64, 0u64);
+    unsafe_position<RelationStore>(dst) = relation_store_empty();
     if (s.node_count > 0u64) {
         relation_store_reserve_nodes(dst, s.node_count, seed_stride);
         RelationStore d = unsafe_position<RelationStore>(dst);
@@ -234,23 +242,61 @@ extern "C" void relation_store_clone(address src, address dst, usize seed_stride
             f += 1u64;
         }
     }
+    if (s.input_count > 0u64) {
+        u64 bytes = u64(s.input_count) * size_of<RelationInput>();
+        address dst_inputs = alloc_bytes(bytes);
+        copy_bytes(dst_inputs, s.inputs, bytes);
+        RelationStore d = unsafe_position<RelationStore>(dst);
+        d.inputs = dst_inputs;
+        d.input_count = s.input_count;
+        d.input_cap = s.input_count;
+        unsafe_position<RelationStore>(dst) = d;
+    }
 }
 
-extern "C" void relation_store_normalize(address store, address normal, usize seed_stride, usize edge_stride,
-    cfn<void,address,address> norm_seed, cfn<void,address,address> norm_edge,
-    cfn<void,address,address> norm_when) on cpu
-    requires nonzero(norm_seed) requires nonzero(norm_edge) requires nonzero(norm_when)
+void normalize_relation_path(address normal, address edge_ptr, usize edge_when) on cpu {
+    address p = unsafe_address(address_bits(edge_ptr) + u64(edge_when));
+    u32 tag = unsafe_position<u32>(p);
+    address no_slot = unsafe_address(address_bits(p) + 8u64);
+    address yes_slot = unsafe_address(address_bits(p) + 16u64);
+    if (tag == 0) {
+        address old_yes = unsafe_position<address>(no_slot);
+        address neg = negate_graph(no_slot);
+        address new_no = contract_normalize_clause(normal, address_of(neg));
+        address new_yes = contract_normalize_clause(normal, no_slot);
+        clause_release(neg);
+        clause_release(old_yes);
+        unsafe_position<u32>(p) = 1;
+        unsafe_position<address>(no_slot) = new_no;
+        unsafe_position<address>(yes_slot) = new_yes;
+    } else {
+        address old_no = unsafe_position<address>(no_slot);
+        address old_yes = unsafe_position<address>(yes_slot);
+        address new_no = contract_normalize_clause(normal, no_slot);
+        address new_yes = contract_normalize_clause(normal, yes_slot);
+        clause_release(old_no);
+        clause_release(old_yes);
+        unsafe_position<address>(no_slot) = new_no;
+        unsafe_position<address>(yes_slot) = new_yes;
+    }
+}
+
+extern "C" void relation_store_normalize(address store, address normal, RelationLayout layout,
+    cfn<void,address,address> norm_seed, cfn<void,address,address> norm_edge) on cpu
+    requires nonzero(norm_seed) requires nonzero(norm_edge)
 {
     RelationStore s = unsafe_position<RelationStore>(store);
     usize i = 0u64;
     while (i < s.node_count) {
-        if (seed_stride != 0u64) {
-            norm_seed(normal, relation_cell(s.seeds, i, u64(seed_stride)));
+        if (layout.seed_stride != 0u64) {
+            norm_seed(normal, relation_cell(s.seeds, i, u64(layout.seed_stride)));
         }
         RelationNode n = unsafe_position<RelationNode>(relation_cell(s.nodes, i, size_of<RelationNode>()));
         usize e = 0u64;
         while (e < n.edge_count) {
-            norm_edge(normal, relation_cell(n.edges, e, u64(edge_stride)));
+            address e_ptr = relation_cell(n.edges, e, u64(layout.edge_stride));
+            normalize_relation_path(normal, e_ptr, layout.edge_when);
+            norm_edge(normal, e_ptr);
             e += 1u64;
         }
         i += 1u64;
@@ -261,7 +307,16 @@ extern "C" void relation_store_normalize(address store, address normal, usize se
         usize w = 0u64;
         while (w < fr.write_count) {
             address w_ptr = relation_cell(fr.writes, w, size_of<RelationWrite>());
-            norm_when(normal, unsafe_address(address_bits(w_ptr) + WRITE_WHEN_OFFSET));
+            address nf_slot = unsafe_address(address_bits(w_ptr) + WRITE_WHEN_OFFSET);
+            address nt_slot = unsafe_address(address_bits(w_ptr) + WRITE_TRUE_OFFSET);
+            address old_no = unsafe_position<address>(nf_slot);
+            address old_yes = unsafe_position<address>(nt_slot);
+            address new_no = contract_normalize_clause(normal, nf_slot);
+            address new_yes = contract_normalize_clause(normal, nt_slot);
+            clause_release(old_no);
+            clause_release(old_yes);
+            unsafe_position<address>(nf_slot) = new_no;
+            unsafe_position<address>(nt_slot) = new_yes;
             w += 1u64;
         }
         f += 1u64;
@@ -300,6 +355,118 @@ extern "C" void relation_store_set_variable(address store, usize id) on cpu {
         s.var_count += 1u64;
         unsafe_position<RelationStore>(store) = s;
     }
+}
+
+usize relation_input_lower_bound(RelationStore s, usize level, usize index, inout bool found) on cpu {
+    usize lo = 0u64;
+    usize hi = s.input_count;
+    found = false;
+    while (lo < hi) {
+        usize mid = lo + (hi - lo) / 2u64;
+        RelationInput cur = unsafe_position<RelationInput>(
+            relation_cell(s.inputs, mid, size_of<RelationInput>()));
+        if (cur.level < level || (cur.level == level && cur.index < index)) {
+            lo = mid + 1u64;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < s.input_count) {
+        RelationInput cur = unsafe_position<RelationInput>(
+            relation_cell(s.inputs, lo, size_of<RelationInput>()));
+        found = cur.level == level && cur.index == index;
+    }
+    return lo;
+}
+
+void relation_store_put_input(address store, usize level, usize index, usize node, bool overwrite) on cpu {
+    RelationStore s = unsafe_position<RelationStore>(store);
+    bool found = false;
+    usize pos = relation_input_lower_bound(s, level, index, found);
+    if (found) {
+        if (overwrite) {
+            unsafe_position<RelationInput>(
+                relation_cell(s.inputs, pos, size_of<RelationInput>())).node = node;
+        }
+        return;
+    }
+    if (s.input_count == s.input_cap) {
+        usize cap = 0u64;
+        s.inputs = store_grow_bytes(s.inputs, s.input_cap, s.input_count + 1u64, size_of<RelationInput>(), cap);
+        s.input_cap = cap;
+    }
+    usize k = s.input_count;
+    while (k > pos) {
+        RelationInput prev = unsafe_position<RelationInput>(
+            relation_cell(s.inputs, k - 1u64, size_of<RelationInput>()));
+        unsafe_position<RelationInput>(
+            relation_cell(s.inputs, k, size_of<RelationInput>())) = prev;
+        k -= 1u64;
+    }
+    unsafe_position<RelationInput>(relation_cell(s.inputs, pos, size_of<RelationInput>())) =
+        RelationInput(level, index, node);
+    s.input_count += 1u64;
+    unsafe_position<RelationStore>(store) = s;
+}
+
+extern "C" void relation_store_insert_input(address store, usize level, usize index, usize node) on cpu {
+    relation_store_put_input(store, level, index, node, true);
+}
+
+extern "C" usize relation_store_find_input(address store, usize level, usize index) on cpu {
+    RelationStore s = unsafe_position<RelationStore>(store);
+    bool found = false;
+    usize pos = relation_input_lower_bound(s, level, index, found);
+    if (!found) { return WALK_END; }
+    return unsafe_position<RelationInput>(relation_cell(s.inputs, pos, size_of<RelationInput>())).node;
+}
+
+void relation_store_remap_inputs(address src_store, address dst_store, address node_indices,
+    usize count, usize offset) on cpu
+{
+    RelationStore src = unsafe_position<RelationStore>(src_store);
+    usize i = 0u64;
+    while (i < src.input_count) {
+        RelationInput entry = unsafe_position<RelationInput>(
+            relation_cell(src.inputs, i, size_of<RelationInput>()));
+        if (entry.node < count) {
+            usize mapped = unsafe_position<usize>(relation_cell(node_indices, entry.node, size_of<usize>()));
+            if (mapped != 0u64) {
+                relation_store_put_input(dst_store, entry.level, entry.index, offset + mapped - 1u64, false);
+            }
+        }
+        i += 1u64;
+    }
+}
+
+void relation_init_identity_edge(address dst, RelationLayout layout, usize from,
+    address when_false, address when_true) on cpu
+{
+    zero_bytes(dst, u64(layout.edge_stride));
+    unsafe_position<usize>(unsafe_address(address_bits(dst) + u64(layout.edge_from))) = from;
+    unsafe_position<u32>(unsafe_address(address_bits(dst) + u64(layout.edge_op))) = 0;
+    address wp = unsafe_address(address_bits(dst) + u64(layout.edge_when));
+    unsafe_position<u32>(wp) = 1;
+    unsafe_position<address>(unsafe_address(address_bits(wp) + 8u64)) = when_false;
+    unsafe_position<address>(unsafe_address(address_bits(wp) + 16u64)) = when_true;
+}
+
+bool relation_path_is_constant_true(address edge_ptr, usize edge_when) on cpu {
+    address wp = unsafe_address(address_bits(edge_ptr) + u64(edge_when));
+    u32 tag = unsafe_position<u32>(wp);
+    if (tag == 0) {
+        address yes_slot = unsafe_address(address_bits(wp) + 8u64);
+        address yes = unsafe_position<address>(yes_slot);
+        address no = negate_graph(yes_slot);
+        bool ok = unsafe_position<StoredClause>(no).kind == StoredClauseKind::Impossible
+            && unsafe_position<StoredClause>(yes).kind != StoredClauseKind::Impossible;
+        clause_release(no);
+        return ok;
+    }
+    address no = unsafe_position<address>(unsafe_address(address_bits(wp) + 8u64));
+    address yes = unsafe_position<address>(unsafe_address(address_bits(wp) + 16u64));
+    return unsafe_position<StoredClause>(no).kind == StoredClauseKind::Impossible
+        && unsafe_position<StoredClause>(yes).kind != StoredClauseKind::Impossible;
 }
 
 extern "C" address relation_store_push_edge(address store, usize node, usize edge_stride) on cpu {
@@ -453,7 +620,7 @@ extern "C" void relation_residual_drop(address res_ptr, usize edge_stride,
     unsafe_position<ResidualStore>(res_ptr) = ResidualStore(address(), 0u64, ResidualWrites(address(), 0u64));
 }
 
-extern "C" usize relation_store_clone_frame(address store, usize parent, usize source_frame) on cpu {
+usize relation_store_clone_frame(address store, usize parent, usize source_frame) on cpu {
     RelationFrame sf = unsafe_position<RelationFrame>(relation_store_frame_slot(store, source_frame));
     usize dst_frame = relation_store_push_frame(store, parent, sf.write_count);
     usize w = 0u64;
@@ -597,9 +764,25 @@ i32 compare_relation_node(RelationStore a, RelationStore b, usize id, bool order
     return i32(0);
 }
 
+i32 compare_relation_inputs(RelationStore a, RelationStore b, bool ordered) on cpu {
+    if (!ordered && a.input_count != b.input_count) { return i32(1); }
+    usize limit = a.input_count < b.input_count ? a.input_count : b.input_count;
+    usize i = 0u64;
+    while (i < limit) {
+        RelationInput ia = unsafe_position<RelationInput>(relation_cell(a.inputs, i, size_of<RelationInput>()));
+        RelationInput ib = unsafe_position<RelationInput>(relation_cell(b.inputs, i, size_of<RelationInput>()));
+        if (ia.level != ib.level) { return ia.level < ib.level ? i32(-1) : i32(1); }
+        if (ia.index != ib.index) { return ia.index < ib.index ? i32(-1) : i32(1); }
+        if (ia.node != ib.node) { return ia.node < ib.node ? i32(-1) : i32(1); }
+        i += 1u64;
+    }
+    if (a.input_count != b.input_count) { return a.input_count < b.input_count ? i32(-1) : i32(1); }
+    return i32(0);
+}
+
 extern "C" i32 relation_store_compare(address left, address right, u32 mode,
     RelationCompareOps ops) on cpu
-    requires nonzero(ops.seed) requires nonzero(ops.edge) requires nonzero(ops.inputs)
+    requires nonzero(ops.seed) requires nonzero(ops.edge)
 {
     if (left == right) { return i32(0); }
     RelationStore a = unsafe_position<RelationStore>(left);
@@ -615,7 +798,7 @@ extern "C" i32 relation_store_compare(address left, address right, u32 mode,
     i32 ord = compare_relation_variables(a, b, ordered);
     if (ord != i32(0)) { return ord; }
 
-    ord = ops.inputs(ops.left_inputs, ops.right_inputs);
+    ord = compare_relation_inputs(a, b, ordered);
     if (ord != i32(0)) { return ord; }
 
     usize fi = a.frame_count;
@@ -637,18 +820,31 @@ extern "C" i32 relation_store_compare(address left, address right, u32 mode,
 }
 
 extern "C" void relation_store_write(address store, address output, RelationWriteOps ops) on cpu
-    requires nonzero(ops.write_seed) requires nonzero(ops.write_edge) requires nonzero(ops.append)
+    requires nonzero(ops.write_seed) requires nonzero(ops.write_op) requires nonzero(ops.append)
 {
     RelationStore s = unsafe_position<RelationStore>(store);
     wide(u64(s.node_count), output, ops.append);
     usize i = 0u64;
     while (i < s.node_count) {
-        ops.write_seed(relation_cell(s.seeds, i, u64(ops.seed_stride)), output);
+        ops.write_seed(relation_cell(s.seeds, i, u64(ops.layout.seed_stride)), output);
         RelationNode n = unsafe_position<RelationNode>(relation_cell(s.nodes, i, size_of<RelationNode>()));
         wide(u64(n.edge_count), output, ops.append);
         usize e = 0u64;
         while (e < n.edge_count) {
-            ops.write_edge(relation_cell(n.edges, e, u64(ops.edge_stride)), output);
+            address e_ptr = relation_cell(n.edges, e, u64(ops.layout.edge_stride));
+            u64 eb = address_bits(e_ptr);
+            wide(u64(unsafe_position<usize>(unsafe_address(eb + u64(ops.layout.edge_from)))), output, ops.append);
+            ops.write_op(unsafe_address(eb + u64(ops.layout.edge_op)), output);
+            address wp = unsafe_address(eb + u64(ops.layout.edge_when));
+            if (unsafe_position<u32>(wp) == 0) {
+                address yes_slot = unsafe_address(address_bits(wp) + 8u64);
+                address no = negate_graph(yes_slot);
+                EvaluatedCondition cond = EvaluatedCondition(no, unsafe_position<address>(yes_slot));
+                write_proof_condition(address_of(cond), output, ops.append);
+                clause_release(no);
+            } else {
+                write_proof_condition(unsafe_address(address_bits(wp) + 8u64), output, ops.append);
+            }
             e += 1u64;
         }
         i += 1u64;
@@ -702,18 +898,17 @@ extern "C" void relation_store_write(address store, address output, RelationWrit
 extern "C" ReadStatus relation_store_read(Bytes input, inout u64 position, address context,
     address store, inout u32 invalid_variable, RelationReadOps ops) on cpu
     requires nonzero(ops.init_seed) requires nonzero(ops.read_seed) requires nonzero(ops.drop_seed)
-    requires nonzero(ops.init_edge) requires nonzero(ops.read_edge) requires nonzero(ops.drop_edge)
-    requires nonzero(ops.read_condition)
+    requires nonzero(ops.read_op) requires nonzero(ops.drop_op)
 {
     invalid_variable = 0;
     ReadValue ncount = fixed_value(input, position, 8);
     if (ncount.status != ReadStatus::Success) { return ncount.status; }
     if (ncount.value > 0u64) {
-        relation_store_reserve_nodes(store, usize(ncount.value), ops.seed_stride);
+        relation_store_reserve_nodes(store, usize(ncount.value), ops.layout.seed_stride);
     }
     usize i = 0u64;
     while (i < usize(ncount.value)) {
-        address seed_slot = relation_store_seed_slot(store, i, ops.seed_stride);
+        address seed_slot = relation_store_seed_slot(store, i, ops.layout.seed_stride);
         ops.init_seed(seed_slot);
         ReadStatus st = ops.read_seed(context, seed_slot);
         if (st != ReadStatus::Success) {
@@ -727,15 +922,32 @@ extern "C" ReadStatus relation_store_read(Bytes input, inout u64 position, addre
         ReadValue ecount = fixed_value(input, position, 8);
         if (ecount.status != ReadStatus::Success) { return ecount.status; }
         if (ecount.value > 0u64) {
-            relation_store_reserve_edges(node_slot, usize(ecount.value), ops.edge_stride);
+            relation_store_reserve_edges(node_slot, usize(ecount.value), ops.layout.edge_stride);
             usize e = 0u64;
             while (e < usize(ecount.value)) {
-                address e_slot = relation_cell(unsafe_position<RelationNode>(node_slot).edges, e, u64(ops.edge_stride));
-                ops.init_edge(e_slot);
-                ReadStatus est = ops.read_edge(context, e_slot);
-                if (est != ReadStatus::Success) {
-                    ops.drop_edge(e_slot);
-                    return est;
+                ReadValue from_val = fixed_value(input, position, 8);
+                if (from_val.status != ReadStatus::Success) { return from_val.status; }
+                address e_slot = relation_cell(unsafe_position<RelationNode>(node_slot).edges, e, u64(ops.layout.edge_stride));
+                zero_bytes(e_slot, u64(ops.layout.edge_stride));
+                u64 eb = address_bits(e_slot);
+                unsafe_position<usize>(unsafe_address(eb + u64(ops.layout.edge_from))) = usize(from_val.value);
+                address op_slot = unsafe_address(eb + u64(ops.layout.edge_op));
+                ReadStatus ost = ops.read_op(context, op_slot);
+                if (ost != ReadStatus::Success) {
+                    ops.drop_op(op_slot);
+                    return ost;
+                }
+                address wp = unsafe_address(eb + u64(ops.layout.edge_when));
+                unsafe_position<u32>(wp) = 1;
+                ConditionRead cr = read_proof_condition(input, position, unsafe_address(address_bits(wp) + 8u64));
+                if (cr.wire != ReadStatus::Success) {
+                    ops.drop_op(op_slot);
+                    return cr.wire;
+                }
+                if (cr.invalid_reference != 0) {
+                    ops.drop_op(op_slot);
+                    invalid_variable = 2;
+                    return ReadStatus::RustError;
                 }
                 unsafe_position<RelationNode>(node_slot).edge_count = e + 1u64;
                 e += 1u64;
@@ -807,10 +1019,16 @@ extern "C" ReadStatus relation_store_read(Bytes input, inout u64 position, addre
             address w_ptr = relation_cell(fr.writes, wi, size_of<RelationWrite>());
             unsafe_position<RelationWrite>(w_ptr) = RelationWrite(
                 usize(target.value), fields, flen, flen, u32(has_fields.value), 0, address(), address());
-            ReadStatus cst = ops.read_condition(context, unsafe_address(address_bits(w_ptr) + WRITE_WHEN_OFFSET));
-            if (cst != ReadStatus::Success) {
+            ConditionRead cr = read_proof_condition(input, position,
+                unsafe_address(address_bits(w_ptr) + WRITE_WHEN_OFFSET));
+            if (cr.wire != ReadStatus::Success) {
                 if (fields != address()) { free_bytes(fields); }
-                return cst;
+                return cr.wire;
+            }
+            if (cr.invalid_reference != 0) {
+                if (fields != address()) { free_bytes(fields); }
+                invalid_variable = 2;
+                return ReadStatus::RustError;
             }
             unsafe_position<RelationFrame>(frame_ptr).write_count = wi + 1u64;
             wi += 1u64;
