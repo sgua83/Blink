@@ -1,7 +1,6 @@
 //! 范围属于实际参与比较的值；布尔值保存命题，分支只精化仍持有该值的绑定。
 mod condition_graph;
 pub(crate) use condition_graph::RequiredCache;
-mod fact_fields;
 pub(super) use crate::compiled_facts::origins as origin_store;
 use origin_store::{OriginList, OriginRows};
 use crate::compiled_facts::conditions::ConditionSlots;
@@ -11,7 +10,6 @@ pub(super) use output_bindings::{Entries as OutputBindingEntries, OutputBindings
 use crate::compiled_facts::tree as facts;
 pub(crate) use crate::compiled_facts::clear_tree as clear_ordered_tree;
 pub(in crate::check) use crate::compiled_facts::domains::Domains;
-mod call_projection;
 use crate::compiled_facts::ranges::{ProofRanges, RangeStorage};
 pub(super) use crate::compiled_facts::ranges::ScalarRanges;
 use crate::compiled_facts::columns::{ProofColumn, ProofColumnElement, ProofDomains, ProofNonzero, ProofView};
@@ -30,6 +28,41 @@ use crate::ir::scalar_ranges::{BitRange, RangeInput};
 
 #[repr(C)]
 struct OutputAliasInput<'a> { registers: *const Reg, width: usize, scalar_types: *const Scalar, proof: &'a Proof, bindings: &'a OutputBindings }
+#[repr(u32)]
+enum CallInputKind { Missing = 0, Proof = 1, Original = 2 }
+#[repr(C)]
+struct CallInputBinding { proof: *const std::ffi::c_void, kind: CallInputKind }
+#[repr(C)]
+struct CallLookupState { context: *mut std::ffi::c_void, lookup: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void) -> CallInputBinding }
+#[repr(C)]
+struct ProofScalarRows { records: *const Scalar, stride: usize }
+impl ProofScalarRows {
+    fn borrow(ty: &Ty) -> Self {
+        Self { records: ty.components.as_ptr().cast::<u8>().wrapping_add(offset_of!((Scalar, u32), 0)).cast(), stride: size_of::<(Scalar, u32)>() }
+    }
+}
+#[repr(C)]
+struct BranchTarget {
+    proof: *mut Proof,
+    scalars: *const Scalar,
+    scalar_stride: usize,
+    registers: *const usize,
+    width: usize,
+    mode: u32,
+    eligible: u32,
+    position_register: usize,
+    position_range: *mut (u32, u32),
+}
+unsafe extern "C" fn lookup_call_input<P: CallBindings>(context: *mut std::ffi::c_void, id: *const std::ffi::c_void) -> CallInputBinding {
+    match unsafe { &*context.cast::<P>() }.input(unsafe { *id.cast::<ValueIdentity>() }) {
+        Some(CallInput::Proof(proof)) => CallInputBinding { proof: ptr::from_ref(proof).cast(), kind: CallInputKind::Proof },
+        Some(CallInput::Original) => CallInputBinding { proof: ptr::null(), kind: CallInputKind::Original },
+        None => CallInputBinding { proof: ptr::null(), kind: CallInputKind::Missing },
+    }
+}
+fn lookup_state<P: CallBindings>(bindings: &P) -> CallLookupState {
+    CallLookupState { context: ptr::from_ref(bindings).cast_mut().cast(), lookup: lookup_call_input::<P> }
+}
 unsafe extern "C" {
     #[link_name = "bootstrap.proof_arithmetic::proof_math"]
     fn b_proof_math(op: u32, left: ValueProofSource, has_right: u32, right: ValueProofSource, output: *mut Proof);
@@ -139,9 +172,34 @@ unsafe extern "C" {
     #[link_name = "bootstrap.length_proof::equal_length_proof_records"]
     fn b_equal_length_proof_records(left: &Proof, right: &Proof, context: *mut std::ffi::c_void, required: unsafe extern "C" fn(*mut std::ffi::c_void) -> LengthProofPath) -> bool;
     #[link_name = "bootstrap.call_domain::bind_call_operand"]
-    fn b_bind_call_operand(operand: &Operand, out: *mut Operand, state: call_projection::CallLookupState) -> u32;
+    fn b_bind_call_operand(operand: &Operand, out: *mut Operand, state: CallLookupState) -> u32;
     #[link_name = "bootstrap.call_domain::bind_call_selector"]
-    fn b_bind_call_selector(selector: &Selector, out: *mut Selector, state: call_projection::CallLookupState) -> u32;
+    fn b_bind_call_selector(selector: &Selector, out: *mut Selector, state: CallLookupState) -> u32;
+    #[link_name = "bootstrap.sparse_proof_columns::extend_numeric_proof_domains"]
+    fn b_extend_numeric_proof_domains(destination: &mut Domains, source: &Domains);
+    #[link_name = "bootstrap.sparse_proof_columns::bind_sparse_proof_domain"]
+    fn b_bind_sparse_proof_domain(proof: &mut Proof, component: usize, domain: &IndexDomain);
+    #[link_name = "bootstrap.sparse_proof_columns::refine_sparse_proof_fact"]
+    fn b_refine_sparse_proof_fact(proof: &mut Proof, component: usize, scalar: u32, fact: crate::compiled_facts::fact_projections::Fields);
+    #[link_name = "bootstrap.prefix_facts::apply_scope_proof"]
+    fn b_apply_scope_proof(scalars: ProofScalarRows, width: usize, facts: &Facts, proof: &mut Proof);
+    #[link_name = "bootstrap.branch_refinement::refine_branch_targets"]
+    fn b_refine_branch_targets(path: &mut Clause, environment: &Facts, cache: *mut std::ffi::c_void, targets: *const BranchTarget, target_count: usize);
+    #[link_name = "bootstrap.call_proof::project_call_clauses"]
+    fn b_project_call_clauses(
+        scope: *mut std::ffi::c_void, roots: *const &Clause, root_count: usize, shared: u32,
+        state: CallLookupState, cache: *mut std::ffi::c_void, numeric_mode: u32, numeric_other: *const Clause,
+        precomputed_mode: u32, precomputed_facts: *const Facts, out_clauses: *mut NonNull<StoredClause>,
+    );
+    #[link_name = "bootstrap.call_proof::project_call_proof"]
+    fn b_project_call_proof(source: &Proof, components: *const usize, component_count: usize, output: *mut Proof, state: CallLookupState, cache: *mut std::ffi::c_void);
+    #[link_name = "bootstrap.call_proof::project_proof_addresses"]
+    fn b_project_proof_addresses(
+        source: &Proof, output_addresses: &mut ProofAddresses, priority: u32, state: CallLookupState,
+        host: ProofFieldHost, map_ctx: *mut std::ffi::c_void,
+        has_addr: unsafe extern "C" fn(*const Option<address::Identity>) -> u32,
+        map_addr: unsafe extern "C" fn(*mut std::ffi::c_void, *const Option<address::Identity>, *mut Option<address::Identity>),
+    );
     #[link_name = "bootstrap.condition_relation_expression::relation_selector"]
     fn b_relation_selector(facts: &Facts, roots: &EqualityRoots, operand: &Operand, identity: &ValueIdentity, normalize: bool, out: *mut Selector) -> u32;
     #[link_name = "bootstrap.condition_relation_expression::relation_selector_prefix"]
@@ -199,7 +257,7 @@ impl Selector {
 
     pub(super) fn at_call(self, bindings: &impl CallBindings) -> Option<Self> {
         let mut out = MaybeUninit::<Self>::uninit();
-        (unsafe { b_bind_call_selector(&self, out.as_mut_ptr(), call_projection::lookup_state(bindings)) } != 0)
+        (unsafe { b_bind_call_selector(&self, out.as_mut_ptr(), lookup_state(bindings)) } != 0)
             .then(|| unsafe { out.assume_init() })
     }
 
@@ -242,7 +300,7 @@ impl Operand {
     }
     pub(super) fn at_call(self, bindings: &impl CallBindings) -> Option<Self> {
         let mut out = MaybeUninit::<Self>::uninit();
-        (unsafe { b_bind_call_operand(&self, out.as_mut_ptr(), call_projection::lookup_state(bindings)) } != 0)
+        (unsafe { b_bind_call_operand(&self, out.as_mut_ptr(), lookup_state(bindings)) } != 0)
             .then(|| unsafe { out.assume_init() })
     }
 }
@@ -322,15 +380,6 @@ const FULL_INTERVALS: &[BitRange] = &[BitRange { lower: 0, upper: Bits::MAX }];
 pub(super) enum CallInput<'a> {
     Proof(&'a Proof),
     Original,
-}
-
-impl<'a> CallInput<'a> {
-    fn proof(self) -> Option<&'a Proof> {
-        match self {
-            Self::Proof(proof) => Some(proof),
-            Self::Original => None,
-        }
-    }
 }
 
 pub(super) trait CallBindings {
@@ -598,7 +647,7 @@ impl Proof {
 
     pub(super) fn any_scalar_identity(&self, test: &impl Fn(&ValueIdentity) -> bool) -> bool {
         self.origins.iter().flatten().any(test)
-            || self.domains.iter().flatten().any(|domain| fact_fields::any_domain_identity(domain, test))
+            || self.domains.iter().flatten().any(|domain| crate::compiled_facts::fact_projections::any_domain_identity(domain, test))
             || Clause::any_scalar_identity(self.conditions.iter().flatten().flat_map(|condition| &condition.cases), test)
             || self.addresses.iter().flatten().any(|address| match address {
                 address::Identity::Value(values) => values.iter().any(test),
@@ -606,20 +655,39 @@ impl Proof {
             })
     }
 
+    fn project_addresses<P: CallBindings, F: FnMut(&address::Identity) -> address::Identity>(
+        &self, bindings: &P, priority: u32, mut transform: F,
+    ) -> ProofAddresses {
+        unsafe extern "C" fn has_addr(slot: *const Option<address::Identity>) -> u32 {
+            u32::from(unsafe { &*slot }.is_some())
+        }
+        unsafe extern "C" fn map_addr<F: FnMut(&address::Identity) -> address::Identity>(
+            ctx: *mut std::ffi::c_void, src: *const Option<address::Identity>, dst: *mut Option<address::Identity>,
+        ) {
+            unsafe { *dst = Some((&mut *ctx.cast::<F>())((&*src).as_ref().unwrap())); }
+        }
+        let mut output = ProofAddresses::default();
+        unsafe {
+            b_project_proof_addresses(
+                self, &mut output, priority, lookup_state(bindings), PROOF_FIELD_HOST,
+                ptr::from_mut(&mut transform).cast(), has_addr, map_addr::<F>,
+            );
+        }
+        output
+    }
+
     pub(super) fn substitute_values(&self, values: &BTreeMap<ValueIdentity, Proof>) -> Self {
         let lookup = |id| values.get(&id);
         let bindings = Substitution(&lookup);
         let mut proof = self.project_call(&bindings, None);
         proof.views = self.views.iter().map(|borrow| borrow.substitute_values(values)).collect();
-        proof.addresses = call_projection::addresses(self, &bindings, call_projection::AddressPriority::Original,
-            |address| address.substitute_values(values));
+        proof.addresses = self.project_addresses(&bindings, 1, |address| address.substitute_values(values));
         proof
     }
     pub(super) fn at_call(&self, bindings: &BTreeMap<ValueIdentity, Proof>) -> Self {
         let mut proof = self.numeric_at_call(bindings);
         proof.views = self.views.iter().map(|borrow| borrow.at_call(bindings)).collect();
-        proof.addresses = call_projection::addresses(self, bindings, call_projection::AddressPriority::Bound,
-            |address| address.at_call(bindings));
+        proof.addresses = self.project_addresses(bindings, 0, |address| address.at_call(bindings));
         proof
     }
 
@@ -639,7 +707,12 @@ impl Proof {
         bindings: &impl CallBindings,
         components: Option<&[usize]>,
     ) -> Self {
-        call_projection::project_proof(self, bindings, components)
+        let (comp_ptr, comp_count) = components.map_or((ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+        let mut out = MaybeUninit::<Self>::uninit();
+        condition_graph::with_required_cache(|cache| unsafe {
+            b_project_call_proof(self, comp_ptr, comp_count, out.as_mut_ptr(), lookup_state(bindings), cache);
+            out.assume_init()
+        })
     }
 
 
@@ -825,7 +898,7 @@ impl Proof {
     pub(super) fn with_domains(mut self, mut domains: Domains) -> Self {
         // 存储版本更换资源域，数值仍是实际同一份长度快照。
         if let Some(previous) = self.domains.first() {
-            unsafe { fact_fields::extend_numeric_domains(&mut domains, previous) };
+            unsafe { b_extend_numeric_proof_domains(&mut domains, previous) };
         }
         self.domains = [domains].into();
         self
@@ -936,7 +1009,7 @@ impl Proof {
         unsafe { prefix::proof_record_mark_nonzero(self, component) };
     }
     pub(super) fn mark_domain(&mut self, component: usize, domain: IndexDomain) {
-        fact_fields::bind_domain(self, component, &domain);
+        unsafe { b_bind_sparse_proof_domain(self, component, &domain) };
     }
     pub(super) fn unsigned_bounds(&self, component: usize) -> (u32, u32) {
         let (mut lo, mut hi) = (0u32, 0u32);
@@ -950,7 +1023,7 @@ impl Proof {
         self.unsigned_bounds(component).0
     }
     fn refine(&mut self, ty: &Ty, component: usize, fact: Fact) {
-        fact_fields::refine(self, component, ty.components[component].0, &fact);
+        unsafe { b_refine_sparse_proof_fact(self, component, ty.components[component].0 as u32, crate::compiled_facts::fact_projections::Fields::from(&fact)) };
     }
 }
 #[repr(C)]
@@ -1290,6 +1363,23 @@ pub(super) struct RelationGuards<'a> {
     scope: condition_graph::CallProjectionScope,
 }
 
+fn project_call_clauses<P: CallBindings>(
+    scope: Option<&condition_graph::CallProjectionScope>, roots: &[&Clause], bindings: &P, shared: bool,
+    numeric_mode: u32, numeric_other: *const Clause, precomputed_mode: u32, precomputed_facts: *const Facts,
+) -> Vec<Clause> {
+    if roots.is_empty() { return Vec::new(); }
+    let mut raw = Vec::<NonNull<StoredClause>>::with_capacity(roots.len());
+    condition_graph::with_required_cache(|cache| unsafe {
+        b_project_call_clauses(
+            scope.map_or(ptr::null_mut(), condition_graph::CallProjectionScope::raw),
+            roots.as_ptr(), roots.len(), u32::from(shared), lookup_state(bindings), cache,
+            numeric_mode, numeric_other, precomputed_mode, precomputed_facts, raw.as_mut_ptr(),
+        );
+        raw.set_len(roots.len());
+    });
+    raw.into_iter().map(Clause).collect()
+}
+
 impl<'a> RelationGuards<'a> {
     pub(super) fn borrowed(bindings: &'a BTreeMap<ValueIdentity, Proof>) -> Self {
         Self { bindings: Cow::Borrowed(bindings), scope: condition_graph::CallProjectionScope::new() }
@@ -1298,32 +1388,20 @@ impl<'a> RelationGuards<'a> {
     pub(super) fn edge(&self, source: &RelationPath) -> Clause {
         let bindings = self.bindings.as_ref();
         match source {
-            RelationPath::Guard(path) => condition_graph::project_call_scoped(
-                Some(&self.scope), &[path], bindings, true,
-                |_| path.guard_needs_numeric(bindings), Clause::required,
-            ).pop().unwrap(),
-            RelationPath::Cases(value) => condition_graph::project_call_scoped(
-                Some(&self.scope), &[&value.cases[1]], bindings, true,
-                |_| value.cases[0].has_private_numeric(bindings), Clause::required,
-            ).pop().unwrap(),
+            RelationPath::Guard(path) => project_call_clauses(Some(&self.scope), &[path], bindings, true, 1, path, 0, ptr::null()).pop().unwrap(),
+            RelationPath::Cases(value) => project_call_clauses(Some(&self.scope), &[&value.cases[1]], bindings, true, 2, &value.cases[0], 0, ptr::null()).pop().unwrap(),
         }
     }
 
     pub(super) fn condition(&self, source: &Condition) -> Condition {
-        let mut cases = condition_graph::project_call_scoped(
-            Some(&self.scope), &source.cases.each_ref(), self.bindings.as_ref(), true,
-            |_| false, Clause::required,
-        ).into_iter();
+        let mut cases = project_call_clauses(Some(&self.scope), &source.cases.each_ref(), self.bindings.as_ref(), true, 0, ptr::null(), 0, ptr::null()).into_iter();
         Condition { cases: [cases.next().unwrap(), cases.next().unwrap()] }
     }
 
     pub(super) fn substitute_condition(&self, source: &Condition) -> Condition {
         let lookup = |id| self.bindings.get(&id);
         let bindings = Substitution(&lookup);
-        let mut cases = condition_graph::project_call_scoped(
-            Some(&self.scope), &source.cases.each_ref(), &bindings, true,
-            |_| false, Clause::required,
-        ).into_iter();
+        let mut cases = project_call_clauses(Some(&self.scope), &source.cases.each_ref(), &bindings, true, 0, ptr::null(), 0, ptr::null()).into_iter();
         Condition { cases: [cases.next().unwrap(), cases.next().unwrap()] }
     }
 }
@@ -1384,13 +1462,12 @@ impl<'a> PublicGuards<'a> {
         if let Some(projected) = &result.projected {
             return projected.clone();
         }
-        let projected = source.project_guard_in(self.bindings, |root| {
-            if result.possible == Some(false) {
-                None
-            } else {
-                result.facts.take().or_else(|| root.required())
-            }
-        });
+        let (mode, facts_ptr) = match (result.possible, result.facts.as_ref()) {
+            (Some(false), _) => (2u32, ptr::null()),
+            (_, Some(f)) => (1u32, ptr::from_ref(f)),
+            _ => (0u32, ptr::null()),
+        };
+        let projected = project_call_clauses(None, &[source], self.bindings, true, 1, source, mode, facts_ptr).pop().unwrap();
         result.facts = None;
         result.projected = Some(projected.clone());
         projected
@@ -1415,34 +1492,8 @@ impl<'a> GuardProjection<'a> {
     }
 }
 impl Clause {
-    fn at_calls(
-        roots: &[&Self],
-        bindings: &impl CallBindings,
-        mut numeric_context: impl FnMut() -> bool,
-        required: impl FnMut(&Self) -> Option<Facts>,
-    ) -> Vec<Self> {
-        condition_graph::project_call(roots, bindings, true, |_| numeric_context(), required)
-    }
-
-
-    fn has_private_numeric(&self, bindings: &impl CallBindings) -> bool {
-        call_projection::has_private_numeric(self, bindings)
-    }
-
     pub(super) fn project_guard(&self, bindings: &BTreeMap<ValueIdentity, Proof>) -> Self {
-        self.project_guard_in(bindings, Self::required)
-    }
-
-    fn project_guard_in(
-        &self, bindings: &impl CallBindings,
-        required: impl FnMut(&Self) -> Option<Facts>,
-    ) -> Self {
-        Self::at_calls(&[self], bindings, || self.guard_needs_numeric(bindings), required)
-            .pop().unwrap()
-    }
-
-    fn guard_needs_numeric(&self, bindings: &impl CallBindings) -> bool {
-        call_projection::guard_needs_numeric(self, bindings)
+        project_call_clauses(None, &[self], bindings, true, 1, self, 0, ptr::null()).pop().unwrap()
     }
 
     pub(super) fn project_guard_paths<'a>(
@@ -1450,10 +1501,7 @@ impl Clause {
         bindings: &BTreeMap<ValueIdentity, Proof>,
     ) -> Vec<Self> {
         let roots = roots.into_iter().collect::<Vec<_>>();
-        condition_graph::project_call(
-            &roots, bindings, false,
-            |root| root.is_some_and(|root| root.guard_needs_numeric(bindings)), Self::required,
-        )
+        project_call_clauses(None, &roots, bindings, false, 1, ptr::null(), 0, ptr::null())
     }
     pub(super) fn values<'a>(values:impl IntoIterator<Item=(Scalar,ValueIdentity,&'a Proof)>)->Self {
         let mut facts=Facts::new();
@@ -1461,9 +1509,8 @@ impl Clause {
         Self::facts(facts)
     }
     pub(super) fn substitute_values(&self, values: &BTreeMap<ValueIdentity, Proof>) -> Self {
-        self.project_guard_in(
-            &Substitution(&|id| values.get(&id)), Self::required,
-        )
+        let lookup = |id| values.get(&id);
+        project_call_clauses(None, &[self], &Substitution(&lookup), true, 1, self, 0, ptr::null()).pop().unwrap()
     }
 
     pub(super) fn output_bound(&self, bindings: &OutputBindings) -> Self {
@@ -1528,12 +1575,6 @@ impl Clause {
 
     fn possible_in(&self, environment: &Facts) -> bool {
         condition_graph::possible(self, environment, true)
-    }
-
-    fn possible_numbered<'a>(
-        &'a self, query: &mut condition_graph::RequiredQuery<'a>, root: usize,
-    ) -> bool {
-        query.possible(self, root)
     }
 
     pub(super) fn possible(&self) -> bool {
@@ -1665,12 +1706,7 @@ impl Condition {
     }
     pub(super) fn projected_case(&self, truth: bool, bindings: &BTreeMap<ValueIdentity, Proof>) -> Clause {
         let index = usize::from(truth);
-        Clause::at_calls(
-            &[&self.cases[index]],
-            bindings,
-            || self.cases[1 - index].has_private_numeric(bindings),
-            Clause::required,
-        ).pop().unwrap()
+        project_call_clauses(None, &[&self.cases[index]], bindings, true, 2, &self.cases[1 - index], 0, ptr::null()).pop().unwrap()
     }
 
     pub(super) fn guaranteed_at_call(&self, bindings: &BTreeMap<ValueIdentity, Proof>) -> Self {
@@ -1691,7 +1727,7 @@ impl Condition {
     }
     pub(super) fn unconstrained(&self)->bool{self.cases.iter().all(|case|matches!(case.view(),ClauseNode::Facts(facts)if facts.is_empty()))}
     pub(super) fn at_call(&self,bindings:&impl CallBindings)->Self{
-        let mut cases=Clause::at_calls(&self.cases.each_ref(), bindings, || false, Clause::required).into_iter();
+        let mut cases=project_call_clauses(None, &self.cases.each_ref(), bindings, true, 0, ptr::null(), 0, ptr::null()).into_iter();
         Self{cases:[cases.next().unwrap(),cases.next().unwrap()]}
     }
     pub(super) fn output_bound(&self,bindings:&OutputBindings)->Self{
@@ -2133,9 +2169,43 @@ impl Builder<'_> {
         }
     }
     pub(super) fn refine_bounds(&mut self, condition: &SharedCondition, truth: bool) {
+        static U32_SCALAR: Scalar = Scalar::U32;
         self.path = Clause::branch(&self.path, condition, truth);
         let environment = environment_facts(&self.env);
-        fact_fields::refine_bindings(&mut self.path, &mut self.env, &environment);
+        let mut targets = Vec::new();
+        for binding in self.env.values_mut() {
+            match binding {
+                Binding::Value(v) => {
+                    let s = ProofScalarRows::borrow(&v.ty);
+                    targets.push(BranchTarget { proof: &mut v.proof, scalars: s.records, scalar_stride: s.stride, registers: v.regs.as_ptr(), width: v.regs.len(), mode: 1, eligible: 0, position_register: 0, position_range: ptr::null_mut() });
+                }
+                Binding::Owned(o) | Binding::ViewElement { element: o, .. } => {
+                    let s = ProofScalarRows::borrow(o.place.ty());
+                    let width = o.place.ty().components.len();
+                    let eligible = u32::from(matches!(o.place.storage(), Place::ApplicationElement { .. }));
+                    let (position_register, position_range) = o.place.branch_position().map_or((0, ptr::null_mut()), |(r, p)| (r, ptr::from_mut(p)));
+                    targets.push(BranchTarget { proof: &mut o.proof, scalars: s.records, scalar_stride: s.stride, registers: ptr::null(), width, mode: 0, eligible, position_register, position_range });
+                }
+                Binding::OwnedValue(o) => {
+                    let s = ProofScalarRows::borrow(&o.value.ty);
+                    targets.push(BranchTarget { proof: &mut o.value.proof, scalars: s.records, scalar_stride: s.stride, registers: ptr::null(), width: o.value.ty.components.len(), mode: 0, eligible: 1, position_register: 0, position_range: ptr::null_mut() });
+                    o.resources_mut(&mut |d| {
+                        let ds = ProofScalarRows::borrow(&d.length.ty);
+                        targets.push(BranchTarget { proof: &mut d.length.proof, scalars: ds.records, scalar_stride: ds.stride, registers: ptr::null(), width: d.length.ty.components.len(), mode: 2, eligible: 1, position_register: 0, position_range: ptr::null_mut() });
+                    });
+                }
+                Binding::ApplicationData(d) => {
+                    let s = ProofScalarRows::borrow(&d.length.ty);
+                    targets.push(BranchTarget { proof: &mut d.length.proof, scalars: s.records, scalar_stride: s.stride, registers: ptr::null(), width: d.length.ty.components.len(), mode: 2, eligible: 1, position_register: 0, position_range: ptr::null_mut() });
+                }
+                Binding::Data(v) => targets.push(BranchTarget { proof: &mut v.length, scalars: &U32_SCALAR, scalar_stride: 0, registers: ptr::null(), width: 1, mode: 2, eligible: 1, position_register: 0, position_range: ptr::null_mut() }),
+                Binding::Tile(v) => targets.push(BranchTarget { proof: &mut v.length, scalars: &U32_SCALAR, scalar_stride: 0, registers: ptr::null(), width: 1, mode: 2, eligible: 1, position_register: 0, position_range: ptr::null_mut() }),
+                _ => {}
+            }
+        }
+        condition_graph::with_required_cache(|cache| unsafe {
+            b_refine_branch_targets(&mut self.path, &environment, cache, targets.as_ptr(), targets.len());
+        });
     }
     pub(super) fn join_environment_selected(
         &mut self,
@@ -2496,7 +2566,7 @@ fn apply_proof_scope(scope: Option<RequiredFacts>) -> impl Fn(&Ty, Proof) -> Pro
     move |ty, mut proof| {
         if let Some(RequiredFacts { facts, roots }) = &scope {
             proof.extend_equalities(roots);
-            fact_fields::apply_scope(&mut proof, ty, facts);
+            unsafe { b_apply_scope_proof(ProofScalarRows::borrow(ty), ty.components.len(), facts, &mut proof) };
         }
         proof
     }

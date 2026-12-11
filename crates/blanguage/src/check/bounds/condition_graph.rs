@@ -1,7 +1,7 @@
 //! B owns shared-Clause overlap and equivalence, including its numbered graph
 //! and search graph. Facts remain borrowed from the original Clause until the query returns.
 use super::{
-    CallBindings, Clause, ConditionSlots, Facts, OutputBindings, Proof, Value, ValueIdentity,
+    Clause, ConditionSlots, Facts, OutputBindings, Proof, Value, ValueIdentity,
 };
 use std::{
     cell::RefCell,
@@ -12,12 +12,6 @@ use std::{
 
 type Slot = *mut c_void;
 type Borrowed = *const c_void;
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Span {
-    data: *const usize,
-    count: usize,
-}
 #[derive(Default)]
 #[repr(C)]
 struct ClauseTree {
@@ -261,99 +255,20 @@ pub(super) fn bind_output_proof(source: &Proof, capture: Option<&Value>, binding
     result
 }
 
-struct CallProjection<'a, P, N, R> {
-    bindings: &'a P,
-    numeric: N,
-    required: R,
-    output: Vec<Clause>,
-}
-
-#[repr(C)]
-struct CallProjected {
-    clause: std::ptr::NonNull<super::StoredClause>,
-    private_numeric: u32,
-}
-
-unsafe extern "C" fn call_leaf<P: CallBindings, N, R>(slot: Slot, facts: Borrowed) -> CallProjected {
-    let projection = unsafe { &*slot.cast::<CallProjection<'_, P, N, R>>() };
-    let (clause, private) = super::call_projection::project_leaf(unsafe { &*facts.cast::<Facts>() }, projection.bindings);
-    CallProjected { clause: std::mem::ManuallyDrop::new(clause).0, private_numeric: u32::from(private) }
-}
-
-unsafe extern "C" fn call_numeric<P, N: FnMut(Option<&Clause>) -> bool, R>(slot: Slot, root: Borrowed) -> u32 {
-    let projection = unsafe { &mut *slot.cast::<CallProjection<'_, P, N, R>>() };
-    u32::from((projection.numeric)(unsafe { root.cast::<Clause>().as_ref() }))
-}
-
-unsafe extern "C" fn call_supplement<P: CallBindings, N, R: FnMut(&Clause) -> Option<Facts>>(
-    slot: Slot, root: Borrowed, output: Slot,
-) {
-    let projection = unsafe { &mut *slot.cast::<CallProjection<'_, P, N, R>>() };
-    let required = (projection.required)(unsafe { &*root.cast::<Clause>() });
-    super::call_projection::supplement_bounds(unsafe { &mut *output.cast::<Clause>() }, projection.bindings, required);
-}
-
-unsafe extern "C" fn call_emit<P, N, R>(slot: Slot, clause: std::ptr::NonNull<super::StoredClause>) {
-    let projection = unsafe { &mut *slot.cast::<CallProjection<'_, P, N, R>>() };
-    projection.output.push(Clause(clause));
-}
-
-#[repr(C)]
-struct CallProjectionHost {
-    leaf: unsafe extern "C" fn(Slot, Borrowed) -> CallProjected,
-    numeric: unsafe extern "C" fn(Slot, Borrowed) -> u32,
-    supplement: unsafe extern "C" fn(Slot, Borrowed, Slot),
-    emit: unsafe extern "C" fn(Slot, std::ptr::NonNull<super::StoredClause>),
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.call_projection::create_call_projection_scope"]
     fn create_call_projection_scope() -> Slot;
     #[link_name = "bootstrap.call_projection::drop_call_projection_scope"]
     fn drop_call_projection_scope(scope: Slot);
-    #[link_name = "bootstrap.call_projection::project_call_graph"]
-    fn project_call_graph(roots: Span, slot: Slot, shared: u32, host: CallProjectionHost);
-    #[link_name = "bootstrap.call_projection::project_call_in_scope"]
-    fn project_call_in_scope(scope: Slot, roots: Span, slot: Slot, shared: u32, host: CallProjectionHost);
 }
 
 pub(super) struct CallProjectionScope(Slot);
 impl CallProjectionScope {
     pub(super) fn new() -> Self { Self(unsafe { create_call_projection_scope() }) }
+    pub(super) fn raw(&self) -> Slot { self.0 }
 }
 impl Drop for CallProjectionScope {
     fn drop(&mut self) { unsafe { drop_call_projection_scope(self.0) }; }
-}
-
-pub(super) fn project_call_scoped<P, N, R>(
-    scope: Option<&CallProjectionScope>, roots: &[&Clause], bindings: &P, shared: bool, numeric: N, required: R,
-) -> Vec<Clause>
-where
-    P: CallBindings,
-    N: FnMut(Option<&Clause>) -> bool,
-    R: FnMut(&Clause) -> Option<Facts>,
-{
-    let mut projection = CallProjection {
-        bindings, numeric, required, output: Vec::with_capacity(roots.len()),
-    };
-    let roots = Span { data: roots.as_ptr().cast(), count: roots.len() };
-    let host = CallProjectionHost {
-        leaf: call_leaf::<P, N, R>,
-        numeric: call_numeric::<P, N, R>, supplement: call_supplement::<P, N, R>, emit: call_emit::<P, N, R>,
-    };
-    unsafe { match scope { Some(s) => project_call_in_scope(s.0, roots, ptr::from_mut(&mut projection).cast(), u32::from(shared), host), None => project_call_graph(roots, ptr::from_mut(&mut projection).cast(), u32::from(shared), host) } };
-    projection.output
-}
-
-pub(super) fn project_call<P, N, R>(
-    roots: &[&Clause], bindings: &P, shared: bool, numeric: N, required: R,
-) -> Vec<Clause>
-where
-    P: CallBindings,
-    N: FnMut(Option<&Clause>) -> bool,
-    R: FnMut(&Clause) -> Option<Facts>,
-{
-    project_call_scoped(None, roots, bindings, shared, numeric, required)
 }
 
 
@@ -469,8 +384,6 @@ unsafe extern "C" {
     #[link_name = "bootstrap.condition_required_evaluate::clause_required_result"]
     fn clause_required_result(cache: Slot, source: &Clause, environment: &Facts,
         output: *mut super::RequiredFacts) -> u32;
-    #[link_name = "bootstrap.condition_required_evaluate::numbered_clause_possible"]
-    fn numbered_clause_possible(cache: Slot, source: &Clause, query: Slot, root: usize) -> u32;
     #[link_name = "bootstrap.condition_required_evaluate::open_required_device_clause"]
     fn open_device_clause(source: &Clause, environment: &Facts, facts: &mut Facts, roots: &mut super::EqualityRoots) -> Slot;
     #[link_name = "bootstrap.condition_required_evaluate::required_device_clause_round"]
@@ -479,10 +392,6 @@ unsafe extern "C" {
     fn advance_device_clause(owner: Slot, outcome: DeviceOutcome, facts: *mut Facts) -> ClosureResult;
     #[link_name = "bootstrap.condition_required_evaluate::close_required_device_clause"]
     fn close_device_clause(owner: Slot);
-    #[link_name = "bootstrap.condition_required::required_create"]
-    fn create_required(nodes: super::codec::ConditionNodes) -> Slot;
-    #[link_name = "bootstrap.condition_required::required_drop"]
-    fn drop_required(query: Slot);
 }
 
 pub(super) fn required(source: &Clause, environment: &Facts) -> Option<super::RequiredFacts> {
@@ -727,32 +636,4 @@ pub(super) fn possible(source: &Clause, environment: &Facts, shared: bool) -> bo
         clause_required_result(cache, source, environment, ptr::null_mut()) == 1
     };
     if shared { with_required_cache(evaluate) } else { evaluate(ptr::null_mut()) }
-}
-
-pub(super) struct RequiredQuery<'a> {
-    _index: super::codec::CanonicalGraph<'a>,
-    query: Slot,
-}
-
-impl<'a> RequiredQuery<'a> {
-    pub(super) fn for_roots(
-        roots: impl Iterator<Item = &'a Clause> + Clone,
-    ) -> (Self, Vec<usize>) {
-        let mut index = super::codec::node_ids(roots.clone(), true);
-        let roots = roots.map(|root| index.index(root.key())).collect();
-        let query = unsafe { create_required(index.seal()) };
-        (Self { _index: index, query }, roots)
-    }
-
-    pub(super) fn possible(&mut self, source: &'a Clause, root: usize) -> bool {
-        with_required_cache(|cache| unsafe {
-            numbered_clause_possible(cache, source, self.query, root) != 0
-        })
-    }
-}
-
-impl Drop for RequiredQuery<'_> {
-    fn drop(&mut self) {
-        unsafe { drop_required(self.query); }
-    }
 }

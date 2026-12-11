@@ -11,17 +11,29 @@ import bootstrap.scalar_values;
 import bootstrap.sparse_proof_columns;
 import codec.builtin_type;
 
-bool eligible_binding(BranchBinding binding, cfn<u32,address,usize> scalar) on cpu
-    requires nonzero(scalar) {
-    if (binding.kind == BranchBindingKind::Eligible) { return true; }
-    if (binding.kind != BranchBindingKind::Typed) { return false; }
+BranchTarget read_branch_target(address targets, usize index) on cpu {
+    return unsafe_position<BranchTarget>(unsafe_address(address_bits(targets) + index * size_of<BranchTarget>()));
+}
+
+bool eligible_target(BranchTarget target) on cpu {
+    if (target.eligible != 0) { return true; }
+    ProofScalarRows scalars = ProofScalarRows(target.scalars, target.scalar_stride);
     usize component = 0u64;
-    while (component < binding.count) {
-        let kind = scalar_encoding(scalar(binding.ty, component)).kind;
+    while (component < target.width) {
+        let kind = scalar_encoding(sparse_proof_scalar(scalars, component)).kind;
         if (kind == ScalarKind::Boolean || kind == ScalarKind::Signed || kind == ScalarKind::Unsigned) {
             return true;
         }
         component += 1u64;
+    }
+    return false;
+}
+
+bool any_eligible_target(address targets, usize count) on cpu {
+    usize i = 0u64;
+    while (i < count) {
+        if (eligible_target(read_branch_target(targets, i))) { return true; }
+        i += 1u64;
     }
     return false;
 }
@@ -39,43 +51,6 @@ void collect_branch_facts(address facts, address environment, address output) on
             fact_tree_insert(output, entry);
         }
     }
-}
-
-extern "C" void refine_branch_bindings(BranchInputs input, BranchBindingHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.scalar) requires nonzero(host.apply) {
-    BranchBinding binding = host.next(input.bindings);
-    while (binding.kind != BranchBindingKind::End && !eligible_binding(binding, host.scalar)) {
-        binding = host.next(input.bindings);
-    }
-    if (binding.kind == BranchBindingKind::End) { return; }
-
-    let empty = OrderedTree(address(), 0u64, 0u64, 0u64);
-    RequiredResult required = RequiredResult(empty, empty);
-    let original = unsafe_position<address>(input.path);
-    if (clause_required_result(input.cache, input.path, input.environment, address_of(required))
-        != RequiredAnswer::Possible) {
-        return;
-    }
-    let solution = BranchSolution(address_of(required.facts), address_of(required.roots));
-
-    OrderedTree delta = OrderedTree(address(), 0u64, 0u64, 0u64);
-    let output = address_of(delta);
-    collect_branch_facts(solution.facts, input.environment, output);
-    let facts = checked_clause_facts(output);
-    unsafe_position<address>(input.path) = combine_clause_both(original, facts);
-    clause_release(original);
-    clause_release(facts);
-
-    host.apply(input.bindings, solution);
-    while (true) {
-        let next = host.next(input.bindings);
-        if (next.kind == BranchBindingKind::End) { break; }
-        if (eligible_binding(next, host.scalar)) {
-            host.apply(input.bindings, solution);
-        }
-    }
-    fact_tree_clear(address_of(required.facts));
-    fact_tree_clear(address_of(required.roots));
 }
 
 bool has_branch_identity(FactView fact) on cpu {
@@ -112,7 +87,7 @@ address branch_root(address roots, address identity) on cpu {
     return root == address() ? identity : root;
 }
 
-extern "C" BranchIndexRange refine_branch_position(BranchSolution solution, usize register,
+BranchIndexRange refine_branch_position(BranchSolution solution, usize register,
     BranchIndexRange prior) on cpu {
     let key = make_key_identity(NumericIdentity(IdentityKind::Register, register, 0u64, 0u64));
     let position = branch_root(solution.roots, unsafe_address(address_bits(address_of(key))));
@@ -133,3 +108,50 @@ extern "C" BranchIndexRange refine_branch_position(BranchSolution solution, usiz
     }
 }
 
+extern "C" void refine_branch_targets(
+    address path, address environment, address cache,
+    address targets, usize target_count
+) on cpu {
+    if (!any_eligible_target(targets, target_count)) { return; }
+
+    let empty = OrderedTree(address(), 0u64, 0u64, 0u64);
+    RequiredResult required = RequiredResult(empty, empty);
+    let original = unsafe_position<address>(path);
+    if (clause_required_result(cache, path, environment, address_of(required))
+        != RequiredAnswer::Possible) {
+        return;
+    }
+    let solution = BranchSolution(address_of(required.facts), address_of(required.roots));
+
+    OrderedTree delta = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let output = address_of(delta);
+    collect_branch_facts(solution.facts, environment, output);
+    let facts = checked_clause_facts(output);
+    unsafe_position<address>(path) = combine_clause_both(original, facts);
+    clause_release(original);
+    clause_release(facts);
+
+    usize i = 0u64;
+    while (i < target_count) {
+        BranchTarget target = read_branch_target(targets, i);
+        if (eligible_target(target)) {
+            if (target.position_range != address()) {
+                unsafe_position<BranchIndexRange>(target.position_range) = refine_branch_position(
+                    solution, target.position_register, unsafe_position<BranchIndexRange>(target.position_range)
+                );
+            }
+            usize eff_width = target.mode == BranchProofMode::Registers
+                ? target.width
+                : unsafe_position<OrderedTree>(proof_record_columns(target.proof).origins).count;
+            refine_branch_proof(
+                BranchProofInput(target.registers, eff_width, target.mode,
+                    ProofScalarRows(target.scalars, target.scalar_stride)),
+                solution, target.proof
+            );
+        }
+        i += 1u64;
+    }
+
+    fact_tree_clear(address_of(required.facts));
+    fact_tree_clear(address_of(required.roots));
+}

@@ -6,7 +6,12 @@ import bootstrap.fact_key;
 import bootstrap.proof_facts;
 import bootstrap.clause_storage;
 import bootstrap.condition_slot_fields;
+import bootstrap.condition_slots;
 import bootstrap.call_domain;
+import bootstrap.call_projection;
+import bootstrap.call_fact_common;
+import bootstrap.call_fact;
+import bootstrap.condition_required_evaluate;
 import bootstrap.proof_columns;
 import bootstrap.proof_origins;
 import bootstrap.proof_range_storage;
@@ -262,63 +267,177 @@ bool dst_is_nonzero(address dst_nonzero, usize comp) on cpu {
     return unsafe_position<u8>(unsafe_address(address_bits(col.rows) + comp)) != u8(0);
 }
 
-usize classify_nonzero_slot(ProofRecordColumns dst, usize comp, address pending_comps, address pending_roots, usize pending_count) on cpu {
-    address payload = condition_field(dst.conditions, comp);
-    if (payload == address() || dst_is_nonzero(dst.nonzero, comp)) { return pending_count; }
-    address zero = borrowed_condition_cases(payload).no;
-    StoredClauseKind kind = unsafe_position<StoredClause>(zero).kind;
-    if (kind == StoredClauseKind::Impossible) {
-        set_nonzero_flag(dst.nonzero, comp);
-        return pending_count;
-    }
-    if (kind == StoredClauseKind::Facts) { return pending_count; }
-    unsafe_position<usize>(unsafe_address(address_bits(pending_comps) + pending_count * size_of<usize>())) = comp;
-    unsafe_position<address>(unsafe_address(address_bits(pending_roots) + pending_count * size_of<address>())) = zero;
-    return pending_count + 1u64;
-}
-
-void complete_nonzero_slots(ProofRecordColumns dst,
-    cfn<void,address,usize,address> check_zero_cases) on cpu requires nonzero(check_zero_cases) {
+void complete_nonzero_slots(ProofRecordColumns dst, address cache) on cpu {
     usize cond_count = unsafe_position<OrderedTree>(dst.conditions).count;
-    if (cond_count == 0u64) { return; }
-    address pending_comps = alloc_bytes(u64(cond_count) * u64(size_of<usize>()));
-    address pending_roots = alloc_bytes(u64(cond_count) * u64(size_of<address>()));
-    usize pending_count = 0u64;
+    OrderedTree empty = OrderedTree(address(), 0u64, 0u64, 0u64);
     usize comp = 0u64;
     while (comp < cond_count) {
-        pending_count = classify_nonzero_slot(dst, comp, pending_comps, pending_roots, pending_count);
+        address payload = condition_field(dst.conditions, comp);
+        if (payload != address() && !dst_is_nonzero(dst.nonzero, comp)) {
+            SourceNode view = clause_source(address_of(payload));
+            address zero = unsafe_position<address>(view.left);
+            StoredClauseKind kind = unsafe_position<StoredClause>(zero).kind;
+            if (kind == StoredClauseKind::Impossible) {
+                set_nonzero_flag(dst.nonzero, comp);
+            } else if (kind != StoredClauseKind::Facts
+                && clause_required_result(cache, view.left, address_of(empty), address()) == RequiredAnswer::Impossible) {
+                set_nonzero_flag(dst.nonzero, comp);
+            }
+        }
         comp += 1u64;
     }
-    if (pending_count > 0u64) {
-        address possible_flags = alloc_zeroed(u64(pending_count));
-        check_zero_cases(pending_roots, pending_count, possible_flags);
-        usize i = 0u64;
-        while (i < pending_count) {
-            if (unsafe_position<u8>(unsafe_address(address_bits(possible_flags) + i)) == u8(0)) {
-                usize target = unsafe_position<usize>(unsafe_address(address_bits(pending_comps) + i * size_of<usize>()));
-                set_nonzero_flag(dst.nonzero, target);
-            }
-            i += 1u64;
-        }
-        free_bytes(possible_flags);
-    }
-    free_bytes(pending_comps);
-    free_bytes(pending_roots);
 }
 
-extern "C" void project_proof_body(
+struct CallClauseContext {
+    CallLookupState state;
+    address cache;
+    u32 numeric_mode;
+    address numeric_other;
+    u32 precomputed_mode;
+    address precomputed_facts;
+    address outputs;
+    usize emitted;
+};
+
+extern "C" bootstrap.call_projection::CallProjected call_leaf_b(address context, address facts) on cpu {
+    CallLookupState state = unsafe_position<CallClauseContext>(context).state;
+    if (state.lookup == cfn<CallInputBinding,address,address>()) {
+        return bootstrap.call_projection::CallProjected(clause_impossible(), 0);
+    }
+    bootstrap.call_fact_common::CallProjected r = project_leaf_facts(facts, state);
+    return bootstrap.call_projection::CallProjected(r.clause, r.private_numeric);
+}
+
+extern "C" u32 call_numeric_b(address context, address root) on cpu {
+    CallClauseContext ctx = unsafe_position<CallClauseContext>(context);
+    if (ctx.numeric_mode == 0 || ctx.state.lookup == cfn<CallInputBinding,address,address>()) { return 0; }
+    if (ctx.numeric_mode == 1) {
+        address target = root != address() ? root : ctx.numeric_other;
+        return guard_clause_needs_numeric(target, ctx.state);
+    }
+    return clause_any_private(ctx.numeric_other, ctx.state, 0);
+}
+
+extern "C" void call_supplement_b(address context, address root, address output) on cpu {
+    CallClauseContext ctx = unsafe_position<CallClauseContext>(context);
+    if (ctx.state.lookup == cfn<CallInputBinding,address,address>()) { return; }
+    if (ctx.precomputed_mode == 2) {
+        supplement_bounds_clause(output, address(), ctx.state);
+        return;
+    }
+    if (ctx.precomputed_mode == 1) {
+        supplement_bounds_clause(output, ctx.precomputed_facts, ctx.state);
+        return;
+    }
+    OrderedTree empty = OrderedTree(address(), 0u64, 0u64, 0u64);
+    RequiredResult req = RequiredResult(empty, empty);
+    if (clause_required_result(ctx.cache, root, address_of(empty), address_of(req)) == RequiredAnswer::Possible) {
+        supplement_bounds_clause(output, address_of(req.facts), ctx.state);
+        fact_tree_clear(address_of(req.facts));
+        fact_tree_clear(address_of(req.roots));
+    } else {
+        supplement_bounds_clause(output, address(), ctx.state);
+    }
+}
+
+extern "C" void call_emit_b(address context, address clause) on cpu {
+    CallClauseContext ctx = unsafe_position<CallClauseContext>(context);
+    unsafe_position<address>(unsafe_address(address_bits(ctx.outputs) + ctx.emitted * size_of<address>())) = clause;
+    unsafe_position<CallClauseContext>(context).emitted = ctx.emitted + 1u64;
+}
+
+extern "C" void project_call_clauses(
+    address scope,
+    address roots,
+    usize root_count,
+    u32 shared,
+    CallLookupState state,
+    address cache,
+    u32 numeric_mode,
+    address numeric_other,
+    u32 precomputed_mode,
+    address precomputed_facts,
+    address out_clauses
+) on cpu requires nonzero(state.lookup) {
+    if (root_count == 0u64) { return; }
+    CallClauseContext ctx = CallClauseContext(
+        state, cache, numeric_mode, numeric_other, precomputed_mode, precomputed_facts, out_clauses, 0u64
+    );
+    CallProjectionHost host = CallProjectionHost(
+        c_function(call_leaf_b),
+        c_function(call_numeric_b),
+        c_function(call_supplement_b),
+        c_function(call_emit_b)
+    );
+    ProjectionRoots span = ProjectionRoots(roots, root_count);
+    if (scope != address()) {
+        project_call_in_scope(scope, span, address_of(ctx), shared, host);
+    } else {
+        project_call_graph(span, address_of(ctx), shared, host);
+    }
+}
+
+void project_proof_conditions(
+    address src_conds, address dst_conds, address components, usize component_count,
+    CallLookupState state, address cache
+) on cpu requires nonzero(state.lookup) {
+    usize cond_w = components != address() ? component_count : unsafe_position<OrderedTree>(src_conds).count;
+    if (cond_w == 0u64) { return; }
+    usize present = 0u64;
+    usize comp = 0u64;
+    while (comp < cond_w) {
+        if (condition_field(src_conds, select_source_component(components, comp)) != address()) {
+            present += 1u64;
+        }
+        comp += 1u64;
+    }
+    condition_slots_resize(dst_conds, cond_w);
+    if (present == 0u64) { return; }
+
+    usize total_roots = present * 2u64;
+    address roots = alloc_bytes(u64(total_roots) * u64(size_of<address>()));
+    address outs = alloc_bytes(u64(total_roots) * u64(size_of<address>()));
+    usize at = 0u64;
+    comp = 0u64;
+    while (comp < cond_w) {
+        address payload = condition_field(src_conds, select_source_component(components, comp));
+        if (payload != address()) {
+            SourceNode view = clause_source(address_of(payload));
+            unsafe_position<address>(unsafe_address(address_bits(roots) + at * size_of<address>())) = view.left;
+            unsafe_position<address>(unsafe_address(address_bits(roots) + (at + 1u64) * size_of<address>())) = view.right;
+            at += 2u64;
+        }
+        comp += 1u64;
+    }
+    project_call_clauses(address(), roots, total_roots, 1, state, cache, 0, address(), 0, address(), outs);
+    at = 0u64;
+    comp = 0u64;
+    while (comp < cond_w) {
+        if (condition_field(src_conds, select_source_component(components, comp)) != address()) {
+            address no = unsafe_position<address>(unsafe_address(address_bits(outs) + at * size_of<address>()));
+            address yes = unsafe_position<address>(unsafe_address(address_bits(outs) + (at + 1u64) * size_of<address>()));
+            condition_slots_set(dst_conds, comp, condition_payload(ProofConditionCases(no, yes)));
+            at += 2u64;
+        }
+        comp += 1u64;
+    }
+    free_bytes(roots);
+    free_bytes(outs);
+}
+
+extern "C" void project_call_proof(
     address source,
     address components,
     usize component_count,
     address output,
-    address context,
-    cfn<CallInputBinding,address,address> lookup,
-    cfn<void,address,usize,address> check_zero_cases
-) on cpu requires nonzero(lookup) requires nonzero(check_zero_cases) {
+    CallLookupState state,
+    address cache
+) on cpu requires nonzero(state.lookup) {
+    initialize_proof_record(output);
     ProofRecordColumns src = proof_record_columns(source);
     ProofRecordColumns dst = proof_record_columns(output);
-    CallLookupState state = CallLookupState(context, lookup);
 
+    project_proof_conditions(src.conditions, dst.conditions, components, component_count, state, cache);
     copy_projected_ranges_and_nonzero(src, dst, components, component_count);
 
     usize orig_w = components != address() ? component_count : unsafe_position<OrderedTree>(src.origins).count;
@@ -330,5 +449,76 @@ extern "C" void project_proof_body(
         project_all_domains(src, dst, components, dom_w, state);
     }
 
-    complete_nonzero_slots(dst, check_zero_cases);
+    complete_nonzero_slots(dst, cache);
+}
+
+address addr_slot_at(ProofColumn col, usize comp, usize stride) on cpu {
+    if (comp >= col.count) { return address(); }
+    return unsafe_address(address_bits(col.rows) + comp * stride);
+}
+
+address find_bound_address(
+    address rows, usize origins, usize comp, CallLookupState state, usize stride,
+    cfn<u32, address> has_addr
+) on cpu requires nonzero(state.lookup) requires nonzero(has_addr) {
+    if (comp >= origins) { return address(); }
+    address row_addr = origin_row(rows, comp);
+    OrderedTree row = unsafe_position<OrderedTree>(row_addr);
+    usize index = row.count;
+    while (index != 0u64) {
+        index -= 1u64;
+        address id = origin_list_get(row_addr, index);
+        CallInputBinding b = state.lookup(state.context, id);
+        if (b.kind == CallInputKind::Proof) {
+            ProofColumn b_addrs = unsafe_position<ProofColumn>(proof_record_columns(b.proof).addresses);
+            address slot = addr_slot_at(b_addrs, 0u64, stride);
+            if (slot != address() && has_addr(slot) != 0) { return slot; }
+        }
+    }
+    return address();
+}
+
+address ensure_addr_slot(address output_addresses, usize comp, ProofOwnedRows addr_rows) on cpu
+    requires nonzero(addr_rows.stride) requires nonzero(addr_rows.empty) requires nonzero(addr_rows.drop) {
+    if (unsafe_position<ProofColumn>(output_addresses).count <= comp) {
+        proof_owned_column_resize(output_addresses, comp + 1u64, addr_rows);
+    }
+    return unsafe_address(address_bits(unsafe_position<ProofColumn>(output_addresses).rows) + comp * addr_rows.stride);
+}
+
+extern "C" void project_proof_addresses(
+    address source,
+    address output_addresses,
+    u32 priority,
+    CallLookupState state,
+    ProofStorageRows host,
+    address map_ctx,
+    cfn<u32, address> has_addr,
+    cfn<void, address, address, address> map_addr
+) on cpu requires nonzero(state.lookup)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.empty)
+    requires nonzero(host.addresses.copy) requires nonzero(host.addresses.drop)
+    requires nonzero(has_addr) requires nonzero(map_addr) {
+    ProofOwnedRows addr_rows = host.addresses;
+    ProofRecordColumns src = proof_record_columns(source);
+    ProofColumn src_addrs = unsafe_position<ProofColumn>(src.addresses);
+    usize origins = unsafe_position<OrderedTree>(src.origins).count;
+    usize count = max(origins, src_addrs.count);
+    proof_owned_column_resize(output_addresses, src_addrs.count, addr_rows);
+    usize comp = 0u64;
+    while (comp < count) {
+        address orig = addr_slot_at(src_addrs, comp, addr_rows.stride);
+        bool has_orig = orig != address() && has_addr(orig) != 0;
+        if (priority != 0 && has_orig) {
+            map_addr(map_ctx, orig, ensure_addr_slot(output_addresses, comp, addr_rows));
+        } else {
+            address bound = find_bound_address(src.origins, origins, comp, state, addr_rows.stride, has_addr);
+            if (bound != address()) {
+                addr_rows.copy(bound, ensure_addr_slot(output_addresses, comp, addr_rows));
+            } else if (priority == 0 && has_orig) {
+                map_addr(map_ctx, orig, ensure_addr_slot(output_addresses, comp, addr_rows));
+            }
+        }
+        comp += 1u64;
+    }
 }
