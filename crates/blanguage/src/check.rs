@@ -2662,7 +2662,7 @@ impl Root {
         match self {
             Self::Literal(ty, bits, retained) => Self::Literal(ty, bits, Some(Arc::new(GeneratedOrigin {
                 reason: GenerationReason::StageConstantReference,
-                trigger: Some(GenerationAnchor::StageConstantReference { reference: reference(), retained }),
+                trigger: Some(GenerationAnchor::StageConstantReference { origin: OperationOrigin { source_site: reference(), generated_origin: retained } }),
             }))),
             root => root,
         }
@@ -4003,11 +4003,11 @@ async fn expand_stage_control(
                     program.generated_origin = Some(Arc::new(GeneratedOrigin {
                         reason: GenerationReason::StageIfSelection,
                         trigger: Some(GenerationAnchor::StageIfSelection {
-                            condition: input.operation_source(expression.span(), SourceSyntax::Expression, path),
-                            value: control.bits != 0, evaluation: evaluation.take(), returned: control.returned != 0,
+                            condition: OperationOrigin { source_site: input.operation_source(expression.span(), SourceSyntax::Expression, path), generated_origin: evaluation.take() },
+                            retained: OperationOrigin { source_site: None, generated_origin: program.generated_origin.clone() },
                             stages: program.stages[first_stage..].iter().map(|stage| OperationOrigin { source_site: stage.operation_source.clone(), generated_origin: stage.generated_origin.clone() }).collect(),
                             calls: calls[first_call..].iter().map(|call| OperationOrigin { source_site: call.source.clone(), generated_origin: None }).collect(),
-                            retained: program.generated_origin.clone(),
+                            value: control.bits != 0, returned: control.returned != 0,
                         }),
                     }));
                     first_stage = program.stages.len();
@@ -4017,8 +4017,8 @@ async fn expand_stage_control(
                     let (words, evaluation) = literal.take().unwrap();
                     control.bits = words[0] as u32;
                     let bound = StageForBound {
-                        expression: input.operation_source(expression.span(), SourceSyntax::Expression, path),
-                        value: control.bits, evaluation,
+                        origin: OperationOrigin { source_site: input.operation_source(expression.span(), SourceSyntax::Expression, path), generated_origin: evaluation },
+                        value: control.bits,
                     };
                     if matches!(action, StageControlAction::FirstValue) { first = Some(bound); }
                     else { last = Some(bound); }
@@ -4028,16 +4028,16 @@ async fn expand_stage_control(
                     index, returned: control.returned != 0,
                     stages: program.stages[first_stage..].iter().map(|stage| OperationOrigin { source_site: stage.operation_source.clone(), generated_origin: stage.generated_origin.clone() }).collect(),
                     calls: calls[first_call..].iter().map(|call| OperationOrigin { source_site: call.source.clone(), generated_origin: None }).collect(),
-                    expansion: program.generated_origin.take(),
+                    expansion: OperationOrigin { source_site: None, generated_origin: program.generated_origin.take() },
                 }),
                 StageControlAction::ForOrigin => {
                     program.generated_origin = Some(Arc::new(GeneratedOrigin {
                         reason: GenerationReason::StageForExpansion,
                         trigger: Some(GenerationAnchor::StageForExpansion {
-                            statement: input.operation_source(statement.span(), SourceSyntax::Statement, path),
-                            counter: source.text(syntax.name).into(),
+                            origin: OperationOrigin { source_site: input.operation_source(statement.span(), SourceSyntax::Statement, path), generated_origin: retained.take() },
+                            counter: OriginList::from_str(source.text(syntax.name)),
                             first: first.take().unwrap(), last: last.take().unwrap(),
-                            iterations: std::mem::take(&mut iterations), retained: retained.take(),
+                            iterations: std::mem::take(&mut iterations).into_iter().collect(),
                         }),
                     }));
                     first_stage = program.stages.len();
@@ -9956,7 +9956,8 @@ mod constant {
                     let origin=(!operations.is_empty()).then(||Arc::new(GeneratedOrigin {
                         reason:GenerationReason::StageConstantEvaluation,
                         trigger:Some(GenerationAnchor::StageConstantEvaluation {
-                            expression:builder.source_at(expression.span(),SourceSyntax::Expression),operations,
+                            origin:OperationOrigin { source_site:builder.source_at(expression.span(),SourceSyntax::Expression), generated_origin:None },
+                            operations:operations.into_iter().collect(),
                         }),
                     }));
                     let root=Root::Literal(value.ty,value.constant.unwrap(),origin);

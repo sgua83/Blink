@@ -205,17 +205,9 @@ enum Shape {
     SourceSite = 144,
     ValueCodeEntry = 145,
     OperationOrigin = 147,
-    StageForBound = 148,
-    StageForIteration = 149,
     GeneratedOrigin = 159,
     AnchorDefinition = 161,
     AnchorModuleConstantEvaluation = 180,
-    AnchorStageConstantEvaluation = 181,
-    AnchorStageIfSelection = 182,
-    AnchorStageForExpansion = 183,
-    AnchorDomainEntry = 184,
-    AnchorStageConstantReference = 185,
-    AnchorDomainCallLiteral = 186,
     AnchorDeclarationReference = 187,
     AnchorContractCondition = 188,
 }
@@ -702,17 +694,13 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
             describe_operation_origin(unsafe { value.get::<OperationOrigin>() })
         }
         #[cfg(feature = "compiler")]
-        Record::StageForBound => describe_stage_for_bound(unsafe { value.get::<StageForBound>() }),
-        #[cfg(feature = "compiler")]
-        Record::StageForIteration => {
-            describe_stage_for_iteration(unsafe { value.get::<StageForIteration>() })
-        }
-        #[cfg(feature = "compiler")]
         Record::GeneratedOrigin => {
             describe_generated_origin(unsafe { value.get::<GeneratedOrigin>() })
         }
         #[cfg(feature = "compiler")]
         Record::ReductionKernel
+        | Record::StageForBound
+        | Record::StageForIteration
         | Record::ExpressionReuse
         | Record::LocalReadForward
         | Record::IndexedStoreReadForward
@@ -1313,34 +1301,6 @@ fn describe_operation_origin(value: &OperationOrigin) -> Row {
 }
 
 #[cfg(feature = "compiler")]
-fn describe_stage_for_bound(value: &StageForBound) -> Row {
-    let v = value;
-    Row::new(
-        Shape::StageForBound,
-        [
-            v.expression().map_or(Value::NULL, Value::node),
-            number!(v.value()),
-            v.evaluation().map_or(Value::NULL, Value::node),
-        ],
-    )
-}
-
-#[cfg(feature = "compiler")]
-fn describe_stage_for_iteration(value: &StageForIteration) -> Row {
-    let v = value;
-    Row::new(
-        Shape::StageForIteration,
-        [
-            number!(v.index()),
-            Value::boolean(v.returned()),
-            Value::records(v.stages()),
-            Value::records(v.calls()),
-            v.expansion().map_or(Value::NULL, Value::node),
-        ],
-    )
-}
-
-#[cfg(feature = "compiler")]
 fn describe_generated_origin(value: &GeneratedOrigin) -> Row {
     let v = value;
     Row::new(
@@ -1375,78 +1335,6 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
                 Value::records(operations),
             ],
         ),
-        GenerationAnchor::StageConstantEvaluation {
-            expression,
-            operations,
-        } => Row::new(
-            Shape::AnchorStageConstantEvaluation,
-            [
-                expression.as_deref().map_or(Value::NULL, Value::node),
-                Value::records(operations),
-            ],
-        ),
-        GenerationAnchor::StageIfSelection {
-            condition,
-            value,
-            evaluation,
-            returned,
-            stages,
-            calls,
-            retained,
-        } => Row::new(
-            Shape::AnchorStageIfSelection,
-            [
-                condition.as_deref().map_or(Value::NULL, Value::node),
-                Value::boolean(*value),
-                evaluation.as_deref().map_or(Value::NULL, Value::node),
-                Value::boolean(*returned),
-                Value::records(stages),
-                Value::records(calls),
-                retained.as_deref().map_or(Value::NULL, Value::node),
-            ],
-        ),
-        GenerationAnchor::StageForExpansion {
-            statement,
-            counter,
-            first,
-            last,
-            iterations,
-            retained,
-        } => Row::new(
-            Shape::AnchorStageForExpansion,
-            [
-                statement.as_deref().map_or(Value::NULL, Value::node),
-                Value::text(counter),
-                Value::node(first),
-                Value::node(last),
-                Value::records(iterations),
-                retained.as_deref().map_or(Value::NULL, Value::node),
-            ],
-        ),
-        GenerationAnchor::DomainEntry { context, expansion } => Row::new(
-            Shape::AnchorDomainEntry,
-            [
-                context.as_deref().map_or(Value::NULL, Value::node),
-                expansion.as_deref().map_or(Value::NULL, Value::node),
-            ],
-        ),
-        GenerationAnchor::StageConstantReference {
-            reference,
-            retained,
-        } => Row::new(
-            Shape::AnchorStageConstantReference,
-            [
-                reference.as_deref().map_or(Value::NULL, Value::node),
-                retained.as_deref().map_or(Value::NULL, Value::node),
-            ],
-        ),
-        GenerationAnchor::DomainCallLiteral { call, evaluation } => Row::new(
-            Shape::AnchorDomainCallLiteral,
-            [
-                call.as_deref().map_or(Value::NULL, Value::node),
-                evaluation.as_deref().map_or(Value::NULL, Value::node),
-            ],
-        ),
         GenerationAnchor::DeclarationReference {
             declaration,
             retained,
@@ -1478,20 +1366,10 @@ pub(super) use program_summary::describe as describe_summary;
 mod program_summary {
     use super::{ArtifactBuffer, ArtifactSink, Host, Text, Value, host};
     use crate::ir::{
-        Access, Program,
+        Program,
         layout::{self, LayoutField, LayoutInterface, LayoutNode},
     };
     use std::{ffi::c_void, ptr};
-
-    #[repr(C)]
-    struct Texture {
-        name: Text,
-        dimension: Text,
-        format: Text,
-        count: u32,
-        fixed_count: u32,
-        access: Access,
-    }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.program_description::describe_program"]
@@ -1503,7 +1381,6 @@ mod program_summary {
             layout_field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
             context: *const c_void,
             acceleration: unsafe extern "C" fn(*const c_void, usize) -> Text,
-            texture: unsafe extern "C" fn(*const c_void, usize) -> Texture,
             tile_budget: unsafe extern "C" fn(*const c_void, usize, u32) -> u64,
             stage_locals: unsafe extern "C" fn(*const c_void, usize) -> usize,
             sink: ArtifactSink,
@@ -1522,7 +1399,6 @@ mod program_summary {
                 layout::field,
                 ptr::from_ref(program).cast(),
                 acceleration,
-                texture,
                 tile_budget,
                 stage_locals,
                 output.sink(),
@@ -1534,18 +1410,6 @@ mod program_summary {
 
     unsafe extern "C" fn acceleration(program: *const c_void, index: usize) -> Text {
         unsafe { &*program.cast::<Program>() }.accelerations[index].as_str().into()
-    }
-
-    unsafe extern "C" fn texture(program: *const c_void, index: usize) -> Texture {
-        let value = &unsafe { &*program.cast::<Program>() }.textures[index];
-        Texture {
-            name: value.name.as_str().into(),
-            dimension: value.dimension().name().into(),
-            format: value.format.map_or("", |format| format.name()).into(),
-            access: if value.writable() { Access::Write } else { Access::Read },
-            count: value.count.unwrap_or_default(),
-            fixed_count: u32::from(value.count.is_some()),
-        }
     }
 
     unsafe extern "C" fn tile_budget(program: *const c_void, index: usize, width: u32) -> u64 {

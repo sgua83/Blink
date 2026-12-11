@@ -458,7 +458,7 @@ unsafe extern "C" {
 struct MathValues<'a,'w> {
     builder:&'a mut Builder<'w>,name:&'a str,args:Vec<Value>,operation:Option<MathOp>,scalar:Scalar,width:usize,
     ty:Option<Ty>,proof:Option<bounds::Proof>,known:Option<Vec<(Bits,IntegerKnownValueBasis)>>,
-    comparison:Option<Value>,registers:Vec<Reg>,current:Vec<Reg>,pending:Option<Reg>,first:usize,output:Option<Value>,
+    comparison:Option<Value>,registers:Vec<Reg>,current:OriginList<Reg>,pending:Option<Reg>,first:usize,output:Option<Value>,
 }
 unsafe extern "C" fn math_action(context:*mut c_void,step:MathStep)->usize {
     let values=unsafe { &mut *context.cast::<MathValues<'_,'_>>() };
@@ -505,7 +505,7 @@ unsafe extern "C" fn math_action(context:*mut c_void,step:MathStep)->usize {
                 a:values.args[0].regs[step.left],b:values.args[1].regs[step.right] });values.registers.push(dst);
         },
         MathAction::FloatBegin=>{
-            values.pending=Some(values.builder.reg(values.scalar));values.current=Vec::with_capacity(values.args.len());
+            values.pending=Some(values.builder.reg(values.scalar));values.current=OriginList::default();
         },
         MathAction::FloatInput=>values.current.push(values.args[step.left].regs[step.right]),
         MathAction::FloatEnd=>{
@@ -546,7 +546,7 @@ impl Builder<'_> {
     fn expand_math_value(&mut self,name:&str,path:MathPath,operation:Option<MathOp>,args:Vec<Value>,scalar:Scalar,width:usize)->Value {
         let facts:Vec<MathArg>=args.iter().map(MathArg::of).collect();
         let mut values=MathValues { builder:self,name,args,operation,scalar,width,ty:Some(Ty::vector(scalar,width)),proof:None,known:None,
-            comparison:None,registers:Vec::new(),current:Vec::new(),pending:None,first:0,output:None };
+            comparison:None,registers:Vec::new(),current:OriginList::default(),pending:None,first:0,output:None };
         let outcome=unsafe { expand_math(path,operation.map_or(u32::MAX,|op|op as u32),facts.as_ptr(),facts.len(),width,std::ptr::from_mut(&mut values).cast(),math_action) };
         if outcome.constant!=0 {
             let mut value=values.output.unwrap();value.literal=outcome.literal!=0;value.uniform=outcome.uniform!=0;value
@@ -913,7 +913,9 @@ mod subgroup {
         let out = unsafe { &mut *context.cast::<Output<'_, '_>>() };
         let dst = out.builder.reg(out.ty.components[index].0);
         out.builder.emit(InstKind::Subgroup {
-            dst, op: out.operation, value: (has_input != 0).then_some(input), argument: out.lane,
+            dst, op: out.operation,
+            value: OptionalReg { value: input, present: has_input },
+            argument: out.lane.map_or(OptionalReg::default(), |value| OptionalReg { value, present: 1 }),
         });
         out.regs.push(dst);
     }

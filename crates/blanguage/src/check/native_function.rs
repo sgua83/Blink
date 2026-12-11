@@ -4981,7 +4981,7 @@ async fn build_domain(
                     let origin = Arc::new(GeneratedOrigin {
                         reason: GenerationReason::DomainCallLiteral,
                         trigger: Some(GenerationAnchor::DomainCallLiteral {
-                            call: call.source.clone(), evaluation: evaluation.clone(),
+                            origin: OperationOrigin { source_site: call.source.clone(), generated_origin: evaluation.clone() },
                         }),
                     });
                     let values = ty
@@ -5048,7 +5048,8 @@ async fn build_domain(
         generated_origin: Some(Arc::new(GeneratedOrigin {
             reason: GenerationReason::DomainEntry,
             trigger: Some(GenerationAnchor::DomainEntry {
-                context: entry_context.map(Box::new), expansion,
+                context: entry_context.map(Box::new),
+                expansion: OperationOrigin { source_site: None, generated_origin: expansion },
             }),
         })),
         registers,

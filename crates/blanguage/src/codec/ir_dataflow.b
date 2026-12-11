@@ -429,6 +429,10 @@ struct NativeLoadIndexed { u32 tag; usize dst; usize offset; u32 word; };
 struct NativeStoreIndexed { u32 tag; usize offset; usize value; u32 word; };
 struct NativeViewLoad { u32 tag; usize dst; array<usize, 2> addr; usize index; u32 word; };
 struct NativeTextureStore { u32 tag; array<usize, 2> coord; array<usize, 4> val; };
+struct NativeOptionalReg { usize value; u32 present; };
+struct NativeSubgroup { u32 tag; usize dst; u32 op; NativeOptionalReg value; NativeOptionalReg argument; };
+struct NativeRegList { address data; usize count; usize capacity; };
+struct NativeMath { u32 tag; usize dst; u8 op; NativeRegList args; };
 
 extern "C" View inspect_c_storage_node(Node node) on cpu {
     if (node.kind == N_DATASET_BORROW) {
@@ -624,6 +628,22 @@ extern "C" View inspect_c_instruction(address kind, u8 float_preserve) on cpu {
         view.first = Span(address_of(unsafe_position<NativeTextureStore>(kind).coord[0]), 2u64, size_of<usize>());
         view.second = Span(address_of(unsafe_position<NativeTextureStore>(kind).val[0]), 4u64, size_of<usize>());
         view.left = Node(unsafe_address(address_bits(kind) + size_of<NativeTextureStore>()), N_TEXTURE);
+    } else if (tag == OP_SUBGROUP) {
+        let value = unsafe_position<NativeSubgroup>(kind);
+        view.a = value.dst;
+        view.c = usize(value.op);
+        if (value.value.present != 0) {
+            view.first = Span(address_of(unsafe_position<NativeSubgroup>(kind).value.value), 1u64, size_of<usize>());
+        }
+        if (value.argument.present != 0) {
+            view.second = Span(address_of(unsafe_position<NativeSubgroup>(kind).argument.value), 1u64, size_of<usize>());
+        }
+    } else if (tag == OP_MATH) {
+        let value = unsafe_position<NativeMath>(kind);
+        view.a = value.dst;
+        view.b = usize(value.op);
+        view.d = usize(float_preserve);
+        view.first = Span(value.args.data, value.args.count, size_of<usize>());
     } else if (tag == OP_SELECT_VALUE) {
         let value = unsafe_position<NativeSelect>(kind);
         view.a = value.dst;

@@ -226,7 +226,6 @@ extern "C" void describe_program(
     cfn<LayoutField,address,u64> layout_field,
     address context,
     cfn<ReportText,address,u64> acceleration,
-    cfn<ReportTexture,address,u64> texture,
     cfn<u64,address,u64,u32> tile_budget,
     cfn<u64,address,u64> stage_locals,
     ReportSink sink,
@@ -234,7 +233,7 @@ extern "C" void describe_program(
     requires nonzero(sink.append)
     requires nonzero(layout_interface.owner) requires nonzero(layout_interface.buffer) requires nonzero(layout_interface.uniform)
     requires nonzero(layout_node) requires nonzero(layout_field)
-    requires nonzero(acceleration) requires nonzero(texture)
+    requires nonzero(acceleration)
     requires nonzero(tile_budget) requires nonzero(stage_locals)
     requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw)
     requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
@@ -242,7 +241,7 @@ extern "C" void describe_program(
     let prog = host.project(program_value);
     let source_stages = prog.values[1].word;
     let accelerations = prog.values[4].word;
-    let textures = prog.values[5].word;
+    let textures = prog.values[5];
     let requirements = prog.values[6];
     let guarantees = prog.values[7];
     let stages = prog.values[11];
@@ -310,25 +309,28 @@ extern "C" void describe_program(
     }
 
     index = 0u64;
-    while (index < textures) {
-        ReportTexture row = texture(context,index);
+    while (index < textures.word) {
+        let item = unsafe_address(address_bits(textures.data) + index * textures.detail);
+        let tex = host.project(IrValue(item,0u64,0u64,ValueKind::Record,textures.role));
+        let has_format = tex.values[3].kind == ValueKind::Text;
         literal(sink,"  texture ");
         number(sink,header.buffers + accelerations + index);
         literal(sink,": ");
-        access(sink,row.access);
+        access(sink,has_format ? 2 : 1);
         literal(sink," ");
-        text(sink,row.name);
+        text(sink,ReportText(tex.values[0].data,tex.values[0].word));
         literal(sink," : ");
-        text(sink,row.dimension);
-        if (row.format.length != 0u64) {
+        if (tex.values[1].word == 3u64) { literal(sink,"texture3d"); }
+        else { literal(sink,"texture2d"); }
+        if (has_format) {
             literal(sink,"<");
-            text(sink,row.format);
+            text(sink,ReportText(tex.values[3].data,tex.values[3].word));
             literal(sink,">");
         }
         literal(sink,"\n");
-        if (row.fixed_count != 0) {
+        if (tex.values[2].kind == ValueKind::Number) {
             literal(sink,"    array elements=");
-            number(sink,u64(row.count));
+            number(sink,tex.values[2].word);
             literal(sink,"\n");
         }
         index += 1u64;

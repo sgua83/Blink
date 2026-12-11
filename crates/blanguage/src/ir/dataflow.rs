@@ -501,9 +501,6 @@ fn instruction(value: &Inst) -> View {
         }
         InstKind::TilePublish(value) => return tile_publication(value),
         InstKind::TileCollective(value) => return tile_collective(value),
-        InstKind::Subgroup { dst, value, argument, op } => {
-            view.tag = 18; view.a = *dst; view.c = *op as usize; view.first = Span::slice(value.as_slice()); view.second = Span::slice(argument.as_slice());
-        }
         InstKind::Call(call) => {
             view.tag = 20; view.first = Span::slice(&call.values); view.second = Span::slice(call.error.as_slice()); view.left = Node::of(call, Kind::Call);
             #[cfg(feature="compiler")]
@@ -514,11 +511,6 @@ fn instruction(value: &Inst) -> View {
             view.second = Span::slice(origin); view.left = Node::of(direction, Kind::Words3); view.a = *minimum; view.b = *maximum;
             view.c = *scene;
             view.right = cull_back_faces.as_ref().map_or(Node::EMPTY, |register| Node::of(register, Kind::Register));
-        }
-        InstKind::Math { dst, args, op } => {
-            view.tag = 39; view.a = *dst; view.b = *op as usize;
-            view.d = usize::from(value.float_preserve);
-            view.first = Span::slice(args);
         }
         InstKind::If { condition, yes, no } => { view.tag = 41; view.a = *condition; view.first = Span::slice(yes); view.second = Span::slice(no); }
         InstKind::Loop { test, condition, body } => { view.tag = 42; view.a = *test; view.first = Span::slice(condition); view.second = Span::slice(body); }

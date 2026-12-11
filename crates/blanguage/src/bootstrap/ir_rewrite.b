@@ -258,6 +258,10 @@ void rewrite_result(RewriteNode source,RewriteHost host,address context,cfn<usiz
 address native_field(address instruction,usize offset) on cpu {
  return unsafe_address(address_bits(instruction)+offset);
 }
+struct MutOptionalReg { usize value; u32 present; };
+struct MutSubgroup { u32 tag; usize dst; u32 op; MutOptionalReg value; MutOptionalReg argument; };
+struct MutRegList { address data; usize count; usize capacity; };
+struct MutMath { u32 tag; usize dst; u8 op; MutRegList args; };
 
 // A fixed instruction lends its whole repr(C, u32) payload. Container-bearing
 // variants lend their typed fields through the existing host.
@@ -316,6 +320,13 @@ RewriteView instruction_fields(RewriteView source) on cpu {
  }else if(tag==OP_BINARY){
   value.b=native_field(instruction,24u64);
   value.c=native_field(instruction,32u64);
+ }else if(tag==OP_SUBGROUP){
+  let s=unsafe_position<MutSubgroup>(instruction);
+  if(s.value.present!=0){value.first=RewriteSpan(address_of(unsafe_position<MutSubgroup>(instruction).value.value),1u64,size_of<usize>());}
+  if(s.argument.present!=0){value.second=RewriteSpan(address_of(unsafe_position<MutSubgroup>(instruction).argument.value),1u64,size_of<usize>());}
+ }else if(tag==OP_MATH){
+  let m=unsafe_position<MutMath>(instruction);
+  value.first=RewriteSpan(m.args.data,m.args.count,size_of<usize>());
  }else if(tag==OP_SELECT_VALUE){
   value.b=native_field(instruction,16u64);
   value.c=native_field(instruction,24u64);

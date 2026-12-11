@@ -123,6 +123,39 @@ struct NativeOriginRow {
     NativeOperationOrigin read;
     NativeOperationOrigin store;
 };
+struct NativeStageForBound {
+    NativeOperationOrigin origin;
+    u32 value;
+};
+struct NativeStageForIteration {
+    u32 index;
+    u8 returned;
+    OriginRows stages;
+    OriginRows calls;
+    NativeOperationOrigin expansion;
+};
+struct NativeAnchorStageIf {
+    u32 tag;
+    NativeOperationOrigin condition;
+    NativeOperationOrigin retained;
+    OriginRows stages;
+    OriginRows calls;
+    u8 value;
+    u8 returned;
+};
+struct NativeAnchorStageFor {
+    u32 tag;
+    NativeOperationOrigin origin;
+    OriginRows counter;
+    NativeStageForBound first;
+    NativeStageForBound last;
+    OriginRows iterations;
+};
+struct NativeAnchorDomainEntry {
+    u32 tag;
+    address context;
+    NativeOperationOrigin expansion;
+};
 struct NativeReuseOrigins {
     OriginRows expressions;
     OriginRows local_reads;

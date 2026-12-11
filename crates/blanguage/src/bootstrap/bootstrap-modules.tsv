@@ -10,7 +10,8 @@ s	s	number_text	codec/number_text.b
 s	s	ir_origin_store	codec/ir_origin_store.b	native_rows	
 s	s	ir_inspection	codec/ir_inspection.b	shared_ir_dataflow;text_core	
 s	s	ir_fold_inspection	codec/ir_fold_inspection.b	ir_inspection;ir_origin_store	
-s	s	ir_origin_inspection	codec/ir_origin_inspection.b	ir_inspection;ir_origin_store;ir_fold_inspection	
+s	s	ir_control_inspection	codec/ir_control_inspection.b	ir_inspection;ir_origin_store	
+s	s	ir_origin_inspection	codec/ir_origin_inspection.b	ir_inspection;ir_origin_store;ir_fold_inspection;ir_control_inspection	
 s	s	shared_type_layout	codec/type_layout.b	native_rows;native_error;names	
 s	s	shared_ir_dataflow	codec/ir_dataflow.b		
 s	s	condition_tree	codec/condition_tree.b		

@@ -1,6 +1,7 @@
 module codec.ir_origin_inspection;
 import codec.ir_origin_store;
 import codec.ir_fold_inspection;
+import codec.ir_control_inspection;
 
 IrValue o_missing() on cpu { return IrValue(address(), 0u64, 0u64, ValueKind::Missing, 0); }
 IrValue o_null() on cpu { return IrValue(address(), 0u64, 0u64, ValueKind::Null, 0); }
@@ -82,6 +83,9 @@ IrFields project_origin_anchor(IrValue value, cfn<IrFields, IrValue> project) on
     if (tag >= 15 && tag <= 20) {
         return project_fold_anchor(tag, data, project);
     }
+    if (tag >= 22 && tag <= 27) {
+        return project_control_anchor(tag, data, project);
+    }
     return project(value);
 }
 
@@ -97,6 +101,12 @@ extern "C" IrFields project_origin_record(IrValue value, cfn<IrFields, IrValue> 
             IrValue(data, 0u64, 0u64, ValueKind::List, 3),
             o_registers(k.source), o_registers(k.projected), o_registers(k.initial),
             o_registers(k.left), o_registers(k.right), o_registers(k.result)));
+    }
+    if (role == 53) {
+        return project_stage_for_bound(data, project);
+    }
+    if (role == 54) {
+        return project_stage_for_iteration(data, project);
     }
     if (role == 55) {
         NativeExpressionReuse er = unsafe_position<NativeExpressionReuse>(data);

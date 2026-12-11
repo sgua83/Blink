@@ -1,85 +1,100 @@
 pub(crate) use execution as scalar_ranges;
 use crate::ast::{Access, Target, TextureDimension};
 use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, num::NonZeroU64};
+#[repr(C)]
+pub struct OriginList<T> { data: *mut T, count: usize, capacity: usize }
+unsafe impl<T: Send> Send for OriginList<T> {}
+unsafe impl<T: Sync> Sync for OriginList<T> {}
+unsafe extern "C" {
+    #[link_name = "codec.ir_origin_store::origin_rows_push"]
+    fn origin_rows_push(rows: *mut c_void, item: *const c_void, stride: usize);
+    #[link_name = "codec.ir_origin_store::origin_rows_clone"]
+    fn origin_rows_clone(rows: *const c_void, stride: usize, clone_item: unsafe extern "C" fn(*const c_void, *mut c_void), out: *mut c_void);
+    #[link_name = "codec.ir_origin_store::origin_rows_release"]
+    fn origin_rows_release(rows: *mut c_void, stride: usize, drop_item: unsafe extern "C" fn(*mut c_void));
+    #[cfg(feature = "compiler")]
+    #[link_name = "codec.ir_origin_store::origin_rows_from_bytes"]
+    fn origin_rows_from_bytes(data: *const c_void, count: usize, stride: usize) -> OriginList<u8>;
+    #[cfg(feature = "compiler")]
+    #[link_name = "codec.ir_origin_store::origin_rows_from_pairs"]
+    fn origin_rows_from_pairs(data: *const c_void, count: usize, stride: usize, lower: usize, upper: usize) -> OriginList<execution::BitRange>;
+    #[cfg(feature = "compiler")]
+    #[link_name = "codec.ir_origin_store::origin_division_roles"]
+    fn origin_division_roles(mask: u32) -> OriginList<IntegerDivisionOp>;
+}
+impl<T> Default for OriginList<T> {
+    fn default() -> Self { Self { data: std::ptr::null_mut(), count: 0, capacity: 0 } }
+}
+impl<T> OriginList<T> {
+    #[cfg(feature = "compiler")]
+    pub(crate) fn push(&mut self, value: T) {
+        let value = std::mem::ManuallyDrop::new(value);
+        unsafe { origin_rows_push(std::ptr::from_mut(self).cast(), std::ptr::from_ref(&*value).cast(), size_of::<T>()); }
+    }
+}
+#[cfg(feature = "compiler")]
+impl<T> FromIterator<T> for OriginList<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut out = Self::default();
+        for item in iter { out.push(item); }
+        out
+    }
+}
+#[cfg(feature = "compiler")]
+impl OriginList<u8> {
+    pub(crate) fn from_str(text: &str) -> Self {
+        unsafe { origin_rows_from_bytes(text.as_ptr().cast(), text.len(), 1) }
+    }
+}
+#[cfg(feature = "compiler")]
+impl OriginList<execution::BitRange> {
+    pub(crate) fn from_pairs(pairs: &[(Bits, Bits)]) -> Self {
+        unsafe {
+            origin_rows_from_pairs(pairs.as_ptr().cast(), pairs.len(), size_of::<(Bits, Bits)>(),
+                std::mem::offset_of!((Bits, Bits), 0), std::mem::offset_of!((Bits, Bits), 1))
+        }
+    }
+}
+#[cfg(feature = "compiler")]
+impl OriginList<IntegerDivisionOp> {
+    pub(crate) fn division_roles(mask: u32) -> Self { unsafe { origin_division_roles(mask) } }
+}
+impl<T> std::ops::Deref for OriginList<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        if self.count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.data, self.count) } }
+    }
+}
+impl<T> std::ops::DerefMut for OriginList<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        if self.count == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(self.data, self.count) } }
+    }
+}
+impl<T: std::fmt::Debug> std::fmt::Debug for OriginList<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { (**self).fmt(f) }
+}
+impl<T: Clone> Clone for OriginList<T> {
+    fn clone(&self) -> Self {
+        unsafe extern "C" fn copy<U: Clone>(src: *const c_void, dst: *mut c_void) {
+            unsafe { dst.cast::<U>().write((&*src.cast::<U>()).clone()); }
+        }
+        let mut out = Self::default();
+        unsafe { origin_rows_clone(std::ptr::from_ref(self).cast(), size_of::<T>(), copy::<T>, std::ptr::from_mut(&mut out).cast()); }
+        out
+    }
+}
+impl<T> Drop for OriginList<T> {
+    fn drop(&mut self) {
+        unsafe extern "C" fn drop_slot<U>(slot: *mut c_void) { unsafe { slot.cast::<U>().drop_in_place(); } }
+        unsafe { origin_rows_release(std::ptr::from_mut(self).cast(), size_of::<T>(), drop_slot::<T>); }
+    }
+}
 #[cfg(feature = "compiler")]
 mod origin {
     //! Compiler-only definition facts retain the original immutable source snapshot.
+    use super::OriginList;
     use crate::ast::{Source, Span};
     use std::ffi::c_void;
-
-    #[repr(C)]
-    pub struct OriginList<T> { data: *mut T, count: usize, capacity: usize }
-    unsafe impl<T: Send> Send for OriginList<T> {}
-    unsafe impl<T: Sync> Sync for OriginList<T> {}
-    unsafe extern "C" {
-        #[link_name = "codec.ir_origin_store::origin_rows_push"]
-        fn origin_rows_push(rows: *mut c_void, item: *const c_void, stride: usize);
-        #[link_name = "codec.ir_origin_store::origin_rows_clone"]
-        fn origin_rows_clone(rows: *const c_void, stride: usize, clone_item: unsafe extern "C" fn(*const c_void, *mut c_void), out: *mut c_void);
-        #[link_name = "codec.ir_origin_store::origin_rows_release"]
-        fn origin_rows_release(rows: *mut c_void, stride: usize, drop_item: unsafe extern "C" fn(*mut c_void));
-        #[link_name = "codec.ir_origin_store::origin_rows_from_bytes"]
-        fn origin_rows_from_bytes(data: *const c_void, count: usize, stride: usize) -> OriginList<u8>;
-        #[link_name = "codec.ir_origin_store::origin_rows_from_pairs"]
-        fn origin_rows_from_pairs(data: *const c_void, count: usize, stride: usize, lower: usize, upper: usize) -> OriginList<super::execution::BitRange>;
-        #[link_name = "codec.ir_origin_store::origin_division_roles"]
-        fn origin_division_roles(mask: u32) -> OriginList<super::IntegerDivisionOp>;
-    }
-    impl<T> Default for OriginList<T> {
-        fn default() -> Self { Self { data: std::ptr::null_mut(), count: 0, capacity: 0 } }
-    }
-    impl<T> OriginList<T> {
-        pub(crate) fn push(&mut self, value: T) {
-            let value = std::mem::ManuallyDrop::new(value);
-            unsafe { origin_rows_push(std::ptr::from_mut(self).cast(), std::ptr::from_ref(&*value).cast(), size_of::<T>()); }
-        }
-    }
-    impl OriginList<u8> {
-        pub(crate) fn from_str(text: &str) -> Self {
-            unsafe { origin_rows_from_bytes(text.as_ptr().cast(), text.len(), 1) }
-        }
-    }
-    impl OriginList<super::execution::BitRange> {
-        pub(crate) fn from_pairs(pairs: &[(super::Bits, super::Bits)]) -> Self {
-            unsafe {
-                origin_rows_from_pairs(pairs.as_ptr().cast(), pairs.len(), size_of::<(super::Bits, super::Bits)>(),
-                    std::mem::offset_of!((super::Bits, super::Bits), 0), std::mem::offset_of!((super::Bits, super::Bits), 1))
-            }
-        }
-    }
-    impl OriginList<super::IntegerDivisionOp> {
-        pub(crate) fn division_roles(mask: u32) -> Self { unsafe { origin_division_roles(mask) } }
-    }
-    impl<T> std::ops::Deref for OriginList<T> {
-        type Target = [T];
-        fn deref(&self) -> &[T] {
-            if self.count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.data, self.count) } }
-        }
-    }
-    impl<T> std::ops::DerefMut for OriginList<T> {
-        fn deref_mut(&mut self) -> &mut [T] {
-            if self.count == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(self.data, self.count) } }
-        }
-    }
-    impl<T: std::fmt::Debug> std::fmt::Debug for OriginList<T> {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { (**self).fmt(f) }
-    }
-    impl<T: Clone> Clone for OriginList<T> {
-        fn clone(&self) -> Self {
-            unsafe extern "C" fn copy<U: Clone>(src: *const c_void, dst: *mut c_void) {
-                unsafe { dst.cast::<U>().write((&*src.cast::<U>()).clone()); }
-            }
-            let mut out = Self::default();
-            unsafe { origin_rows_clone(std::ptr::from_ref(self).cast(), size_of::<T>(), copy::<T>, std::ptr::from_mut(&mut out).cast()); }
-            out
-        }
-    }
-    impl<T> Drop for OriginList<T> {
-        fn drop(&mut self) {
-            unsafe extern "C" fn drop_slot<U>(slot: *mut c_void) { unsafe { slot.cast::<U>().drop_in_place(); } }
-            unsafe { origin_rows_release(std::ptr::from_mut(self).cast(), size_of::<T>(), drop_slot::<T>); }
-        }
-    }
 
     #[derive(Clone, Debug)]
     pub struct SourceOrigin {
@@ -291,31 +306,32 @@ mod origin {
         pub fn ir_json(&self) -> String { super::query::report_record(self) }
     }
     #[derive(Clone, Debug)]
+    #[repr(C)]
     pub struct StageForBound {
-        pub(crate) expression: Option<std::sync::Arc<SourceSite>>,
+        pub(crate) origin: OperationOrigin,
         pub(crate) value: u32,
-        pub(crate) evaluation: Option<std::sync::Arc<GeneratedOrigin>>,
     }
     impl StageForBound {
-        pub fn expression(&self) -> Option<&SourceSite> { self.expression.as_deref() }
+        pub fn expression(&self) -> Option<&SourceSite> { self.origin.source_site() }
         pub fn value(&self) -> u32 { self.value }
-        pub fn evaluation(&self) -> Option<&GeneratedOrigin> { self.evaluation.as_deref() }
+        pub fn evaluation(&self) -> Option<&GeneratedOrigin> { self.origin.generated_origin() }
         pub fn ir_json(&self) -> String { super::query::report_record(self) }
     }
     #[derive(Clone, Debug)]
+    #[repr(C)]
     pub struct StageForIteration {
         pub(crate) index: u32,
         pub(crate) returned: bool,
-        pub(crate) stages: Vec<OperationOrigin>,
-        pub(crate) calls: Vec<OperationOrigin>,
-        pub(crate) expansion: Option<std::sync::Arc<GeneratedOrigin>>,
+        pub(crate) stages: OriginList<OperationOrigin>,
+        pub(crate) calls: OriginList<OperationOrigin>,
+        pub(crate) expansion: OperationOrigin,
     }
     impl StageForIteration {
         pub fn index(&self) -> u32 { self.index }
         pub fn returned(&self) -> bool { self.returned }
         pub fn stages(&self) -> &[OperationOrigin] { &self.stages }
         pub fn calls(&self) -> &[OperationOrigin] { &self.calls }
-        pub fn expansion(&self) -> Option<&GeneratedOrigin> { self.expansion.as_deref() }
+        pub fn expansion(&self) -> Option<&GeneratedOrigin> { self.expansion.generated_origin() }
         pub fn ir_json(&self) -> String { super::query::report_record(self) }
     }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,21 +508,19 @@ mod origin {
         ModuleConstantEvaluation {
             definition: Option<std::sync::Arc<SourceOrigin>>, constant: std::sync::Arc<str>, operations: Vec<OperationOrigin>,
         },
-        StageConstantEvaluation { expression: Option<std::sync::Arc<SourceSite>>, operations: Vec<OperationOrigin> },
+        StageConstantEvaluation { origin: OperationOrigin, operations: OriginList<OperationOrigin> },
         StageIfSelection {
-            condition: Option<std::sync::Arc<SourceSite>>, value: bool,
-            evaluation: Option<std::sync::Arc<GeneratedOrigin>>, returned: bool,
-            stages: Vec<OperationOrigin>, calls: Vec<OperationOrigin>,
-            retained: Option<std::sync::Arc<GeneratedOrigin>>,
+            condition: OperationOrigin, retained: OperationOrigin,
+            stages: OriginList<OperationOrigin>, calls: OriginList<OperationOrigin>,
+            value: bool, returned: bool,
         },
         StageForExpansion {
-            statement: Option<std::sync::Arc<SourceSite>>, counter: std::sync::Arc<str>,
-            first: StageForBound, last: StageForBound, iterations: Vec<StageForIteration>,
-            retained: Option<std::sync::Arc<GeneratedOrigin>>,
+            origin: OperationOrigin, counter: OriginList<u8>,
+            first: StageForBound, last: StageForBound, iterations: OriginList<StageForIteration>,
         },
-        DomainEntry { context: Option<Box<GenerationAnchor>>, expansion: Option<std::sync::Arc<GeneratedOrigin>> },
-        StageConstantReference { reference: Option<std::sync::Arc<SourceSite>>, retained: Option<std::sync::Arc<GeneratedOrigin>> },
-        DomainCallLiteral { call: Option<std::sync::Arc<SourceSite>>, evaluation: Option<std::sync::Arc<GeneratedOrigin>> },
+        DomainEntry { context: Option<Box<GenerationAnchor>>, expansion: OperationOrigin },
+        StageConstantReference { origin: OperationOrigin },
+        DomainCallLiteral { origin: OperationOrigin },
         DeclarationReference { declaration: std::sync::Arc<SourceDeclaration>, retained: OperationOrigin },
         ContractCondition { declaration: std::sync::Arc<SourceDeclaration>, span: Span, retained: OperationOrigin },
     }
@@ -595,7 +609,7 @@ mod origin {
     }
 }
 #[cfg(feature = "compiler")]
-pub use origin::{OriginList, SourceOrigin, SourceDeclaration, DeclarationRepresentation, SourceSite, SourceSyntax, InlineSite, DomainSite, DomainTransition, ValueCodeEntry, GeneratedOrigin, GenerationReason, GenerationAnchor, IntegerKnownValueBasis, OperationOrigin, StageForBound, StageForIteration, ExpressionReuse, ReuseResult, LocalReadForward, IndexedStoreReadForward, InputReadForward, ReductionInputRole, ReductionInputReadForward, ReductionPartition, ReductionUniformOperation, EliminatedOperation};
+pub use origin::{SourceOrigin, SourceDeclaration, DeclarationRepresentation, SourceSite, SourceSyntax, InlineSite, DomainSite, DomainTransition, ValueCodeEntry, GeneratedOrigin, GenerationReason, GenerationAnchor, IntegerKnownValueBasis, OperationOrigin, StageForBound, StageForIteration, ExpressionReuse, ReuseResult, LocalReadForward, IndexedStoreReadForward, InputReadForward, ReductionInputRole, ReductionInputReadForward, ReductionPartition, ReductionUniformOperation, EliminatedOperation};
 #[cfg(feature = "compiler")]
 pub(crate) use origin::SourceContext;
 pub(crate) mod layout {
@@ -3956,6 +3970,12 @@ impl Inst {
     #[cfg(feature = "compiler")]
     pub fn generated_origin(&self) -> Option<&GeneratedOrigin> { self.generated_origin.as_deref() }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct OptionalReg {
+    pub value: Reg,
+    pub present: u32,
+}
 #[derive(Clone, Debug)]
 #[repr(C, u32)]
 pub enum InstKind {
@@ -4026,8 +4046,8 @@ pub enum InstKind {
     Subgroup {
         dst: Reg,
         op: SubgroupOp,
-        value: Option<Reg>,
-        argument: Option<Reg>,
+        value: OptionalReg,
+        argument: OptionalReg,
     },
     Print {
         dst: Reg,
@@ -4108,7 +4128,7 @@ pub enum InstKind {
     Math {
         dst: Reg,
         op: MathOp,
-        args: Vec<Reg>,
+        args: OriginList<Reg>,
     },
     Select {
         dst: Reg,
@@ -5328,11 +5348,9 @@ pub(crate) mod rewrite {
                 (v.first, v.second) = Span::publication_pairs(&mut publication.values);
             }
             InstKind::TileCollective(c) => { v.first=Span::pairs(&mut c.results); }
-            InstKind::Subgroup { dst, value, argument, .. } => { v.a=dst; v.first=Span::slice(value.as_mut_slice()); v.second=Span::slice(argument.as_mut_slice()); }
             InstKind::RayQuery { origin, direction, minimum, maximum, cull_back_faces, result, .. } => {
                 v.first=Span::slice(origin); v.second=Span::slice(direction); v.a=minimum; v.b=maximum; v.c=optional(cull_back_faces); v.left=Node::of(result,Kind::Ray);
             }
-            InstKind::Math { dst, args, .. } => { v.a=dst; v.first=Span::slice(args); }
             InstKind::If { condition, yes, no } => { v.a=condition; v.first=Span::slice(yes); v.second=Span::slice(no); }
             InstKind::Loop { condition, test, body } => { v.a=test; v.first=Span::slice(condition); v.second=Span::slice(body); }
             InstKind::Scope(body) => { v.first=Span::slice(body); }
@@ -5342,14 +5360,14 @@ pub(crate) mod rewrite {
                 InstKind::TextureStore { .. } | InstKind::LoadIndexed { .. } |
                 InstKind::StoreIndexed { .. } | InstKind::Call(..) | InstKind::ViewLoad { .. } |
                 InstKind::TileLength(_) | InstKind::TileLane(_) | InstKind::TileLoad { .. } |
-                InstKind::Print { .. } | InstKind::Constant(..) | InstKind::FunctionAddress(..) |
-                InstKind::PositionAddress { .. } | InstKind::BufferStride(..) |
-                InstKind::Index(_) | InstKind::Uniform(..) | InstKind::LoadLocal(..) |
-                InstKind::StoreLocal(..) | InstKind::LoadLocalIndexed { .. } |
-                InstKind::StoreLocalIndexed { .. } | InstKind::Load { .. } |
-                InstKind::Store { .. } | InstKind::Unary { .. } | InstKind::Binary { .. } |
-                InstKind::IntegerDivide { .. } | InstKind::Cast { .. } |
-                InstKind::Select { .. } | InstKind::Raise(_)
+                InstKind::Subgroup { .. } | InstKind::Print { .. } | InstKind::Constant(..) |
+                InstKind::FunctionAddress(..) | InstKind::PositionAddress { .. } |
+                InstKind::BufferStride(..) | InstKind::Index(_) | InstKind::Uniform(..) |
+                InstKind::LoadLocal(..) | InstKind::StoreLocal(..) |
+                InstKind::LoadLocalIndexed { .. } | InstKind::StoreLocalIndexed { .. } |
+                InstKind::Load { .. } | InstKind::Store { .. } | InstKind::Unary { .. } |
+                InstKind::Binary { .. } | InstKind::IntegerDivide { .. } | InstKind::Cast { .. } |
+                InstKind::Math { .. } | InstKind::Select { .. } | InstKind::Raise(_)
             ) => v.left = Node::of(fixed, Kind::Instruction),
             InstKind::TileBarrier | InstKind::Break | InstKind::Continue |
             InstKind::Exit | InstKind::Cleanup { .. } => {}
