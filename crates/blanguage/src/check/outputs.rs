@@ -38,33 +38,25 @@ mod task_snapshots {
         literal: u32,
     }
 
-    #[repr(C)]
-    struct CaptureHost {
-        roots: unsafe extern "C" fn(Address, usize, Address, SnapshotRoot),
-        next: unsafe extern "C" fn(Address) -> SnapshotInput,
-        word: unsafe extern "C" fn(*const Value, usize, u32) -> SnapshotOperand,
-        keep_type: unsafe extern "C" fn(*const Ty) -> *const Ty,
-        drop_type: unsafe extern "C" fn(*const Ty),
-    }
-
-    #[repr(C)]
-    struct MaterializeHost {
-        word: unsafe extern "C" fn(Address, SnapshotOperand) -> TaskWord,
-        constant: unsafe extern "C" fn(Address, Scalar, u64) -> Reg,
-        append: unsafe extern "C" fn(Address, Reg),
-        finish: unsafe extern "C" fn(Address, Bytes, *const Ty),
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.compiled_task_inputs::capture_task_snapshots"]
-        fn capture_snapshots(output: &mut TaskSnapshots, clauses: usize, context: Address, host: CaptureHost);
+        fn capture_snapshots(output: &mut TaskSnapshots, clauses: usize, context: Address,
+            roots: unsafe extern "C" fn(Address, usize, Address, SnapshotRoot),
+            next: unsafe extern "C" fn(Address) -> SnapshotInput,
+            word: unsafe extern "C" fn(*const Value, usize, u32) -> SnapshotOperand,
+            keep_type: unsafe extern "C" fn(*const Ty) -> *const Ty,
+            drop_type: unsafe extern "C" fn(*const Ty));
         #[link_name = "bootstrap.task_parameters::bind_task_snapshot_names"]
         fn bind_snapshot_names(output: &mut TaskSnapshots, bindings: &bounds::OutputBindings, role: SnapshotNames);
         #[link_name = "bootstrap.task_parameters::bind_task_snapshot_arguments"]
         fn bind_snapshot_arguments(output: &mut TaskSnapshots, context: *const c_void, preserve_unbound: u32,
             find: unsafe extern "C" fn(*const c_void, &ValueIdentity) -> SnapshotArgument);
         #[link_name = "bootstrap.task_parameters::materialize_task_conditions"]
-        fn materialize_snapshots(source: &TaskSnapshots, context: Address, host: MaterializeHost) -> u32;
+        fn materialize_snapshots(source: &TaskSnapshots, context: Address,
+            word: unsafe extern "C" fn(Address, SnapshotOperand) -> TaskWord,
+            constant: unsafe extern "C" fn(Address, Scalar, u64) -> Reg,
+            append: unsafe extern "C" fn(Address, Reg),
+            finish: unsafe extern "C" fn(Address, Bytes, *const Ty)) -> u32;
     }
 
     impl TaskSnapshots {
@@ -105,8 +97,8 @@ mod task_snapshots {
 
             let mut output = Self::default();
             let mut state = Capture { clauses, input: inputs.iter() };
-            let host = CaptureHost { roots, next, word, keep_type, drop_type };
-            unsafe { capture_snapshots(&mut output, clauses.len(), ptr::from_mut(&mut state).cast(), host) };
+            unsafe { capture_snapshots(&mut output, clauses.len(), ptr::from_mut(&mut state).cast(),
+                roots, next, word, keep_type, drop_type) };
             output
         }
 
@@ -172,8 +164,8 @@ mod task_snapshots {
             }
 
             let mut state = Output { builder, registers: Vec::new(), proof: bounds::Proof::default(), values: Vec::with_capacity(self.count), map };
-            let host = MaterializeHost { word: word::<F>, constant: constant::<F>, append: append::<F>, finish: finish::<F> };
-            let complete = unsafe { materialize_snapshots(self, ptr::from_mut(&mut state).cast(), host) };
+            let complete = unsafe { materialize_snapshots(self, ptr::from_mut(&mut state).cast(),
+                word::<F>, constant::<F>, append::<F>, finish::<F>) };
             (complete != 0).then_some(state.values)
         }
     }
@@ -937,17 +929,12 @@ struct OwnershipNode { kind: u32, resource: u32, variant: u32, children: u64 }
 #[repr(C)]
 struct OwnershipChild { model: *mut std::ffi::c_void, offset: u32 }
 
-#[repr(C)]
-struct OwnershipHost {
-    inspect: unsafe extern "C" fn(*const std::ffi::c_void) -> OwnershipNode,
-    restrict_resource: unsafe extern "C" fn(*const std::ffi::c_void, *mut std::ffi::c_void, u32),
-    child: unsafe extern "C" fn(*mut std::ffi::c_void, u64, u32) -> OwnershipChild,
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.written_output::restrict_ownership"]
     fn restrict_ownership(model: *mut std::ffi::c_void, offset: u32, context: *const std::ffi::c_void,
-        host: OwnershipHost);
+        inspect: unsafe extern "C" fn(*const std::ffi::c_void) -> OwnershipNode,
+        restrict_resource: unsafe extern "C" fn(*const std::ffi::c_void, *mut std::ffi::c_void, u32),
+        child: unsafe extern "C" fn(*mut std::ffi::c_void, u64, u32) -> OwnershipChild);
 }
 
 pub(super) fn apply_ownership(model: &mut Returned, ty: &Ty, offset: u32, guards: &[Presence]) {
@@ -982,7 +969,7 @@ pub(super) fn apply_ownership(model: &mut Returned, ty: &Ty, offset: u32, guards
     }
     let context = Context { ty, guards };
     unsafe { restrict_ownership(std::ptr::from_mut(model).cast(), offset, std::ptr::from_ref(&context).cast(),
-        OwnershipHost { inspect, restrict_resource, child }) };
+        inspect, restrict_resource, child) };
 }
 
 impl Builder<'_> {

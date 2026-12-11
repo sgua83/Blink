@@ -38,12 +38,11 @@ struct Host {
     cfn<u32,address,address,address> same_type;
     cfn<void,address,u32,Bytes> fail;
 };
-struct SlotDrops { cfn<void,address> node; cfn<void,address> ty; };
 struct TypeSlot { TypeResult value; u32 owned; };
 
 extern "C" void drop_bound_slots(address slots, cfn<void,address> drop_node) on cpu requires nonzero(drop_node);
-extern "C" void drop_query_slots(address slots, SlotDrops drops) on cpu
-    requires nonzero(drops.node) requires nonzero(drops.ty);
+extern "C" void drop_query_slots(address slots, cfn<void,address> drop_node, cfn<void,address> drop_type) on cpu
+    requires nonzero(drop_node) requires nonzero(drop_type);
 
 enum BindingNeed:u32 { Done=0; Child=1; Constant=2; };
 enum IdentityNeed:u32 { Done=0; Child=1; Type=2; };
@@ -108,13 +107,9 @@ enum PathMode:u32 { Declaration=0; Type=1; Value=2; };
 enum PathField:u32 { Member=0; Length=1; Variant=2; };
 enum PathValueKind:u32 { Snapshot=0; CapturedLength=1; Constant=2; MissingInput=3; UnknownName=4; PrivateConstant=5; };
 struct PathValueRoot { address value; Bytes key; PathValueKind kind; };
-struct PathValueHost {
-    cfn<address,address,Bytes,u32> input;
-    cfn<u32,address,Bytes> parameter;
-    cfn<Lookup,address,Bytes> lookup;
-};
-extern "C" PathValueRoot path_value_root(PathStart path, address returned, u32 is_public, address context, PathValueHost host) on cpu
-    requires nonzero(host.input) requires nonzero(host.parameter) requires nonzero(host.lookup);
+extern "C" PathValueRoot path_value_root(PathStart path, address returned, u32 is_public, address context,
+    cfn<address,address,Bytes,u32> input, cfn<u32,address,Bytes> parameter, cfn<Lookup,address,Bytes> lookup) on cpu
+    requires nonzero(input) requires nonzero(parameter) requires nonzero(lookup);
 extern "C" PathStart path_start(address value, cfn<Condition,address> inspect) on cpu requires nonzero(inspect);
 extern "C" u32 path_fields(address value, address stop, PathMode mode, address context, cfn<Condition,address> inspect,
     cfn<u32,address> layout, cfn<u32,address,PathField,Bytes> field) on cpu
@@ -127,26 +122,17 @@ struct LowerStack { address frames; u64 count; u64 capacity; };
 enum LowerOperation:u32 { Number=0; Boolean=1; U32=2; Constant=3; Negative=4; SaveLeft=5; Unary=6; Binary=7; Bound=8; };
 enum LowerNeed:u32 { End=0; Path=1; Logical=2; };
 struct LowerRequest { LowerNeed need; address value; Bytes operation; };
-struct LowerHost {
-    cfn<Condition,address> inspect;
-    cfn<address,address,u64> reserve;
-    cfn<void,address> drop_left;
-    cfn<u32,address,address,LowerOperation,Condition> emit;
-    address storage;
-    u64 stride;
-};
-extern "C" LowerRequest lower_advance(address stack, address context, address root, u32 value, LowerHost host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.reserve) requires nonzero(host.drop_left)
-    requires nonzero(host.emit);
+extern "C" LowerRequest lower_advance(address stack, address context, address root, u32 value, address storage, u64 stride,
+    cfn<Condition,address> inspect, cfn<address,address,u64> reserve, cfn<void,address> drop_left,
+    cfn<u32,address,address,LowerOperation,Condition> emit) on cpu
+    requires nonzero(inspect) requires nonzero(reserve) requires nonzero(drop_left)
+    requires nonzero(emit);
 extern "C" void lower_drop(address stack, u64 stride, cfn<void,address> drop_left) on cpu
     requires nonzero(drop_left);
 
 struct GuardDeclaration { Bytes target; u32 present; };
 struct GuardProjection { address selected; usize count; u32 ok; };
-struct GuardSelection {
-    cfn<GuardDeclaration,address> next;
-    cfn<GuardProjection,address,Bytes> member;
-    cfn<void,address,address,usize> finish;
-};
-extern "C" u32 select_guard_clauses(Bytes root, usize width, address context, GuardSelection host) on cpu
-    requires nonzero(host.next) requires nonzero(host.member) requires nonzero(host.finish);
+extern "C" u32 select_guard_clauses(Bytes root, usize width, address context,
+    cfn<GuardDeclaration,address> next, cfn<GuardProjection,address,Bytes> member,
+    cfn<void,address,address,usize> finish) on cpu
+    requires nonzero(next) requires nonzero(member) requires nonzero(finish);

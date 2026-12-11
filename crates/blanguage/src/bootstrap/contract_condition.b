@@ -430,12 +430,12 @@ TypeSlot take_type(address slots, u32 index) on cpu {
     return value;
 }
 
-void put_term(address slots, u32 index, Term value, SlotDrops drops) on cpu
-    requires nonzero(drops.node) requires nonzero(drops.ty)
+void put_term(address slots, u32 index, Term value, cfn<void,address> drop_node, cfn<void,address> drop_type) on cpu
+    requires nonzero(drop_node) requires nonzero(drop_type)
 {
     let previous = take_term(slots, index);
-    if (!empty(previous.value)) { drops.node(previous.value); }
-    if (!empty(previous.ty)) { drops.ty(previous.ty); }
+    if (!empty(previous.value)) { drop_node(previous.value); }
+    if (!empty(previous.ty)) { drop_type(previous.ty); }
     unsafe_position<Term>(term_slot(slots, index)) = value;
 }
 
@@ -447,13 +447,13 @@ void put_type(address slots, u32 index, TypeSlot value, cfn<void,address> drop_t
     unsafe_position<TypeSlot>(type_slot(slots, index)) = value;
 }
 
-extern "C" void drop_query_slots(address slots, SlotDrops drops) on cpu
-    requires nonzero(drops.node) requires nonzero(drops.ty)
+extern "C" void drop_query_slots(address slots, cfn<void,address> drop_node, cfn<void,address> drop_type) on cpu
+    requires nonzero(drop_node) requires nonzero(drop_type)
 {
-    put_term(slots, 0, failed(), drops);
-    put_term(slots, 1, failed(), drops);
-    put_type(slots, 0, TypeSlot(failed_type(), 0), drops.ty);
-    put_type(slots, 1, TypeSlot(failed_type(), 0), drops.ty);
+    put_term(slots, 0, failed(), drop_node, drop_type);
+    put_term(slots, 1, failed(), drop_node, drop_type);
+    put_type(slots, 0, TypeSlot(failed_type(), 0), drop_type);
+    put_type(slots, 1, TypeSlot(failed_type(), 0), drop_type);
 }
 
 BindingNeed give_binding(address state, BindingCursor cursor, BindingNeed need) on cpu {
@@ -549,7 +549,7 @@ IdentityNeed finish_identity(address state, address slots, address out, QueryCur
     requires nonzero(host.drop_node) requires nonzero(host.drop_type)
 {
     if (value.ok != 0) { unsafe_position<Term>(out) = value; }
-    drop_query_slots(slots, SlotDrops(host.drop_node, host.drop_type));
+    drop_query_slots(slots, host.drop_node, host.drop_type);
     return give_identity(state, cursor, IdentityNeed::Done);
 }
 
@@ -572,7 +572,7 @@ extern "C" IdentityNeed identity_step(address state, address slots, Term receive
 {
     QueryCursor cursor = unsafe_position<QueryCursor>(state);
     if (!empty(received_term.value)) {
-        put_term(slots, cursor.slot, received_term, SlotDrops(host.drop_node, host.drop_type));
+        put_term(slots, cursor.slot, received_term, host.drop_node, host.drop_type);
     }
     if (!empty(received_type.value.ty)) {
         put_type(slots, cursor.slot, received_type, host.drop_type);
@@ -757,22 +757,23 @@ extern "C" PathStart path_start(address value, cfn<Condition,address> inspect) o
     return PathStart(child.name, current, length, returned_name(child.name) ? 2 : 1);
 }
 
-extern "C" PathValueRoot path_value_root(PathStart path, address returned, u32 is_public, address context, PathValueHost host) on cpu
-    requires nonzero(host.input) requires nonzero(host.parameter) requires nonzero(host.lookup)
+extern "C" PathValueRoot path_value_root(PathStart path, address returned, u32 is_public, address context,
+    cfn<address,address,Bytes,u32> input, cfn<u32,address,Bytes> parameter, cfn<Lookup,address,Bytes> lookup) on cpu
+    requires nonzero(input) requires nonzero(parameter) requires nonzero(lookup)
 {
     Bytes no_key = Bytes(nil(), 0u64);
     if (!empty(path.length)) {
-        address length = host.input(context, path.name, 1);
+        address length = input(context, path.name, 1);
         if (!empty(length)) { return PathValueRoot(length, no_key, PathValueKind::CapturedLength); }
     }
     if (path.kind == 2) {
         if (!empty(returned)) { return PathValueRoot(returned, no_key, PathValueKind::Snapshot); }
         return PathValueRoot(nil(), no_key, PathValueKind::MissingInput);
     }
-    address snapshot = host.input(context, path.name, 0);
+    address snapshot = input(context, path.name, 0);
     if (!empty(snapshot)) { return PathValueRoot(snapshot, no_key, PathValueKind::Snapshot); }
-    if (host.parameter(context, path.name) != 0) { return PathValueRoot(nil(), no_key, PathValueKind::MissingInput); }
-    Lookup found = host.lookup(context, path.name);
+    if (parameter(context, path.name) != 0) { return PathValueRoot(nil(), no_key, PathValueKind::MissingInput); }
+    Lookup found = lookup(context, path.name);
     if (found.found == 0 || found.constant == 0) { return PathValueRoot(nil(), no_key, PathValueKind::UnknownName); }
     if (is_public != 0 && found.is_public == 0) { return PathValueRoot(nil(), no_key, PathValueKind::PrivateConstant); }
     return PathValueRoot(nil(), found.key, PathValueKind::Constant);
@@ -819,14 +820,16 @@ extern "C" u32 output_root(Bytes value, Bytes name) on cpu {
     return u32(i == value.count || u32(unsafe_position<u8>(working_slot(value.data, i))) == 46);
 }
 
-void lower_push(address stack, address value, LowerHost host) on cpu requires nonzero(host.reserve) {
+void lower_push(address stack, address value, address storage, u64 stride, cfn<address,address,u64> reserve) on cpu
+    requires nonzero(reserve)
+{
     let frames = unsafe_position<LowerStack>(stack);
     if (frames.count == frames.capacity) {
         u64 capacity = frames.capacity == 0u64 ? 1u64 : frames.capacity * 2u64;
-        unsafe_position<LowerStack>(stack).frames = host.reserve(host.storage, capacity);
+        unsafe_position<LowerStack>(stack).frames = reserve(storage, capacity);
         unsafe_position<LowerStack>(stack).capacity = capacity;
     }
-    let slot = working_slot(unsafe_position<LowerStack>(stack).frames, frames.count * host.stride);
+    let slot = working_slot(unsafe_position<LowerStack>(stack).frames, frames.count * stride);
     unsafe_position<LowerFrame>(slot) = LowerFrame(value, LowerPhase::Enter);
     unsafe_position<LowerStack>(stack).count = frames.count + 1u64;
 }
@@ -844,59 +847,61 @@ extern "C" void lower_drop(address stack, u64 stride, cfn<void,address> drop_lef
     unsafe_position<LowerStack>(stack).count = 0u64;
 }
 
-extern "C" LowerRequest lower_advance(address stack, address context, address root, u32 value, LowerHost host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.reserve) requires nonzero(host.drop_left)
-    requires nonzero(host.emit)
+extern "C" LowerRequest lower_advance(address stack, address context, address root, u32 value, address storage, u64 stride,
+    cfn<Condition,address> inspect, cfn<address,address,u64> reserve, cfn<void,address> drop_left,
+    cfn<u32,address,address,LowerOperation,Condition> emit) on cpu
+    requires nonzero(inspect) requires nonzero(reserve) requires nonzero(drop_left)
+    requires nonzero(emit)
 {
     LowerRequest end = LowerRequest(LowerNeed::End, nil(), Bytes(nil(), 0u64));
     u32 result = value;
-    if (unsafe_position<LowerStack>(stack).count == 0u64) { lower_push(stack, root, host); }
+    if (unsafe_position<LowerStack>(stack).count == 0u64) { lower_push(stack, root, storage, stride, reserve); }
     while (true) {
         let frames = unsafe_position<LowerStack>(stack);
-        let slot = working_slot(frames.frames, (frames.count - 1u64) * host.stride);
+        let slot = working_slot(frames.frames, (frames.count - 1u64) * stride);
         LowerFrame frame = unsafe_position<LowerFrame>(slot);
-        Condition node = host.inspect(frame.value);
+        Condition node = inspect(frame.value);
         if (frame.phase == LowerPhase::Enter) {
             if (node.kind == 0 || node.kind == 3) {
                 unsafe_position<LowerFrame>(slot).phase = LowerPhase::Resume;
                 return LowerRequest(LowerNeed::Path, frame.value, Bytes(nil(), 0u64));
             }
             if (node.kind == 4) {
-                Condition child = host.inspect(node.a);
+                Condition child = inspect(node.a);
                 if (text_is(node.name, 45, 0, 1u64) && child.kind == 1) {
-                    result = host.emit(context, slot, LowerOperation::Negative, child);
+                    result = emit(context, slot, LowerOperation::Negative, child);
                 } else {
                     unsafe_position<LowerFrame>(slot).phase = LowerPhase::Unary;
-                    lower_push(stack, node.a, host);
+                    lower_push(stack, node.a, storage, stride, reserve);
                     continue;
                 }
             } else if (node.kind == 5) {
                 unsafe_position<LowerFrame>(slot).phase = LowerPhase::Left;
-                lower_push(stack, node.a, host);
+                lower_push(stack, node.a, storage, stride, reserve);
                 continue;
-            } else if (node.kind == 1) { result = host.emit(context, slot, LowerOperation::Number, node); }
-            else if (node.kind == 2) { result = host.emit(context, slot, LowerOperation::Boolean, node); }
-            else if (node.kind == 6) { result = host.emit(context, slot, LowerOperation::U32, node); }
-            else { result = host.emit(context, slot, LowerOperation::Constant, node); }
+            } else if (node.kind == 1) { result = emit(context, slot, LowerOperation::Number, node); }
+            else if (node.kind == 2) { result = emit(context, slot, LowerOperation::Boolean, node); }
+            else if (node.kind == 6) { result = emit(context, slot, LowerOperation::U32, node); }
+            else { result = emit(context, slot, LowerOperation::Constant, node); }
         } else if (frame.phase == LowerPhase::Unary && result == 2) {
-            result = host.emit(context, slot, LowerOperation::Unary, node);
+            result = emit(context, slot, LowerOperation::Unary, node);
         } else if (frame.phase == LowerPhase::Left && result == 2) {
             if (logical(node.name)) {
                 unsafe_position<LowerFrame>(slot).phase = LowerPhase::Resume;
                 return LowerRequest(LowerNeed::Logical, node.b, node.name);
             }
-            host.emit(context, slot, LowerOperation::SaveLeft, node);
+            emit(context, slot, LowerOperation::SaveLeft, node);
             unsafe_position<LowerFrame>(slot).phase = LowerPhase::Right;
-            lower_push(stack, node.b, host);
+            lower_push(stack, node.b, storage, stride, reserve);
             continue;
         } else if (frame.phase == LowerPhase::Right) {
             unsafe_position<LowerFrame>(slot).phase = LowerPhase::Resume;
-            if (result == 2) { result = host.emit(context, slot, LowerOperation::Binary, node); }
-            else { host.drop_left(slot); }
+            if (result == 2) { result = emit(context, slot, LowerOperation::Binary, node); }
+            else { drop_left(slot); }
         }
 
         if (result == 0) { return end; }
-        if (result == 2) { host.emit(context, slot, LowerOperation::Bound, node); }
+        if (result == 2) { emit(context, slot, LowerOperation::Bound, node); }
         unsafe_position<LowerStack>(stack).count = frames.count - 1u64;
         if (frames.count == 1u64) { return end; }
     }
@@ -911,14 +916,16 @@ void ensure_usize_rows(inout Rows rows, usize needed) on cpu {
     rows.capacity = needed;
 }
 
-extern "C" u32 select_guard_clauses(Bytes root, usize width, address context, GuardSelection host) on cpu
-    requires nonzero(host.next) requires nonzero(host.member) requires nonzero(host.finish)
+extern "C" u32 select_guard_clauses(Bytes root, usize width, address context,
+    cfn<GuardDeclaration,address> next, cfn<GuardProjection,address,Bytes> member,
+    cfn<void,address,address,usize> finish) on cpu
+    requires nonzero(next) requires nonzero(member) requires nonzero(finish)
 {
     Rows current = empty_rows();
     Rows scratch = empty_rows();
     u32 ok = 1;
     while (true) {
-        let clause = host.next(context);
+        let clause = next(context);
         if (clause.present == 0) { break; }
         let target = clause.target;
         if (output_root(target, root) == 0) { continue; }
@@ -942,7 +949,7 @@ extern "C" u32 select_guard_clauses(Bytes root, usize width, address context, Gu
                     end += 1u64;
                 }
                 let field = Bytes(working_slot(target.data, begin), end - begin);
-                let projection = host.member(context, field);
+                let projection = member(context, field);
                 if (projection.ok == 0) { ok = 0; break; }
                 if (first) {
                     ensure_usize_rows(current, projection.count);
@@ -971,7 +978,7 @@ extern "C" u32 select_guard_clauses(Bytes root, usize width, address context, Gu
             if (ok == 0) { break; }
         }
         usize empty_index = 0u64;
-        host.finish(context, empty(current.data) ? address_of(empty_index) : current.data, count);
+        finish(context, empty(current.data) ? address_of(empty_index) : current.data, count);
     }
     if (!empty(current.data)) { free_bytes(current.data); }
     if (!empty(scratch.data)) { free_bytes(scratch.data); }

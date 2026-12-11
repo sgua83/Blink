@@ -71,31 +71,34 @@ address task_snapshot_word(address row,usize index) on cpu {
     return unsafe_address(address_bits(row)+index*size_of<SnapshotOperand>());
 }
 
-extern "C" void capture_task_snapshots(address snapshots,usize clauses,address context,TaskSnapshotHost host) on cpu
-    requires nonzero(host.roots) requires nonzero(host.next) requires nonzero(host.word)
-    requires nonzero(host.keep_type) requires nonzero(host.drop_type) {
+extern "C" void capture_task_snapshots(address snapshots,usize clauses,address context,
+    cfn<void,address,usize,address,cfn<void,address,NameBytes>> roots_callback,
+    cfn<TaskSnapshotInput,address> next,cfn<SnapshotOperand,address,usize,u32> word,
+    cfn<address,address> keep_type,cfn<void,address> drop_type) on cpu
+    requires nonzero(roots_callback) requires nonzero(next) requires nonzero(word)
+    requires nonzero(keep_type) requires nonzero(drop_type) {
     OrderedTree names=OrderedTree(address(),0u64,0u64,0u64);
     let roots=address_of(names);
     let stride=size_of<TaskSnapshotRoot>();
     usize clause=0u64;
     while(clause<clauses) {
-        host.roots(context,clause,roots,c_function(remember_snapshot_root));
+        roots_callback(context,clause,roots,c_function(remember_snapshot_root));
         clause+=1u64;
     }
     while(names.count!=0u64) {
-        let input=host.next(context);
+        let input=next(context);
         if(input.key.bytes==address()) { break; }
         let root=task_snapshot_root(input.key);
         let found=ordered_tree_seek(roots,stride,address_of(root),c_function(compare_snapshot_roots));
         if(found.entry!=address()) {
-            let row=allocate_task_snapshot(input.key,host.keep_type(input.type),input.components);
+            let row=allocate_task_snapshot(input.key,keep_type(input.type),input.components);
             usize part=0u64;
             while(part<input.components) {
                 unsafe_position<SnapshotOperand>(task_snapshot_word(row.words,part))
-                    =host.word(input.value,part,input.literal);
+                    =word(input.value,part,input.literal);
                 part+=1u64;
             }
-            store_task_snapshot(snapshots,row,host.drop_type);
+            store_task_snapshot(snapshots,row,drop_type);
         }
     }
     fact_tree_clear(roots);

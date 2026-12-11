@@ -110,14 +110,6 @@ impl Drop for BindingSlots {
 }
 
 #[repr(C)]
-struct SlotDrops {
-    node: unsafe extern "C" fn(Address),
-    ty: unsafe extern "C" fn(Address),
-}
-
-const SLOT_DROPS: SlotDrops = SlotDrops { node: drop_node, ty: drop_type };
-
-#[repr(C)]
 #[derive(Default)]
 struct TypeSlot {
     value: TypeResult,
@@ -154,7 +146,7 @@ struct QuerySlots<'a> {
 
 impl Drop for QuerySlots<'_> {
     fn drop(&mut self) {
-        unsafe { b_drop_query_slots(self, SLOT_DROPS) };
+        unsafe { b_drop_query_slots(self, drop_node, drop_type) };
     }
 }
 
@@ -324,7 +316,8 @@ unsafe extern "C" {
     #[link_name = "bootstrap.contract_condition::drop_bound_slots"]
     fn b_drop_bound_slots(slots: &mut BindingSlots, drop_node: unsafe extern "C" fn(Address));
     #[link_name = "bootstrap.contract_condition::drop_query_slots"]
-    fn b_drop_query_slots(slots: &mut QuerySlots<'_>, drops: SlotDrops);
+    fn b_drop_query_slots(slots: &mut QuerySlots<'_>, drop_node: unsafe extern "C" fn(Address),
+        drop_type: unsafe extern "C" fn(Address));
     #[link_name = "bootstrap.contract_condition::input_names"]
     fn b_input_names(condition: Address, context: Address,
         inspect: unsafe extern "C" fn(*const c_void) -> Condition,
@@ -359,13 +352,6 @@ enum PathValueKind { Snapshot, CapturedLength, Constant, MissingInput, UnknownNa
 #[repr(C)]
 struct PathValueRoot { value: Address, key: Bytes, kind: PathValueKind }
 
-#[repr(C)]
-struct PathValueHost {
-    input: unsafe extern "C" fn(Address, Bytes, u32) -> Address,
-    parameter: unsafe extern "C" fn(Address, Bytes) -> u32,
-    lookup: unsafe extern "C" fn(Address, Bytes) -> Lookup,
-}
-
 #[repr(u32)]
 #[derive(Clone, Copy)]
 pub(super) enum PathField { Member, Length, Variant }
@@ -378,7 +364,10 @@ unsafe extern "C" {
     #[link_name = "bootstrap.contract_condition::path_start"]
     fn path_start(value: Address, inspect: unsafe extern "C" fn(*const c_void) -> Condition) -> PathStart;
     #[link_name = "bootstrap.contract_condition::path_value_root"]
-    fn path_value_root(path: PathStart, returned: Address, public: u32, context: Address, host: PathValueHost) -> PathValueRoot;
+    fn path_value_root(path: PathStart, returned: Address, public: u32, context: Address,
+        input: unsafe extern "C" fn(Address, Bytes, u32) -> Address,
+        parameter: unsafe extern "C" fn(Address, Bytes) -> u32,
+        lookup: unsafe extern "C" fn(Address, Bytes) -> Lookup) -> PathValueRoot;
     #[link_name = "bootstrap.contract_condition::path_fields"]
     fn path_fields(value: Address, stop: Address, mode: PathMode, context: Address,
         inspect: unsafe extern "C" fn(*const c_void) -> Condition, layout: unsafe extern "C" fn(Address) -> u32,
@@ -443,16 +432,12 @@ struct GuardProjection {
     ok: u32,
 }
 
-#[repr(C)]
-struct GuardSelection {
-    next: unsafe extern "C" fn(Address) -> GuardDeclaration,
-    member: unsafe extern "C" fn(Address, Bytes) -> GuardProjection,
-    finish: unsafe extern "C" fn(Address, *const usize, usize),
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.contract_condition::select_guard_clauses"]
-    fn b_select_guard_clauses(root: Bytes, width: usize, context: Address, host: GuardSelection) -> u32;
+    fn b_select_guard_clauses(root: Bytes, width: usize, context: Address,
+        next: unsafe extern "C" fn(Address) -> GuardDeclaration,
+        member: unsafe extern "C" fn(Address, Bytes) -> GuardProjection,
+        finish: unsafe extern "C" fn(Address, *const usize, usize)) -> u32;
 }
 
 pub(super) fn select_guard_clauses<I>(source: &Source, name: &str, root: &Ty, clauses: I) -> Result<Vec<GuardClause>>
@@ -506,10 +491,10 @@ where I: Iterator<Item = FunctionContract> {
         state.output.push((unsafe { std::slice::from_raw_parts(selected, count) }.to_vec(), condition, span));
     }
 
-    let host = GuardSelection { next: next::<I>, member: member::<I>, finish: finish::<I> };
     let mut state = Selection { source, root, clauses, current: None, layout: None,
         selected: Vec::new(), error: None, output: Vec::new() };
-    unsafe { b_select_guard_clauses(Bytes::of(name), root.components.len(), ptr::from_mut(&mut state).cast(), host) };
+    unsafe { b_select_guard_clauses(Bytes::of(name), root.components.len(), ptr::from_mut(&mut state).cast(),
+        next::<I>, member::<I>, finish::<I>) };
     if let Some(error) = state.error { return Err(error); }
     Ok(state.output)
 }
@@ -551,7 +536,7 @@ async fn path(
         inputs,
     };
     let root = unsafe { path_value_root(path.start, returned.map_or(ptr::null_mut(), address),
-        u32::from(definition.public), address(&roots), PathValueHost { input, parameter, lookup }) };
+        u32::from(definition.public), address(&roots), input, parameter, lookup) };
     let value = match root.kind {
         PathValueKind::Snapshot | PathValueKind::CapturedLength => unsafe { borrowed::<Value>(root.value) }.clone(),
         PathValueKind::Constant => {
@@ -608,19 +593,14 @@ enum LowerNeed { End, Path, Logical }
 #[repr(C)]
 struct LowerRequest { need: LowerNeed, value: Address, operation: Bytes }
 
-#[repr(C)]
-struct LowerHost {
-    inspect: unsafe extern "C" fn(*const c_void) -> Condition,
-    reserve: unsafe extern "C" fn(Address, u64) -> Address,
-    drop_left: unsafe extern "C" fn(Address),
-    emit: unsafe extern "C" fn(Address, Address, LowerOperation, Condition) -> u32,
-    storage: Address,
-    stride: u64,
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.contract_condition::lower_advance"]
-    fn lower_advance(stack: &mut LowerStack, context: Address, root: Address, value: u32, host: LowerHost) -> LowerRequest;
+    fn lower_advance(stack: &mut LowerStack, context: Address, root: Address, value: u32,
+        storage: Address, stride: u64,
+        inspect: unsafe extern "C" fn(*const c_void) -> Condition,
+        reserve: unsafe extern "C" fn(Address, u64) -> Address,
+        drop_left: unsafe extern "C" fn(Address),
+        emit: unsafe extern "C" fn(Address, Address, LowerOperation, Condition) -> u32) -> LowerRequest;
     #[link_name = "bootstrap.contract_condition::lower_drop"]
     fn lower_drop(stack: &mut LowerStack, stride: u64, drop_left: unsafe extern "C" fn(Address));
 }
@@ -679,8 +659,8 @@ impl Lowering<'_, '_> {
         }
         let value = if self.current.is_some() { 2 } else { 1 };
         unsafe { lower_advance(&mut frames.stack, ptr::from_mut(self).cast(), address(condition), value,
-            LowerHost { inspect: node, reserve: LowerFrames::reserve, drop_left: LowerFrames::drop_left,
-                emit, storage: ptr::from_mut(&mut frames.storage).cast(), stride: LowerFrames::STRIDE }) }
+            ptr::from_mut(&mut frames.storage).cast(), LowerFrames::STRIDE,
+            node, LowerFrames::reserve, LowerFrames::drop_left, emit) }
     }
 
     fn emit(&mut self, left: &mut MaybeUninit<Value>, operation: LowerOperation, node: Condition) -> Result<()> {
@@ -886,58 +866,47 @@ impl From<Option<bounds::Operand>> for TaskWord {
     }
 }
 
-#[repr(C)]
-struct TaskWordHost {
-    word: unsafe extern "C" fn(Address, usize) -> TaskWord,
-    constant: unsafe extern "C" fn(Address, Scalar, u64) -> Reg,
-    append: unsafe extern "C" fn(Address, Reg),
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.task_parameters::materialize_task_result"]
-    fn b_materialize_task_result(count: usize, available: usize, context: Address, host: TaskWordHost) -> u32;
-}
-
-struct TaskWordOutput<'a, 'b, T> {
-    builder: &'a mut Builder<'b>,
-    registers: Vec<Reg>,
-    input: T,
-}
-
-impl<T> TaskWordOutput<'_, '_, T> {
-    unsafe extern "C" fn constant(context: Address, scalar: Scalar, bits: u64) -> Reg {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        state.builder.constant(scalar, bits).regs[0]
-    }
-
-    unsafe extern "C" fn append(context: Address, register: Reg) {
-        unsafe { &mut *context.cast::<Self>() }.registers.push(register);
-    }
+    fn b_materialize_task_result(count: usize, available: usize, context: Address,
+        word: unsafe extern "C" fn(Address, usize) -> TaskWord,
+        constant: unsafe extern "C" fn(Address, Scalar, u64) -> Reg,
+        append: unsafe extern "C" fn(Address, Reg)) -> u32;
 }
 
 pub(super) fn materialize_task_result(builder: &mut Builder<'_>, result: &Ty,
     sources: &[Option<ValueIdentity>], bindings: &BTreeMap<ValueIdentity, bounds::Proof>) -> Option<Vec<Reg>> {
-    struct ResultInput<'a> {
+    struct TaskWordOutput<'a, 'b> {
+        builder: &'a mut Builder<'b>,
+        registers: Vec<Reg>,
         ty: &'a Ty,
         sources: &'a [Option<ValueIdentity>],
         bindings: &'a BTreeMap<ValueIdentity, bounds::Proof>,
     }
 
     unsafe extern "C" fn word(context: Address, index: usize) -> TaskWord {
-        let state = unsafe { &*context.cast::<TaskWordOutput<'_, '_, ResultInput<'_>>>() };
-        let field = state.input.ty.components[index].0;
-        state.input.sources[index].as_ref().and_then(|id| state.input.bindings.get(id)).and_then(|proof| {
+        let state = unsafe { &*context.cast::<TaskWordOutput<'_, '_>>() };
+        let field = state.ty.components[index].0;
+        state.sources[index].as_ref().and_then(|id| state.bindings.get(id)).and_then(|proof| {
             proof.known_identity(0).map(bounds::Operand::Value).or_else(||
                 proof.known_value(&Ty::scalar(field)).map(|bits| bounds::Operand::Constant(field, bits[0])))
         }).into()
     }
 
+    unsafe extern "C" fn constant(context: Address, scalar: Scalar, bits: u64) -> Reg {
+        let state = unsafe { &mut *context.cast::<TaskWordOutput<'_, '_>>() };
+        state.builder.constant(scalar, bits).regs[0]
+    }
+
+    unsafe extern "C" fn append(context: Address, register: Reg) {
+        unsafe { &mut *context.cast::<TaskWordOutput<'_, '_>>() }.registers.push(register);
+    }
+
     let mut output = TaskWordOutput { builder, registers: Vec::with_capacity(result.components.len()),
-        input: ResultInput { ty: result, sources, bindings } };
-    let host = TaskWordHost { word, constant: TaskWordOutput::<ResultInput<'_>>::constant,
-        append: TaskWordOutput::<ResultInput<'_>>::append };
+        ty: result, sources, bindings };
     let complete = unsafe {
-        b_materialize_task_result(result.components.len(), sources.len(), ptr::from_mut(&mut output).cast(), host)
+        b_materialize_task_result(result.components.len(), sources.len(), ptr::from_mut(&mut output).cast(),
+            word, constant, append)
     };
     (complete != 0).then_some(output.registers)
 }
@@ -957,17 +926,13 @@ struct TaskModelRegisters {
     has_symbolic: u32,
 }
 
-#[repr(C)]
-struct TaskBindingHost {
-    result: unsafe extern "C" fn(Address, Reg, usize),
-    model: unsafe extern "C" fn(Address, usize) -> TaskModelRegisters,
-    physical: unsafe extern "C" fn(Address, Reg, Reg),
-    symbolic: unsafe extern "C" fn(Address, Reg),
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.task_parameters::bind_task_written_model"]
-    fn bind_task_written_model(extent: TaskBindingExtent, context: Address, host: TaskBindingHost);
+    fn bind_task_written_model(extent: TaskBindingExtent, context: Address,
+        result: unsafe extern "C" fn(Address, Reg, usize),
+        model: unsafe extern "C" fn(Address, usize) -> TaskModelRegisters,
+        physical: unsafe extern "C" fn(Address, Reg, Reg),
+        symbolic: unsafe extern "C" fn(Address, Reg));
 }
 
 pub(super) fn written_task_bindings(arguments: &BTreeMap<ValueIdentity, bounds::Proof>,
@@ -1021,7 +986,7 @@ pub(super) fn written_task_bindings(arguments: &BTreeMap<ValueIdentity, bounds::
         count: if result.is_some() { result_registers.len() } else { 0 },
         output_words: output.register_count(), model_words: model.register_count() };
     let mut state = WriteBindings { result, output, model, alias: None, bindings: arguments.clone() };
-    let host = TaskBindingHost { result: result_word, model: model_word, physical, symbolic };
-    unsafe { bind_task_written_model(extent, ptr::from_mut(&mut state).cast(), host) };
+    unsafe { bind_task_written_model(extent, ptr::from_mut(&mut state).cast(),
+        result_word, model_word, physical, symbolic) };
     state.bindings
 }

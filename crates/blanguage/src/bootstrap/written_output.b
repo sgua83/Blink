@@ -160,19 +160,21 @@ extern "C" ResourceNeed resource_advance(inout OutputCursor cursor,inout Resourc
     return ResourceNeed::Complete;
 }
 
-extern "C" void restrict_ownership(address model,u32 offset,address context,OwnershipHost host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.restrict_resource) requires nonzero(host.child)
+extern "C" void restrict_ownership(address model,u32 offset,address context,
+    cfn<OwnershipNode,address> inspect,cfn<void,address,address,u32> restrict_resource,
+    cfn<OwnershipChild,address,u64,u32> child) on cpu
+    requires nonzero(inspect) requires nonzero(restrict_resource) requires nonzero(child)
 {
-    OwnershipNode node=host.inspect(model);
+    OwnershipNode node=inspect(model);
     if(node.kind==2 || (node.kind==3 && node.resource!=0)) {
-        host.restrict_resource(context,model,offset);
+        restrict_resource(context,model,offset);
     }
     if(node.kind==3) {
         u64 i=0u64;
         while(i<node.children) {
-            OwnershipChild child=host.child(model,i,node.variant);
-            if(address_bits(child.model)!=0u64) {
-                restrict_ownership(child.model,offset+child.offset,context,host);
+            OwnershipChild item=child(model,i,node.variant);
+            if(address_bits(item.model)!=0u64) {
+                restrict_ownership(item.model,offset+item.offset,context,inspect,restrict_resource,child);
             }
             i+=1u64;
         }

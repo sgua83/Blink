@@ -511,9 +511,11 @@ void append_task_word(address context,cfn<usize,address,u8,u64> constant,
     append(context,reg);
 }
 
-extern "C" u32 materialize_task_conditions(address snapshots,address context,TaskConditionWords host) on cpu
-    requires nonzero(host.word) requires nonzero(host.constant) requires nonzero(host.append)
-    requires nonzero(host.finish) {
+extern "C" u32 materialize_task_conditions(address snapshots,address context,
+    cfn<TaskWord,address,SnapshotOperand> word,cfn<usize,address,u8,u64> constant,
+    cfn<void,address,usize> append,cfn<void,address,NameBytes,address> finish) on cpu
+    requires nonzero(word) requires nonzero(constant) requires nonzero(append)
+    requires nonzero(finish) {
     FactCursor cursor=task_snapshot_cursor(snapshots);
     let current=next_task_snapshot(snapshots,address_of(cursor));
     while(current!=address()) {
@@ -522,19 +524,21 @@ extern "C" u32 materialize_task_conditions(address snapshots,address context,Tas
         while(index<row.count) {
             let operand=unsafe_position<SnapshotOperand>(task_snapshot_word(row.words,index));
             if(operand.present==0) { return 0; }
-            let word=host.word(context,operand);
-            if(word.kind==TaskWordKind::Missing) { return 0; }
-            append_task_word(context,host.constant,host.append,word);
+            let item=word(context,operand);
+            if(item.kind==TaskWordKind::Missing) { return 0; }
+            append_task_word(context,constant,append,item);
             index+=1u64;
         }
-        host.finish(context,row.name,row.type);
+        finish(context,row.name,row.type);
         current=next_task_snapshot(snapshots,address_of(cursor));
     }
     return 1;
 }
 
-extern "C" u32 materialize_task_result(usize count,usize available,address context,TaskWordHost host) on cpu
-    requires nonzero(host.word) requires nonzero(host.constant) requires nonzero(host.append) {
+extern "C" u32 materialize_task_result(usize count,usize available,address context,
+    cfn<TaskWord,address,usize> word,cfn<usize,address,u8,u64> constant,
+    cfn<void,address,usize> append) on cpu
+    requires nonzero(word) requires nonzero(constant) requires nonzero(append) {
     if(count>available) { return 0; }
     if(count==0u64) { return 1; }
     let stride=size_of<TaskWord>();
@@ -542,40 +546,42 @@ extern "C" u32 materialize_task_result(usize count,usize available,address conte
     let words=alloc_bytes(count*stride);
     usize index=0u64;
     while(index<count) {
-        let word=host.word(context,index);
-        if(word.kind==TaskWordKind::Missing) {
+        let item=word(context,index);
+        if(item.kind==TaskWordKind::Missing) {
             free_bytes(words);
             return 0;
         }
-        unsafe_position<TaskWord>(unsafe_address(address_bits(words)+index*stride))=word;
+        unsafe_position<TaskWord>(unsafe_address(address_bits(words)+index*stride))=item;
         index+=1u64;
     }
     index=0u64;
     while(index<count) {
-        let word=unsafe_position<TaskWord>(unsafe_address(address_bits(words)+index*stride));
-        append_task_word(context,host.constant,host.append,word);
+        let item=unsafe_position<TaskWord>(unsafe_address(address_bits(words)+index*stride));
+        append_task_word(context,constant,append,item);
         index+=1u64;
     }
     free_bytes(words);
     return 1;
 }
 
-extern "C" void bind_task_written_model(TaskBindingExtent extent,address context,TaskBindingHost host) on cpu
-    requires nonzero(host.result) requires nonzero(host.model)
-    requires nonzero(host.physical) requires nonzero(host.symbolic) {
+extern "C" void bind_task_written_model(TaskBindingExtent extent,address context,
+    cfn<void,address,usize,usize> result,cfn<TaskModelRegisters,address,usize> model,
+    cfn<void,address,usize,usize> physical,cfn<void,address,usize> symbolic) on cpu
+    requires nonzero(result) requires nonzero(model)
+    requires nonzero(physical) requires nonzero(symbolic) {
     usize index=0u64;
     while(index<extent.count) {
         let register=unsafe_position<usize>(unsafe_address(address_bits(extent.result)+index*size_of<usize>()));
-        host.result(context,register,index);
+        result(context,register,index);
         index+=1u64;
     }
     let shared=extent.output_words<extent.model_words ? extent.output_words : extent.model_words;
     index=0u64;
     while(index<shared) {
-        let word=host.model(context,index);
-        host.physical(context,word.model,word.actual);
+        let word=model(context,index);
+        physical(context,word.model,word.actual);
         if(word.has_symbolic!=0) {
-            host.symbolic(context,word.actual);
+            symbolic(context,word.actual);
         }
         index+=1u64;
     }

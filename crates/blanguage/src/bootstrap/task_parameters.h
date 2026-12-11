@@ -108,34 +108,23 @@ extern "C" void bind_task_snapshot_arguments(address snapshots,address context,u
 
 enum TaskWordKind:u32 { Missing=0; Register=1; Constant=2; };
 struct TaskWord { u64 value; TaskWordKind kind; u8 scalar; };
-struct TaskWordHost {
-    cfn<TaskWord,address,usize> word;
-    cfn<usize,address,u8,u64> constant;
-    cfn<void,address,usize> append;
-};
-struct TaskConditionWords {
-    cfn<TaskWord,address,SnapshotOperand> word;
-    cfn<usize,address,u8,u64> constant;
-    cfn<void,address,usize> append;
-    cfn<void,address,NameBytes,address> finish;
-};
-extern "C" u32 materialize_task_conditions(address snapshots,address context,TaskConditionWords host) on cpu
-    requires nonzero(host.word) requires nonzero(host.constant) requires nonzero(host.append)
-    requires nonzero(host.finish);
-extern "C" u32 materialize_task_result(usize count,usize available,address context,TaskWordHost host) on cpu
-    requires nonzero(host.word) requires nonzero(host.constant) requires nonzero(host.append);
+extern "C" u32 materialize_task_conditions(address snapshots,address context,
+    cfn<TaskWord,address,SnapshotOperand> word,cfn<usize,address,u8,u64> constant,
+    cfn<void,address,usize> append,cfn<void,address,NameBytes,address> finish) on cpu
+    requires nonzero(word) requires nonzero(constant) requires nonzero(append)
+    requires nonzero(finish);
+extern "C" u32 materialize_task_result(usize count,usize available,address context,
+    cfn<TaskWord,address,usize> word,cfn<usize,address,u8,u64> constant,
+    cfn<void,address,usize> append) on cpu
+    requires nonzero(word) requires nonzero(constant) requires nonzero(append);
 
 struct TaskBindingExtent { address result; usize count; usize output_words; usize model_words; };
 struct TaskModelRegisters { usize model; usize actual; u32 has_symbolic; };
-struct TaskBindingHost {
-    cfn<void,address,usize,usize> result;
-    cfn<TaskModelRegisters,address,usize> model;
-    cfn<void,address,usize,usize> physical;
-    cfn<void,address,usize> symbolic;
-};
-extern "C" void bind_task_written_model(TaskBindingExtent extent,address context,TaskBindingHost host) on cpu
-    requires nonzero(host.result) requires nonzero(host.model)
-    requires nonzero(host.physical) requires nonzero(host.symbolic);
+extern "C" void bind_task_written_model(TaskBindingExtent extent,address context,
+    cfn<void,address,usize,usize> result,cfn<TaskModelRegisters,address,usize> model,
+    cfn<void,address,usize,usize> physical,cfn<void,address,usize> symbolic) on cpu
+    requires nonzero(result) requires nonzero(model)
+    requires nonzero(physical) requires nonzero(symbolic);
 
 enum ReplaySourceKind:u32 { Unknown=0; Input=1; Returned=2; };
 struct ReplaySource { usize input; usize component; ReplaySourceKind kind; };

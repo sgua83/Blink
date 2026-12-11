@@ -6,16 +6,12 @@ import bootstrap.ordered_tree;
 struct SnapshotOperand { OperandKey value; u32 present; };
 struct TaskSnapshotRow { NameBytes name; address type; address words; usize count; };
 struct TaskSnapshotInput { NameBytes key; address value; address type; usize components; u32 literal; };
-struct TaskSnapshotHost {
-    cfn<void,address,usize,address,cfn<void,address,NameBytes>> roots;
-    cfn<TaskSnapshotInput,address> next;
-    cfn<SnapshotOperand,address,usize,u32> word;
-    cfn<address,address> keep_type;
-    cfn<void,address> drop_type;
-};
-extern "C" void capture_task_snapshots(address snapshots,usize clauses,address context,TaskSnapshotHost host) on cpu
-    requires nonzero(host.roots) requires nonzero(host.next) requires nonzero(host.word)
-    requires nonzero(host.keep_type) requires nonzero(host.drop_type);
+extern "C" void capture_task_snapshots(address snapshots,usize clauses,address context,
+    cfn<void,address,usize,address,cfn<void,address,NameBytes>> roots_callback,
+    cfn<TaskSnapshotInput,address> next,cfn<SnapshotOperand,address,usize,u32> word,
+    cfn<address,address> keep_type,cfn<void,address> drop_type) on cpu
+    requires nonzero(roots_callback) requires nonzero(next) requires nonzero(word)
+    requires nonzero(keep_type) requires nonzero(drop_type);
 extern "C" void insert_task_snapshot(address snapshots,TaskSnapshotRow row,cfn<void,address> drop_type) on cpu
     requires nonzero(drop_type);
 extern "C" void clone_task_snapshots(address snapshots,address copy,cfn<address,address> retain_type) on cpu
