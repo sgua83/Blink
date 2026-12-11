@@ -258,20 +258,97 @@ void rewrite_result(RewriteNode source,RewriteHost host,address context,cfn<usiz
 address native_field(address instruction,usize offset) on cpu {
  return unsafe_address(address_bits(instruction)+offset);
 }
-struct MutOptionalReg { usize value; u32 present; };
-struct MutSubgroup { u32 tag; usize dst; u32 op; MutOptionalReg value; MutOptionalReg argument; };
-struct MutRegList { address data; usize count; usize capacity; };
-struct MutMath { u32 tag; usize dst; u8 op; MutRegList args; };
+struct MutSubgroup { u32 tag; usize dst; u32 op; NativeOptionalReg value; NativeOptionalReg argument; };
+struct MutMath { u32 tag; usize dst; u8 op; NativeList args; };
+struct MutTextureSource { usize binding; NativeOptionalReg element; NativeOptionalReg parameter; };
+struct MutTextureSample { u32 tag; array<usize, 4> result; MutTextureSource texture; NativeList coordinate; usize lod; };
+struct MutTextureSize { u32 tag; NativeList result; MutTextureSource texture; usize level; };
+struct MutTextureRead { u32 tag; usize dst; MutTextureSource texture; NativeList coordinate; usize level; u8 width; };
+struct MutAtomicOpFull { u32 tag; usize expected; usize desired; u32 failure; };
+struct MutAtomicInst { u32 tag; NativeOptionalReg result; NativeOptionalReg offset; u32 word; u8 scalar; u32 order; MutAtomicOpFull op; };
+struct MutAppendInst { u32 tag; usize accepted; usize target; NativeAppendCount count; NativeList values; };
+struct MutPublicationInst { u32 tag; NativePublication payload; };
+struct MutTileCollectiveInst { u32 tag; NativeTileCollective payload; };
+struct MutRayQuery { u32 tag; usize scene; array<usize, 3> origin; array<usize, 3> direction; usize minimum; usize maximum; NativeOptionalReg cull; };
+struct MutCallReference { NativeOptionalReg offset; u32 word; };
+struct MutIndexedData { u32 tag; usize owner; usize index; };
+struct MutIndexedView { u32 tag; array<usize, 2> addr; usize index; MutElementStride stride; };
+struct MutIndexedPointer { u32 tag; array<usize, 2> addr; usize index; u32 stride; NativeList aliases; };
 
-// A fixed instruction lends its whole repr(C, u32) payload. Container-bearing
-// variants lend their typed fields through the existing host.
-RewriteView instruction_fields(RewriteView source) on cpu {
- if(source.left.kind!=N_INSTRUCTION||source.left.data==address()){return source;}
- RewriteView value=source;
- let instruction=value.left.data;
- u32 tag=value.tag;
+RewriteSpan mut_word_reg_regs(NativeList list) on cpu {
+ if(list.count==0u64){return RewriteSpan(address(),0u64,size_of<NativeWordReg>());}
+ return RewriteSpan(unsafe_address(address_bits(list.data)+8u64),list.count,size_of<NativeWordReg>());
+}
+RewriteSpan mut_word_reg_words(NativeList list) on cpu {
+ if(list.count==0u64){return RewriteSpan(address(),0u64,size_of<NativeWordReg>());}
+ return RewriteSpan(list.data,list.count,size_of<NativeWordReg>());
+}
+
+// Directly projects every C-layout InstKind variant into a RewriteView.
+RewriteView inspect_c_instruction_mut(address instruction) on cpu {
+ u32 tag=unsafe_position<u32>(instruction);
+ RewriteView value=empty_rewrite_view(tag);
  if(tag==OP_INVOKE){
   value.left=RewriteNode(native_field(instruction,8u64),N_CALL);
+  return value;
+ }
+ if(tag==OP_TEXTURE_SAMPLE||tag==OP_TEXTURE_FETCH){
+  let s=unsafe_position<MutTextureSample>(instruction);
+  value.first=RewriteSpan(address_of(unsafe_position<MutTextureSample>(instruction).result[0]),4u64,size_of<usize>());
+  value.second=RewriteSpan(s.coordinate.data,s.coordinate.count,size_of<usize>());
+  value.a=address_of(unsafe_position<MutTextureSample>(instruction).lod);
+  value.left=RewriteNode(address_of(unsafe_position<MutTextureSample>(instruction).texture),N_TEXTURE);
+  return value;
+ }
+ if(tag==OP_TEXTURE_SIZE){
+  let s=unsafe_position<MutTextureSize>(instruction);
+  value.first=RewriteSpan(s.result.data,s.result.count,size_of<usize>());
+  value.a=address_of(unsafe_position<MutTextureSize>(instruction).level);
+  value.left=RewriteNode(address_of(unsafe_position<MutTextureSize>(instruction).texture),N_TEXTURE);
+  return value;
+ }
+ if(tag==OP_TEXTURE_READ){
+  let s=unsafe_position<MutTextureRead>(instruction);
+  value.a=address_of(unsafe_position<MutTextureRead>(instruction).dst);
+  value.b=address_of(unsafe_position<MutTextureRead>(instruction).level);
+  value.first=RewriteSpan(s.coordinate.data,s.coordinate.count,size_of<usize>());
+  value.left=RewriteNode(address_of(unsafe_position<MutTextureRead>(instruction).texture),N_TEXTURE);
+  return value;
+ }
+ if(tag==OP_ATOMIC){
+  let s=unsafe_position<MutAtomicInst>(instruction);
+  if(s.result.present!=0){value.a=address_of(unsafe_position<MutAtomicInst>(instruction).result.value);}
+  if(s.offset.present!=0){value.b=address_of(unsafe_position<MutAtomicInst>(instruction).offset.value);}
+  value.left=RewriteNode(native_field(instruction,size_of<MutAtomicInst>()),N_INDEXED);
+  value.right=RewriteNode(address_of(unsafe_position<MutAtomicInst>(instruction).op),N_ATOMIC_OP);
+  return value;
+ }
+ if(tag==OP_APPEND){
+  let s=unsafe_position<MutAppendInst>(instruction);
+  value.a=address_of(unsafe_position<MutAppendInst>(instruction).accepted);
+  value.first=mut_word_reg_regs(s.values);
+  return value;
+ }
+ if(tag==OP_TILE_PUBLISH){
+  let s=unsafe_position<MutPublicationInst>(instruction);
+  value.a=address_of(unsafe_position<MutPublicationInst>(instruction).payload.tile);
+  value.first=mut_word_reg_regs(s.payload.values);
+  value.second=mut_word_reg_words(s.payload.values);
+  return value;
+ }
+ if(tag==OP_TILE_COLLECTIVE){
+  let s=unsafe_position<MutTileCollectiveInst>(instruction);
+  value.first=mut_word_reg_regs(s.payload.results);
+  return value;
+ }
+ if(tag==OP_RAY_QUERY){
+  let s=unsafe_position<MutRayQuery>(instruction);
+  value.first=RewriteSpan(address_of(unsafe_position<MutRayQuery>(instruction).origin[0]),3u64,size_of<usize>());
+  value.second=RewriteSpan(address_of(unsafe_position<MutRayQuery>(instruction).direction[0]),3u64,size_of<usize>());
+  value.a=address_of(unsafe_position<MutRayQuery>(instruction).minimum);
+  value.b=address_of(unsafe_position<MutRayQuery>(instruction).maximum);
+  if(s.cull.present!=0){value.c=address_of(unsafe_position<MutRayQuery>(instruction).cull.value);}
+  value.left=RewriteNode(native_field(instruction,size_of<MutRayQuery>()),N_RAY_RESULT);
   return value;
  }
  if(tag==OP_TEXTURE_STORE){
@@ -417,7 +494,7 @@ void rewrite_block(RewriteSpan code,RewriteHost host,RewriteMap mapping) on cpu
  requires nonzero(host.inspect) requires nonzero(mapping.reg) requires nonzero(mapping.slot) {
  usize entry=0u64;RewriteInputMap inputs=RewriteInputMap(mapping.context,mapping.reg);
  while(entry<code.count){
-  RewriteView value=instruction_fields(host.inspect(rewrite_node_at(code,entry,N_INSTRUCTION)));
+  RewriteView value=host.inspect(rewrite_node_at(code,entry,N_INSTRUCTION));
   rewrite_inputs(value,host,inputs);rewrite_outputs(value,host,mapping);
   if(value.tag==OP_SCOPE){rewrite_block(value.first,host,mapping);}
   else if(value.tag==OP_BRANCH||value.tag==OP_LOOP_VALUE){rewrite_block(value.first,host,mapping);rewrite_block(value.second,host,mapping);}
@@ -470,7 +547,7 @@ extern "C" void bind_reduction_arguments(RewriteSpan code,RewriteSpan result,Spa
 }
 
 extern "C" void rewrite_operands(RewriteNode source,RewriteHost host,RewriteInputMap mapping) on cpu
- requires nonzero(host.inspect) requires nonzero(mapping.reg) {rewrite_inputs(instruction_fields(host.inspect(source)),host,mapping);}
+ requires nonzero(host.inspect) requires nonzero(mapping.reg) {rewrite_inputs(host.inspect(source),host,mapping);}
 
 struct MutDatasetBorrow { array<usize, 2> frame; usize handle; usize parameter; usize call; };
 struct MutCallStorage { u32 tag; usize base; usize len; };
@@ -488,10 +565,22 @@ RewriteView empty_rewrite_view(u32 tag) on cpu {
 }
 
 extern "C" RewriteView inspect_c_mut(RewriteNode node) on cpu {
+    if (node.kind == N_INSTRUCTION) {
+        return inspect_c_instruction_mut(node.data);
+    }
     if (node.kind == N_DATASET_BORROW) {
         RewriteView v = empty_rewrite_view(0);
         v.first = RewriteSpan(address_of(unsafe_position<MutDatasetBorrow>(node.data).frame[0]), 2u64, size_of<usize>());
         v.a = address_of(unsafe_position<MutDatasetBorrow>(node.data).handle);
+        return v;
+    }
+    if (node.kind == N_REFERENCE) {
+        let r = unsafe_position<MutCallReference>(node.data);
+        RewriteView v = empty_rewrite_view(0);
+        if (r.offset.present != 0) {
+            v.a = address_of(unsafe_position<MutCallReference>(node.data).offset.value);
+        }
+        v.left = RewriteNode(native_field(node.data, size_of<MutCallReference>()), N_STORAGE);
         return v;
     }
     if (node.kind == N_STORAGE) {
@@ -502,6 +591,34 @@ extern "C" RewriteView inspect_c_mut(RewriteNode node) on cpu {
             v.length = storage.len;
         } else {
             v.left = RewriteNode(address_of(unsafe_position<MutCallStorage>(node.data).base), N_INDEXED);
+        }
+        return v;
+    }
+    if (node.kind == N_INDEXED) {
+        u32 tag = unsafe_position<u32>(node.data);
+        RewriteView v = empty_rewrite_view(tag);
+        if (tag == 0 || tag == 3) {
+            v.a = address_of(unsafe_position<MutIndexedData>(node.data).index);
+        } else if (tag == 1) {
+            v.first = RewriteSpan(address_of(unsafe_position<MutIndexedView>(node.data).addr[0]), 2u64, size_of<usize>());
+            v.a = address_of(unsafe_position<MutIndexedView>(node.data).index);
+            v.left = RewriteNode(address_of(unsafe_position<MutIndexedView>(node.data).stride), N_STRIDE);
+        } else {
+            let p = unsafe_position<MutIndexedPointer>(node.data);
+            v.first = RewriteSpan(address_of(unsafe_position<MutIndexedPointer>(node.data).addr[0]), 2u64, size_of<usize>());
+            v.a = address_of(unsafe_position<MutIndexedPointer>(node.data).index);
+            v.second = RewriteSpan(p.aliases.data, p.aliases.count, size_of<MutMemoryAlias>());
+        }
+        return v;
+    }
+    if (node.kind == N_TEXTURE) {
+        let t = unsafe_position<MutTextureSource>(node.data);
+        RewriteView v = empty_rewrite_view(0);
+        if (t.element.present != 0) {
+            v.a = address_of(unsafe_position<MutTextureSource>(node.data).element.value);
+        }
+        if (t.parameter.present != 0) {
+            v.b = address_of(unsafe_position<MutTextureSource>(node.data).parameter.value);
         }
         return v;
     }

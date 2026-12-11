@@ -346,7 +346,7 @@ extern "C" void optimize_stage(PipelineStageHost host,u32 has_tiles) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.custom)
  requires nonzero(host.optimize_value)
  requires nonzero(host.flow) requires nonzero(host.eliminate)
- requires nonzero(host.resize_root) requires nonzero(host.trim_publication)
+ requires nonzero(host.resize_root)
  requires nonzero(host.rewrite.inspect) requires nonzero(host.access) requires nonzero(host.commit_bindings)
  requires nonzero(host.select_source)
  requires nonzero(host.selection.block) requires nonzero(host.selection.storage)
@@ -418,15 +418,19 @@ PipelineRootEdit optimize_root(address instruction,u32 preserve_scope,Span words
  return PipelineRootEdit(PipelineRootAction::Keep,count);
 }
 
+struct PipelinePublicationInst { u32 tag; NativePublication payload; };
+
 u32 pipeline_prune(StageCode source,Span words,u32 preserve,PipelineStageHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.rewrite.inspect) requires nonzero(host.selection.block)
- requires nonzero(host.resize_root) requires nonzero(host.trim_publication) {
+ requires nonzero(host.resize_root) {
  Span code=host.selection.block(source.code);
  usize read=0u64;usize kept=0u64;u32 changed=0;
  while(read<code.count){
   address instruction=node_at(code,read,N_INSTRUCTION).data;
   PipelineRootEdit edit=optimize_root(instruction,preserve,words,source.input.registers,host.ir,host.rewrite);
-  if(edit.action==PipelineRootAction::Trim){host.trim_publication(instruction,edit.count);}
+  if(edit.action==PipelineRootAction::Trim){
+   unsafe_position<PipelinePublicationInst>(instruction).payload.values.count=edit.count;
+  }
   if(edit.action!=PipelineRootAction::Drop){
    if(read!=kept){swap_ir_rows(code,read,kept);}
    kept+=1u64;

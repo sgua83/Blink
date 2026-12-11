@@ -847,7 +847,7 @@ mod sdk_resources {
                     if len != 0 { locals.insert(arg.value + len, ty.clone()); }
                     CallArgument::Reference {
                         origin: None, ty, access: Access::Read,
-                        address: CallReference { storage: CallStorage::Local { base: arg.value, len }, offset: None, word: 0 },
+                        address: CallReference { storage: CallStorage::Local { base: arg.value, len }, offset: OptionalReg::default(), word: 0 },
                     }
                 }
             };
@@ -2953,7 +2953,7 @@ impl Builder<'_> {
         let (slots,storage)=self.local_slots(&packed.ty);
         for (slot,reg) in slots.into_iter().zip(packed.regs) { self.emit(InstKind::StoreLocal(slot,reg)); }
         let input=CallArgument::Reference { origin:None,ty:packed.ty,access:Access::Read,
-            address:CallReference{storage:CallStorage::Local{base:storage.start,len:storage.len()},offset:None,word:0} };
+            address:CallReference{storage:CallStorage::Local{base:storage.start,len:storage.len()},offset:OptionalReg::default(),word:0} };
         let frame=argument(self.application_frame(span)?);
         let mut values:Vec<_>=result.components.iter().map(|(s,_)|self.reg(*s)).collect();
         let error=self.reg(Scalar::U64);
@@ -3105,7 +3105,7 @@ impl Builder<'_> {
             (CallStorage::Local{base:range.start,len:range.len()},Some(output))
         };
         let output=CallArgument::Reference { origin:None,ty:storage_layout,access:Access::InOut,
-            address:CallReference{storage,offset:None,word:0} };
+            address:CallReference{storage,offset:OptionalReg::default(),word:0} };
         let frame=argument(self.application_frame(span)?);
         let error=self.reg(Scalar::U64);
         let mut failure=self.failure_continuation(Vec::new());
@@ -3636,7 +3636,7 @@ impl Builder<'_> {
             self.code.push(Inst::generated(InstKind::StoreLocal(slot, reg), origin.clone()));
         }
         let argument = CallArgument::Reference { #[cfg(feature = "compiler")] origin: None, ty: fill.ty.clone(), access: Access::Read, address: CallReference {
-            storage: CallStorage::Local { base: storage.start, len: storage.len() }, offset: None, word: 0,
+            storage: CallStorage::Local { base: storage.start, len: storage.len() }, offset: OptionalReg::default(), word: 0,
         } };
         let result=self.resize_application_storage(data.root,data.ty,length,elements,argument,&[&fill],span)?;
         if let Some(pending)=pending{self.env.remove(&pending);}

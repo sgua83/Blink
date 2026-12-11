@@ -2099,8 +2099,8 @@ impl ReferenceAddress {
     pub(super) fn source_at(&self,word:u32,index:Reg)->(IndexedSource,u32) {
         let (address,word)=self.component(word);
         let source=match self {
-            Self::Borrowed{borrow,..}=>IndexedSource::Pointer{address,index,stride:0,aliases:borrow.aliases(&|_|true)},
-            Self::External{..}=>IndexedSource::Pointer{address,index,stride:0,aliases:Vec::new()},
+            Self::Borrowed{borrow,..}=>IndexedSource::Pointer{address,index,stride:0,aliases:borrow.aliases(&|_|true).into_iter().collect()},
+            Self::External{..}=>IndexedSource::Pointer{address,index,stride:0,aliases:crate::ir::OriginList::default()},
             _=>IndexedSource::View{address,index,stride:ElementStride::Constant(0)},
         };
         (source,word)

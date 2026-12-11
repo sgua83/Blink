@@ -1046,7 +1046,7 @@ unsafe extern "C" {
         emit: unsafe extern "C" fn(*mut c_void, *mut c_void), binding: usize, word: u32, bits: Bits);
     #[link_name = "codec.ir_dataflow::emit_append_ir"]
     fn emit_append_ir(emitter: NativeEmitter, target: usize, count: PrefixCount,
-        fields: *mut c_void, take: unsafe extern "C" fn(*mut c_void, *mut c_void)) -> Reg;
+        fields: std::mem::ManuallyDrop<OriginList<WordReg>>) -> Reg;
 }
 
 struct ClearBody<'a> {
@@ -1057,10 +1057,6 @@ struct ClearBody<'a> {
 unsafe extern "C" fn publish_clear_instruction(body: *mut c_void, instruction: *mut c_void) {
     let body = unsafe { &mut *body.cast::<ClearBody<'_>>() };
     body.code.push(Inst::generated(unsafe { instruction.cast::<InstKind>().read() }, body.origin.clone()));
-}
-
-unsafe extern "C" fn take_append_fields(source: *mut c_void, dest: *mut c_void) {
-    unsafe { dest.cast::<Vec<(u32, Reg)>>().write(std::mem::take(&mut *source.cast::<Vec<(u32, Reg)>>())) };
 }
 
 pub(super) fn clear_prefix(
@@ -1141,15 +1137,15 @@ impl Builder<'_> {
         self.writes.extend([target, binding]);
         self.memory_regions.entry(binding).or_default().1.insert((word, word + 4), None);
         self.cross_access.extend([target, binding]);
-        let mut fields = Vec::with_capacity(value.ty.components.len());
+        let mut fields = OriginList::default();
         let writes = &mut self.memory_regions.entry(target).or_default().1;
         for (&(scalar, word), &reg) in value.ty.components.iter().zip(&value.regs) {
             writes.insert((word, word + scalar.size()), None);
-            fields.push((word, reg));
+            fields.push(WordReg { word, reg });
         }
         let mut output = std::mem::MaybeUninit::uninit();
         let emitter = NativeEmitter::new(self, output.as_mut_ptr());
-        let accepted = unsafe { emit_append_ir(emitter, target, count, std::ptr::from_mut(&mut fields).cast(), take_append_fields) };
+        let accepted = unsafe { emit_append_ir(emitter, target, count, std::mem::ManuallyDrop::new(fields)) };
         Ok(Some(Value {
             proof: bounds::Proof::default(), literal: false, ty: Ty::scalar(Scalar::Bool),
             regs: vec![accepted], uniform: false, constant: None,

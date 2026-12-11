@@ -23,21 +23,23 @@ void free_dce(DceStack stack) on cpu {
     release_reads(stack.storage);
 }
 
-void retain_collective(address output,address needed,DceHost host) on cpu
-    requires nonzero(host.collective_rows) requires nonzero(host.resize_collective) {
-    let value=host.collective_rows(output);
+void retain_collective(address output,address needed) on cpu {
+    NativeList rows=unsafe_position<NativeTileCollective>(output).results;
     usize input=0u64;
     usize kept=0u64;
-    while(input<value.rows.count){
-        let row=span_item_at(value.rows,input);
-        let reg=unsafe_position<usize>(unsafe_address(address_bits(row)+value.register_offset));
-        if(live_has(needed,TilePrivateSpace::Register,reg)){
-            if(kept!=input){move_ir_row(value.rows,kept,input);}
+    while(input<rows.count){
+        address src=unsafe_address(address_bits(rows.data)+input*size_of<NativeWordReg>());
+        NativeWordReg item=unsafe_position<NativeWordReg>(src);
+        if(live_has(needed,TilePrivateSpace::Register,item.reg)){
+            if(kept!=input){
+                address dst=unsafe_address(address_bits(rows.data)+kept*size_of<NativeWordReg>());
+                unsafe_position<NativeWordReg>(dst)=item;
+            }
             kept+=1u64;
         }
         input+=1u64;
     }
-    host.resize_collective(output,kept);
+    unsafe_position<NativeTileCollective>(output).results.count=kept;
 }
 
 bool dce_any_local(address needed,u64 first,u64 length) on cpu {
@@ -86,14 +88,14 @@ DceDecision retain_division(address instruction,View value,address needed,addres
 
 DceDecision retain_instruction(address instruction,address needed,address context,DceHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.record)
-    requires nonzero(host.prune_origin) requires nonzero(host.collective_rows) requires nonzero(host.resize_collective) {
+    requires nonzero(host.prune_origin) {
     View value=host.ir.inspect(Node(instruction,N_INSTRUCTION));u32 kind=value.tag;
     if(kind==OP_INTEGER_DIVIDE){return retain_division(instruction,value,needed,context,host);}
     // Copy actual scalar fields before requesting an exclusive physical owner.
     u64 first=value.a;u64 second=value.b;u64 index=value.c;u64 stored=value.d;u64 byte_offset=0u64;
     if(kind==OP_STORE_LOCAL_INDEXED){byte_offset=u64(unsafe_position<u32>(value.first.data));}
     if(kind==OP_TILE_COLLECTIVE){
-        InstructionStorage storage=host.storage(instruction);retain_collective(storage.payload,needed,host);
+        InstructionStorage storage=host.storage(instruction);retain_collective(storage.payload,needed);
         value=host.ir.inspect(Node(instruction,N_INSTRUCTION));
     }
     bool exempt=kind==OP_ATOMIC||kind==OP_APPEND||kind==OP_PRINT||kind==OP_INVOKE;
@@ -195,7 +197,7 @@ void schedule_elimination(inout DceStack pending,DceCursor cursor,address instru
 void scan_elimination(inout DceStack pending,DceCursor start,address empty,address context,DceHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block)
     requires nonzero(host.discard_prefix) requires nonzero(host.record)
-    requires nonzero(host.prune_origin) requires nonzero(host.collective_rows) requires nonzero(host.resize_collective) {
+    requires nonzero(host.prune_origin) {
     DceCursor cursor=start;
     DceLive live=cursor.block.live;
     while(cursor.read!=0u64){
@@ -258,7 +260,7 @@ void finish_loop(inout DceStack pending,DceLoop loop) on cpu {
 void advance_elimination(inout DceStack pending,DceWork work,address empty,address context,DceHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block)
     requires nonzero(host.discard_prefix) requires nonzero(host.record)
-    requires nonzero(host.prune_origin) requires nonzero(host.collective_rows) requires nonzero(host.resize_collective) {
+    requires nonzero(host.prune_origin) {
     match(work){
         DceWork::Begin(block){
             Span code=host.read_block(block.source);
@@ -275,7 +277,7 @@ void advance_elimination(inout DceStack pending,DceWork work,address empty,addre
 void eliminate_code(address source,DceLive live,address empty,address context,DceHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block)
     requires nonzero(host.discard_prefix) requires nonzero(host.record)
-    requires nonzero(host.prune_origin) requires nonzero(host.collective_rows) requires nonzero(host.resize_collective) {
+    requires nonzero(host.prune_origin) {
     DceStack pending=DceStack(ReadStorage(address(),0u64),0u64);
     push_dce(pending,DceWork::Begin(DceBlock(source,live)));
     while(pending.count!=0u64){
@@ -289,7 +291,7 @@ extern "C" void eliminate_values(address block,Span roots,address context,DceHos
     requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block)
     requires nonzero(host.discard_prefix)
     requires nonzero(host.record)
-    requires nonzero(host.prune_origin) requires nonzero(host.collective_rows) requires nonzero(host.resize_collective) {
+    requires nonzero(host.prune_origin) {
     OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);
     OrderedTree needed=empty;
     let live=address_of(needed);

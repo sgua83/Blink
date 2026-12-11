@@ -1277,7 +1277,7 @@ pub(super) mod atomic {
                     }
                 }
                 self.emit(InstKind::Atomic(Atomic {
-                    result, scalar, target, word, offset, op: operands.operation, order: operands.order,
+                    result: result.into(), scalar, target, word, offset: offset.into(), op: operands.operation, order: operands.order,
                 }));
             }
 

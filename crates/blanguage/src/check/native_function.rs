@@ -258,7 +258,7 @@ mod task_callbacks {
         let dst = builder.reg(scalar);
         builder.emit(InstKind::LoadIndexed {
             dst,
-            source: IndexedSource::Pointer { address, index: zero, stride: 1, aliases: Vec::new() },
+            source: IndexedSource::Pointer { address, index: zero, stride: 1, aliases: OriginList::default() },
             offset: zero,
             word,
         });
@@ -394,7 +394,7 @@ mod task_callbacks {
                                 let ready = outputs::resource_guard(&guard.ty, offset, &selected);
                                 let value = builder.presence_register(&ready, None);
                                 builder.emit(InstKind::StoreIndexed {
-                                    source: IndexedSource::Pointer { address: output, index: zero, stride: 1, aliases: Vec::new() },
+                                    source: IndexedSource::Pointer { address: output, index: zero, stride: 1, aliases: OriginList::default() },
                                     offset: zero, word, value,
                                 });
                             }
@@ -1833,7 +1833,7 @@ impl Builder<'_> {
                     let pointer=if signature.execution==crate::frontend::Requirement::Invocation {
                         let address=self.reg(Scalar::U64);
                         self.code.push(Inst::generated(InstKind::PositionAddress{dst:address,address:CallReference{
-                            storage:CallStorage::Indexed(IndexedSource::Data{binding,index:zero.regs[0]}),offset:None,word:0,
+                            storage:CallStorage::Indexed(IndexedSource::Data{binding,index:zero.regs[0]}),offset:OptionalReg::default(),word:0,
                         }},origin.clone()));
                         Value{ty:Ty::scalar(Scalar::U64),regs:vec![address],proof:{let mut component_proof=bounds::Proof::default();component_proof.set_view_borrow(0,borrow);component_proof},literal:false,uniform:true,constant:None}
                     }else{
@@ -2254,7 +2254,7 @@ impl Builder<'_> {
                     CallStorage::Local{base:range.start,len:range.len()}
                 };
                 arguments.push(CallArgument::Reference{origin:None,ty:layout,access:Access::InOut,
-                    address:CallReference{storage,offset:None,word:0}});
+                    address:CallReference{storage,offset:OptionalReg::default(),word:0}});
                 actual.extend([None,None]);
             }
         }
@@ -2262,7 +2262,7 @@ impl Builder<'_> {
             let layout=Ty::task_return_layout(&task_results);
             let (slots,range)=self.local_slots(&layout);
             arguments.push(CallArgument::Reference{origin:None,ty:layout,access:Access::Write,
-                address:CallReference{storage:CallStorage::Local{base:range.start,len:range.len()},offset:None,word:0}});
+                address:CallReference{storage:CallStorage::Local{base:range.start,len:range.len()},offset:OptionalReg::default(),word:0}});
             actual.extend([None,None]);
             slots
         }else{Vec::new()};

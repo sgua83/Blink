@@ -113,9 +113,8 @@ TileKey tile_key(Span tiles, usize index, u32 byte, Host ir) on cpu requires non
     return tile_key_for_view(ir.inspect(Node(element, N_TILE)), index, byte);
 }
 
-struct NativeTilePublication { u32 tag; usize tile; };
-struct TileCollectiveHead { u8 operation; usize tile; };
-struct NativeTileCollective { u32 tag; TileCollectiveHead head; };
+struct TilePublicationInst { u32 tag; NativePublication payload; };
+struct TileCollectiveInst { u32 tag; NativeTileCollective payload; };
 
 extern "C" void write_tile_words(Span fields,Span projection,address output) on cpu {
     bool projected=projection.data!=address();
@@ -129,39 +128,33 @@ extern "C" void write_tile_words(Span fields,Span projection,address output) on 
     }
 }
 
-void tile_pair(TileInstruction host,usize index,u32 word,usize value) on cpu {
-    u64 data=address_bits(node_at(host.pairs,index,0).data);
-    unsafe_position<u32>(unsafe_address(data+host.word_offset))=word;
-    unsafe_position<usize>(unsafe_address(data+host.register_offset))=value;
-}
-
-extern "C" void emit_tile_publication(usize tile,Span fields,Span registers,TileInstruction host) on cpu
- requires nonzero(host.emitter.emit) requires nonzero(host.take_pairs) {
+extern "C" void emit_tile_publication(usize tile,Span fields,Span registers,NativeEmitter emitter) on cpu
+ requires nonzero(emitter.emit) {
+    address data=fields.count==0u64 ? address() : alloc_bytes(fields.count*size_of<NativeWordReg>());
     usize index=0u64;
     while(index<fields.count){
-        tile_pair(host,index,unsafe_position<u32>(node_at(fields,index,0).data),
-            unsafe_position<usize>(node_at(registers,index,0).data));
+        u32 word=unsafe_position<u32>(node_at(fields,index,0).data);
+        usize reg=unsafe_position<usize>(node_at(registers,index,0).data);
+        unsafe_position<NativeWordReg>(unsafe_address(address_bits(data)+index*size_of<NativeWordReg>()))=NativeWordReg(word,reg);
         index+=1u64;
     }
-    address instruction=host.emitter.output;
-    unsafe_position<NativeTilePublication>(instruction)=NativeTilePublication(OP_TILE_PUBLISH,tile);
-    host.take_pairs(host.owner,unsafe_address(address_bits(instruction)+size_of<NativeTilePublication>()),fields.count);
-    host.emitter.emit(host.emitter.context,instruction);
+    unsafe_position<TilePublicationInst>(emitter.output)=TilePublicationInst(OP_TILE_PUBLISH,NativePublication(tile,NativeList(data,fields.count,fields.count)));
+    emitter.emit(emitter.context,emitter.output);
 }
 
-extern "C" void emit_tile_collective(usize tile,u8 operation,Span scalars,Span fields,address registers,TileInstruction host) on cpu
- requires nonzero(host.emitter.reg) requires nonzero(host.emitter.emit) requires nonzero(host.take_pairs) {
+extern "C" void emit_tile_collective(usize tile,u8 operation,Span scalars,Span fields,address registers,NativeEmitter emitter) on cpu
+ requires nonzero(emitter.reg) requires nonzero(emitter.emit) {
+    address data=fields.count==0u64 ? address() : alloc_bytes(fields.count*size_of<NativeWordReg>());
     usize index=0u64;
     while(index<fields.count){
-        usize reg=host.emitter.reg(host.emitter.context,unsafe_position<u8>(node_at(scalars,index,0).data));
+        usize reg=emitter.reg(emitter.context,unsafe_position<u8>(node_at(scalars,index,0).data));
         unsafe_position<usize>(unsafe_address(address_bits(registers)+index*size_of<usize>()))=reg;
-        tile_pair(host,index,unsafe_position<u32>(node_at(fields,index,0).data),reg);
+        u32 word=unsafe_position<u32>(node_at(fields,index,0).data);
+        unsafe_position<NativeWordReg>(unsafe_address(address_bits(data)+index*size_of<NativeWordReg>()))=NativeWordReg(word,reg);
         index+=1u64;
     }
-    address instruction=host.emitter.output;
-    unsafe_position<NativeTileCollective>(instruction)=NativeTileCollective(OP_TILE_COLLECTIVE,TileCollectiveHead(operation,tile));
-    host.take_pairs(host.owner,unsafe_address(address_bits(instruction)+size_of<NativeTileCollective>()),fields.count);
-    host.emitter.emit(host.emitter.context,instruction);
+    unsafe_position<TileCollectiveInst>(emitter.output)=TileCollectiveInst(OP_TILE_COLLECTIVE,NativeTileCollective(operation,tile,NativeList(data,fields.count,fields.count)));
+    emitter.emit(emitter.context,emitter.output);
 }
 
 usize emit_tile_register(NativeEmitter emitter,u32 tag) on cpu

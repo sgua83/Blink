@@ -61,12 +61,6 @@ impl Span {
     pub(crate) unsafe fn as_slice<'a, T>(self) -> &'a [T] {
         unsafe { std::slice::from_raw_parts(self.data.cast(), self.count) }
     }
-    fn pairs(values: &[(u32, Reg)]) -> Self {
-        Self {
-            data: values.first().map_or(ptr::null(), |value| ptr::from_ref(&value.1).cast()),
-            count: values.len(), stride: size_of::<(u32, Reg)>(),
-        }
-    }
 }
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -165,8 +159,6 @@ unsafe extern "C" {
 unsafe extern "C" fn inspect(node: Node) -> View {
     match node.kind {
         Kind::Instruction => instruction(unsafe { &*node.data.cast::<Inst>() }),
-        Kind::TilePublication => tile_publication(unsafe { &*node.data.cast() }),
-        Kind::TileCollective => tile_collective(unsafe { &*node.data.cast() }),
         Kind::Call => {
             let call = unsafe { &*node.data.cast::<Call>() };
             let mut view = View::tag(0);
@@ -213,31 +205,11 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             view.second = Span::slice(&ty.components);
             view
         }
-        Kind::Reference => {
-            let value = unsafe { &*node.data.cast::<CallReference>() };
-            let mut view = View::tag(0); view.a = value.word as usize; view.first = Span::slice(value.offset.as_slice());
-            view.left = Node::of(&value.storage, Kind::Storage); view
-        }
-        Kind::Indexed => match unsafe { &*node.data.cast::<IndexedSource>() } {
-            IndexedSource::Data { binding, index } => { let mut view = View::tag(0); view.a = *binding; view.b = *index; view }
-            IndexedSource::View { address, index, stride } => {
-                let mut view = View::tag(1); view.first = Span::slice(address); view.a = *index;
-                view.left = Node::of(stride, Kind::Stride); view
-            }
-            IndexedSource::Pointer { address, index, stride, aliases } => {
-                let mut view = View::tag(2); view.first = Span::slice(address); view.a = *index;
-                view.b = *stride as usize; view.second = Span::slice(aliases); view
-            }
-            IndexedSource::Tile { tile, index } => { let mut view = View::tag(3); view.a = *tile; view.b = *index; view }
-        },
-        Kind::Texture => {
-            let value = unsafe { &*node.data.cast::<TextureSource>() };
-            let mut view = View::tag(0); view.a = value.binding; view.first = Span::slice(value.parameter.as_slice());
-            view.second = Span::slice(value.element.as_slice()); view
-        }
-        Kind::DatasetBorrow | Kind::Storage | Kind::Stride => unsafe { inspect_c_storage_node(node) },
+        Kind::DatasetBorrow | Kind::Reference | Kind::Storage | Kind::Indexed
+        | Kind::Stride | Kind::Texture => unsafe { inspect_c_storage_node(node) },
         Kind::AtomicOp | Kind::Alias | Kind::Effect | Kind::Division | Kind::Divisor | Kind::Words3
-        | Kind::Register | Kind::Comparison | Kind::BinaryOperation | Kind::CollectiveOperator
+        | Kind::Register | Kind::Comparison | Kind::BinaryOperation | Kind::TilePublication
+        | Kind::TileCollective | Kind::CollectiveOperator
         | Kind::Scalar | Kind::ScalarAt | Kind::Compaction => unsafe { inspect_c_node(node) },
         Kind::Component => {
             let (scalar, byte) = unsafe { &*node.data.cast::<(Scalar, u32)>() };
@@ -447,70 +419,13 @@ fn tile_view(tile: &Tile) -> View {
     view
 }
 
-fn tile_publication(value: &Publication) -> View {
-    let mut view = View::tag(13);
-    view.a = value.tile;
-    view.first = Span::pairs(&value.values);
-    view.second = Span::field(&value.values, |field| &field.0);
-    view.left = Node::of(value, Kind::TilePublication);
-    view
-}
-fn tile_collective(value: &TileCollective) -> View {
-    let mut view = View::tag(14);
-    view.a = value.tile;
-    view.b = value.op.operator() as usize;
-    view.c = usize::from(value.op.exclusive());
-    view.first = Span::pairs(&value.results);
-    view.second = Span::field(&value.results, |field| &field.0);
-    view.left = Node::of(value, Kind::TileCollective);
-    view
-}
 fn instruction(value: &Inst) -> View {
-    // Numeric tags follow the declaration order in the paired B model. Each
-    // arm below only projects the named original fields into that handoff.
     let mut view = View::tag(0);
     match &value.kind {
-        InstKind::TextureSample { result, texture, coordinate, lod } => {
-            view.tag = 1; view.first = Span::slice(result); view.second = Span::slice(coordinate);
-            view.a = *lod; view.left = Node::of(texture, Kind::Texture);
-        }
-        InstKind::TextureSize { result, texture, level } => {
-            view.tag = 2; view.first = Span::slice(result); view.a = *level; view.left = Node::of(texture, Kind::Texture);
-        }
-        InstKind::TextureRead { dst, texture, coordinate, level, width } => {
-            view.tag = 6; view.a = *dst; view.b = *level; view.c = *width as usize; view.first = Span::slice(coordinate); view.left = Node::of(texture, Kind::Texture);
-        }
-        InstKind::TextureFetch { result, texture, coordinate, level } => {
-            view.tag = 7; view.first = Span::slice(result); view.second = Span::slice(coordinate);
-            view.a = *level; view.left = Node::of(texture, Kind::Texture);
-        }
-        InstKind::Atomic(value) => {
-            view.tag = 10; view.a = value.word as usize; view.b = value.scalar.size() as usize;
-            view.c = usize::from(value.scalar.is_signed()); view.d = value.order as usize;
-            view.first = Span::slice(value.result.as_slice()); view.second = Span::slice(value.offset.as_slice());
-            view.left = Node::of(&value.target, Kind::Indexed); view.right = Node::of(&value.op, Kind::AtomicOp);
-        }
-        InstKind::Append(value) => {
-            view.tag = 11; view.a = value.accepted; view.b = value.count.binding; view.c = value.target;
-            view.d = value.count.word as usize;
-            view.first = Span::pairs(&value.values);
-            view.second = Span {
-                data: value.values.first().map_or(ptr::null(), |value| ptr::from_ref(&value.0).cast()),
-                count: value.values.len(), stride: size_of::<(u32, Reg)>(),
-            };
-        }
-        InstKind::TilePublish(value) => return tile_publication(value),
-        InstKind::TileCollective(value) => return tile_collective(value),
         InstKind::Call(call) => {
             view.tag = 20; view.first = Span::slice(&call.values); view.second = Span::slice(call.error.as_slice()); view.left = Node::of(call, Kind::Call);
             #[cfg(feature="compiler")]
             {view.a = usize::from(matches!(&call.failure, Some(crate::check::FailureContinuation::Scope(_))));}
-        }
-        InstKind::RayQuery { scene, origin, direction, minimum, maximum, cull_back_faces, result } => {
-            view.tag = 22; view.first = Span::slice(match result { RayResult::Any(reg) => std::slice::from_ref(reg), RayResult::Closest(regs) => regs });
-            view.second = Span::slice(origin); view.left = Node::of(direction, Kind::Words3); view.a = *minimum; view.b = *maximum;
-            view.c = *scene;
-            view.right = cull_back_faces.as_ref().map_or(Node::EMPTY, |register| Node::of(register, Kind::Register));
         }
         InstKind::If { condition, yes, no } => { view.tag = 41; view.a = *condition; view.first = Span::slice(yes); view.second = Span::slice(no); }
         InstKind::Loop { test, condition, body } => { view.tag = 42; view.a = *test; view.first = Span::slice(condition); view.second = Span::slice(body); }

@@ -24,20 +24,12 @@ extern "C" TileInputFragments tile_input_words(Span tiles,Host host,Span uses) o
  requires nonzero(host.inspect);
 extern "C" void release_tile_input_fragments(address data) on cpu;
 
-// Borrow the typed component spans, fill the original IR storage, and publish once.
-struct TileInstruction {
-    NativeEmitter emitter;
-    Span pairs;
-    usize word_offset;
-    usize register_offset;
-    address owner;
-    cfn<void,address,address,usize> take_pairs;
-};
+// Borrow the typed component spans, allocate pure-B row storage, and publish once.
 extern "C" void write_tile_words(Span fields,Span projection,address output) on cpu;
-extern "C" void emit_tile_publication(usize tile,Span fields,Span registers,TileInstruction host) on cpu
- requires nonzero(host.emitter.emit) requires nonzero(host.take_pairs);
-extern "C" void emit_tile_collective(usize tile,u8 operation,Span scalars,Span fields,address registers,TileInstruction host) on cpu
- requires nonzero(host.emitter.reg) requires nonzero(host.emitter.emit) requires nonzero(host.take_pairs);
+extern "C" void emit_tile_publication(usize tile,Span fields,Span registers,NativeEmitter emitter) on cpu
+ requires nonzero(emitter.emit);
+extern "C" void emit_tile_collective(usize tile,u8 operation,Span scalars,Span fields,address registers,NativeEmitter emitter) on cpu
+ requires nonzero(emitter.reg) requires nonzero(emitter.emit);
 extern "C" usize emit_tile_length(NativeEmitter emitter) on cpu
  requires nonzero(emitter.reg) requires nonzero(emitter.emit);
 extern "C" usize emit_tile_lane(NativeEmitter emitter) on cpu

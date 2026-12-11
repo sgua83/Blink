@@ -223,7 +223,6 @@ struct StageHost {
     flow: unsafe extern "C" fn(*mut c_void),
     eliminate: unsafe extern "C" fn(*mut c_void),
     resize_root: unsafe extern "C" fn(*mut Vec<Inst>, usize),
-    trim_publication: unsafe extern "C" fn(*mut Inst, usize),
     rewrite: rewrite::Host,
     select_source: unsafe extern "C" fn(*mut c_void) -> StageCode,
     selection: SelectionHost,
@@ -356,7 +355,7 @@ fn run_stage(stage: &mut Stage) {
     unsafe { b_stage(StageHost {
         ir: crate::ir::dataflow::HOST, context: ptr::from_mut(stage).cast(),
         custom, optimize_value: optimize_value_code, flow: stage_flow, eliminate: stage_eliminate,
-        resize_root: truncate_code, trim_publication, rewrite: rewrite::HOST,
+        resize_root: truncate_code, rewrite: rewrite::HOST,
         select_source: selection_source, selection: SELECTION_HOST,
         access: stage_access, commit_bindings, compact: stage_compact,
     }, has_tiles); }
@@ -382,9 +381,6 @@ enum RemovalKind { Values, Division, DirectWrite, IndexedWrite }
 #[repr(C)]
 struct Removal { kind: RemovalKind, value: Reg, index: Reg, length: usize, word: usize }
 #[repr(C)]
-struct CollectiveRows { rows: BlockSpan, register_offset: usize }
-
-#[repr(C)]
 struct EliminateHost {
     ir: crate::ir::dataflow::Host,
     storage: unsafe extern "C" fn(*mut Inst) -> InstructionStorage,
@@ -392,8 +388,6 @@ struct EliminateHost {
     discard_prefix: unsafe extern "C" fn(*mut c_void, usize),
     record: unsafe extern "C" fn(*mut c_void, *const Inst, Removal),
     prune_origin: unsafe extern "C" fn(*mut Inst, u32, u32),
-    collective_rows: unsafe extern "C" fn(*mut TileCollective) -> CollectiveRows,
-    resize_collective: unsafe extern "C" fn(*mut TileCollective, usize),
 }
 struct EliminateContext<'a> { registers: &'a [Scalar], removed: &'a mut OriginList<EliminatedOperation> }
 unsafe extern "C" {
@@ -435,21 +429,9 @@ unsafe extern "C" fn prune_origin(instruction: *mut Inst, original: u32, retaine
         }),
     }));
 }
-unsafe extern "C" fn collective_rows(collective: *mut TileCollective) -> CollectiveRows {
-    let rows = &mut unsafe { &mut *collective }.results;
-    CollectiveRows {
-        rows: BlockSpan { data: rows.as_mut_ptr().cast(), count: rows.len(), stride: size_of::<(u32, Reg)>() },
-        register_offset: std::mem::offset_of!((u32, Reg), 1),
-    }
-}
-
-unsafe extern "C" fn resize_collective(collective: *mut TileCollective, count: usize) {
-    unsafe { &mut *collective }.results.truncate(count);
-}
-
 const ELIMINATE_HOST: EliminateHost = EliminateHost {
     ir: crate::ir::dataflow::HOST, storage: instruction_storage, read_block: instruction_span,
-    discard_prefix, record, prune_origin, collective_rows, resize_collective,
+    discard_prefix, record, prune_origin,
 };
 
 unsafe extern "C" fn discard_prefix(code: *mut c_void, count: usize) {
@@ -466,12 +448,6 @@ unsafe extern "C" fn stage_eliminate(context: *mut c_void) {
     let stage = unsafe { &mut *context.cast::<Stage>() };
     let removed = eliminate(&mut stage.code, &[], &stage.registers);
     GeneratedOrigin::eliminated_operations(&mut stage.generated_origin, removed);
-}
-
-unsafe extern "C" fn trim_publication(inst: *mut Inst, count: usize) {
-    if let InstKind::TilePublish(publication) = &mut unsafe { &mut *inst }.kind {
-        publication.values.truncate(count);
-    }
 }
 
 unsafe extern "C" fn selection_source(context: *mut c_void) -> StageCode {

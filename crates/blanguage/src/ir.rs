@@ -2164,10 +2164,11 @@ mod external {
         Indexed(IndexedSource),
     }
     #[derive(Clone, Debug)]
+    #[repr(C)]
     pub struct CallReference {
-        pub storage: CallStorage,
-        pub offset: Option<Reg>,
+        pub offset: OptionalReg,
         pub word: u32,
+        pub storage: CallStorage,
     }
     #[derive(Clone, Debug)]
     #[repr(C)]
@@ -3241,14 +3242,15 @@ impl AtomicOp {
     }
 }
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct Atomic {
-    pub result: Option<Reg>,
-    pub scalar: Scalar,
-    pub target: IndexedSource,
+    pub result: OptionalReg,
+    pub offset: OptionalReg,
     pub word: u32,
-    pub offset: Option<Reg>,
-    pub op: AtomicOp,
+    pub scalar: Scalar,
     pub order: MemoryOrder,
+    pub op: AtomicOp,
+    pub target: IndexedSource,
 }
 
 unsafe extern "C" {
@@ -3881,6 +3883,7 @@ pub enum ElementStride {
     Value([Reg; 2]),
 }
 #[derive(Clone, Debug)]
+#[repr(C, u32)]
 pub enum IndexedSource {
     Data {
         binding: usize,
@@ -3895,7 +3898,7 @@ pub enum IndexedSource {
         address: [Reg; 2],
         index: Reg,
         stride: u32,
-        aliases: Vec<MemoryAlias>,
+        aliases: OriginList<MemoryAlias>,
     },
     Tile {
         tile: usize,
@@ -3911,11 +3914,12 @@ pub enum TextureReadWidth {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 pub struct TextureSource {
     pub binding: usize,
-    pub element: Option<Reg>,
+    pub element: OptionalReg,
     /// 普通CPU形参借用的原BufferAddress列表；绑定入口由原范围参数表提供。
-    pub parameter: Option<Reg>,
+    pub parameter: OptionalReg,
 }
 // The sampled variants retain the dimension words in existing execution images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3948,6 +3952,7 @@ impl TextureBinding {
     }
 }
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct Inst {
     pub kind: InstKind,
     // Semantic requirement from this operation's operand and result facts, not source provenance.
@@ -3976,6 +3981,17 @@ pub struct OptionalReg {
     pub value: Reg,
     pub present: u32,
 }
+impl From<Option<Reg>> for OptionalReg {
+    fn from(value: Option<Reg>) -> Self {
+        match value { Some(value) => Self { value, present: 1 }, None => Self::default() }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct WordReg {
+    pub word: u32,
+    pub reg: Reg,
+}
 #[derive(Clone, Debug)]
 #[repr(C, u32)]
 pub enum InstKind {
@@ -3984,11 +4000,11 @@ pub enum InstKind {
     TextureSample {
         result: [Reg; 4],
         texture: TextureSource,
-        coordinate: Vec<Reg>,
+        coordinate: OriginList<Reg>,
         lod: Reg,
     },
     TextureSize {
-        result: Vec<Reg>,
+        result: OriginList<Reg>,
         texture: TextureSource,
         level: Reg,
     },
@@ -4008,14 +4024,14 @@ pub enum InstKind {
     TextureRead {
         dst: Reg,
         texture: TextureSource,
-        coordinate: Vec<Reg>,
+        coordinate: OriginList<Reg>,
         level: Reg,
         width: TextureReadWidth,
     },
     TextureFetch {
         result: [Reg; 4],
         texture: TextureSource,
-        coordinate: Vec<Reg>,
+        coordinate: OriginList<Reg>,
         level: Reg,
     },
     LoadIndexed {
@@ -4067,7 +4083,7 @@ pub enum InstKind {
         direction: [Reg; 3],
         minimum: Reg,
         maximum: Reg,
-        cull_back_faces: Option<Reg>,
+        cull_back_faces: OptionalReg,
         result: RayResult,
     },
     Constant(Reg, Scalar, Bits) = 23,
@@ -4154,12 +4170,12 @@ pub enum InstKind {
     /// 将唯一拥有错误交回本普通函数的真实调用者，不退出最近的Scope。
     Raise(Reg) = 47,
     #[cfg(feature = "compiler")]
-    Cleanup { slot:usize, body:Vec<Inst>, failure:Option<Box<crate::check::FailureScope>> },
+    Cleanup { slot:usize, body:Vec<Inst>, failure:Option<Box<crate::check::FailureScope>> } = 48,
     TextureStore {
         coordinate: [Reg; 2],
         value: [Reg; 4],
         texture: TextureSource,
-    },
+    } = 49,
 }
 #[derive(Clone, Debug)]
 #[repr(C, u32)]
@@ -4504,7 +4520,7 @@ pub enum TileSource {
 #[repr(C)]
 pub struct Publication {
     pub tile: usize,
-    pub values: Vec<(u32, Reg)>,
+    pub values: OriginList<WordReg>,
 }
 /// 一次有界接纳包含预留与完整记录写入；不向源码泄露可散写票号。
 #[derive(Clone, Debug)]
@@ -4513,7 +4529,7 @@ pub struct Append {
     pub accepted: Reg,
     pub target: usize,
     pub count: PrefixCount,
-    pub values: Vec<(u32, Reg)>,
+    pub values: OriginList<WordReg>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -4567,7 +4583,7 @@ impl CollectiveOperator {
 pub struct TileCollective {
     pub op: TileOp,
     pub tile: usize,
-    pub results: Vec<(u32, Reg)>,
+    pub results: OriginList<WordReg>,
 }
 pub(crate) mod dataflow;
 pub use tile::SharedWord;
@@ -5239,23 +5255,6 @@ pub(crate) mod rewrite {
             let count=values.len();
             Self { data: values.as_mut_ptr().cast(), count, stride: size_of::<T>() }
         }
-        fn pairs(values: &mut [(u32, Reg)]) -> Self {
-            let count=values.len();
-            Self { data: if count==0 { ptr::null_mut() } else {
-                    // Keep the full slice's provenance while selecting the pair field.
-                    unsafe { ptr::addr_of_mut!((*values.as_mut_ptr()).1).cast() }
-                },
-                count, stride: size_of::<(u32, Reg)>() }
-        }
-        fn publication_pairs(values: &mut [(u32, Reg)]) -> (Self, Self) {
-            let count = values.len();
-            if count == 0 { return (Self::EMPTY, Self::EMPTY); }
-            let base = values.as_mut_ptr();
-            let stride = size_of::<(u32, Reg)>();
-            // Both fields keep the provenance of the same exclusive slice.
-            let (word, register) = unsafe { (ptr::addr_of_mut!((*base).0), ptr::addr_of_mut!((*base).1)) };
-            (Self { data: register.cast(), count, stride }, Self { data: word.cast(), count, stride })
-        }
     }
     #[derive(Clone, Copy)]
     #[repr(C)]
@@ -5304,75 +5303,30 @@ pub(crate) mod rewrite {
                 }
                 CallArgument::Reference { address, .. } => { let mut v=View::tag(1); v.left=Node::of(address, Kind::Reference); v }
             },
-            Kind::Reference => {
-                let r=unsafe { &mut *node.data.cast::<CallReference>() }; let mut v=View::tag(0);
-                v.a=optional(&mut r.offset); v.left=Node::of(&mut r.storage, Kind::Storage); v
-            }
-            Kind::Indexed => match unsafe { &mut *node.data.cast::<IndexedSource>() } {
-                IndexedSource::Data { index, .. } => { let mut v=View::tag(0); v.a=index; v }
-                IndexedSource::View { address, index, stride } => {
-                    let mut v=View::tag(1); v.first=Span::slice(address); v.a=index; v.left=Node::of(stride, Kind::Stride); v
-                }
-                IndexedSource::Pointer { address, index, aliases, .. } => {
-                    let mut v=View::tag(2); v.first=Span::slice(address); v.a=index; v.second=Span::slice(aliases); v
-                }
-                IndexedSource::Tile { index, .. } => { let mut v=View::tag(3); v.a=index; v }
-            },
-            Kind::Texture => {
-                let t=unsafe { &mut *node.data.cast::<TextureSource>() }; let mut v=View::tag(0);
-                v.a=optional(&mut t.element); v.b=optional(&mut t.parameter); v
-            }
-            Kind::DatasetBorrow | Kind::Storage | Kind::Stride
+            Kind::Reference | Kind::Indexed | Kind::Texture
+            | Kind::DatasetBorrow | Kind::Storage | Kind::Stride
             | Kind::AtomicOp | Kind::Alias | Kind::Effect | Kind::Division | Kind::Divisor | Kind::Ray => {
-                unsafe extern "C" { #[link_name = "bootstrap.ir_rewrite::inspect_c_mut"] fn c_mut(node: Node) -> View; }
                 unsafe { c_mut(node) }
             }
         }
     }
 
+    unsafe extern "C" {
+        #[link_name = "bootstrap.ir_rewrite::inspect_c_mut"]
+        fn c_mut(node: Node) -> View;
+    }
+
     fn instruction(value: &mut Inst) -> View {
         let kind = &mut value.kind;
-        // InstKind's native discriminant is the original instruction tag.
         let mut v = View::tag(unsafe { ptr::from_mut(kind).cast::<u32>().read() });
         match kind {
-            InstKind::TextureSample { result, texture, coordinate, lod } => {
-                v.first=Span::slice(result); v.second=Span::slice(coordinate); v.a=lod; v.left=Node::of(texture,Kind::Texture);
-            }
-            InstKind::TextureSize { result, texture, level } => { v.first=Span::slice(result); v.a=level; v.left=Node::of(texture,Kind::Texture); }
-            InstKind::TextureRead { dst, texture, coordinate, level, .. } => { v.a=dst; v.b=level; v.first=Span::slice(coordinate); v.left=Node::of(texture,Kind::Texture); }
-            InstKind::TextureFetch { result, texture, coordinate, level } => { v.first=Span::slice(result); v.second=Span::slice(coordinate); v.a=level; v.left=Node::of(texture,Kind::Texture); }
-            InstKind::Atomic(a) => { v.a=optional(&mut a.result); v.b=optional(&mut a.offset); v.left=Node::of(&mut a.target,Kind::Indexed); v.right=Node::of(&mut a.op,Kind::AtomicOp); }
-            InstKind::Append(a) => { v.a=&mut a.accepted; v.first=Span::pairs(&mut a.values); }
-            InstKind::TilePublish(publication) => {
-                v.a = ptr::from_mut(&mut publication.tile);
-                (v.first, v.second) = Span::publication_pairs(&mut publication.values);
-            }
-            InstKind::TileCollective(c) => { v.first=Span::pairs(&mut c.results); }
-            InstKind::RayQuery { origin, direction, minimum, maximum, cull_back_faces, result, .. } => {
-                v.first=Span::slice(origin); v.second=Span::slice(direction); v.a=minimum; v.b=maximum; v.c=optional(cull_back_faces); v.left=Node::of(result,Kind::Ray);
-            }
-            InstKind::If { condition, yes, no } => { v.a=condition; v.first=Span::slice(yes); v.second=Span::slice(no); }
-            InstKind::Loop { condition, test, body } => { v.a=test; v.first=Span::slice(condition); v.second=Span::slice(body); }
-            InstKind::Scope(body) => { v.first=Span::slice(body); }
-            fixed @ (
-                InstKind::TextureBindingAddress { .. } | InstKind::TextureLevels { .. } |
-                InstKind::TextureAddress { .. } | InstKind::TextureFormat { .. } |
-                InstKind::TextureStore { .. } | InstKind::LoadIndexed { .. } |
-                InstKind::StoreIndexed { .. } | InstKind::Call(..) | InstKind::ViewLoad { .. } |
-                InstKind::TileLength(_) | InstKind::TileLane(_) | InstKind::TileLoad { .. } |
-                InstKind::Subgroup { .. } | InstKind::Print { .. } | InstKind::Constant(..) |
-                InstKind::FunctionAddress(..) | InstKind::PositionAddress { .. } |
-                InstKind::BufferStride(..) | InstKind::Index(_) | InstKind::Uniform(..) |
-                InstKind::LoadLocal(..) | InstKind::StoreLocal(..) |
-                InstKind::LoadLocalIndexed { .. } | InstKind::StoreLocalIndexed { .. } |
-                InstKind::Load { .. } | InstKind::Store { .. } | InstKind::Unary { .. } |
-                InstKind::Binary { .. } | InstKind::IntegerDivide { .. } | InstKind::Cast { .. } |
-                InstKind::Math { .. } | InstKind::Select { .. } | InstKind::Raise(_)
-            ) => v.left = Node::of(fixed, Kind::Instruction),
+            InstKind::If { condition, yes, no } => { v.a=condition; v.first=Span::slice(yes); v.second=Span::slice(no); v }
+            InstKind::Loop { condition, test, body } => { v.a=test; v.first=Span::slice(condition); v.second=Span::slice(body); v }
+            InstKind::Scope(body) => { v.first=Span::slice(body); v }
             InstKind::TileBarrier | InstKind::Break | InstKind::Continue |
-            InstKind::Exit | InstKind::Cleanup { .. } => {}
+            InstKind::Exit | InstKind::Cleanup { .. } => v,
+            fixed => unsafe { c_mut(Node::of(fixed, Kind::Instruction)) },
         }
-        v
     }
 
     struct CompactLocals {

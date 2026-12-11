@@ -134,9 +134,15 @@ void write_bound_store(address output,usize binding,usize index,u32 word,usize v
 extern "C" void write_branch(address output,usize test,NativeBlocks blocks) on cpu requires nonzero(blocks.take);
 void write_loop(address output,usize test,NativeBlocks blocks) on cpu requires nonzero(blocks.take);
 
+struct NativeOptionalReg { usize value; u32 present; };
+struct NativeList { address data; usize count; usize capacity; };
+struct NativeWordReg { u32 word; usize reg; };
+struct NativePublication { usize tile; NativeList values; };
+struct NativeTileCollective { u8 op; usize tile; NativeList results; };
+
 struct NativeAppendCount { usize binding; u32 word; };
-extern "C" usize emit_append_ir(NativeEmitter emitter,usize target,NativeAppendCount count,address fields,cfn<void,address,address> take_fields) on cpu
- requires nonzero(emitter.reg) requires nonzero(emitter.emit) requires nonzero(take_fields);
+extern "C" usize emit_append_ir(NativeEmitter emitter,usize target,NativeAppendCount count,NativeList fields) on cpu
+ requires nonzero(emitter.reg) requires nonzero(emitter.emit);
 extern "C" void emit_clear_prefix_ir(address context,address output,cfn<void,address,address> emit,usize binding,u32 word,u64 bits) on cpu
  requires nonzero(emit);
 

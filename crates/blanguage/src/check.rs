@@ -65,14 +65,14 @@ pub(crate) mod external {
                     let Place::Reference { address, words, .. } = place else { unsafe { std::hint::unreachable_unchecked() } };
                     let zero = self.constant(Scalar::U32, 0).regs[0];
                     let (source, word) = address.source_at(words[0], zero);
-                    CallReference { storage: CallStorage::Indexed(source), offset: None, word }
+                    CallReference { storage: CallStorage::Indexed(source), offset: OptionalReg::default(), word }
                 }
                 CallReferenceForm::Local => {
                     let (Place::Local(_, _, storage) | Place::ReadOnlyLocal(_, _, storage, _)) = place
                         else { unsafe { std::hint::unreachable_unchecked() } };
                     CallReference {
                         storage: CallStorage::Local { base: storage.start, len: storage.len() },
-                        offset: None, word: first_reference_word(place, &self.locals),
+                        offset: OptionalReg::default(), word: first_reference_word(place, &self.locals),
                     }
                 }
                 CallReferenceForm::Element | CallReferenceForm::IndexedElement => {
@@ -86,7 +86,7 @@ pub(crate) mod external {
                     if plan.writing != 0 { self.writes.insert(*binding); }
                     if *index != self.global_index { self.cross_access.insert(*binding); }
                     let word = if offset.is_some() { first_reference_word(place, &self.locals) } else { words[0] };
-                    CallReference { storage: CallStorage::Indexed(IndexedSource::Data { binding: *binding, index: *index }), offset, word }
+                    CallReference { storage: CallStorage::Indexed(IndexedSource::Data { binding: *binding, index: *index }), offset: offset.into(), word }
                 }
                 CallReferenceForm::Application | CallReferenceForm::IndexedApplication => {
                     let (base, offset, words) = match place {
@@ -101,7 +101,7 @@ pub(crate) mod external {
                         self.application_memory(*handle, *identity, *index, *stride, expose_writes, offset, components, span)?;
                     CallReference {
                         storage: CallStorage::Indexed(IndexedSource::View { address, index, stride: ElementStride::Constant(u64::from(stride)) }),
-                        offset, word: first_reference_word(place, &self.locals),
+                        offset: offset.into(), word: first_reference_word(place, &self.locals),
                     }
                 }
                 CallReferenceForm::View | CallReferenceForm::IndexedView => {
@@ -111,18 +111,18 @@ pub(crate) mod external {
                     };
                     let Place::ViewElement { address, index, stride, .. } = base else { unsafe { std::hint::unreachable_unchecked() } };
                     let storage = CallStorage::Indexed(IndexedSource::View { address: *address, index: *index, stride: *stride });
-                    CallReference { storage, offset, word: first_reference_word(place, &self.locals) }
+                    CallReference { storage, offset: offset.into(), word: first_reference_word(place, &self.locals) }
                 }
                 CallReferenceForm::IndexedReference => {
                     let (base, offset, words) = place.indexed_parts();
                     let scalar = place.ty().components[0].0;
                     let (source, offset, word) = self.array_memory(base, offset, words[0], scalar, expose_writes, span)?;
-                    CallReference { storage: CallStorage::Indexed(source), offset: Some(offset), word }
+                    CallReference { storage: CallStorage::Indexed(source), offset: Some(offset).into(), word }
                 }
                 CallReferenceForm::IndexedLocal => {
                     let (base, offset, words) = place.indexed_parts();
                     let (storage, word) = self.indexed_local_word(base, words[0]);
-                    CallReference { storage: CallStorage::Local { base: storage.start, len: storage.len() }, offset: Some(offset), word }
+                    CallReference { storage: CallStorage::Local { base: storage.start, len: storage.len() }, offset: Some(offset).into(), word }
                 }
             };
             self.data_access(place, access, None);
@@ -2312,7 +2312,7 @@ pub(crate) use application::compile_application;
 mod tile {
     //! B controls tile syntax and progression; the original owners retain types, proofs and IR.
     use super::*;
-    use std::{ffi::c_void, mem::{MaybeUninit, offset_of}};
+    use std::{ffi::c_void, mem::MaybeUninit};
     use crate::ir::dataflow::Span as IrSpan;
     use crate::syntax::wire::{SignatureNode,StorageView,Slice,Text,ExprNode};
     type Address = *mut c_void;
@@ -2361,45 +2361,14 @@ mod tile {
     fn width_range(width:Option<TileWidth>)->TileRange {
      match width {Some(TileWidth::Fixed(width))=>TileRange{present:1,fixed:1,width},Some(TileWidth::Parameter)=>TileRange{present:1,..Default::default()},None=>TileRange::default()}
     }
-    #[repr(C)]
-    struct TileInstruction {
-        emitter: NativeEmitter,
-        pairs: IrSpan,
-        word_offset: usize,
-        register_offset: usize,
-        owner: *mut Vec<(u32, Reg)>,
-        take_pairs: unsafe extern "C" fn(*mut Vec<(u32, Reg)>, *mut Vec<(u32, Reg)>, usize),
-    }
-
-    impl TileInstruction {
-        fn new(emitter: NativeEmitter, pairs: &mut Vec<(u32, Reg)>) -> Self {
-            Self {
-                emitter,
-                pairs: IrSpan::mutable(pairs.spare_capacity_mut()),
-                word_offset: offset_of!((u32, Reg), 0),
-                register_offset: offset_of!((u32, Reg), 1),
-                owner: pairs,
-                take_pairs: take_tile_pairs,
-            }
-        }
-    }
-
-    unsafe extern "C" fn take_tile_pairs(source: *mut Vec<(u32, Reg)>, output: *mut Vec<(u32, Reg)>, count: usize) {
-        let source = unsafe { &mut *source };
-        unsafe {
-            source.set_len(count);
-            output.write(std::mem::take(source));
-        }
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.ir_tiles::write_tile_words"]
         fn write_tile_words(fields: IrSpan, projection: IrSpan, output: *mut u32);
         #[link_name = "bootstrap.ir_tiles::emit_tile_publication"]
-        fn emit_tile_publication(tile: usize, fields: IrSpan, registers: IrSpan, host: TileInstruction);
+        fn emit_tile_publication(tile: usize, fields: IrSpan, registers: IrSpan, emitter: NativeEmitter);
         #[link_name = "bootstrap.ir_tiles::emit_tile_collective"]
         fn emit_tile_collective(tile: usize, operation: TileOp, scalars: IrSpan, fields: IrSpan,
-            registers: *mut Reg, host: TileInstruction);
+            registers: *mut Reg, emitter: NativeEmitter);
         #[link_name = "bootstrap.ir_tiles::emit_tile_length"]
         fn emit_tile_length(emitter: NativeEmitter) -> Reg;
         #[link_name = "bootstrap.ir_tiles::emit_tile_lane"]
@@ -2473,10 +2442,8 @@ mod tile {
         TilePublishNeed::Publish=>{
          let mut value=value.take().unwrap();value.proof.under_path(&value.ty,&self.path);tile=self.tiles.len();
          let mut raw = MaybeUninit::uninit();
-         let mut pairs = Vec::with_capacity(value.ty.components.len());
-         let host = TileInstruction::new(NativeEmitter::new(self, raw.as_mut_ptr()), &mut pairs);
          unsafe { emit_tile_publication(tile, IrSpan::field(&value.ty.components, |part| &part.1),
-            IrSpan::slice(&value.regs), host) };
+            IrSpan::slice(&value.regs), NativeEmitter::new(self, raw.as_mut_ptr())) };
          self.tiles.push(CheckedTile{source:TileOrigin::Published(value),width:width.take().unwrap(),access:step.access});
         },
         TilePublishNeed::Bind=>self.bind_tile(name,tile),
@@ -2511,12 +2478,10 @@ mod tile {
         let view = view.take().unwrap();
         let count = view.words.len();
         let mut raw = MaybeUninit::uninit();
-        let mut pairs = Vec::with_capacity(count);
         let mut regs = Vec::with_capacity(count);
-        let host = TileInstruction::new(NativeEmitter::new(self, raw.as_mut_ptr()), &mut pairs);
         unsafe {
             emit_tile_collective(view.tile, op, IrSpan::field(&view.ty.components, |part| &part.0),
-                IrSpan::slice(&view.words), regs.as_mut_ptr(), host);
+                IrSpan::slice(&view.words), regs.as_mut_ptr(), NativeEmitter::new(self, raw.as_mut_ptr()));
             regs.set_len(count);
         }
         return Ok(Value{proof,literal:false,ty:view.ty,regs,uniform:false,constant:None});
@@ -5823,7 +5788,7 @@ impl<'a> Builder<'a> {
             RayQueryNeed::Registers=>regs=Some(ty.as_ref().unwrap().components.iter().map(|(scalar,_)|self.reg(*scalar)).collect()),
             RayQueryNeed::AnyResult=>result=Some(RayResult::Any(regs.as_ref().unwrap()[0])),
             RayQueryNeed::ClosestResult=>result=Some(RayResult::Closest(regs.as_ref().unwrap().as_slice().try_into().unwrap())),
-            RayQueryNeed::Emit=>self.emit(InstKind::RayQuery{scene:scene.unwrap(),origin:origin.as_ref().unwrap().regs.as_slice().try_into().unwrap(),direction:direction.as_ref().unwrap().regs.as_slice().try_into().unwrap(),minimum:minimum.as_ref().unwrap().regs[0],maximum:maximum.as_ref().unwrap().regs[0],cull_back_faces,result:result.take().unwrap()}),
+            RayQueryNeed::Emit=>self.emit(InstKind::RayQuery{scene:scene.unwrap(),origin:origin.as_ref().unwrap().regs.as_slice().try_into().unwrap(),direction:direction.as_ref().unwrap().regs.as_slice().try_into().unwrap(),minimum:minimum.as_ref().unwrap().regs[0],maximum:maximum.as_ref().unwrap().regs[0],cull_back_faces:cull_back_faces.into(),result:result.take().unwrap()}),
             RayQueryNeed::Value=>return Ok(Some(Value{proof:bounds::Proof::default(),literal:false,ty:ty.take().unwrap(),regs:regs.take().unwrap(),uniform:false,constant:None})),
         }}
     }
@@ -9294,7 +9259,7 @@ mod function_inputs {
                     setup.parameters.push(CallParameter::value(Ty::scalar(Scalar::U64)).with_origin(source));
                     setup.inputs.push(address);
                     let mut resource = texture::TextureReference::binding(cursor.texture as usize);
-                    resource.source.parameter = Some(address);
+                    resource.source.parameter = Some(address).into();
                     setup.binding = Some(Binding::Texture(resource));
                 }
                 BindingAction::Bind => {
@@ -9398,14 +9363,14 @@ mod function_inputs {
                 Self {
                     source: TextureSource {
                         binding,
-                        element: None,
-                        parameter: None,
+                        element: OptionalReg::default(),
+                        parameter: OptionalReg::default(),
                     },
                     uniform: true,
                 }
             }
             pub fn shape(&self, program: &Program) -> Option<u32> {
-                if self.source.element.is_some() {
+                if self.source.element.present != 0 {
                     None
                 } else {
                     program.textures[self.source.binding].count
@@ -9562,7 +9527,7 @@ mod function_inputs {
                     TextureArgumentNeed::IndexType=>self.require_same(&Ty::scalar(Scalar::U32),&value.as_ref().unwrap().ty,expr.child::<crate::syntax::wire::ExprNode>(cursor.index).span())?,
                     TextureArgumentNeed::Bounds=>facts.bounded=u32::from(self.index_in(value.as_ref().unwrap(),IndexDomain::Fixed(count.unwrap()),count.unwrap(),None)),
                     TextureArgumentNeed::BadBounds=>return self.body_fail(expr.child::<crate::syntax::wire::ExprNode>(cursor.index).span(),9,10,""),
-                    TextureArgumentNeed::Select=>{let mut resource=resource.take().unwrap();let value=value.take().unwrap();resource.source.element=Some(value.regs[0]);resource.uniform=value.uniform;return Ok(Some(resource));},
+                    TextureArgumentNeed::Select=>{let mut resource=resource.take().unwrap();let value=value.take().unwrap();resource.source.element=Some(value.regs[0]).into();resource.uniform=value.uniform;return Ok(Some(resource));},
                     TextureArgumentNeed::Empty=>return Ok(None),
                     TextureArgumentNeed::BadArguments=>return self.body_fail(expr.span(),9,11,""),
                     TextureArgumentNeed::BadSource=>return self.body_fail(expr.span(),9,12,""),
@@ -9652,7 +9617,7 @@ mod function_inputs {
                             let proof = bounds::Proof::texture_sample(format, &coordinate, &lod);
                             let result = std::array::from_fn(|_| self.reg(Scalar::F32));
                             self.emit(InstKind::TextureSample {
-                                result, texture: texture.source, coordinate: coordinate.regs, lod: lod.regs[0],
+                                result, texture: texture.source, coordinate: coordinate.regs.into_iter().collect(), lod: lod.regs[0],
                             });
                             return Ok(Some(Value {
                                 proof, literal: false, ty: Ty::vector(Scalar::F32, 4), regs: result.to_vec(),
@@ -11367,10 +11332,10 @@ mod array {
                         stride: ElementStride::Constant(0),
                     },
                     ReferenceAddress::External { address, .. } => IndexedSource::Pointer {
-                        address: *address, index: self.constant(Scalar::U32, 0).regs[0], stride: 0, aliases: Vec::new(),
+                        address: *address, index: self.constant(Scalar::U32, 0).regs[0], stride: 0, aliases: OriginList::default(),
                     },
                     ReferenceAddress::Borrowed { address, borrow, .. } => IndexedSource::Pointer {
-                        address: *address, index: self.constant(Scalar::U32, 0).regs[0], stride: 0, aliases: borrow.aliases(&|_| true),
+                        address: *address, index: self.constant(Scalar::U32, 0).regs[0], stride: 0, aliases: borrow.aliases(&|_| true).into_iter().collect(),
                     },
                     ReferenceAddress::Components(addresses) => {
                         let choices: Vec<ComponentChoice> = words.iter()

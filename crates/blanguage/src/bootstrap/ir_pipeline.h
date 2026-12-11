@@ -54,7 +54,6 @@ struct PipelineStageHost {
  cfn<void,address> flow;
  cfn<void,address> eliminate;
  cfn<void,address,usize> resize_root;
- cfn<void,address,usize> trim_publication;
  RewriteHost rewrite;
  cfn<StageCode,address> ensures memory(read) select_source;
  SelectionHost selection;
@@ -72,7 +71,7 @@ extern "C" void optimize_stage(PipelineStageHost host,u32 has_tiles) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.custom)
  requires nonzero(host.optimize_value)
  requires nonzero(host.flow) requires nonzero(host.eliminate)
- requires nonzero(host.resize_root) requires nonzero(host.trim_publication)
+ requires nonzero(host.resize_root)
  requires nonzero(host.rewrite.inspect) requires nonzero(host.access) requires nonzero(host.commit_bindings)
  requires nonzero(host.select_source)
  requires nonzero(host.selection.block) requires nonzero(host.selection.storage)

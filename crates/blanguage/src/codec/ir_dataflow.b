@@ -326,12 +326,11 @@ void write_loop(address output,usize test,NativeBlocks blocks) on cpu requires n
     blocks.take(blocks.second,unsafe_address(test_at+8u64));
 }
 
-struct NativeAppend { u32 tag; usize accepted; usize target; NativeAppendCount count; };
-extern "C" usize emit_append_ir(NativeEmitter emitter,usize target,NativeAppendCount count,address fields,cfn<void,address,address> take_fields) on cpu
- requires nonzero(emitter.reg) requires nonzero(emitter.emit) requires nonzero(take_fields) {
+struct NativeAppend { u32 tag; usize accepted; usize target; NativeAppendCount count; NativeList values; };
+extern "C" usize emit_append_ir(NativeEmitter emitter,usize target,NativeAppendCount count,NativeList fields) on cpu
+ requires nonzero(emitter.reg) requires nonzero(emitter.emit) {
     usize accepted=emitter.reg(emitter.context,NATIVE_BOOL);
-    unsafe_position<NativeAppend>(emitter.output)=NativeAppend(OP_APPEND,accepted,target,count);
-    take_fields(fields,unsafe_address(address_bits(emitter.output)+size_of<NativeAppend>()));
+    unsafe_position<NativeAppend>(emitter.output)=NativeAppend(OP_APPEND,accepted,target,count,fields);
     emitter.emit(emitter.context,emitter.output);
     return accepted;
 }
@@ -429,10 +428,64 @@ struct NativeLoadIndexed { u32 tag; usize dst; usize offset; u32 word; };
 struct NativeStoreIndexed { u32 tag; usize offset; usize value; u32 word; };
 struct NativeViewLoad { u32 tag; usize dst; array<usize, 2> addr; usize index; u32 word; };
 struct NativeTextureStore { u32 tag; array<usize, 2> coord; array<usize, 4> val; };
-struct NativeOptionalReg { usize value; u32 present; };
 struct NativeSubgroup { u32 tag; usize dst; u32 op; NativeOptionalReg value; NativeOptionalReg argument; };
-struct NativeRegList { address data; usize count; usize capacity; };
-struct NativeMath { u32 tag; usize dst; u8 op; NativeRegList args; };
+struct NativeMath { u32 tag; usize dst; u8 op; NativeList args; };
+struct NativeTextureSource { usize binding; NativeOptionalReg element; NativeOptionalReg parameter; };
+struct NativeTextureSample { u32 tag; array<usize, 4> result; NativeTextureSource texture; NativeList coordinate; usize lod; };
+struct NativeTextureSize { u32 tag; NativeList result; NativeTextureSource texture; usize level; };
+struct NativeTextureRead { u32 tag; usize dst; NativeTextureSource texture; NativeList coordinate; usize level; u8 width; };
+struct NativeAtomicOpFull { u32 tag; usize expected; usize desired; u32 failure; };
+struct NativeAtomicInst { u32 tag; NativeOptionalReg result; NativeOptionalReg offset; u32 word; u8 scalar; u32 order; NativeAtomicOpFull op; };
+struct NativePublicationInst { u32 tag; NativePublication payload; };
+struct NativeTileCollectiveInst { u32 tag; NativeTileCollective payload; };
+struct NativeRayQuery { u32 tag; usize scene; array<usize, 3> origin; array<usize, 3> direction; usize minimum; usize maximum; NativeOptionalReg cull; };
+struct NativeCallReference { NativeOptionalReg offset; u32 word; };
+struct NativeIndexedData { u32 tag; usize owner; usize index; };
+struct NativeIndexedView { u32 tag; array<usize, 2> addr; usize index; NativeElementStride stride; };
+struct NativeIndexedPointer { u32 tag; array<usize, 2> addr; usize index; u32 stride; NativeList aliases; };
+
+usize scalar_byte_size(u8 scalar) on cpu {
+    if (scalar <= u8(3)) { return 4u64; }
+    if (scalar <= u8(6)) { return 8u64; }
+    if (scalar <= u8(8)) { return 1u64; }
+    return 2u64;
+}
+
+usize scalar_is_signed(u8 scalar) on cpu {
+    return (scalar == u8(2) || scalar == u8(5) || scalar == u8(8) || scalar == u8(10)) ? 1u64 : 0u64;
+}
+
+Span word_reg_regs(NativeList list) on cpu {
+    if (list.count == 0u64) { return Span(address(), 0u64, size_of<NativeWordReg>()); }
+    return Span(unsafe_address(address_bits(list.data) + 8u64), list.count, size_of<NativeWordReg>());
+}
+
+Span word_reg_words(NativeList list) on cpu {
+    if (list.count == 0u64) { return Span(address(), 0u64, size_of<NativeWordReg>()); }
+    return Span(list.data, list.count, size_of<NativeWordReg>());
+}
+
+View inspect_tile_publication(address payload) on cpu {
+    let value = unsafe_position<NativePublication>(payload);
+    View view = empty_view(OP_TILE_PUBLISH);
+    view.a = value.tile;
+    view.first = word_reg_regs(value.values);
+    view.second = word_reg_words(value.values);
+    view.left = Node(payload, 34);
+    return view;
+}
+
+View inspect_tile_collective(address payload) on cpu {
+    let value = unsafe_position<NativeTileCollective>(payload);
+    View view = empty_view(OP_TILE_COLLECTIVE);
+    view.a = value.tile;
+    view.b = usize(tile_op_operator(value.op));
+    view.c = usize(tile_op_exclusive(value.op));
+    view.first = word_reg_regs(value.results);
+    view.second = word_reg_words(value.results);
+    view.left = Node(payload, 35);
+    return view;
+}
 
 extern "C" View inspect_c_storage_node(Node node) on cpu {
     if (node.kind == N_DATASET_BORROW) {
@@ -441,11 +494,54 @@ extern "C" View inspect_c_storage_node(Node node) on cpu {
         view.second = Span(address_of(unsafe_position<NativeDatasetBorrow>(node.data).handle), 1u64, size_of<usize>());
         return view;
     }
+    if (node.kind == N_REFERENCE) {
+        let value = unsafe_position<NativeCallReference>(node.data);
+        View view = empty_view(0);
+        view.a = usize(value.word);
+        if (value.offset.present != 0) {
+            view.first = Span(address_of(unsafe_position<NativeCallReference>(node.data).offset.value), 1u64, size_of<usize>());
+        }
+        view.left = Node(unsafe_address(address_bits(node.data) + size_of<NativeCallReference>()), N_STORAGE);
+        return view;
+    }
     if (node.kind == N_STORAGE) {
         let storage = unsafe_position<NativeCallStorage>(node.data);
         View view = empty_view(storage.tag);
         if (storage.tag == 0) { view.a = storage.base; view.b = storage.len; }
         else { view.left = Node(address_of(unsafe_position<NativeCallStorage>(node.data).base), N_INDEXED); }
+        return view;
+    }
+    if (node.kind == N_INDEXED) {
+        u32 tag = unsafe_position<u32>(node.data);
+        View view = empty_view(tag);
+        if (tag == 0 || tag == 3) {
+            let value = unsafe_position<NativeIndexedData>(node.data);
+            view.a = value.owner;
+            view.b = value.index;
+        } else if (tag == 1) {
+            let value = unsafe_position<NativeIndexedView>(node.data);
+            view.first = Span(address_of(unsafe_position<NativeIndexedView>(node.data).addr[0]), 2u64, size_of<usize>());
+            view.a = value.index;
+            view.left = Node(address_of(unsafe_position<NativeIndexedView>(node.data).stride), N_STRIDE);
+        } else {
+            let value = unsafe_position<NativeIndexedPointer>(node.data);
+            view.first = Span(address_of(unsafe_position<NativeIndexedPointer>(node.data).addr[0]), 2u64, size_of<usize>());
+            view.a = value.index;
+            view.b = usize(value.stride);
+            view.second = Span(value.aliases.data, value.aliases.count, size_of<NativeMemoryAlias>());
+        }
+        return view;
+    }
+    if (node.kind == N_TEXTURE) {
+        let value = unsafe_position<NativeTextureSource>(node.data);
+        View view = empty_view(0);
+        view.a = value.binding;
+        if (value.parameter.present != 0) {
+            view.first = Span(address_of(unsafe_position<NativeTextureSource>(node.data).parameter.value), 1u64, size_of<usize>());
+        }
+        if (value.element.present != 0) {
+            view.second = Span(address_of(unsafe_position<NativeTextureSource>(node.data).element.value), 1u64, size_of<usize>());
+        }
         return view;
     }
     if (node.kind == N_STRIDE) {
@@ -507,6 +603,12 @@ extern "C" View inspect_c_node(Node node) on cpu {
         let op = unsafe_position<NativeBinaryOp>(node.data);
         u32 code = op.tag < 7 ? op.tag : (op.tag == 7 ? 7 + u32(op.comparison) : op.tag + 5);
         return empty_view(code);
+    }
+    if (node.kind == 34) {
+        return inspect_tile_publication(node.data);
+    }
+    if (node.kind == 35) {
+        return inspect_tile_collective(node.data);
     }
     if (node.kind == 37) {
         return empty_view(unsafe_position<u32>(node.data));
@@ -624,6 +726,63 @@ extern "C" View inspect_c_instruction(address kind, u8 float_preserve) on cpu {
         view.c = usize(value.word);
         view.first = Span(address_of(unsafe_position<NativeViewLoad>(kind).addr[0]), 2u64, size_of<usize>());
         view.left = Node(unsafe_address(address_bits(kind) + size_of<NativeViewLoad>()), N_STRIDE);
+    } else if (tag == OP_TEXTURE_SAMPLE || tag == OP_TEXTURE_FETCH) {
+        let value = unsafe_position<NativeTextureSample>(kind);
+        view.first = Span(address_of(unsafe_position<NativeTextureSample>(kind).result[0]), 4u64, size_of<usize>());
+        view.second = Span(value.coordinate.data, value.coordinate.count, size_of<usize>());
+        view.a = value.lod;
+        view.left = Node(address_of(unsafe_position<NativeTextureSample>(kind).texture), N_TEXTURE);
+    } else if (tag == OP_TEXTURE_SIZE) {
+        let value = unsafe_position<NativeTextureSize>(kind);
+        view.first = Span(value.result.data, value.result.count, size_of<usize>());
+        view.a = value.level;
+        view.left = Node(address_of(unsafe_position<NativeTextureSize>(kind).texture), N_TEXTURE);
+    } else if (tag == OP_TEXTURE_READ) {
+        let value = unsafe_position<NativeTextureRead>(kind);
+        view.a = value.dst;
+        view.b = value.level;
+        view.c = usize(value.width);
+        view.first = Span(value.coordinate.data, value.coordinate.count, size_of<usize>());
+        view.left = Node(address_of(unsafe_position<NativeTextureRead>(kind).texture), N_TEXTURE);
+    } else if (tag == OP_ATOMIC) {
+        let value = unsafe_position<NativeAtomicInst>(kind);
+        view.a = usize(value.word);
+        view.b = scalar_byte_size(value.scalar);
+        view.c = scalar_is_signed(value.scalar);
+        view.d = usize(value.order);
+        if (value.result.present != 0) {
+            view.first = Span(address_of(unsafe_position<NativeAtomicInst>(kind).result.value), 1u64, size_of<usize>());
+        }
+        if (value.offset.present != 0) {
+            view.second = Span(address_of(unsafe_position<NativeAtomicInst>(kind).offset.value), 1u64, size_of<usize>());
+        }
+        view.left = Node(unsafe_address(address_bits(kind) + size_of<NativeAtomicInst>()), N_INDEXED);
+        view.right = Node(address_of(unsafe_position<NativeAtomicInst>(kind).op), N_ATOMIC_OP);
+    } else if (tag == OP_APPEND) {
+        let value = unsafe_position<NativeAppend>(kind);
+        view.a = value.accepted;
+        view.b = value.count.binding;
+        view.c = value.target;
+        view.d = usize(value.count.word);
+        view.first = word_reg_regs(value.values);
+        view.second = word_reg_words(value.values);
+    } else if (tag == OP_TILE_PUBLISH) {
+        return inspect_tile_publication(address_of(unsafe_position<NativePublicationInst>(kind).payload));
+    } else if (tag == OP_TILE_COLLECTIVE) {
+        return inspect_tile_collective(address_of(unsafe_position<NativeTileCollectiveInst>(kind).payload));
+    } else if (tag == OP_RAY_QUERY) {
+        let value = unsafe_position<NativeRayQuery>(kind);
+        address result_ptr = unsafe_address(address_bits(kind) + size_of<NativeRayQuery>());
+        u32 result_tag = unsafe_position<u32>(result_ptr);
+        view.first = Span(unsafe_address(address_bits(result_ptr) + 8u64), result_tag == 0 ? 1u64 : 39u64, size_of<usize>());
+        view.second = Span(address_of(unsafe_position<NativeRayQuery>(kind).origin[0]), 3u64, size_of<usize>());
+        view.left = Node(address_of(unsafe_position<NativeRayQuery>(kind).direction[0]), N_WORDS3);
+        view.a = value.minimum;
+        view.b = value.maximum;
+        view.c = value.scene;
+        if (value.cull.present != 0) {
+            view.right = Node(address_of(unsafe_position<NativeRayQuery>(kind).cull.value), 18);
+        }
     } else if (tag == OP_TEXTURE_STORE) {
         view.first = Span(address_of(unsafe_position<NativeTextureStore>(kind).coord[0]), 2u64, size_of<usize>());
         view.second = Span(address_of(unsafe_position<NativeTextureStore>(kind).val[0]), 4u64, size_of<usize>());
