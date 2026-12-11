@@ -175,61 +175,70 @@ extern "C" usize load_exit_slot(NativeEmitter code,u8 scalar,usize slot) on cpu
 }
 
 
-void selection_stores(SelectionHost host, Span slots, usize count, u32 side) on cpu
-    requires nonzero(host.operand) requires nonzero(host.append) {
+void selection_stores(address context, NativeEmitter code,
+    cfn<usize,address,u32,usize> operand, cfn<void,address,u32,address> append,
+    Span slots, usize count, u32 side) on cpu
+    requires nonzero(operand) requires nonzero(append) {
     usize index = 0u64;
     while (index < min(slots.count, count)) {
-        write_local(host.code.output, OP_STORE_LOCAL, word_at(slots, index), host.operand(host.context, side, index));
-        host.append(host.context, side, host.code.output);
+        write_local(code.output, OP_STORE_LOCAL, word_at(slots, index), operand(context, side, index));
+        append(context, side, code.output);
         index += 1u64;
     }
 }
 
-void selection_branch(SelectionResultInput input, SelectionHost host) on cpu
-    requires nonzero(host.code.emit) requires nonzero(host.blocks.take) {
-    write_branch(host.code.output, input.condition, host.blocks);
-    host.code.emit(host.code.context, host.code.output);
+void selection_branch(SelectionResultInput input, NativeEmitter code, NativeBlocks blocks) on cpu
+    requires nonzero(code.emit) requires nonzero(blocks.take) {
+    write_branch(code.output, input.condition, blocks);
+    code.emit(code.context, code.output);
 }
 
-extern "C" void selection_result(SelectionResultInput input, SelectionHost host) on cpu
-    requires nonzero(host.code.reg) requires nonzero(host.code.emit) requires nonzero(host.blocks.take)
-    requires nonzero(host.storage) requires nonzero(host.layout) requires nonzero(host.operand)
-    requires nonzero(host.scalar) requires nonzero(host.append) requires nonzero(host.result)
-    requires nonzero(host.action) {
+extern "C" void selection_result(SelectionResultInput input, address context, NativeEmitter code, NativeBlocks blocks,
+    cfn<SelectionStorage,address> storage,
+    cfn<SelectionLayout,address> layout,
+    cfn<usize,address,u32,usize> operand,
+    cfn<u8,address,usize> scalar,
+    cfn<void,address,u32,address> append,
+    cfn<void,address,usize> result,
+    cfn<void,address,SelectionAction,u32> action) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(blocks.take)
+    requires nonzero(storage) requires nonzero(layout) requires nonzero(operand)
+    requires nonzero(scalar) requires nonzero(append) requires nonzero(result)
+    requires nonzero(action) {
     if (input.truth != 0) {
-        host.action(host.context, SelectionAction::Known, input.truth == 2 ? 0 : 1);
+        action(context, SelectionAction::Known, input.truth == 2 ? 0 : 1);
         return;
     }
 
-    SelectionStorage values = host.storage(host.context);
+    SelectionStorage values = storage(context);
     if (values.yes == 0 && values.no == 0) {
-        selection_branch(input, host);
+        selection_branch(input, code, blocks);
         return;
     }
 
-    SelectionLayout layout = host.layout(host.context);
-    selection_stores(host, layout.slots, values.yes_regs, 0);
-    selection_stores(host, layout.slots, values.no_regs, 1);
-    selection_branch(input, host);
+    SelectionLayout resolved = layout(context);
+    selection_stores(context, code, operand, append, resolved.slots, values.yes_regs, 0);
+    selection_stores(context, code, operand, append, resolved.slots, values.no_regs, 1);
+    selection_branch(input, code, blocks);
 
     usize index = 0u64;
-    while (index < min(layout.slots.count, layout.components)) {
-        usize result = load_exit_slot(host.code, host.scalar(host.context, index), word_at(layout.slots, index));
-        host.result(host.context, result);
+    while (index < min(resolved.slots.count, resolved.components)) {
+        usize reg_val = load_exit_slot(code, scalar(context, index), word_at(resolved.slots, index));
+        result(context, reg_val);
         index += 1u64;
     }
 
-    host.action(host.context, SelectionAction::BeginPaths, 0);
-    if (values.yes != 0) { host.action(host.context, SelectionAction::Aliases, 0); }
-    if (values.no != 0) { host.action(host.context, SelectionAction::Aliases, 1); }
-    host.action(host.context, SelectionAction::Path, 0);
+    action(context, SelectionAction::BeginPaths, 0);
+    if (values.yes != 0) { action(context, SelectionAction::Aliases, 0); }
+    if (values.no != 0) { action(context, SelectionAction::Aliases, 1); }
+    action(context, SelectionAction::Path, 0);
     bool both = values.yes != 0 && values.no != 0;
-    host.action(host.context, both ? SelectionAction::CommonProof : SelectionAction::CaptureProof, 0);
-    if (both) { host.action(host.context, SelectionAction::Join, 0); }
-    else { host.action(host.context, SelectionAction::Take, values.yes != 0 ? 0 : 1); }
+    action(context, both ? SelectionAction::CommonProof : SelectionAction::CaptureProof, 0);
+    if (both) { action(context, SelectionAction::Join, 0); }
+    else { action(context, SelectionAction::Take, values.yes != 0 ? 0 : 1); }
     u32 uniform = input.uniform != 0 && (values.yes == 0 || values.yes_uniform != 0)
         && (values.no == 0 || values.no_uniform != 0) ? 1 : 0;
-    host.action(host.context, SelectionAction::Finish, uniform);
+    action(context, SelectionAction::Finish, uniform);
 }
 
 extern "C" usize task_origin_index(NativeEmitter code) on cpu

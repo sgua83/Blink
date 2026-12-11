@@ -333,20 +333,23 @@ extern "C" u32 impl_stage_initialized(u32 known, u32 count, usize binding, u32 w
     }
     return 0;
 }
-extern "C" void impl_initialize_application_outputs(DomainOutputs outputs, ApplicationInitializationHost host) on cpu
-        requires nonzero(outputs.read) requires nonzero(host.target)
-        requires nonzero(host.length) requires nonzero(host.insert) {
+extern "C" void impl_initialize_application_outputs(DomainOutputs outputs, address context,
+        cfn<ApplicationInitializationTarget,address,usize> resolve_target,
+        cfn<u32,address,usize,usize> length,
+        cfn<void,address,address,u32,u32> insert) on cpu
+        requires nonzero(outputs.read) requires nonzero(resolve_target)
+        requires nonzero(length) requires nonzero(insert) {
     usize index = 0u64;
     while (index < outputs.count) {
         let item = outputs.read(outputs.context, index);
         index += 1u64;
-        let target = host.target(host.context, item.binding);
-        if (target.scope == address()) { continue; }
-        if (item.has_domain != 0 && host.length(host.context, item.domain, item.binding) == 0) { continue; }
+        let resolved = resolve_target(context, item.binding);
+        if (resolved.scope == address()) { continue; }
+        if (item.has_domain != 0 && length(context, item.domain, item.binding) == 0) { continue; }
         let single = item.has_domain == 0 ? 1u : 0u;
         usize part = 0u64;
         while (part < item.count) {
-            host.insert(host.context, target.scope, target.offset + domain_output_word(item, part), single);
+            insert(context, resolved.scope, resolved.offset + domain_output_word(item, part), single);
             part += 1u64;
         }
     }
@@ -431,34 +434,39 @@ ParallelAccessResult earliest_append_read(address context,cfn<u32,address,usize>
  }
  return earliest;
 }
-extern "C" ParallelAccessResult impl_parallel_access(address context,ParallelAccessHost host) on cpu
- requires nonzero(host.next_append) requires nonzero(host.has_reads) requires nonzero(host.next_binding)
- requires nonzero(host.next_region_read) requires nonzero(host.next_region_write) {
+extern "C" ParallelAccessResult impl_parallel_access(address context,
+ cfn<ParallelAccessAppend,address> next_append,
+ cfn<u32,address,usize> has_reads,
+ cfn<ParallelAccessBinding,address> next_binding,
+ cfn<ParallelAccessRange,address> next_region_read,
+ cfn<ParallelAccessRange,address> next_region_write) on cpu
+ requires nonzero(next_append) requires nonzero(has_reads) requires nonzero(next_binding)
+ requires nonzero(next_region_read) requires nonzero(next_region_write) {
  ParallelAccessResult append_read=ParallelAccessResult(ParallelAccessIssue::Clear,0u64);
- ParallelAccessAppend append=host.next_append(context);
+ ParallelAccessAppend append=next_append(context);
  while(append.present!=0){
-  append_read=earliest_append_read(context,host.has_reads,append_read,append.output);
-  append_read=earliest_append_read(context,host.has_reads,append_read,append.counter);
-  append=host.next_append(context);
+  append_read=earliest_append_read(context,has_reads,append_read,append.output);
+  append_read=earliest_append_read(context,has_reads,append_read,append.counter);
+  append=next_append(context);
  }
- ParallelAccessBinding binding=host.next_binding(context);
+ ParallelAccessBinding binding=next_binding(context);
  while(binding.present!=0){
   // Only a real binding with reads was selected for the append conflict.
   if(append_read.issue==ParallelAccessIssue::AppendRead&&binding.binding==append_read.binding){return append_read;}
-  ParallelAccessRange input=host.next_region_read(context);
-  ParallelAccessRange output=host.next_region_write(context);
+  ParallelAccessRange input=next_region_read(context);
+  ParallelAccessRange output=next_region_write(context);
   while(input.present!=0&&output.present!=0){
    if(input.cross==0||input.start>=input.end){
-    input=host.next_region_read(context);
+    input=next_region_read(context);
    }else if(output.start>=output.end||output.end<=input.start){
-    output=host.next_region_write(context);
+    output=next_region_write(context);
    }else if(output.start<input.end){
     return ParallelAccessResult(ParallelAccessIssue::CrossWrite,binding.binding);
    }else{
-    input=host.next_region_read(context);
+    input=next_region_read(context);
    }
   }
-  binding=host.next_binding(context);
+  binding=next_binding(context);
  }
  return ParallelAccessResult(ParallelAccessIssue::Clear,0u64);
 }

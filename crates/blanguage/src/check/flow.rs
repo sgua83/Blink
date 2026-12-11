@@ -39,13 +39,6 @@ struct LoopProgressBinding { present: u32, components: usize, entry: LoopResourc
 struct LoopFactPair { entry: u32, current: u32 }
 
 #[repr(C)]
-struct LoopProgressHost {
-    next: unsafe extern "C" fn(*mut std::ffi::c_void) -> LoopProgressBinding,
-    boolean_at: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopFactPair,
-    payload: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void, usize) -> LoopPayload,
-}
-
-#[repr(C)]
 struct InitialLoopStart { affected: u32, scan: u32 }
 
 #[repr(u32)]
@@ -71,8 +64,13 @@ unsafe extern "C" {
         start: InitialLoopStart, repeated: u32, count: usize, context: *const std::ffi::c_void,
         classify: unsafe extern "C" fn(*const std::ffi::c_void, usize, u32) -> u32,
     ) -> InitialLoopChoice;
-    #[link_name = "bootstrap.function_body::initial_loop_progress"]
-    fn initial_loop_progress(context: *mut std::ffi::c_void, host: LoopProgressHost) -> u32;
+    #[link_name = "bootstrap.function_body_loops::impl_initial_loop_progress"]
+    fn initial_loop_progress(
+        context: *mut std::ffi::c_void,
+        next: unsafe extern "C" fn(*mut std::ffi::c_void) -> LoopProgressBinding,
+        boolean_at: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopFactPair,
+        payload: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void, usize) -> LoopPayload,
+    ) -> u32;
 }
 
 #[derive(Clone, Copy)]
@@ -442,12 +440,12 @@ impl Builder<'_> {
             entry: self.loop_contexts.last().unwrap().entry.env.iter(),
             scalars: [LoopScalars::None; 2],
         };
-        let host = LoopProgressHost {
-            next: next_loop_progress,
-            boolean_at: loop_progress_boolean_at,
-            payload: loop_progress_payload,
-        };
-        Ok(unsafe { initial_loop_progress(std::ptr::from_mut(&mut query).cast(), host) } != 0)
+        Ok(unsafe {
+            initial_loop_progress(
+                std::ptr::from_mut(&mut query).cast(),
+                next_loop_progress, loop_progress_boolean_at, loop_progress_payload,
+            )
+        } != 0)
     }
 
     pub(super) fn configure_initial_loop(

@@ -56,21 +56,18 @@ struct SelectionLayout { Span slots; usize components; };
 enum SelectionAction:u32 {
     Known=0; BeginPaths=1; Aliases=2; Path=3; CommonProof=4; CaptureProof=5; Join=6; Take=7; Finish=8;
 };
-struct SelectionHost {
-    address context; NativeEmitter code; NativeBlocks blocks;
-    cfn<SelectionStorage,address> storage;
-    cfn<SelectionLayout,address> layout;
-    cfn<usize,address,u32,usize> operand;
-    cfn<u8,address,usize> scalar;
-    cfn<void,address,u32,address> append;
-    cfn<void,address,usize> result;
-    cfn<void,address,SelectionAction,u32> action;
-};
-extern "C" void selection_result(SelectionResultInput input, SelectionHost host) on cpu
-    requires nonzero(host.code.reg) requires nonzero(host.code.emit) requires nonzero(host.blocks.take)
-    requires nonzero(host.storage) requires nonzero(host.layout) requires nonzero(host.operand)
-    requires nonzero(host.scalar) requires nonzero(host.append) requires nonzero(host.result)
-    requires nonzero(host.action);
+extern "C" void selection_result(SelectionResultInput input, address context, NativeEmitter code, NativeBlocks blocks,
+    cfn<SelectionStorage,address> storage,
+    cfn<SelectionLayout,address> layout,
+    cfn<usize,address,u32,usize> operand,
+    cfn<u8,address,usize> scalar,
+    cfn<void,address,u32,address> append,
+    cfn<void,address,usize> result,
+    cfn<void,address,SelectionAction,u32> action) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(blocks.take)
+    requires nonzero(storage) requires nonzero(layout) requires nonzero(operand)
+    requires nonzero(scalar) requires nonzero(append) requires nonzero(result)
+    requires nonzero(action);
 
 struct TaskOriginInput { usize register; usize index; usize slot; usize active; u32 open; };
 struct TaskOriginSource { address source; address path; u32 active; usize input; };

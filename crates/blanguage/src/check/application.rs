@@ -3234,14 +3234,6 @@ impl Builder<'_> {
             offset: u32,
         }
 
-        #[repr(C)]
-        struct Host {
-            context: *mut c_void,
-            target: unsafe extern "C" fn(*const c_void, usize) -> TargetPosition,
-            length: unsafe extern "C" fn(*const c_void, usize, usize) -> u32,
-            insert: unsafe extern "C" fn(*mut c_void, *const Position, u32, u32),
-        }
-
         struct Initialization<'a, 'world> {
             builder: &'a mut Builder<'world>,
             data: &'a [DataReference],
@@ -3268,13 +3260,16 @@ impl Builder<'_> {
         }
 
         unsafe extern "C" {
-            #[link_name = "bootstrap.function_body::initialize_application_outputs"]
-            fn initialize_application_outputs(outputs: prefix::DomainOutputs<'_>, host: Host);
+            #[link_name = "bootstrap.function_body_parallel::impl_initialize_application_outputs"]
+            fn initialize_application_outputs(outputs: prefix::DomainOutputs<'_>, context: *mut c_void,
+                target: unsafe extern "C" fn(*const c_void, usize) -> TargetPosition,
+                length: unsafe extern "C" fn(*const c_void, usize, usize) -> u32,
+                insert: unsafe extern "C" fn(*mut c_void, *const Position, u32, u32));
         }
 
         let mut state = Initialization { builder: self, data };
-        let host = Host { context: ptr::from_mut(&mut state).cast(), target, length, insert };
-        unsafe { initialize_application_outputs(prefix::DomainOutputs::new(&interface.outputs), host) };
+        unsafe { initialize_application_outputs(prefix::DomainOutputs::new(&interface.outputs),
+            ptr::from_mut(&mut state).cast(), target, length, insert) };
     }
     pub(super) fn application_output_scope(&mut self) -> usize {
         self.output_scopes += 1;

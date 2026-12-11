@@ -31,18 +31,16 @@ struct LoopResource {address children;usize count;u32 variant;u32 owned;};
 struct LoopPayload {u32 present;LoopResource resource;};
 struct LoopProgressBinding {u32 present;usize components;LoopResource entry;LoopResource current;};
 struct LoopFactPair {u32 entry;u32 current;};
-struct LoopProgressHost {
-    cfn<LoopProgressBinding,address> next;
-    cfn<LoopFactPair,address,usize> boolean_at;
-    cfn<LoopPayload,address,address,usize> payload;
-};
 struct InitialLoopStart { u32 affected; u32 scan; };
 enum InitialLoopChoice:u32 { Ordinary=0; Expand=1; Progress=2; };
 extern "C" InitialLoopStart impl_initial_loop_start(address nodes, Slice body, u32 resources, u32 repeated) on cpu;
 extern "C" InitialLoopChoice impl_initial_loop_writes(InitialLoopStart start, u32 repeated, usize count,
     address context, cfn<u32,address,usize,u32> classify) on cpu requires nonzero(classify);
-extern "C" u32 impl_initial_loop_progress(address context, LoopProgressHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.boolean_at) requires nonzero(host.payload);
+extern "C" u32 impl_initial_loop_progress(address context,
+    cfn<LoopProgressBinding,address> next,
+    cfn<LoopFactPair,address,usize> boolean_at,
+    cfn<LoopPayload,address,address,usize> payload) on cpu
+    requires nonzero(next) requires nonzero(boolean_at) requires nonzero(payload);
 extern "C" u32 impl_loop_terminal_paths(address context,address bounded,usize edges,cfn<u32,address,usize,u32> project) on cpu
     requires nonzero(project);
 enum LoopElementAction:u32 { SeedPartial=0; JoinRepeated=1; JoinBroken=2; FinishPartial=3; AddNatural=4; FinishNatural=5; };

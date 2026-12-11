@@ -56,12 +56,11 @@ enum SelectionMergeAction:u32 {
  Environment=10;YesEffects=11;MergeEffects=12;YesPath=13;NoPath=14;EitherPath=15;ImpossiblePath=16;SelectExits=17;
  YesFlow=18;NoFlow=19;UnionFlow=20;RestoreInit=21;NoEnvironment=22;JoinEnvironment=23;Control=24;PrepareOwners=25;BeginOwners=26;HoldOwner=27;EndOwners=28;
 };
-struct SelectionMergeHost {
- address context;cfn<u32,address> next_region;cfn<SelectionWriteFacts,address> next_write;
- cfn<u32,address,u32> owner_possible;cfn<u32,address> next_owner;cfn<void,address,SelectionMergeAction,u32> action;
-};
-extern "C" void impl_selection_merge(SelectionMergeInput input,SelectionMergeHost host) on cpu
- requires nonzero(host.next_region) requires nonzero(host.next_write) requires nonzero(host.owner_possible) requires nonzero(host.next_owner) requires nonzero(host.action);
+extern "C" void impl_selection_merge(SelectionMergeInput input, address context,
+ cfn<u32,address> next_region, cfn<SelectionWriteFacts,address> next_write,
+ cfn<u32,address,u32> owner_possible, cfn<u32,address> next_owner,
+ cfn<void,address,SelectionMergeAction,u32> action) on cpu
+ requires nonzero(next_region) requires nonzero(next_write) requires nonzero(owner_possible) requires nonzero(next_owner) requires nonzero(action);
 struct SelectionCursor {u32 phase;};
 struct SelectionFacts {u32 continuing;u32 present;u32 other;u32 outer;u32 condition;};
 enum SelectionNeed:u32 {Prepare=0;Modified=1;EnterYes=2;Yes=3;Missing=4;EnterNo=5;No=6;Same=7;Finish=8;};
@@ -69,31 +68,16 @@ struct SelectionStep {SelectionCursor cursor;SelectionNeed need;u32 uniform;};
 extern "C" SelectionStep impl_selection_step(SelectionCursor cursor,SelectionFacts facts) on cpu;
 struct OwnerName {address data;u64 length;};
 struct OwnerBinding {u32 may_own;u32 reference;};
-struct OwnerScanHost {
- address context;
- cfn<OwnerName,address> next_binding;
- cfn<u32,address> original;
- cfn<OwnerBinding,address> describe;
-};
 enum OwnerSource:u32 {End=0;Different=1;Overlap=2;};
-struct OwnerEvidenceHost {
- address context;
- cfn<u32,address> append_resource;
- cfn<u32,address> restrict;
- cfn<OwnerSource,address> next_source;
-};
-struct OwnerNamesHost {
- address context;
- cfn<OwnerName,address,u64> name;
- cfn<void,address,u64,u64> exchange;
- cfn<void,address,u64> take;
-};
-extern "C" void impl_next_owner_candidate(OwnerScanHost host) on cpu
- requires nonzero(host.next_binding) requires nonzero(host.original) requires nonzero(host.describe);
-extern "C" u32 impl_retain_owner(OwnerEvidenceHost host) on cpu
- requires nonzero(host.append_resource) requires nonzero(host.restrict) requires nonzero(host.next_source);
-extern "C" void impl_move_owners(u64 count,OwnerNamesHost host) on cpu
- requires nonzero(host.name) requires nonzero(host.exchange) requires nonzero(host.take);
+extern "C" void impl_next_owner_candidate(address context,
+ cfn<OwnerName,address> next_binding, cfn<u32,address> original, cfn<OwnerBinding,address> describe) on cpu
+ requires nonzero(next_binding) requires nonzero(original) requires nonzero(describe);
+extern "C" u32 impl_retain_owner(address context,
+ cfn<u32,address> append_resource, cfn<u32,address> restrict, cfn<OwnerSource,address> next_source) on cpu
+ requires nonzero(append_resource) requires nonzero(restrict) requires nonzero(next_source);
+extern "C" void impl_move_owners(u64 count, address context,
+ cfn<OwnerName,address,u64> name, cfn<void,address,u64,u64> exchange, cfn<void,address,u64> take) on cpu
+ requires nonzero(name) requires nonzero(exchange) requires nonzero(take);
 enum LexicalNeed:u32 {Enter=0;Statement=1;After=2;Finish=3;Release=4;Retain=5;Complete=6;};
 struct LexicalStep {Cursor cursor;LexicalNeed need;};
 extern "C" LexicalStep impl_lexical_block_step(Cursor cursor,u64 count,u32 continuing) on cpu;

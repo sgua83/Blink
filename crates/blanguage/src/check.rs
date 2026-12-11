@@ -2088,7 +2088,12 @@ mod selection {
                             yes_env:Some(yes_env),no_env:None,yes_path:Some(yes_path),no_path:Some(no_path),yes_init:Some(yes_init),no_init:Some(no_init),selected_init:None,yes_effects:Some(yes_effects),
                             outer_regions:Some(outer_regions),regions:[Some(yes_regions),None],no:None,region_entries:None,region:None,binding:0,write_entries:None,write:None,
                             owners:[Some(yes_owners),Some(no_owners)],presences:[None,None],owner_entries:None,present:None,owner:None};
-                        unsafe {selection_merge(input,SelectionMergeHost {context:&mut merge,next_region:merge_region,next_write:merge_write,owner_possible:merge_owner_possible,next_owner:merge_owner,action:merge_action})};
+                        unsafe {
+                            selection_merge(
+                                input, &mut merge, merge_region, merge_write,
+                                merge_owner_possible, merge_owner, merge_action,
+                            )
+                        };
                         let no=merge.no.take().unwrap();drop(merge);
                         let input=SelectionResultInput {
                             truth:c.constant.as_ref().map_or(0,|bits|if bits[0]!=0{2}else{1}),
@@ -2105,19 +2110,13 @@ mod selection {
                             bytes:std::mem::size_of::<Vec<Inst>>(),
                             take:ir::dataflow::take_block,
                         };
-                        let host=SelectionHost {
-                            context:ptr::from_mut(&mut values).cast(),
-                            code,
-                            blocks,
-                            storage:selection_storage,
-                            layout:selection_layout,
-                            operand:selection_operand,
-                            scalar:selection_scalar,
-                            append:selection_append,
-                            result:selection_register,
-                            action:selection_action,
+                        unsafe {
+                            selection_result(
+                                input, ptr::from_mut(&mut values).cast(), code, blocks,
+                                selection_storage, selection_layout, selection_operand,
+                                selection_scalar, selection_append, selection_register, selection_action,
+                            )
                         };
-                        unsafe { selection_result(input,host) };
                         return Ok(values.output);
                     },
                 }
@@ -2142,7 +2141,7 @@ mod selection {
                             borrow: &borrow,
                             references,
                             resources: binding.application_resources().into_iter(),
-                            sources: borrow.sources.entries(),
+                            sources: borrow.sources.borrowed_entries(),
                         };
                         if evidence.retains_owner() {
                             names.push(name.clone());
@@ -2153,12 +2152,7 @@ mod selection {
                 let count = names.len();
                 let mut moves = OwnerMoves { builder, names, owners: Vec::new() };
                 unsafe {
-                    move_owners(count, OwnerNamesHost {
-                        context: &mut moves,
-                        name: owner_name,
-                        exchange: exchange_owner_names,
-                        take: take_owner_move,
-                    });
+                    move_owners(count, &mut moves, owner_name, exchange_owner_names, take_owner_move);
                 }
                 let owners = moves.owners;
                 Ok(((value,owners),retained))
@@ -2239,22 +2233,18 @@ mod selection {
     struct SelectionLayout { slots:ir::dataflow::Span, components:usize }
     #[repr(u32)]
     enum SelectionAction {Known,BeginPaths,Aliases,Path,CommonProof,CaptureProof,Join,Take,Finish}
-    #[repr(C)]
-    struct SelectionHost {
-        context:*mut c_void,
-        code:NativeEmitter,
-        blocks:ir::dataflow::NativeBlocks,
-        storage:unsafe extern "C" fn(*mut c_void)->SelectionStorage,
-        layout:unsafe extern "C" fn(*mut c_void)->SelectionLayout,
-        operand:unsafe extern "C" fn(*mut c_void,u32,usize)->Reg,
-        scalar:unsafe extern "C" fn(*mut c_void,usize)->Scalar,
-        append:unsafe extern "C" fn(*mut c_void,u32,*mut InstKind),
-        result:unsafe extern "C" fn(*mut c_void,Reg),
-        action:unsafe extern "C" fn(*mut c_void,SelectionAction,u32),
-    }
     unsafe extern "C" {
         #[link_name="bootstrap.return_exit::selection_result"]
-        fn selection_result(input:SelectionResultInput,host:SelectionHost);
+        fn selection_result(
+            input:SelectionResultInput, context:*mut c_void, code:NativeEmitter, blocks:ir::dataflow::NativeBlocks,
+            storage:unsafe extern "C" fn(*mut c_void)->SelectionStorage,
+            layout:unsafe extern "C" fn(*mut c_void)->SelectionLayout,
+            operand:unsafe extern "C" fn(*mut c_void,u32,usize)->Reg,
+            scalar:unsafe extern "C" fn(*mut c_void,usize)->Scalar,
+            append:unsafe extern "C" fn(*mut c_void,u32,*mut InstKind),
+            result:unsafe extern "C" fn(*mut c_void,Reg),
+            action:unsafe extern "C" fn(*mut c_void,SelectionAction,u32),
+        );
     }
     struct SelectionValues<'a,'w> {
         builder:&'a mut Builder<'w>,partition:bounds::SharedCondition,
@@ -2334,15 +2324,16 @@ mod selection {
      Environment,YesEffects,MergeEffects,YesPath,NoPath,EitherPath,ImpossiblePath,SelectExits,
      YesFlow,NoFlow,UnionFlow,RestoreInit,NoEnvironment,JoinEnvironment,Control,PrepareOwners,BeginOwners,HoldOwner,EndOwners,
     }
-    #[repr(C)]
-    struct SelectionMergeHost<'a,'w> {
-     context:*mut SelectionMerge<'a,'w>,next_region:unsafe extern "C" fn(*mut SelectionMerge<'a,'w>)->u32,
-     next_write:unsafe extern "C" fn(*mut SelectionMerge<'a,'w>)->SelectionWriteFacts,
-     owner_possible:unsafe extern "C" fn(*mut SelectionMerge<'a,'w>,u32)->u32,next_owner:unsafe extern "C" fn(*mut SelectionMerge<'a,'w>)->u32,
-     action:unsafe extern "C" fn(*mut SelectionMerge<'a,'w>,SelectionMergeAction,u32),
-    }
     unsafe extern "C" {
-     #[link_name="bootstrap.function_body::selection_merge"] fn selection_merge(input:SelectionMergeInput,host:SelectionMergeHost<'_,'_>);
+     #[link_name="bootstrap.function_body_lifecycle::impl_selection_merge"]
+     fn selection_merge(
+      input:SelectionMergeInput, context:*mut SelectionMerge<'_,'_>,
+      next_region:unsafe extern "C" fn(*mut SelectionMerge<'_,'_>)->u32,
+      next_write:unsafe extern "C" fn(*mut SelectionMerge<'_,'_>)->SelectionWriteFacts,
+      owner_possible:unsafe extern "C" fn(*mut SelectionMerge<'_,'_>,u32)->u32,
+      next_owner:unsafe extern "C" fn(*mut SelectionMerge<'_,'_>)->u32,
+      action:unsafe extern "C" fn(*mut SelectionMerge<'_,'_>,SelectionMergeAction,u32),
+     );
     }
     type SelectionWrites=BTreeMap<(u32,u32),Option<Box<bounds::Proof>>>;
     type SelectionRegion=(BTreeSet<(bool,u32,u32)>,SelectionWrites);
@@ -2447,14 +2438,6 @@ mod selection {
         reference: u32,
     }
 
-    #[repr(C)]
-    struct OwnerScanHost {
-        context: *mut c_void,
-        next_binding: unsafe extern "C" fn(*mut c_void) -> OwnerName,
-        original: unsafe extern "C" fn(*mut c_void) -> u32,
-        describe: unsafe extern "C" fn(*mut c_void) -> OwnerBinding,
-    }
-
     #[repr(u32)]
     enum OwnerSource {
         End,
@@ -2462,29 +2445,29 @@ mod selection {
         Overlap,
     }
 
-    #[repr(C)]
-    struct OwnerEvidenceHost {
-        context: *mut c_void,
-        append_resource: unsafe extern "C" fn(*mut c_void) -> u32,
-        restrict: unsafe extern "C" fn(*mut c_void) -> u32,
-        next_source: unsafe extern "C" fn(*mut c_void) -> OwnerSource,
-    }
-
-    #[repr(C)]
-    struct OwnerNamesHost<'a, 'w> {
-        context: *mut OwnerMoves<'a, 'w>,
-        name: unsafe extern "C" fn(*const OwnerMoves<'a, 'w>, usize) -> OwnerName,
-        exchange: unsafe extern "C" fn(*mut OwnerMoves<'a, 'w>, usize, usize),
-        take: unsafe extern "C" fn(*mut OwnerMoves<'a, 'w>, usize),
-    }
-
     unsafe extern "C" {
-        #[link_name = "bootstrap.function_body::next_owner_candidate"]
-        fn next_owner_candidate(host: OwnerScanHost);
-        #[link_name = "bootstrap.function_body::retain_owner"]
-        fn retain_owner(host: OwnerEvidenceHost) -> u32;
-        #[link_name = "bootstrap.function_body::move_owners"]
-        fn move_owners(count: usize, host: OwnerNamesHost<'_, '_>);
+        #[link_name = "bootstrap.function_body_lifecycle::impl_next_owner_candidate"]
+        fn next_owner_candidate(
+            context: *mut c_void,
+            next_binding: unsafe extern "C" fn(*mut c_void) -> OwnerName,
+            original: unsafe extern "C" fn(*mut c_void) -> u32,
+            describe: unsafe extern "C" fn(*mut c_void) -> OwnerBinding,
+        );
+        #[link_name = "bootstrap.function_body_lifecycle::impl_retain_owner"]
+        fn retain_owner(
+            context: *mut c_void,
+            append_resource: unsafe extern "C" fn(*mut c_void) -> u32,
+            restrict: unsafe extern "C" fn(*mut c_void) -> u32,
+            next_source: unsafe extern "C" fn(*mut c_void) -> OwnerSource,
+        ) -> u32;
+        #[link_name = "bootstrap.function_body_lifecycle::impl_move_owners"]
+        fn move_owners(
+            count: usize,
+            context: *mut OwnerMoves<'_, '_>,
+            name: unsafe extern "C" fn(*const OwnerMoves<'_, '_>, usize) -> OwnerName,
+            exchange: unsafe extern "C" fn(*mut OwnerMoves<'_, '_>, usize, usize),
+            take: unsafe extern "C" fn(*mut OwnerMoves<'_, '_>, usize),
+        );
     }
 
     struct OwnerScan<'a> {
@@ -2496,12 +2479,9 @@ mod selection {
     impl<'a> OwnerScan<'a> {
         fn next_candidate(&mut self) -> Option<(&'a String, &'a Binding)> {
             unsafe {
-                next_owner_candidate(OwnerScanHost {
-                    context: ptr::from_mut(self).cast(),
-                    next_binding: next_owner_binding,
-                    original: original_owner_binding,
-                    describe: describe_owner_binding,
-                });
+                next_owner_candidate(
+                    ptr::from_mut(self).cast(), next_owner_binding, original_owner_binding, describe_owner_binding,
+                );
             }
             self.current
         }
@@ -2549,15 +2529,15 @@ mod selection {
         sources: I,
     }
 
-    impl<'source, I: Iterator<Item = (&'source view::Source, bounds::Clause)>> OwnerEvidence<'_, '_, I> {
+    impl<'source, I: Iterator<Item = (&'source view::Source, &'source bounds::Clause)>> OwnerEvidence<'_, '_, I> {
         fn retains_owner(&mut self) -> bool {
             unsafe {
-                retain_owner(OwnerEvidenceHost {
-                    context: ptr::from_mut(self).cast(),
-                    append_resource: append_owner_resource::<I>,
-                    restrict: restrict_owner_references::<I>,
-                    next_source: next_owner_source::<I>,
-                }) != 0
+                retain_owner(
+                    ptr::from_mut(self).cast(),
+                    append_owner_resource::<I>,
+                    restrict_owner_references::<I>,
+                    next_owner_source::<I>,
+                ) != 0
             }
         }
     }
@@ -2575,12 +2555,12 @@ mod selection {
         u32::from(evidence.borrow.pending() || evidence.references.pending())
     }
 
-    unsafe extern "C" fn next_owner_source<'source, I: Iterator<Item = (&'source view::Source, bounds::Clause)>>(
+    unsafe extern "C" fn next_owner_source<'source, I: Iterator<Item = (&'source view::Source, &'source bounds::Clause)>>(
         context: *mut c_void,
     ) -> OwnerSource {
         let evidence = unsafe { &mut *context.cast::<OwnerEvidence<'_, '_, I>>() };
         match evidence.sources.next() {
-            Some((source, when)) if evidence.references.overlaps_source(source, &when) => OwnerSource::Overlap,
+            Some((source, when)) if evidence.references.overlaps_source(source, when) => OwnerSource::Overlap,
             Some(_) => OwnerSource::Different,
             None => OwnerSource::End,
         }
@@ -4760,18 +4740,16 @@ struct ParallelAccessAppend { output: usize, counter: usize, present: u32 }
 #[derive(Default)]
 struct ParallelAccessRange { start: u32, end: u32, cross: u32, present: u32 }
 
-#[repr(C)]
-struct ParallelAccessHost {
-    next_append: unsafe extern "C" fn(*mut std::ffi::c_void) -> ParallelAccessAppend,
-    has_reads: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> u32,
-    next_binding: unsafe extern "C" fn(*mut std::ffi::c_void) -> ParallelAccessBinding,
-    next_region_read: unsafe extern "C" fn(*mut std::ffi::c_void) -> ParallelAccessRange,
-    next_region_write: unsafe extern "C" fn(*mut std::ffi::c_void) -> ParallelAccessRange,
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.function_body::parallel_access"]
-    fn parallel_access(context: *mut std::ffi::c_void, host: ParallelAccessHost) -> ParallelAccessResult;
+    #[link_name = "bootstrap.function_body_parallel::impl_parallel_access"]
+    fn parallel_access(
+        context: *mut std::ffi::c_void,
+        next_append: unsafe extern "C" fn(*mut std::ffi::c_void) -> ParallelAccessAppend,
+        has_reads: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> u32,
+        next_binding: unsafe extern "C" fn(*mut std::ffi::c_void) -> ParallelAccessBinding,
+        next_region_read: unsafe extern "C" fn(*mut std::ffi::c_void) -> ParallelAccessRange,
+        next_region_write: unsafe extern "C" fn(*mut std::ffi::c_void) -> ParallelAccessRange,
+    ) -> ParallelAccessResult;
 }
 
 unsafe extern "C" fn next_access_append(context: *mut std::ffi::c_void) -> ParallelAccessAppend {
@@ -5808,11 +5786,12 @@ impl<'a> Builder<'a> {
             regions: &self.memory_regions, bindings: self.memory_regions.iter(),
             appends: self.appends.iter(), reads: None, writes: None,
         };
-        let host = ParallelAccessHost {
-            next_append: next_access_append, has_reads: access_has_reads, next_binding: next_access_binding,
-            next_region_read: next_access_read, next_region_write: next_access_write,
+        let result = unsafe {
+            parallel_access(
+                std::ptr::from_mut(&mut cursor).cast(),
+                next_access_append, access_has_reads, next_access_binding, next_access_read, next_access_write,
+            )
         };
-        let result = unsafe { parallel_access(std::ptr::from_mut(&mut cursor).cast(), host) };
         match result.issue {
             ParallelAccessIssue::Clear => Ok(()),
             ParallelAccessIssue::AppendRead => self.body_fail(span, 0, 1, ""),

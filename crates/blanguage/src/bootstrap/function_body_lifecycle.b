@@ -408,46 +408,49 @@ extern "C" BranchStep impl_branch_step(BranchCursor cursor,BranchFacts facts) on
     }
     return BranchStep(c,BranchNeed::Complete,0);
 }
-extern "C" void impl_selection_merge(SelectionMergeInput input,SelectionMergeHost host) on cpu
- requires nonzero(host.next_region) requires nonzero(host.next_write) requires nonzero(host.owner_possible) requires nonzero(host.next_owner) requires nonzero(host.action) {
+extern "C" void impl_selection_merge(SelectionMergeInput input, address context,
+ cfn<u32,address> next_region, cfn<SelectionWriteFacts,address> next_write,
+ cfn<u32,address,u32> owner_possible, cfn<u32,address> next_owner,
+ cfn<void,address,SelectionMergeAction,u32> action) on cpu
+ requires nonzero(next_region) requires nonzero(next_write) requires nonzero(owner_possible) requires nonzero(next_owner) requires nonzero(action) {
  bool yes=input.yes_live!=0;bool no=input.no_live!=0;
- if(input.truth==2||(input.truth==0&&yes&&!no)){host.action(host.context,SelectionMergeAction::RememberYes,0);}
- else if(input.truth==1||(input.truth==0&&!yes&&no)){host.action(host.context,SelectionMergeAction::RememberNo,0);}
- host.action(host.context,SelectionMergeAction::Initialize,0);host.action(host.context,SelectionMergeAction::Split,0);
+ if(input.truth==2||(input.truth==0&&yes&&!no)){action(context,SelectionMergeAction::RememberYes,0);}
+ else if(input.truth==1||(input.truth==0&&!yes&&no)){action(context,SelectionMergeAction::RememberNo,0);}
+ action(context,SelectionMergeAction::Initialize,0);action(context,SelectionMergeAction::Split,0);
  u32 side=0;while(side<2){
   bool retain=side==0 ? input.truth!=1 : input.truth!=2;
   if(retain){
-   host.action(host.context,SelectionMergeAction::BeginRegions,side);
-   while(host.next_region(host.context)!=0){
-    host.action(host.context,SelectionMergeAction::Region,0);
-    while(true){SelectionWriteFacts write=host.next_write(host.context);if(write.present==0){break;}
-     SelectionMergeAction action=write.occupied==0 ? SelectionMergeAction::InsertWrite : (write.stored!=0&&write.value!=0 ? SelectionMergeAction::JoinWrite : SelectionMergeAction::ClearWrite);
-     host.action(host.context,action,0);
+   action(context,SelectionMergeAction::BeginRegions,side);
+   while(next_region(context)!=0){
+    action(context,SelectionMergeAction::Region,0);
+    while(true){SelectionWriteFacts write=next_write(context);if(write.present==0){break;}
+     SelectionMergeAction act=write.occupied==0 ? SelectionMergeAction::InsertWrite : (write.stored!=0&&write.value!=0 ? SelectionMergeAction::JoinWrite : SelectionMergeAction::ClearWrite);
+     action(context,act,0);
     }
    }
   }
-  host.action(host.context,SelectionMergeAction::EndRegions,side);side+=1;
+  action(context,SelectionMergeAction::EndRegions,side);side+=1;
  }
- host.action(host.context,SelectionMergeAction::Environment,0);
- if(input.truth==2){host.action(host.context,SelectionMergeAction::YesEffects,0);}
- else if(input.truth==1){host.action(host.context,SelectionMergeAction::NoEnvironment,0);}
- else {host.action(host.context,SelectionMergeAction::MergeEffects,0);}
+ action(context,SelectionMergeAction::Environment,0);
+ if(input.truth==2){action(context,SelectionMergeAction::YesEffects,0);}
+ else if(input.truth==1){action(context,SelectionMergeAction::NoEnvironment,0);}
+ else {action(context,SelectionMergeAction::MergeEffects,0);}
  if(input.truth!=0){
-  host.action(host.context,input.truth==2 ? SelectionMergeAction::YesPath : SelectionMergeAction::NoPath,0);
-  if(input.returns!=0){host.action(host.context,SelectionMergeAction::SelectExits,input.truth==2 ? 1 : 0);}
-  host.action(host.context,input.truth==2 ? SelectionMergeAction::YesFlow : SelectionMergeAction::NoFlow,0);
-  host.action(host.context,SelectionMergeAction::RestoreInit,0);
+  action(context,input.truth==2 ? SelectionMergeAction::YesPath : SelectionMergeAction::NoPath,0);
+  if(input.returns!=0){action(context,SelectionMergeAction::SelectExits,input.truth==2 ? 1 : 0);}
+  action(context,input.truth==2 ? SelectionMergeAction::YesFlow : SelectionMergeAction::NoFlow,0);
+  action(context,SelectionMergeAction::RestoreInit,0);
  }else{
-  host.action(host.context,yes ? (no ? SelectionMergeAction::EitherPath : SelectionMergeAction::YesPath) : (no ? SelectionMergeAction::NoPath : SelectionMergeAction::ImpossiblePath),0);
-  if(yes&&no){host.action(host.context,SelectionMergeAction::JoinEnvironment,0);}
-  if(yes&&!no){host.action(host.context,SelectionMergeAction::RestoreInit,0);}
-  else if(!yes&&no){host.action(host.context,SelectionMergeAction::NoEnvironment,0);host.action(host.context,SelectionMergeAction::RestoreInit,0);}
-  host.action(host.context,SelectionMergeAction::UnionFlow,0);
+  action(context,yes ? (no ? SelectionMergeAction::EitherPath : SelectionMergeAction::YesPath) : (no ? SelectionMergeAction::NoPath : SelectionMergeAction::ImpossiblePath),0);
+  if(yes&&no){action(context,SelectionMergeAction::JoinEnvironment,0);}
+  if(yes&&!no){action(context,SelectionMergeAction::RestoreInit,0);}
+  else if(!yes&&no){action(context,SelectionMergeAction::NoEnvironment,0);action(context,SelectionMergeAction::RestoreInit,0);}
+  action(context,SelectionMergeAction::UnionFlow,0);
  }
- host.action(host.context,SelectionMergeAction::Control,input.uniform);host.action(host.context,SelectionMergeAction::PrepareOwners,0);
+ action(context,SelectionMergeAction::Control,input.uniform);action(context,SelectionMergeAction::PrepareOwners,0);
  side=0;while(side<2){
-  if(host.owner_possible(host.context,side)!=0){host.action(host.context,SelectionMergeAction::BeginOwners,side);while(host.next_owner(host.context)!=0){host.action(host.context,SelectionMergeAction::HoldOwner,0);}}
-  host.action(host.context,SelectionMergeAction::EndOwners,side);side+=1;
+  if(owner_possible(context,side)!=0){action(context,SelectionMergeAction::BeginOwners,side);while(next_owner(context)!=0){action(context,SelectionMergeAction::HoldOwner,0);}}
+  action(context,SelectionMergeAction::EndOwners,side);side+=1;
  }
 }
 extern "C" SelectionStep impl_selection_step(SelectionCursor cursor,SelectionFacts facts) on cpu {
@@ -473,41 +476,45 @@ bool temporary_owner_name(OwnerName name) on cpu {
   if(unsafe_position<u8>(unsafe_address(address_bits(name.data)+index))!=u8(part>>shift)){return false;}index+=1u64;
  }return true;
 }
-extern "C" void impl_next_owner_candidate(OwnerScanHost host) on cpu
- requires nonzero(host.next_binding) requires nonzero(host.original) requires nonzero(host.describe) {
+extern "C" void impl_next_owner_candidate(address context,
+ cfn<OwnerName,address> next_binding, cfn<u32,address> original, cfn<OwnerBinding,address> describe) on cpu
+ requires nonzero(next_binding) requires nonzero(original) requires nonzero(describe) {
  while(true){
-  OwnerName name=host.next_binding(host.context);
+  OwnerName name=next_binding(context);
   if(address_bits(name.data)==0u64){return;}
-  if(temporary_owner_name(name)&&host.original(host.context)==0){
-   OwnerBinding binding=host.describe(host.context);
+  if(temporary_owner_name(name)&&original(context)==0){
+   OwnerBinding binding=describe(context);
    if(binding.may_own!=0&&binding.reference==0){return;}
   }
  }
 }
-extern "C" u32 impl_retain_owner(OwnerEvidenceHost host) on cpu
- requires nonzero(host.append_resource) requires nonzero(host.restrict) requires nonzero(host.next_source) {
- while(host.append_resource(host.context)!=0){}
- if(host.restrict(host.context)!=0){return 1;}
+extern "C" u32 impl_retain_owner(address context,
+ cfn<u32,address> append_resource, cfn<u32,address> restrict, cfn<OwnerSource,address> next_source) on cpu
+ requires nonzero(append_resource) requires nonzero(restrict) requires nonzero(next_source) {
+ while(append_resource(context)!=0){}
+ if(restrict(context)!=0){return 1;}
  while(true){
-  OwnerSource source=host.next_source(host.context);
+  OwnerSource source=next_source(context);
   if(source==OwnerSource::End){return 0;}
   if(source==OwnerSource::Overlap){return 1;}
  }
 }
 u64 owner_ordinal(OwnerName name) on cpu {u64 index=10u64;u64 value=0u64;while(index<name.length){value=value*10u64+u64(unsafe_position<u8>(unsafe_address(address_bits(name.data)+index)))-48u64;index+=1u64;}return value;}
-void sift_owner_names(u64 root,u64 end,OwnerNamesHost host) on cpu
- requires nonzero(host.name) requires nonzero(host.exchange) {
+void sift_owner_names(u64 root,u64 end,address context,
+ cfn<OwnerName,address,u64> name, cfn<void,address,u64,u64> exchange) on cpu
+ requires nonzero(name) requires nonzero(exchange) {
  u64 at=root;while(at<end/2u64){u64 child=at*2u64+1u64;
-  if(child+1u64<end&&owner_ordinal(host.name(host.context,child))<owner_ordinal(host.name(host.context,child+1u64))){child+=1u64;}
-  if(owner_ordinal(host.name(host.context,at))>=owner_ordinal(host.name(host.context,child))){break;}
-  host.exchange(host.context,at,child);at=child;
+  if(child+1u64<end&&owner_ordinal(name(context,child))<owner_ordinal(name(context,child+1u64))){child+=1u64;}
+  if(owner_ordinal(name(context,at))>=owner_ordinal(name(context,child))){break;}
+  exchange(context,at,child);at=child;
  }
 }
-extern "C" void impl_move_owners(u64 count,OwnerNamesHost host) on cpu
- requires nonzero(host.name) requires nonzero(host.exchange) requires nonzero(host.take) {
- u64 root=count/2u64;while(root>0u64){root-=1u64;sift_owner_names(root,count,host);}
- u64 end=count;while(end>1u64){end-=1u64;host.exchange(host.context,0u64,end);sift_owner_names(0u64,end,host);}
- u64 index=0u64;while(index<count){host.take(host.context,index);index+=1u64;}
+extern "C" void impl_move_owners(u64 count, address context,
+ cfn<OwnerName,address,u64> name, cfn<void,address,u64,u64> exchange, cfn<void,address,u64> take) on cpu
+ requires nonzero(name) requires nonzero(exchange) requires nonzero(take) {
+ u64 root=count/2u64;while(root>0u64){root-=1u64;sift_owner_names(root,count,context,name,exchange);}
+ u64 end=count;while(end>1u64){end-=1u64;exchange(context,0u64,end);sift_owner_names(0u64,end,context,name,exchange);}
+ u64 index=0u64;while(index<count){take(context,index);index+=1u64;}
 }
 extern "C" LexicalStep impl_lexical_block_step(Cursor cursor,u64 count,u32 continuing) on cpu {
  Cursor c=cursor;

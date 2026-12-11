@@ -64,15 +64,12 @@ extern "C" u32 impl_stage_initialized(u32 known, u32 count, usize binding, u32 w
     DomainOutputs outputs, address context, cfn<u32,address,usize,usize> length) on cpu
     requires nonzero(outputs.read) requires nonzero(length);
 struct ApplicationInitializationTarget { address scope; u32 offset; };
-struct ApplicationInitializationHost {
-    address context;
-    cfn<ApplicationInitializationTarget,address,usize> target;
-    cfn<u32,address,usize,usize> length;
-    cfn<void,address,address,u32,u32> insert;
-};
-extern "C" void impl_initialize_application_outputs(DomainOutputs outputs, ApplicationInitializationHost host) on cpu
-    requires nonzero(outputs.read) requires nonzero(host.target)
-    requires nonzero(host.length) requires nonzero(host.insert);
+extern "C" void impl_initialize_application_outputs(DomainOutputs outputs, address context,
+    cfn<ApplicationInitializationTarget,address,usize> resolve_target,
+    cfn<u32,address,usize,usize> length,
+    cfn<void,address,address,u32,u32> insert) on cpu
+    requires nonzero(outputs.read) requires nonzero(resolve_target)
+    requires nonzero(length) requires nonzero(insert);
 struct PromoteStageFacts {u64 roots;u64 components;u32 access;u32 initialized;};
 enum PromoteStageNeed:u32 {Root=0;Component=1;Promote=2;Complete=3;};
 extern "C" void impl_promote_stage_roots(inout PromoteStageFacts facts, address context, cfn<void,address,PromoteStageNeed,u64,inout<PromoteStageFacts>> apply) on cpu requires nonzero(apply);
@@ -92,16 +89,14 @@ struct ParallelAccessResult {ParallelAccessIssue issue;usize binding;};
 struct ParallelAccessBinding {usize binding;u32 present;};
 struct ParallelAccessAppend {usize output;usize counter;u32 present;};
 struct ParallelAccessRange {u32 start;u32 end;u32 cross;u32 present;};
-struct ParallelAccessHost {
- cfn<ParallelAccessAppend,address> next_append;
- cfn<u32,address,usize> has_reads;
- cfn<ParallelAccessBinding,address> next_binding;
- cfn<ParallelAccessRange,address> next_region_read;
- cfn<ParallelAccessRange,address> next_region_write;
-};
-extern "C" ParallelAccessResult impl_parallel_access(address context,ParallelAccessHost host) on cpu
- requires nonzero(host.next_append) requires nonzero(host.has_reads) requires nonzero(host.next_binding)
- requires nonzero(host.next_region_read) requires nonzero(host.next_region_write);
+extern "C" ParallelAccessResult impl_parallel_access(address context,
+ cfn<ParallelAccessAppend,address> next_append,
+ cfn<u32,address,usize> has_reads,
+ cfn<ParallelAccessBinding,address> next_binding,
+ cfn<ParallelAccessRange,address> next_region_read,
+ cfn<ParallelAccessRange,address> next_region_write) on cpu
+ requires nonzero(next_append) requires nonzero(has_reads) requires nonzero(next_binding)
+ requires nonzero(next_region_read) requires nonzero(next_region_write);
 extern "C" u32 impl_produce_parallel_relations(u64 count, address context, cfn<u32,address> apply) on cpu requires nonzero(apply);
 enum StageExpressionPhase:u32 { Start=0; Custom=1; Prepared=2; Executed=3; };
 struct StageExpressionState { StageExpressionPhase phase; u32 custom_map; };

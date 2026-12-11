@@ -27,15 +27,7 @@ extern "C" SequenceStep sequence_step(Cursor state,u64 count,u32 possible,u32 co
 extern "C" FinishStep finish_step(Cursor state,FinishFacts facts) on cpu;
 extern "C" u64 parameter(u64 count,address context,cfn<u32,address,u64> equal) on cpu requires nonzero(equal);
 extern "C" BranchStep branch_step(BranchCursor cursor,BranchFacts facts) on cpu;
-extern "C" void selection_merge(SelectionMergeInput input,SelectionMergeHost host) on cpu
- requires nonzero(host.next_region) requires nonzero(host.next_write) requires nonzero(host.owner_possible) requires nonzero(host.next_owner) requires nonzero(host.action);
 extern "C" SelectionStep selection_step(SelectionCursor cursor,SelectionFacts facts) on cpu;
-extern "C" void next_owner_candidate(OwnerScanHost host) on cpu
- requires nonzero(host.next_binding) requires nonzero(host.original) requires nonzero(host.describe);
-extern "C" u32 retain_owner(OwnerEvidenceHost host) on cpu
- requires nonzero(host.append_resource) requires nonzero(host.restrict) requires nonzero(host.next_source);
-extern "C" void move_owners(u64 count,OwnerNamesHost host) on cpu
- requires nonzero(host.name) requires nonzero(host.exchange) requires nonzero(host.take);
 extern "C" WhileStep while_step(WhileCursor cursor,WhileFacts facts) on cpu;
 extern "C" ForStep for_step(ForCursor cursor,ForFacts facts) on cpu;
 extern "C" ForInputStep for_input_step(ForInputCursor cursor,ForInputFacts facts) on cpu;
@@ -126,17 +118,11 @@ extern "C" void publish_parallel_effects(inout ParallelEffectsFacts facts, addre
 extern "C" u32 stage_initialized(u32 known, u32 count, usize binding, u32 word,
     DomainOutputs outputs, address context, cfn<u32,address,usize,usize> length) on cpu
     requires nonzero(outputs.read) requires nonzero(length);
-extern "C" void initialize_application_outputs(DomainOutputs outputs, ApplicationInitializationHost host) on cpu
-    requires nonzero(outputs.read) requires nonzero(host.target)
-    requires nonzero(host.length) requires nonzero(host.insert);
 extern "C" void promote_stage_roots(inout PromoteStageFacts facts, address context, cfn<void,address,PromoteStageNeed,u64,inout<PromoteStageFacts>> apply) on cpu requires nonzero(apply);
 extern "C" void publish_parallel_initialization(inout StageWriteInitFacts facts, address context, cfn<void,address,StageWriteInitNeed,u64,inout<StageWriteInitFacts>> apply) on cpu requires nonzero(apply);
 extern "C" void publish_collective_initialization(inout CollectiveInitFacts facts, address context, cfn<void,address,CollectiveInitStep,u64,inout<CollectiveInitFacts>> apply) on cpu requires nonzero(apply);
 extern "C" ParallelBuildNeed advance_parallel_build(inout u32 phase, inout ParallelBuildFacts facts, address context, cfn<u32,address,ParallelBuildNeed,u32,inout<ParallelBuildFacts>> apply) on cpu requires nonzero(apply);
 extern "C" void publish_parallel_stage(read ParallelBuildFacts facts, address context, cfn<void,address,ParallelBuildNeed> apply) on cpu requires nonzero(apply);
-extern "C" ParallelAccessResult parallel_access(address context,ParallelAccessHost host) on cpu
- requires nonzero(host.next_append) requires nonzero(host.has_reads) requires nonzero(host.next_binding)
- requires nonzero(host.next_region_read) requires nonzero(host.next_region_write);
 extern "C" u32 produce_parallel_relations(u64 count, address context, cfn<u32,address> apply) on cpu requires nonzero(apply);
 extern "C" StageExpressionNeed advance_stage_expression(inout StageExpressionState state, SignatureNode source,
     address context, cfn<u32,address,StageExpressionAction,StageExpressionSyntax,CollectiveOperator> apply)
@@ -182,8 +168,6 @@ extern "C" void recursive_apply(address state,RecursiveValue value) on cpu;
 extern "C" InitialLoopStart initial_loop_start(address nodes, Slice body, u32 resources, u32 repeated) on cpu;
 extern "C" InitialLoopChoice initial_loop_writes(InitialLoopStart start, u32 repeated, usize count,
     address context, cfn<u32,address,usize,u32> classify) on cpu requires nonzero(classify);
-extern "C" u32 initial_loop_progress(address context, LoopProgressHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.boolean_at) requires nonzero(host.payload);
 extern "C" u32 loop_terminal_paths(address context,address bounded,usize edges,cfn<u32,address,usize,u32> project) on cpu
     requires nonzero(project);
 extern "C" LoopElementExit loop_elements(address context,usize repeated,usize broken,u32 complete,u32 direct,

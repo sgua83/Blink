@@ -263,8 +263,9 @@ LoopProgress compare_loop_fact(u32 entry, u32 current) on cpu {
     if (entry == current) { return LoopProgress::Unchanged; }
     return entry == 0 ? LoopProgress::Added : LoopProgress::Lost;
 }
-LoopProgress initial_loop_resources(LoopResource entry, LoopResource current, address context, LoopProgressHost host) on cpu
-    requires nonzero(host.payload) {
+LoopProgress initial_loop_resources(LoopResource entry, LoopResource current, address context,
+    cfn<LoopPayload,address,address,usize> payload) on cpu
+    requires nonzero(payload) {
     LoopProgress progress = compare_loop_fact(entry.owned, current.owned);
     if (progress == LoopProgress::Lost) { return progress; }
 
@@ -273,13 +274,13 @@ LoopProgress initial_loop_resources(LoopResource entry, LoopResource current, ad
     while (index < count) {
         LoopPayload before = LoopPayload(0, LoopResource(unsafe_address(0u64), 0u64, 0, 0));
         LoopPayload after = before;
-        if (index < entry.count) { before = host.payload(context, entry.children, index); }
-        if (index < current.count) { after = host.payload(context, current.children, index); }
+        if (index < entry.count) { before = payload(context, entry.children, index); }
+        if (index < current.count) { after = payload(context, current.children, index); }
         index += 1u64;
-        LoopProgress payload = compare_loop_fact(entry.variant & before.present, current.variant & after.present);
-        if (payload == LoopProgress::Lost) { return payload; }
-        if (payload == LoopProgress::Added) { progress = payload; }
-        LoopProgress child = initial_loop_resources(before.resource, after.resource, context, host);
+        LoopProgress payload_progress = compare_loop_fact(entry.variant & before.present, current.variant & after.present);
+        if (payload_progress == LoopProgress::Lost) { return payload_progress; }
+        if (payload_progress == LoopProgress::Added) { progress = payload_progress; }
+        LoopProgress child = initial_loop_resources(before.resource, after.resource, context, payload);
         if (child == LoopProgress::Lost) { return child; }
         if (child == LoopProgress::Added) { progress = child; }
     }
@@ -304,23 +305,26 @@ extern "C" InitialLoopChoice impl_initial_loop_writes(InitialLoopStart start, u3
     }
     return affected ? InitialLoopChoice::Progress : InitialLoopChoice::Ordinary;
 }
-extern "C" u32 impl_initial_loop_progress(address context, LoopProgressHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.boolean_at) requires nonzero(host.payload) {
+extern "C" u32 impl_initial_loop_progress(address context,
+    cfn<LoopProgressBinding,address> next,
+    cfn<LoopFactPair,address,usize> boolean_at,
+    cfn<LoopPayload,address,address,usize> payload) on cpu
+    requires nonzero(next) requires nonzero(boolean_at) requires nonzero(payload) {
     u32 added = 0;
-    LoopProgressBinding binding = host.next(context);
+    LoopProgressBinding binding = next(context);
     while (binding.present != 0) {
         usize component = 0u64;
         while (component < binding.components) {
-            LoopFactPair value = host.boolean_at(context, component);
+            LoopFactPair value = boolean_at(context, component);
             component += 1u64;
             LoopProgress boolean = compare_loop_fact(value.entry, value.current);
             if (boolean == LoopProgress::Lost) { return 0; }
             if (boolean == LoopProgress::Added) { added = 1; }
         }
-        LoopProgress resources = initial_loop_resources(binding.entry, binding.current, context, host);
+        LoopProgress resources = initial_loop_resources(binding.entry, binding.current, context, payload);
         if (resources == LoopProgress::Lost) { return 0; }
         if (resources == LoopProgress::Added) { added = 1; }
-        binding = host.next(context);
+        binding = next(context);
     }
     return added;
 }
